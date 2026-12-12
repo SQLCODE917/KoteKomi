@@ -1,0 +1,112 @@
+# Improve the Assertions an operator can review
+
+Proposed against `d49021d`.
+Start with [identity review](2026-12-12-review-ranked-identities.md).
+This planning change authorizes no production writes or live inference.
+The operator approves thresholds and reviewed meanings before comparison.
+Keep the [Pipeline improvement policy](agent/pipeline-improvement.md) and existing approval gates.
+
+## Why start here
+
+The operator opens an Event packet, identifies a participant and records a decision.
+Recomposition proposes an Assertion, one atomic statement, for separate approval.
+The operator checks the statement and its evidence in saved replay.
+A bad external match can distract the operator even when the correct local identity is clear.
+
+I inspected the three development paragraphs in the [promotion capture](../packages/pipelines/tests/fixtures/ipi_promotion/README.md) and [announcement overlay](../packages/pipelines/tests/fixtures/announcement/README.md).
+They come from one Document and one ingestion.
+Parsing the three stored HP-3 previews with `HybridEntityGroundingPreview` gave these counts.
+
+| Preview prefix | Mention occurrences | Multiple ranked entries | First entry NIL |
+| --- | ---: | ---: | ---: |
+| hgp_f496 | 10 | 4 | 7 |
+| hgp_d942 | 30 | 23 | 7 |
+| hgp_b462 | 13 | 4 | 9 |
+
+NIL means the linker proposes no external identity.
+All 53 first entries lack a label.
+The packet falls back to the occurrence text, hiding even a populated Wikipedia title.
+Eight occurrences of Anthropic rank “Anthropic principle” first, with scores from 0.8263 through 0.9042.
+The [reviewed exclusion](hp3-entity-grounding-gold-v1.json) identifies Q240581 as an incorrect company match.
+This establishes a mismatch in candidate evidence.
+It establishes neither eight wrong operator decisions nor eight recoverable Assertions.
+
+The [November diagnostic](2026-11-06-ipi-02-baseline-diagnostic-and-ranking.md) predates later selection and composition changes.
+Its aggregate counts cannot establish current opportunity.
+The checkout provides scoped fixtures, not the entire operator history or independent assessment.
+Preserve the original state and use isolated Ledger and Archive copies.
+
+## Four candidate investments
+
+The limits below are proposed ceilings per cycle, including setup, assessment and one corrective attempt.
+Allow at most 30 minutes of each budget for measurement setup.
+Use one diagnostic and one implementation approach per cycle.
+A negative diagnostic closes the approach without building it.
+
+| Order and mechanism | Bounded diagnostic and production change | Cost ceiling and stop rule |
+| --- | --- | --- |
+| 1. [KAZU](https://github.com/AstraZeneca/KAZU) disambiguation | Replay ranked alternatives through Event review. Test whether a human can correct more identities or avoid misleading recommendations while retaining complete Assertions. | 1 engineering day, 20 statements, no model calls. Stop if retained evidence cannot distinguish any decisions. |
+| 2. [pyBART](https://github.com/allenai/pybart) shared subjects | In [selection](../packages/application/src/kotekomi_application/source_grounded_selection.py), supply the reviewed missing subject of a coordinated verb. If composition can benefit, propose only an unambiguous shared subject. Preserve explicit subjects and clause boundaries. | 1 day, 20 statements, no model calls. Stop if every repaired subject still leaves an unusable statement. |
+| 3. [OneIE](https://github.com/ej0cl6/TextEE/tree/main/TextEE/models/OneIE) competing interpretations | For one ambiguity class in selection, substitute the reviewed set of roles from existing candidates. Compare current selection with at most three valid combinations, including abstention. Keep the same candidates and compare whole sets against independent choices. | 2 days, 20 statements, no new model calls. Stop if correct sets are absent or existing constraints cannot distinguish them. Avoid a second graph store. |
+| 4. [Eidos](https://github.com/clulab/eidos) frame examples | Check whether a corrected frame changes an operator result. Only on an active path, compare existing definitions with one contrasting pair of examples for one confused frame pair. Keep model, prompts outside that change and other stages fixed. | 1 day, 12 statements, at most 24 fresh generation calls total. Stop before inference if the production consumer is absent or the comparison exceeds budget. |
+
+The three captured parses contain one subjectless verbal conjunct tagged exactly `conj`, “participated” after “reached”.
+Its evaluation phrase is an oblique dependent.
+Sharing the subject alone can still leave the object missing.
+Test that downstream consequence first.
+For competing interpretations, check the January 2025 qualifier on Amodei's opposition versus the embedded rescission in the [reviewed examples](hsq-source-grounded-proposition-gold-v1.json).
+These examples remain development material.
+
+[Normal ingestion](../packages/pipelines/src/kotekomi_pipelines/hybrid_document_ingestion.py) passes `governed_enrichment_requested=False`.
+The [Event semantics use case](../packages/application/src/kotekomi_application/hybrid_event_semantics_preview.py) returns before frame selection.
+All three captured previews together contain 30 source-grounded Events and zero semantic Events.
+Defer item 4 under this configuration.
+Turning on the full enrichment path would change the experiment and requires its own scope decision.
+
+## Decide from paired outcomes
+
+1. Before changing behavior, freeze the revision, runtime, resource identities, passages and statement IDs in this package.
+   A human reads complete Source passages and records required meaning, acceptable omissions and genuine ambiguity independently of predictions.
+   Include unchanged successes, difficult cases and statements with no detected Event.
+   Use development inputs only for design.
+2. Trace each failure to the first consequential decision using saved stage outputs, model responses, parses and review records.
+   Validate captures through production readers.
+   Replace only the suspected decision with a reviewed answer on a disposable copy.
+   Count newly reachable statements with all other decisions fixed.
+   This bounds opportunity for that substitution on those inputs.
+   Human choices can change, so packet-only changes need paired human review.
+3. Compare current production with the candidate on identical inputs and isolated state.
+   Hold provider and snapshot fixed within a comparison.
+   Replay deterministic changes and rerun only changed inference boundaries.
+   Randomize presentation order and conceal version labels during assessment.
+   Record reviewer, agent assistance, exclusions fixed in advance and missing evidence.
+4. Count each frozen statement once.
+   A success needs a persisted pending Assertion ProposedChange visible in replay, faithful to participants, predicate, essential complements, polarity, modality, attribution, time, place and evidence.
+   Match the proposal to its construction review.
+   Keep misses, holds and unfinished attempts in the denominator.
+   Count unsupported extra proposals separately.
+   Report both success rates, recovered and lost successes, new errors, holds, calls and maintenance cost.
+   Claim effort savings only from timed human work including failed attempts and waiting.
+5. For each item report its mechanism separately, respectively wrong recommendations versus coverage, subject recovery, exact role sets and frame confusion.
+   Report discordant pairs by Document and raw counts for small samples.
+   Use unseen Documents withheld from implementers for any transfer claim.
+   Never reuse inspected cases as fresh validation.
+
+## Retention and stopping
+
+Adopt through normal review if at least one more statement succeeds after subtracting losses, with no increase in unsupported proposals.
+One net recovery in twenty is five percentage points at the largest planned sample.
+That is a proposed local benefit threshold for bounded changes, not an accuracy estimate.
+Item 1 also permits the narrower packet benefit defined in its TDD.
+For any other partial gain require explicit review of a separable demonstrated benefit.
+Reject changes that bypass review, misbind evidence or silently change accepted state.
+Keep ordinary semantic errors in the comparison even when individual examples remain imperfect.
+
+On inconclusive evidence, missing inputs or budget exhaustion, leave production unchanged unless a narrower benefit qualifies.
+Revert unsuccessful code and remove temporary probes.
+Record implementation checks, demonstrated capability, package target and limitations separately here.
+Mark a missed target as `Target not met` and request a scope decision.
+After retention, rebaseline and rank remaining failures by recoverable statements, risk, cost and evidence.
+The package permits at most two production cycles.
+A third cycle needs explicit scope approval.
+Only the first TDD is active.
