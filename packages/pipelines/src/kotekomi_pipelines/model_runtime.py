@@ -10,7 +10,9 @@ from kotekomi_adapters import (
     LMStudioModelRuntime,
     OllamaModelRuntime,
 )
+from kotekomi_adapters.openai_model_runtime import OPENAI_SHORT_ANSWER_LIMIT, OpenAIModelRuntime
 from kotekomi_application import (
+    ExecutionSetting,
     ModelExecutionReceipt,
     ModelIdentitySnapshot,
     ModelInputInspectionRequest,
@@ -23,6 +25,7 @@ from kotekomi_application import (
     generation_parameters_digest,
     model_identity_snapshot_digest,
 )
+from kotekomi_application.hybrid_event_trigger_preview import BOUNDED_ANSWER_MAX_OUTPUT_TOKENS
 
 from kotekomi_pipelines.config import ModelExecutionConfig
 
@@ -143,17 +146,28 @@ class FixtureModelTaskRuntime:
         )
 
 
+def generation_parameters(config: ModelExecutionConfig) -> tuple[ExecutionSetting, ...]:
+    maximum = ExecutionSetting("max_output_tokens", config.max_output_tokens)
+    if config.adapter == "openai":
+        return (maximum, ExecutionSetting("reasoning_effort", "none"))
+    return (maximum, ExecutionSetting("seed", 17), ExecutionSetting("temperature", 0))
+
+
+def short_answer_limit(config: ModelExecutionConfig) -> int:
+    return (
+        OPENAI_SHORT_ANSWER_LIMIT
+        if config.adapter == "openai"
+        else BOUNDED_ANSWER_MAX_OUTPUT_TOKENS
+    )
+
+
 def build_model_runtime_readiness(config: ModelExecutionConfig) -> ModelRuntimeReadiness:
     if config.adapter == "fixture":
-        raise ValueError("model status requires lm_studio, llama_server, or ollama runtime.")
-    if config.adapter == "lm_studio":
-        return LMStudioModelRuntime(
-            endpoint=config.endpoint,
-            model=config.model,
-            timeout_seconds=config.timeout_seconds,
-            context_tokens=config.context_tokens,
-            max_output_tokens=config.max_output_tokens,
+        raise ValueError(
+            "model status requires lm_studio, openai, llama_server, or ollama runtime."
         )
+    if config.adapter in {"lm_studio", "openai"}:
+        return build_model_task_runtime(config)
     if config.adapter == "llama_server":
         return LlamaServerModelRuntime(
             endpoint=config.endpoint,
@@ -175,8 +189,9 @@ def build_model_runtime_readiness(config: ModelExecutionConfig) -> ModelRuntimeR
 
 def build_model_task_runtime(config: ModelExecutionConfig) -> ExecutableModelRuntime:
     """Build the configured runtime only when it can execute staged model tasks."""
-    if config.adapter == "lm_studio":
-        return LMStudioModelRuntime(
+    if config.adapter in {"lm_studio", "openai"}:
+        runtime = OpenAIModelRuntime if config.adapter == "openai" else LMStudioModelRuntime
+        return runtime(
             endpoint=config.endpoint,
             model=config.model,
             timeout_seconds=config.timeout_seconds,

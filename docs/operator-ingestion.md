@@ -43,6 +43,14 @@ max_output_tokens = 4096
 root = "/absolute/path/model-resources"
 ```
 
+For local extraction use the built-in `runtime_profile = "lm-studio"` or your named local profile above.
+To use GPT-5.4 mini, set `OPENAI_API_KEY` in the process that launches KoteKomi and change only the top-level line to `runtime_profile = "openai"`.
+Keep local endpoint and model overrides under `[runtime_profiles.lm-studio]` or the named local profile because `[model_runtime]` applies globally.
+OpenAI receives rendered prompts and Source excerpts even during token counting.
+Keep private material on the local profile unless you have permission to send it.
+The [runtime design](2026-12-12-extraction-runtime-profiles.md) describes what stays local.
+A GitHub Actions secret applies only to jobs that explicitly receive it.
+
 Use `runtime_profile = "fixture"` only for deterministic local checks.
 A fixture run uses deterministic analyzer and model responses.
 

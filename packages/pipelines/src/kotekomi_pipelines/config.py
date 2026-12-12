@@ -1,4 +1,4 @@
-"""Pipeline configuration loading and named local runtime profile resolution."""
+"""Pipeline configuration loading and named runtime profile resolution."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from kotekomi_adapters.openai_model_runtime import OPENAI_ENDPOINT, OPENAI_MODEL
 from kotekomi_application import BuildIdentity, EmbeddingProfile
 
 PROJECT_CONFIG_PATH = Path("kotekomi.toml")
@@ -17,7 +18,7 @@ DEFAULT_LEDGER_PATH = Path("data/kotekomi.db")
 DEFAULT_ARCHIVE_PATH = Path("data/archive")
 DEFAULT_RUNTIME_PROFILE = "lm-studio"
 DEFAULT_REPRESENTATION_POLICY_VERSION = "deposited-source-v1"
-MODEL_RUNTIME_ADAPTERS = ("lm_studio", "llama_server", "ollama", "fixture")
+MODEL_RUNTIME_ADAPTERS = ("lm_studio", "openai", "llama_server", "ollama", "fixture")
 EMBEDDING_ADAPTERS = ("lm_studio", "llama_server", "ollama")
 ENTITY_LINKING_ADAPTERS = ("refined",)
 ENTITY_LINKING_CONFIG_KEYS = frozenset({"adapter", "timeout_seconds"})
@@ -266,7 +267,9 @@ def _render_user_processing_config(
         "# LM Studio is the default local extraction runtime.\n"
         'runtime_profile = "lm-studio"\n'
         "\n"
-        "# Alternative profiles are available for model-status. CIR-2 extraction uses LM Studio.\n"
+        "# To send extraction prompts to OpenAI, set OPENAI_API_KEY and change the line above.\n"
+        '# runtime_profile = "openai"\n'
+        "# Other profiles for model status only.\n"
         '# runtime_profile = "macbook"\n'
         '# runtime_profile = "wsl-4090"\n'
         "\n"
@@ -462,7 +465,12 @@ def _model_runtime_from_config(
         raise ValueError(
             f"Unknown runtime profile: {profile_name}. Available profiles: {available}."
         )
-    runtime = {**profile, **_runtime_table(raw_config, "model_runtime")}
+    overrides = _runtime_table(raw_config, "model_runtime")
+    if profile_name == "openai" and (
+        profile.get("adapter") != "openai" or overrides.get("adapter", "openai") != "openai"
+    ):
+        raise ValueError("Move local model_runtime overrides into runtime_profiles.lm-studio.")
+    runtime = {**profile, **overrides}
     return _validated_model_runtime(runtime, config_base, profile_name)
 
 
@@ -472,6 +480,14 @@ def _runtime_profiles(raw_config: dict[str, object]) -> dict[str, dict[str, obje
             "adapter": "lm_studio",
             "endpoint": "http://127.0.0.1:1234/v1",
             "model": "qwen2.5-14b-instruct",
+            "timeout_seconds": 300.0,
+            "context_tokens": 16384,
+            "max_output_tokens": 2048,
+        },
+        "openai": {
+            "adapter": "openai",
+            "endpoint": OPENAI_ENDPOINT,
+            "model": OPENAI_MODEL,
             "timeout_seconds": 300.0,
             "context_tokens": 16384,
             "max_output_tokens": 2048,

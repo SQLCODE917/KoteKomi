@@ -406,3 +406,16 @@ An index download failure stops the job before installation or verification.
 - Run `uv run pytest packages/pipelines/tests/test_ingestion_composition_inspection.py -q`; require the portable IPI capture plus one explicit gap paragraph (captured HP-1 evidence, later stages not run) to report 24 realized Events: 1 composed, 22 held, 1 missing, 0 invalid. The composed Event at one-based paragraph 1 comes from the supported review and recomposition path; the held Event at paragraph 2 carries `assertion_inputs_unavailable`; the later realized Event at paragraph 2 is missing; the gap paragraph contributes no row. Require stable text and JSON counts and rows, a malformed matching file and a mismatched matching file as invalid with a nonzero result, an unrelated file ignored, a newer saved outcome shown as current, and repeated or conflicting paragraph evidence handled without inflated or silently deduplicated counts. The fixture uses the tracked IPI capture and constructs only disposable gap, receipt, coverage, and run state; it needs no workstation database and no fresh ingestion.
 - Run `uv run pytest packages/pipelines/tests/test_ingestion_workflow.py -q`; require a deterministic post-capture Composition failure to reopen through `kotekomi ingestions composition` with every realized Event reported missing, no analyzer, no new IngestionRun, and unchanged Ledger and Archive hashes; require two runs with reused paragraph receipts to share an Event ID and the earlier run to report the newer saved outcome.
 - A pre-change trace at specification commit `a743404ff4455c5f2e84bda73b54d49d8a564d46` must show `kotekomi ingestions composition` rejected with exit code 2 while the retained run already exposes 167 realized Events and its current saved outcomes.
+
+## Extraction runtime profiles
+
+Run the offline checks from the repository root.
+
+```bash
+uv run pytest packages/adapters/tests/test_openai_model_runtime.py packages/pipelines/tests/test_openai_extraction.py packages/application/tests/test_hybrid_event_semantics_preview.py
+```
+
+For an opt-in live test, supply `OPENAI_API_KEY` to the test process and run `uv run python -I scripts/check_openai_extraction.py`.
+The check sends one synthetic verb question for token counting and at most one generation with a 512-token admission ceiling and a 16-token output limit.
+Require the pinned model, a usage receipt and `verb_role=EVENT`.
+The script ignores operator configuration and opens no Ledger or Archive.

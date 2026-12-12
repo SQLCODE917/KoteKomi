@@ -1,0 +1,43 @@
+# Extraction runtime profiles
+
+## Decision
+
+The operator selects the staged extraction model with one top-level TOML setting.
+Keep `runtime_profile = "lm-studio"` as the default.
+Select `runtime_profile = "openai"` only for material the operator may send to OpenAI.
+The two built-in profiles share a 16,384-token context budget and reserve 2,048 output tokens by default.
+
+The Pipeline resolves the profile, constructs the Adapter and supplies generation settings to ingestion and standalone previews.
+The Application Layer uses the existing `ModelTaskRuntime` and readiness Ports.
+The Application Layer owns the exact answer grammar and the checks that bind an answer to a Source.
+The Domain, Ledger, Archive, embeddings and specialized models keep their current responsibilities.
+
+## Execution
+
+LM Studio retains the configured model, seed 17, temperature zero and two-token Event answers.
+The OpenAI Adapter pins [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini) to `gpt-5.4-mini-2026-03-17`.
+It sends a plain string to the Responses API with reasoning effort `none`, `store: false` and an explicit output limit.
+For short Event answers the Pipeline allows 16 output tokens and retains the single-character parser.
+The model snapshot and generation settings distinguish execution records across providers.
+
+The OpenAI Adapter reads `OPENAI_API_KEY` from the process environment and accepts only the official HTTPS endpoint.
+Readiness checks the pinned model through the Models API.
+Token counting sends the rendered input to `/v1/responses/input_tokens`, even when the budget later blocks generation.
+The Adapter caches up to 128 counts by input digest for the lifetime of the runtime.
+The formatted digest identifies the public model and input envelope.
+OpenAI controls its internal template.
+The receipt records actual response usage separately from admission estimates.
+
+The Adapter checks the admitted task before sending a generation request.
+It rejects redirects, incomplete output, unexpected model identities and unsupported settings.
+Each HTTP operation has a deadline.
+Failures expose a bounded diagnostic and never trigger an implicit retry or provider switch.
+
+## Verification and rollback
+
+Run the [focused checks](CHECK_PLAN.md#extraction-runtime-profiles) before enabling live generation.
+One synthetic verb classification checks credentials, admission, execution and parsing.
+It supplies no estimate of extraction quality or equivalence to a local model.
+For a quality comparison, keep the same labeled inputs and scoring rules across profiles and report each model identity separately.
+Restore the previous local profile to return subsequent runs to local extraction.
+Changing the setting cannot retract prompts already sent.
