@@ -382,6 +382,10 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
     assert len(mentions) == 2
     (subject,) = [item for item in mentions if item["subject_role"]]
     assert subject["start"] == packet_json["subject"]["start"] == 49
+    assert subject["type_consistency"] == "conflicting"
+    assert subject["type_evidence"]["predicted_types"][0]["confidence"] == 0.86
+    assert subject["alternatives"][0]["score"] == 0.93
+    assert subject["disposition"] == "suggestion"
 
     assert (
         cli.main(

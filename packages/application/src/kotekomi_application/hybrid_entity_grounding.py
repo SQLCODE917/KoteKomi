@@ -203,6 +203,70 @@ class LinkedEntityClassEvidence(BaseModel):
         return self
 
 
+class ContextualType(ExternalEntityClass):
+    """A type predicted from the mention in its Source context."""
+
+    confidence: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
+class MentionTypeEvidence(BaseModel):
+    """Contextual predictions and the linker's check on its first candidate."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    predicted_types: tuple[ContextualType, ...]
+    failed_class_check: bool | None
+
+    @model_validator(mode="after")
+    def validate_types(self) -> Self:
+        if len({t.class_id for t in self.predicted_types}) != len(self.predicted_types):
+            raise ValueError("Predicted contextual types must be distinct.")
+        return self
+
+
+class TypeConsistency(StrEnum):
+    COMPATIBLE = "compatible"
+    CONFLICTING = "conflicting"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+
+
+def type_consistency(
+    evidence: MentionTypeEvidence | None, linked: LinkedEntityClassEvidence | None
+) -> TypeConsistency:
+    """Explain only the top external match. Missing classes can pass a raw check."""
+    if (
+        not evidence
+        or not evidence.predicted_types
+        or evidence.failed_class_check is None
+        or not linked
+        or not linked.classes
+    ):
+        return TypeConsistency.INSUFFICIENT_EVIDENCE
+    return (
+        TypeConsistency.CONFLICTING if evidence.failed_class_check else TypeConsistency.COMPATIBLE
+    )
+
+
+def _validate_top_evidence(
+    candidates: tuple[EntityLinkCandidate, ...],
+    linked_entity_classes: LinkedEntityClassEvidence | None,
+    type_evidence: MentionTypeEvidence | None,
+) -> None:
+    top_external_id = (
+        candidates[0].wikidata_id
+        if candidates and candidates[0].kind is EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY
+        else None
+    )
+    if top_external_id is None and type_evidence and type_evidence.failed_class_check is not None:
+        raise ValueError("A class check requires a top external identity.")
+    if top_external_id is None and linked_entity_classes is not None:
+        raise ValueError("NIL top candidate cannot carry linked-entity classes.")
+    if top_external_id is not None and (
+        linked_entity_classes is None or linked_entity_classes.wikidata_id != top_external_id
+    ):
+        raise ValueError("Linked-entity classes must match the top external identity.")
+
+
 class EntityLinkerIdentity(BaseModel):
     """Pinned execution identity exposed by one EntityLinkingPort."""
 
@@ -230,6 +294,9 @@ class EntityLinkerEvidence(BaseModel):
     coarse_mention_type: Annotated[str, Field(min_length=1)] | None
     candidates: tuple[EntityLinkCandidate, ...]
     linked_entity_classes: LinkedEntityClassEvidence | None
+    type_evidence: MentionTypeEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -244,19 +311,7 @@ class EntityLinkerEvidence(BaseModel):
         )
         if len(set(external_ids)) != len(external_ids):
             raise ValueError("EntityLinkerEvidence repeats an external identity.")
-        top_external_id = (
-            self.candidates[0].wikidata_id
-            if self.candidates
-            and self.candidates[0].kind is EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY
-            else None
-        )
-        if top_external_id is None and self.linked_entity_classes is not None:
-            raise ValueError("NIL top candidate cannot carry linked-entity classes.")
-        if top_external_id is not None and (
-            self.linked_entity_classes is None
-            or self.linked_entity_classes.wikidata_id != top_external_id
-        ):
-            raise ValueError("Linked-entity classes must match the top external identity.")
+        _validate_top_evidence(self.candidates, self.linked_entity_classes, self.type_evidence)
         return self
 
 
@@ -318,6 +373,9 @@ class EntityLinkEvidence(BaseModel):
     coarse_mention_type: Annotated[str, Field(min_length=1)] | None
     candidates: tuple[EntityLinkCandidate, ...]
     linked_entity_classes: LinkedEntityClassEvidence | None
+    type_evidence: MentionTypeEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     extraction_task_id: Annotated[str, Field(min_length=1)]
     model_run_id: Annotated[str, Field(min_length=1)]
     trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
@@ -326,45 +384,20 @@ class EntityLinkEvidence(BaseModel):
     def validate_contract(self) -> Self:
         if self.end <= self.start:
             raise ValueError("EntityLinkEvidence requires a valid source range.")
-        top_external_id = (
-            self.candidates[0].wikidata_id
-            if self.candidates
-            and self.candidates[0].kind is EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY
-            else None
-        )
-        if top_external_id is None and self.linked_entity_classes is not None:
-            raise ValueError("NIL top candidate cannot carry linked-entity classes.")
-        if top_external_id is not None and (
-            self.linked_entity_classes is None
-            or self.linked_entity_classes.wikidata_id != top_external_id
-        ):
-            raise ValueError("Linked-entity classes must match the top external identity.")
-        expected = _id(
-            "ele",
-            self.candidate_id,
-            self.source_segment_id,
-            self.source_text_sha256,
-            self.text,
-            str(self.start),
-            str(self.end),
-            self.coarse_mention_type or "",
-            self.extraction_task_id,
-            self.model_run_id,
-            *(
-                f"{item.rank}:{item.kind.value}:{item.wikidata_id or ''}:{item.score}"
-                for item in self.candidates
-            ),
-            *(
-                ()
-                if self.linked_entity_classes is None
-                else (
-                    self.linked_entity_classes.wikidata_id,
-                    *(
-                        f"{item.class_id}:{item.label}"
-                        for item in self.linked_entity_classes.classes
-                    ),
-                )
-            ),
+        _validate_top_evidence(self.candidates, self.linked_entity_classes, self.type_evidence)
+        expected = entity_link_evidence_id(
+            candidate_id=self.candidate_id,
+            source_segment_id=self.source_segment_id,
+            source_text_sha256=self.source_text_sha256,
+            text=self.text,
+            start=self.start,
+            end=self.end,
+            coarse_mention_type=self.coarse_mention_type,
+            extraction_task_id=self.extraction_task_id,
+            model_run_id=self.model_run_id,
+            candidates=self.candidates,
+            linked_entity_classes=self.linked_entity_classes,
+            type_evidence=self.type_evidence,
         )
         if self.id != expected:
             raise ValueError("EntityLinkEvidence ID does not match its evidence.")
@@ -615,6 +648,7 @@ def entity_link_evidence_id(
     model_run_id: str,
     candidates: tuple[EntityLinkCandidate, ...],
     linked_entity_classes: LinkedEntityClassEvidence | None,
+    type_evidence: MentionTypeEvidence | None = None,
 ) -> str:
     return _id(
         "ele",
@@ -627,6 +661,11 @@ def entity_link_evidence_id(
         coarse_mention_type or "",
         extraction_task_id,
         model_run_id,
+        *(
+            ()
+            if type_evidence is None
+            else (_canonical_json(type_evidence.model_dump(mode="json")),)
+        ),
         *(
             f"{item.rank}:{item.kind.value}:{item.wikidata_id or ''}:{item.score}"
             for item in candidates

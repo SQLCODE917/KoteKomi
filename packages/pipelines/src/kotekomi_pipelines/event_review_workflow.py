@@ -302,6 +302,8 @@ def _build_event_review_packet(
                     eligibility=candidate.eligibility,
                     alternatives=candidate.alternatives,
                     linked_entity_classes=candidate.linked_entity_classes,
+                    coarse_mention_type=candidate.coarse_mention_type,
+                    type_evidence=candidate.type_evidence,
                     subject_role=(candidate.start, candidate.end) == subject_span,
                 )
                 for candidate in ingested_grounding_candidates(

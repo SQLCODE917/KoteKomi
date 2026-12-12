@@ -597,6 +597,29 @@ def test_repeated_identity_requires_an_explicit_occurrence(
     assert cli.main([*base, "event-packet", *scope]) == 0
     packet = json.loads(capsys.readouterr().out)
     mentions = [c for c in packet["candidates"] if c["exact_text"] == "Anthropic"]
+    assert all(c["type_consistency"] == "insufficient_evidence" for c in mentions)
+    assert all(c["coarse_mention_type"] == "ORG" for c in mentions)
+    snapshot = tmp_path / "entities.csv"
+    snapshot.write_text(
+        "item,itemLabel,itemDescription,alias\n"
+        "http://www.wikidata.org/entity/Q116758847,Anthropic,AI company,Anthropic PBC\n"
+        "http://www.wikidata.org/entity/Q240581,Anthropic principle,principle,Anthropic\n"
+    )
+    assert cli.main([*base, "event-packet", *scope, "--wikidata-snapshot", str(snapshot)]) == 0
+    enriched = json.loads(capsys.readouterr().out)
+    assert (
+        enriched.pop("wikidata_snapshot_sha256")
+        == hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    )
+    for c in enriched["candidates"]:
+        extra = c.pop("supplemental_candidates")
+        if c["exact_text"] == "Anthropic":
+            assert [item["wikidata_id"] for item in extra] == ["Q116758847"]
+            assert extra[0]["matched_name"] == "Anthropic"
+            assert "score" not in extra[0]
+        else:
+            assert extra == []
+    assert enriched == packet
     assert sorted(item["start"] for item in mentions) == [62, 102, 262, 526, 709, 817, 913, 1128]
     decide = [
         *base,

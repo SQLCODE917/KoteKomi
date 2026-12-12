@@ -88,7 +88,7 @@ complete ranked candidates, raw top-linked-entity classes, and model lineage.
 - HGL-01: The Application Layer defines an ontology-neutral EntityLinkingPort.
 - HGL-02: One request contains one exact SourceSegment and ordered eligible MentionCandidates from that segment.
 - HGL-03: The Adapter uses ReFinED caller-supplied-span mode.
-- HGL-04: ReFinED runs with `apply_class_check=false`, `prune_ner_types=true`, and `return_special_spans=false`.
+- HGL-04: ReFinED runs with `apply_class_check=true`, `prune_ner_types=true`, and `return_special_spans=false`.
 - HGL-05: ReFinED downloads are disabled during grounding.
 - HGL-06: Runtime Python, worker script, resource directory, timeout, package revision, model identity, and resource digest are pinned.
 - HGL-07: The worker uses standard output only for line-delimited canonical JSON and sends diagnostics to standard error.
@@ -112,6 +112,24 @@ complete ranked candidates, raw top-linked-entity classes, and model lineage.
   kinds.
 - HGL-22: External classes remain fallible identity evidence. They cannot select an identity,
   rewrite a source span, or create accepted intelligence.
+
+### Type evidence and supplemental candidates
+
+A reviewer inspecting a mention needs to see why a highly ranked external identity may be wrong and whether a newer knowledge base offers another identity.
+The worker keeps the contextual type IDs, labels and confidence values and the raw class check result alongside the original ranking.
+Only the top external identity has class evidence.
+Report `insufficient_evidence` when the check, contextual predictions, or linked classes are absent, including a NIL first rank.
+Otherwise report `conflicting` for a failed check and `compatible` for a passed check.
+These values explain the ranking without changing any score, rank, hold, local decision or accepted identity.
+Stored Previews retain their original evidence. A review cannot reconstruct missing predictions from an external title.
+
+Event review can supplement all eligible mentions with exact labels and aliases from an explicitly supplied local Wikidata export.
+Keep every distinct new match separate from the model ranking, with its matched name and export digest.
+Keep multiple meanings visible, preserve NIL and allow local review even when a check fails.
+An export can be replaced without running inference or writing to the Ledger or Archive.
+
+Use the frozen announcement and its eight company mentions to test availability. Require the company when present under its exact label, unchanged original alternatives and decisions, and no duplicate identities.
+This tests retrieval on known examples. The separate blinded comparison keeps its original inputs and thresholds.
 
 ### Execution evidence
 

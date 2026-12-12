@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TYPE_CHECKING, TextIO, cast
 
 from kotekomi_adapters import (
     DebertaNliAdapter,
@@ -269,6 +269,10 @@ from kotekomi_pipelines.model_runtime import (
     short_answer_limit,
 )
 from kotekomi_pipelines.source_lineage import propose_verbatim_republication_relation
+
+if TYPE_CHECKING:
+    from kotekomi_application import ReviewCandidateIdentity
+    from kotekomi_application.supplemental_candidates import CandidateSnapshot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1398,6 +1402,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     packet_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     packet_parser.add_argument("--event", dest="event_id", required=True)
+    packet_parser.add_argument(
+        "--wikidata-snapshot",
+        type=Path,
+        help="Local CSV with item,itemLabel,itemDescription,alias for unranked suggestions.",
+    )
     packet_parser.add_argument(
         "--format", dest="output_format", choices=("json", "text"), default="json"
     )
@@ -4803,9 +4812,26 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
+def _review_candidate_payload(
+    candidate: ReviewCandidateIdentity, snapshot: CandidateSnapshot | None
+) -> dict[str, object]:
+    result = candidate.model_dump(mode="json")
+    result["type_consistency"] = candidate.type_consistency.value
+    result["disposition"] = candidate.disposition
+    result["reason"] = candidate.reason
+    if snapshot is not None:
+        ranked = tuple(item.wikidata_id for item in candidate.alternatives if item.wikidata_id)
+        result["supplemental_candidates"] = [
+            match.model_dump(mode="json") for match in snapshot.lookup(candidate.exact_text, ranked)
+        ]
+    return result
+
+
 def _review_event_packet(args: argparse.Namespace) -> int:
     """Print one ingested Event's review packet."""
     import json as _json
+
+    from kotekomi_adapters.wikidata_candidates import read_wikidata_snapshot
 
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 
@@ -4820,7 +4846,15 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
     )
+    try:
+        snapshot = (
+            read_wikidata_snapshot(args.wikidata_snapshot) if args.wikidata_snapshot else None
+        )
+    except (OSError, ValueError) as error:
+        print(f"Cannot read Wikidata snapshot: {error}", file=sys.stderr)
+        return 2
     payload = {
+        **({"wikidata_snapshot_sha256": snapshot.sha256} if snapshot else {}),
         "ingestion_run_id": packet.ingestion_run_id,
         "event_id": packet.event_id,
         "paragraph_node_id": packet.paragraph_node_id,
@@ -4856,12 +4890,7 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         },
         "score_note": "Linker scores are ranking signals, not probabilities of truth.",
         "candidates": [
-            {
-                **candidate.model_dump(mode="json"),
-                "disposition": candidate.disposition,
-                "reason": candidate.reason,
-            }
-            for candidate in packet.candidates
+            _review_candidate_payload(candidate, snapshot) for candidate in packet.candidates
         ],
         "accepted_identity_ids": list(packet.accepted_identity_ids),
         "required_decisions": list(packet.required_decisions),

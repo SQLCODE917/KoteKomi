@@ -605,3 +605,38 @@ class _FixtureOutputArchive:
         assert hashlib.sha256(payload).hexdigest() == expected_digest
         self.outputs[model_run_id] = payload
         return object()
+
+
+@pytest.mark.parametrize(
+    ("failed", "predicted", "linked", "expected"),
+    [
+        (True, True, True, "conflicting"),
+        (False, True, True, "compatible"),
+        (None, True, True, "insufficient_evidence"),
+        (True, False, True, "insufficient_evidence"),
+        (False, True, False, "insufficient_evidence"),
+    ],
+)
+def test_type_check_requires_both_sides(
+    failed: bool | None, predicted: bool, linked: bool, expected: str
+) -> None:
+    from kotekomi_application.hybrid_entity_grounding import (
+        ContextualType,
+        ExternalEntityClass,
+        MentionTypeEvidence,
+        type_consistency,
+    )
+
+    evidence = MentionTypeEvidence(
+        predicted_types=(ContextualType(class_id="Q43229", label="organization", confidence=0.9),)
+        if predicted
+        else (),
+        failed_class_check=failed,
+    )
+    classes = LinkedEntityClassEvidence(
+        wikidata_id="Q95",
+        classes=(ExternalEntityClass(class_id="Q43229", label="organization"),) if linked else (),
+    )
+    assert type_consistency(evidence, classes).value == expected
+    assert type_consistency(None, classes).value == "insufficient_evidence"
+    assert type_consistency(evidence, None).value == "insufficient_evidence"
