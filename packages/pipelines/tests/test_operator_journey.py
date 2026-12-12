@@ -378,7 +378,10 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
     )
     packet_json = json.loads(capsys.readouterr().out)
     assert packet_json["hold_reason"] == "assertion_inputs_unavailable"
-    assert packet_json["candidates"][0]["exact_text"] == "HealthyJoCo"
+    mentions = [c for c in packet_json["candidates"] if c["exact_text"] == "HealthyJoCo"]
+    assert len(mentions) == 2
+    (subject,) = [item for item in mentions if item["subject_role"]]
+    assert subject["start"] == packet_json["subject"]["start"] == 49
 
     assert (
         cli.main(
@@ -392,6 +395,8 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
                 journey.event_id,
                 "--candidate-text",
                 "HealthyJoCo",
+                "--candidate-start",
+                str(subject["start"]),
                 "--identity-kind",
                 "organization",
                 "--identity",
