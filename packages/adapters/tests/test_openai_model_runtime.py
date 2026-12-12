@@ -50,3 +50,37 @@ def test_wrong_snapshot_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     status = runtime.check_readiness()
     assert status.reachable and not status.ready and not status.model_available
+
+
+@pytest.mark.parametrize(
+    ("code", "kind", "expected"),
+    [
+        ("credit_balance_exhausted", "insufficient_quota", "credit_balance_exhausted"),
+        ("project_spend_limit_exceeded", "insufficient_quota", "project_spend_limit_exceeded"),
+        ("api_key_spend_limit_exceeded", None, "api_key_spend_limit_exceeded"),
+        ("organization_usage_limit_exceeded", None, "organization_usage_limit_exceeded"),
+        ("organization_spend_limit_exceeded", None, "organization_spend_limit_exceeded"),
+        (None, "insufficient_quota", "insufficient_quota"),
+        ("rate_limit_exceeded", "tokens", "rate_limit_exceeded"),
+        ("slow_down", "rate_limit_error", "slow_down"),
+        (None, "rate_limit_error", "rate_limit_error"),
+        ("private detail", "another private detail", "unknown"),
+        (["bad shape"], None, "unknown"),
+    ],
+)
+def test_token_count_429_reports_only_known_reasons(
+    monkeypatch: pytest.MonkeyPatch, code: object, kind: str | None, expected: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        error = {"code": code, "type": kind, "message": "fixture private detail"}
+        return httpx.Response(429, json={"error": error})
+
+    runtime = _runtime(httpx.MockTransport(respond))
+    with pytest.raises(ModelRuntimeResponseError) as raised:
+        runtime.count_tokens(b"sample")
+    assert str(raised.value) == f"OpenAI returned HTTP 429 during token counting ({expected})."
+    assert calls == ["/v1/responses/input_tokens"]

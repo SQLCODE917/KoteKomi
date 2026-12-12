@@ -33,6 +33,11 @@ It rejects redirects, incomplete output, unexpected model identities and unsuppo
 Each HTTP operation has a deadline.
 Failures expose a bounded diagnostic and never trigger an implicit retry or provider switch.
 
+For HTTP 429, diagnostics name the failed operation and a recognized [OpenAI error code](https://developers.openai.com/api/docs/guides/error-codes).
+A specific code takes precedence over the broader error type.
+The Adapter reports `unknown` when it cannot identify a safe reason and never prints the provider message.
+Check the indicated credit or spending limit before rerunning a quota failure.
+
 ## Verification and rollback
 
 Run the [focused checks](CHECK_PLAN.md#extraction-runtime-profiles) before enabling live generation.
