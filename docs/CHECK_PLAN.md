@@ -424,3 +424,19 @@ For GitHub Actions, set the repository Actions secret `OPENAI_API_KEY`.
 Once the workflow reaches `main`, select **Actions → OpenAI extraction smoke → Run workflow** on `main`.
 Only the synthetic check step receives the key.
 Push and pull request checks do not use this secret.
+
+## Ranked identities in Event review
+
+Use the [operator instructions](operator-ingestion.md) to inspect the original Source and select an eligible occurrence.
+Run these checks from the repository root.
+
+```bash
+uv run pytest packages/application/tests/test_identity_occurrence_acceptance.py packages/adapters/tests/test_identity_occurrence_acceptance.py packages/pipelines/tests/test_cli.py
+uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_announcement_review.py
+uv run pytest packages/pipelines/tests/test_operator_journey.py packages/pipelines/tests/test_r20_ingestion_transition.py packages/pipelines/tests/test_operator_journey_stored_case.py packages/pipelines/tests/test_ingestion_composition_inspection.py packages/pipelines/tests/test_unsupported_complement_hold.py
+```
+
+Verify exact offsets for repeated names and unchanged evidence after retry.
+Require a typed hold for ambiguous automatic proposals and allow explicit local identification even after NIL.
+Check the four reviewed statements in saved replay.
+Evaluate human choices separately under [the bounded comparison](https://github.com/SQLCODE917/KoteKomi/pull/20).

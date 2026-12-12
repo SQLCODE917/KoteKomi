@@ -13,9 +13,17 @@ from kotekomi_application import (
     IdentityOccurrenceHold,
     IdentityOccurrenceHoldReason,
     IdentityOccurrenceProposalInput,
+    IngestedGroundingCandidate,
     accept_identity_occurrence,
     propose_identity_occurrence,
 )
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityStatus,
+    EntityLinkCandidate,
+    EntityLinkCandidateKind,
+    LinkedEntityClassEvidence,
+)
+from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
 from kotekomi_domain import (
     Actor,
     Document,
@@ -269,3 +277,81 @@ def test_acceptance_rolls_back_on_unreplayable_evidence() -> None:
     assert ledger.evidence_targets == {}
     assert ledger.occurrences == {}
     assert ledger.actors == {}
+
+
+def _ranking(*entries: tuple[str | None, float]) -> IngestedGroundingCandidate:
+    return IngestedGroundingCandidate(
+        start=0,
+        end=4,
+        exact_text="Mira",
+        eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+        alternatives=tuple(
+            EntityLinkCandidate(
+                rank=rank,
+                kind=EntityLinkCandidateKind.NIL
+                if qid is None
+                else EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY,
+                wikidata_id=qid,
+                score=score,
+                wikipedia_title="First title" if qid and rank == 1 else None,
+            )
+            for rank, (qid, score) in enumerate(entries, 1)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        ((), "missing"),
+        (((None, 1.0),), "proposed_nil"),
+        (((None, 0.9), ("Q2", 0.1)), "unresolved"),
+        ((("Q1", 0.5), ("Q2", 0.5)), "unresolved"),
+        ((("Q1", 0.99), ("Q2", 0.01)), "unresolved"),
+        ((("Q1", 0.02), ("Q2", 0.01)), "unresolved"),
+    ],
+)
+def test_uncertain_ranks_hold_automatic_proposals_but_allow_local_review(
+    entries: tuple[tuple[str | None, float], ...], expected: str
+) -> None:
+    mention = _ranking(*entries)
+    assert mention.disposition == expected
+    assert [(row.wikidata_id, row.score) for row in mention.alternatives] == list(entries)
+    assert mention.candidate.identity_name is None
+    with pytest.raises(IdentityOccurrenceHold) as error:
+        propose_identity_occurrence(mention.candidate, _proposal(), proposal_id="pcg_auto", now=NOW)
+    assert error.value.reason is IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE
+
+    ledger, repository = _ledger()
+    ledger.actors["act_existing"] = Actor(id="act_existing", name="Mira")
+    proposal = propose_reviewed_identity_occurrence(
+        mention,
+        _proposal(decision="existing_identity", identity_name=None),
+        node_start_char=0,
+        proposal_id="pcg_reviewed",
+        now=NOW,
+    )
+    assert proposal.proposed_json["basis"] == "operator"
+    accepted = accept_identity_occurrence(proposal, repository, agent="reviewer", now=NOW)
+    assert accepted.identity_id == "act_existing"
+    assert len(ledger.actors) == 1
+
+
+def test_weak_single_suggestion_keeps_its_title_and_requires_a_bound_local_decision() -> None:
+    mention = _ranking(("Q1", 0.01))
+    assert mention.disposition == "suggestion"
+    assert mention.alternatives[0].wikipedia_title == "First title"
+    assert mention.candidate.identity_name is None
+    with pytest.raises(IdentityOccurrenceHold, match="eligible source occurrence"):
+        propose_reviewed_identity_occurrence(
+            mention, _proposal(), node_start_char=10, proposal_id="pcg_wrong_node", now=NOW
+        )
+    with pytest.raises(ValueError, match="Class evidence"):
+        IngestedGroundingCandidate(
+            start=0,
+            end=4,
+            exact_text="Mira",
+            eligibility=mention.eligibility,
+            alternatives=mention.alternatives,
+            linked_entity_classes=LinkedEntityClassEvidence(wikidata_id="Q2", classes=()),
+        )

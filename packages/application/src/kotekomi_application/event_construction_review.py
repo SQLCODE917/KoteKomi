@@ -29,11 +29,11 @@ from kotekomi_application.assertion_construction import AssertionConstructionInp
 from kotekomi_application.decontextualization_composition import ObjectContentCompletion
 from kotekomi_application.evidence_targets import validate_evidence_target_record
 from kotekomi_application.identity_occurrence_acceptance import (
-    GroundingCandidate,
     IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceProposalInput,
+    IngestedGroundingCandidate,
     accept_identity_occurrence,
-    propose_identity_occurrence,
+    propose_reviewed_identity_occurrence,
 )
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
@@ -47,14 +47,9 @@ class EventConstructionReviewConflict(EventConstructionReviewError):
     """An approved review for this Event records a different decision."""
 
 
-@dataclass(frozen=True)
-class ReviewCandidateIdentity:
-    """One review-selectable identity candidate with its exact occurrence."""
+class ReviewCandidateIdentity(IngestedGroundingCandidate):
+    """The selected Event adds role context to the captured occurrence."""
 
-    start: int
-    end: int
-    exact_text: str
-    identity_name: str
     subject_role: bool = False
 
 
@@ -228,18 +223,18 @@ def record_event_construction_decision(
     validate_packet_bindings(packet)
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
-    candidate = next(
-        (
-            item
-            for item in packet.candidates
-            if item.start == decision.candidate_start and item.end == decision.candidate_end
-        ),
-        None,
-    )
-    if candidate is None or candidate.exact_text != decision.exact_text:
+    matches = [
+        item
+        for item in packet.candidates
+        if item.start == decision.candidate_start
+        and item.end == decision.candidate_end
+        and item.exact_text == decision.exact_text
+    ]
+    if len(matches) != 1:
         raise EventConstructionReviewError(
             "The decision does not select one review candidate from this packet."
         )
+    candidate = matches[0]
     digest = decision_sha256(packet, decision)
     existing = repository.get_event_construction_review_for_event(packet.event_id)
     if existing is not None:
@@ -264,15 +259,12 @@ def record_event_construction_decision(
         exact_text=candidate.exact_text,
         node_id=packet.paragraph_node_id,
     )
-    grounding = GroundingCandidate(
-        candidate_kind="knowledge_base_entity",
-        eligible=True,
-        ambiguous=False,
-        identity_name=candidate.identity_name,
-    )
-    proposal_id = "pcg_" + digest[:24]
-    proposal = propose_identity_occurrence(
-        grounding, proposal_input, proposal_id=proposal_id, now=now
+    proposal = propose_reviewed_identity_occurrence(
+        candidate,
+        proposal_input,
+        node_start_char=packet.node_start_char,
+        proposal_id="pcg_" + digest[:24],
+        now=now,
     )
     repository.save_proposed_change(proposal)
     occurrence = accept_identity_occurrence(proposal, repository, agent=decision.reviewer, now=now)

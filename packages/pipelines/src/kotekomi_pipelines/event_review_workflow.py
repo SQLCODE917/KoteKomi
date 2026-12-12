@@ -299,7 +299,9 @@ def _build_event_review_packet(
                     start=candidate.start,
                     end=candidate.end,
                     exact_text=candidate.exact_text,
-                    identity_name=candidate.candidate.identity_name or candidate.exact_text,
+                    eligibility=candidate.eligibility,
+                    alternatives=candidate.alternatives,
+                    linked_entity_classes=candidate.linked_entity_classes,
                     subject_role=(candidate.start, candidate.end) == subject_span,
                 )
                 for candidate in ingested_grounding_candidates(

@@ -12,6 +12,7 @@ import kotekomi_pipelines.event_review_workflow as event_review_workflow
 import pytest
 from kotekomi_adapters import SQLiteLedgerInitializer
 from kotekomi_application import (
+    EntityGroundingEligibilityStatus,
     EntityLinkingInput,
     EntityLinkingPort,
     EventConstructionDecisionInput,
@@ -274,7 +275,8 @@ def _review_decide_packet() -> EventReviewPacket:
                 start=0,
                 end=6,
                 exact_text="Amodei",
-                identity_name="Amodei",
+                eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+                alternatives=(),
                 subject_role=True,
             ),
         ),

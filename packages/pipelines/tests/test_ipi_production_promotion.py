@@ -213,7 +213,7 @@ def _decide(journey: Journey, predicate: str):
             else IdentityOccurrenceKind.ORGANIZATION,
             identity_decision="new_identity",
             existing_identity_id=None,
-            identity_name=candidate.identity_name,
+            identity_name=candidate.exact_text,
             predicate=predicate,
             assertion_type=AssertionType.REPORTED_OBSERVATION,
             source_authority=SourceAuthority.SECONDARY,
@@ -583,3 +583,77 @@ def test_captured_time_journey_preserves_transaction_failures(
         assert proposals[0].review_status.value == "pending"
         assert ledger.list_assertions() == ()
         assert len(ledger.list_evidence_validation_attempts()) == validation_count + 1
+
+
+def test_repeated_identity_requires_an_explicit_occurrence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kotekomi_pipelines import cli
+
+    journey = _journey(tmp_path, "announced")
+    journey.prepare()
+    base = ["--config", str(journey.config), "review"]
+    scope = ["--run", RUN, "--event", journey.event_id]
+    assert cli.main([*base, "event-packet", *scope]) == 0
+    packet = json.loads(capsys.readouterr().out)
+    mentions = [c for c in packet["candidates"] if c["exact_text"] == "Anthropic"]
+    assert sorted(item["start"] for item in mentions) == [62, 102, 262, 526, 709, 817, 913, 1128]
+    decide = [
+        *base,
+        "decide",
+        *scope,
+        "--candidate-text",
+        "Anthropic",
+        "--identity-kind",
+        "organization",
+        "--identity",
+        "new:Anthropic",
+        "--predicate",
+        "announced",
+        "--assertion-type",
+        "reported_observation",
+        "--source-authority",
+        "secondary",
+        "--attribution-basis",
+        "direct_document",
+        "--reviewer",
+        "packet-reviewer",
+    ]
+    assert cli.main(decide) == 2
+    assert "--candidate-start" in capsys.readouterr().err
+    assert cli.main([*decide, "--candidate-start", "818"]) == 2
+    assert "--candidate-start" in capsys.readouterr().err
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert ledger.list_identity_occurrences() == ()
+        assert ledger.list_event_construction_reviews() == ()
+
+    target = next(c for c in mentions if c["start"] == 817)
+    assert target["disposition"] == "unresolved"
+    assert target["alternatives"][0]["label"] is None
+    assert target["alternatives"][0]["wikipedia_title"] == "Anthropic principle"
+    assert [a["wikidata_id"] for a in target["alternatives"]] == ["Q240581", None, "Q4773881"]
+    assert [a["rank"] for a in target["alternatives"]] == [1, 2, 3]
+    assert "identity_name" not in target
+    assert cli.main([*decide, "--candidate-start", "817"]) == 0
+    decision = json.loads(capsys.readouterr().out)
+    node_start = journey.packet().node_start_char
+    assert cli.main([*decide, "--candidate-start", "817"]) == 0
+    assert json.loads(capsys.readouterr().out) == decision
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        (review,) = ledger.list_event_construction_reviews()
+        assert review.reviewer == "packet-reviewer"
+        (occurrence,) = ledger.list_identity_occurrences()
+        evidence = ledger.get_evidence_target(occurrence.evidence_target_id)
+        assert evidence is not None
+        assert evidence.start_char == node_start + 817
+        assert evidence.exact_text == "Anthropic"
+        validate_evidence_target_record(evidence, ledger)
+        organization = ledger.get_organization(occurrence.identity_id)
+        assert organization is not None and organization.name == "Anthropic"
+        (proposal,) = [
+            p
+            for p in ledger.list_proposed_changes()
+            if p.proposed_json.get("record_type") == "IdentityOccurrence"
+        ]
+        assert proposal.proposed_json["basis"] == "operator"
+        assert ledger.list_assertions() == ()

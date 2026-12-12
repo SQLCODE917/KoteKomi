@@ -91,7 +91,7 @@ def _decision(packet) -> EventConstructionDecisionInput:
         exact_text=candidate.exact_text,
         identity_kind=IdentityOccurrenceKind.ORGANIZATION,
         identity_decision="new_identity",
-        identity_name=candidate.identity_name,
+        identity_name=candidate.exact_text,
         existing_identity_id=None,
         predicate="shared",
         assertion_type=AssertionType.REPORTED_OBSERVATION,

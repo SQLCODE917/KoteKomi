@@ -1409,6 +1409,11 @@ def build_parser() -> argparse.ArgumentParser:
     decide_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     decide_parser.add_argument("--event", dest="event_id", required=True)
     decide_parser.add_argument("--candidate-text", required=True)
+    decide_parser.add_argument(
+        "--candidate-start",
+        type=int,
+        help="Zero-based paragraph offset from event-packet. Required for repeated text.",
+    )
     decide_parser.add_argument("--identity-kind", choices=("actor", "organization"), required=True)
     decide_parser.add_argument(
         "--identity",
@@ -4849,12 +4854,12 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "end": packet.time_qualifier_end,
             "text": packet.time_qualifier_text,
         },
+        "score_note": "Linker scores are ranking signals, not probabilities of truth.",
         "candidates": [
             {
-                "start": candidate.start,
-                "end": candidate.end,
-                "exact_text": candidate.exact_text,
-                "identity_name": candidate.identity_name,
+                **candidate.model_dump(mode="json"),
+                "disposition": candidate.disposition,
+                "reason": candidate.reason,
             }
             for candidate in packet.candidates
         ],
@@ -4900,15 +4905,21 @@ def _review_decide(args: argparse.Namespace) -> int:
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
     )
-    candidate = next(
-        (item for item in packet.candidates if item.exact_text == args.candidate_text),
-        None,
-    )
-    if candidate is None:
-        print(f"no review candidate with text {args.candidate_text!r}", file=sys.stderr)
+    matches = [
+        item
+        for item in packet.candidates
+        if item.exact_text == args.candidate_text
+        and (args.candidate_start is None or item.start == args.candidate_start)
+    ]
+    if len(matches) != 1:
+        print(
+            "Select exactly one packet occurrence with --candidate-text and --candidate-start.",
+            file=sys.stderr,
+        )
         return 2
+    candidate = matches[0]
     kind, _, identity = args.identity.partition(":")
-    if kind not in {"new", "existing"} or not identity:
+    if kind not in {"new", "existing"} or not identity.strip():
         print("--identity requires new:<name> or existing:<id>", file=sys.stderr)
         return 2
     decision = EventConstructionDecisionInput(

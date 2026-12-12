@@ -138,19 +138,41 @@ uv run kotekomi ingestions show <igr_...>
 uv run kotekomi --config <config> review event-packet --run <igr_...> --event <sge_...>
 ```
 
+Read each candidate's `exact_text` and paragraph-relative `start` and `end`.
+A candidate marks an eligible mention in the paragraph.
+Check its role in the selected Event before naming a local Actor or Organization.
+The `alternatives` array preserves the linker's ranks, identifiers, titles, labels and scores.
+A missing label stays null.
+Class evidence applies only to its stated Wikidata ID.
+Treat the scores as ranking signals.
+
+| Disposition | How to review it |
+| --- | --- |
+| `suggestion` | Check the sole external suggestion against the Source. |
+| `unresolved` | Compare the alternatives, including any proposed non-match. |
+| `proposed_nil` | The linker proposes no external match. You can still identify a local participant. |
+| `missing` | The ranking is empty. The linker supplied no decision. |
+
 3. Record the reviewed decision. `--identity new:<name>` proposes a new identity;
    `--identity existing:<act_...|org_...>` links an existing one. An accepted
    occurrence may sit inside the selected boundary, for example `US` inside `the US`:
 
 ```bash
 uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...> \
-  --candidate-text <exact candidate text> --identity-kind <actor|organization> \
+  --candidate-text "<exact candidate text>" --candidate-start <start> --identity-kind <actor|organization> \
   --identity <new:Name|existing:id> --predicate <predicate> \
   --assertion-type reported_observation \
   --source-authority secondary \
   --attribution-basis direct_document \
   --reviewer <name>
 ```
+
+Use the zero-based character offset shown in the packet.
+For example, `--candidate-text "Anthropic" --candidate-start 817` selects the occurrence starting at character 817.
+You may omit the offset only when the exact text occurs once among the candidates.
+A missing or inconsistent selection leaves the Ledger unchanged.
+The local decision records the operator as its basis and makes no external match claim.
+Defer by leaving the Event undecided when the Source does not support a choice.
 
 The command accepts the identity occurrence, its replayable `EvidenceTarget`, the
 occurrence association, and a `ProvenanceActivity` together, and stores one approved

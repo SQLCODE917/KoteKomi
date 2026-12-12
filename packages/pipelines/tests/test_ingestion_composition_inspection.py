@@ -350,7 +350,7 @@ def _compose_established(journey: Journey) -> None:
             identity_kind=IdentityOccurrenceKind.ORGANIZATION,
             identity_decision="new_identity",
             existing_identity_id=None,
-            identity_name=candidate.identity_name,
+            identity_name=candidate.exact_text,
             predicate="established",
             assertion_type=AssertionType.REPORTED_OBSERVATION,
             source_authority=SourceAuthority.SECONDARY,
