@@ -419,3 +419,8 @@ For an opt-in live test, supply `OPENAI_API_KEY` to the test process and run `uv
 The check sends one synthetic verb question for token counting and at most one generation with a 512-token admission ceiling and a 16-token output limit.
 Require the pinned model, a usage receipt and `verb_role=EVENT`.
 The script ignores operator configuration and opens no Ledger or Archive.
+
+For GitHub Actions, set the repository Actions secret `OPENAI_API_KEY`.
+Once the workflow reaches `main`, select **Actions → OpenAI extraction smoke → Run workflow** on `main`.
+Only the synthetic check step receives the key.
+Push and pull request checks do not use this secret.
