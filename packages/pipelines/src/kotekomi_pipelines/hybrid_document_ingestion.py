@@ -198,7 +198,6 @@ from kotekomi_application.semantic_references import (
 )
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_application.staged_model_extraction import (
-    ExecutionSetting,
     HybridMentionBoundaryAdjudicationTaskSchemaRegistry,
     HybridMentionInterpretationTaskSchemaRegistry,
     HybridMentionProposalTaskSchemaRegistry,
@@ -213,7 +212,11 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 
 from kotekomi_pipelines.config import PipelineConfig
-from kotekomi_pipelines.model_runtime import build_model_task_runtime
+from kotekomi_pipelines.model_runtime import (
+    build_model_task_runtime,
+    generation_parameters,
+    short_answer_limit,
+)
 
 _PROMPT_NAMES = (
     "hybrid_mention_occurrence_selection_v2.md",
@@ -720,7 +723,7 @@ def _run_paragraph(
         config.model_execution.max_output_tokens,
         256,
     )
-    generation = _generation_parameters(config)
+    generation = generation_parameters(config.model_execution)
     stages: list[HybridParagraphStageRecord] = []
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp1 = run_hybrid_mention_preview(
@@ -815,7 +818,12 @@ def _run_paragraph(
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp4 = run_hybrid_event_trigger_preview(
-            command=HybridEventTriggerCommand(hp3.preview.id, profile, generation),
+            command=HybridEventTriggerCommand(
+                hp3.preview.id,
+                profile,
+                generation,
+                short_answer_limit=short_answer_limit(config.model_execution),
+            ),
             ledger=ledger,
             archive=archive,
             model_runtime=resources.runtime,
@@ -1129,7 +1137,7 @@ def _policy_input(
         model_identity=model_identity,
         generation_parameters=cast(
             dict[str, JsonValue],
-            {item.key: item.value for item in _generation_parameters(config)},
+            {item.key: item.value for item in generation_parameters(config.model_execution)},
         ),
         mention_proposer_identity=proposer_identity,
         entity_linker_identity=linker_identity,
@@ -1147,14 +1155,6 @@ def _entity_linker_identity(config: PipelineConfig) -> EntityLinkerIdentity:
         resource_manifest_sha256=REFINED_RESOURCE_MANIFEST_SHA256,
         runtime_identity=REFINED_RUNTIME_IDENTITY,
         timeout_seconds=config.entity_linking.timeout_seconds,
-    )
-
-
-def _generation_parameters(config: PipelineConfig) -> tuple[ExecutionSetting, ...]:
-    return (
-        ExecutionSetting("max_output_tokens", config.model_execution.max_output_tokens),
-        ExecutionSetting("seed", 17),
-        ExecutionSetting("temperature", 0),
     )
 
 

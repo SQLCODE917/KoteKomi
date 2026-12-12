@@ -975,9 +975,12 @@ def test_trigger_head_is_source_mapped_from_one_target_bound_answer() -> None:
         text,
         mentions,
         runtime,
+        short_answer_limit=16,
         linguistic_analyzer=_LinguisticAnalyzer({"rebuked": UniversalPartOfSpeech.VERB}),
     )
 
+    request = next(r for r in runtime.requests if r.task_type == "event_verb_role")
+    assert ExecutionSetting("max_output_tokens", 16) in request.execution_spec.generation_parameters
     assert [(item.text, item.head_text) for item in hp4.preview.triggers] == [
         ("rebuked", "rebuked")
     ]
@@ -1981,6 +1984,7 @@ def _run_to_triggers(
     mentions: tuple[tuple[str, str], ...],
     runtime: _Runtime,
     *,
+    short_answer_limit: int = 2,
     linguistic_analyzer: LinguisticAnalyzer | None = None,
 ) -> tuple[_Ledger, _Archive, HybridEventTriggerResult]:
     ledger = _Ledger(text)
@@ -2030,6 +2034,7 @@ def _run_to_triggers(
             grounding.id,
             ContextModelProfile("fixture-model", 4096, 256, 16),
             _generation(),
+            short_answer_limit=short_answer_limit,
         ),
         ledger=cast(HybridEventTriggerLedger, ledger),
         archive=cast(HybridEventTriggerArchive, archive),

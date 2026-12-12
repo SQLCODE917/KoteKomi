@@ -2,9 +2,8 @@
 
 ## Purpose
 
-Local models propose structure and draft text.
-
-Local models do not own canonical state.
+Models propose structure and draft text.
+The Ledger owns canonical state.
 
 ## Runtime Targets
 
@@ -17,6 +16,7 @@ Initial runtime Adapters:
 - llama-server on macOS Apple Silicon through `LlamaServerModelRuntime`
 - Ollama on WSL/Ubuntu NVIDIA through `OllamaModelRuntime`
 - LM Studio through `LMStudioModelRuntime` for staged local extraction
+- OpenAI through `OpenAIModelRuntime` for opt-in staged extraction
 
 ## Runtime Profiles
 
@@ -25,11 +25,14 @@ not infer the operating system, GPU, server, or installed model.
 
 | Profile | Adapter | Default model | Context window |
 |---|---|---|---|
+| `lm-studio` | LM Studio | `qwen2.5-14b-instruct` | 16,384 |
+| `openai` | OpenAI Responses | `gpt-5.4-mini-2026-03-17` | 16,384 |
 | `macbook` | llama-server | `Qwen/Qwen3-14B-GGUF:Q4_K_M` | 16,384 |
 | `wsl-4090` | Ollama | `qwen3:30b-a3b-instruct-2507-q4_K_M` | 16,384 |
 
-`macbook` is the default. Select the workstation profile with
-`kotekomi source propose-assertions --runtime-profile wsl-4090 ...`.
+Staged extraction defaults to `lm-studio`.
+The `macbook` and `wsl-4090` profiles support status checks only.
+See [Extraction runtime profiles](../2026-12-12-extraction-runtime-profiles.md) for the provider boundary and the implications of sending Source text to OpenAI.
 The Pipeline resolves a profile into `ModelExecutionConfig` before it constructs an Adapter.
 A fixture-backed runtime is only an explicit test override; it is not a runtime fallback.
 
@@ -37,7 +40,6 @@ Later runtime Adapters:
 
 - MLX-backed Adapter
 - vLLM Adapter
-- cloud LLM Adapter
 
 ## Model Roles
 

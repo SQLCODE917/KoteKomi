@@ -159,6 +159,7 @@ class HybridEventTriggerCommand:
     parent_preview_id: str
     model_profile: ContextModelProfile
     generation_parameters: tuple[ExecutionSetting, ...]
+    short_answer_limit: int = BOUNDED_ANSWER_MAX_OUTPUT_TOKENS
 
 
 @dataclass(frozen=True)
@@ -945,7 +946,9 @@ def _run_route(
         task_input=task_input,
         task_type=f"event_{route.value}",
         validator_version=f"event_{route.value}_validator_v1",
-        generation_parameters=_bounded_answer_generation_parameters(command.generation_parameters),
+        generation_parameters=_bounded_answer_generation_parameters(
+            command.generation_parameters, command.short_answer_limit
+        ),
         ledger=ledger,
         archive=archive,
         model_runtime=model_runtime,
@@ -1198,13 +1201,14 @@ def _execution_spec(
 
 def _bounded_answer_generation_parameters(
     generation: tuple[ExecutionSetting, ...],
+    limit: int,
 ) -> tuple[ExecutionSetting, ...]:
     if sum(item.key == "max_output_tokens" for item in generation) != 1:
         raise ValueError("A bounded Event answer requires one max_output_tokens setting.")
     return tuple(
         ExecutionSetting(
             item.key,
-            BOUNDED_ANSWER_MAX_OUTPUT_TOKENS if item.key == "max_output_tokens" else item.value,
+            limit if item.key == "max_output_tokens" else item.value,
         )
         for item in generation
     )

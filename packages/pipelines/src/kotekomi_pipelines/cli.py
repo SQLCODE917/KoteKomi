@@ -78,7 +78,6 @@ from kotekomi_application import (
     EntityLinkingExecution,
     EntityLinkingInput,
     EntityLinkingPort,
-    ExecutionSetting,
     ExplainEvidenceGraphRelationshipCommand,
     HybridEntityGroundingCommand,
     HybridEntityGroundingStatus,
@@ -263,7 +262,12 @@ from kotekomi_pipelines.model_resources import (
     model_resource_report_json,
     model_resource_report_text,
 )
-from kotekomi_pipelines.model_runtime import build_model_runtime_readiness, build_model_task_runtime
+from kotekomi_pipelines.model_runtime import (
+    build_model_runtime_readiness,
+    build_model_task_runtime,
+    generation_parameters,
+    short_answer_limit,
+)
 from kotekomi_pipelines.source_lineage import propose_verbatim_republication_relation
 
 
@@ -1653,7 +1657,11 @@ def _add_model_runtime_arguments(
     *,
     include_fixture: bool,
 ) -> None:
-    choices = MODEL_RUNTIME_ADAPTERS if include_fixture else ("llama_server", "ollama")
+    choices = (
+        MODEL_RUNTIME_ADAPTERS
+        if include_fixture
+        else tuple(name for name in MODEL_RUNTIME_ADAPTERS if name != "fixture")
+    )
     parser.add_argument("--runtime-profile", default=None)
     parser.add_argument("--model-runtime", choices=choices, default=None)
     parser.add_argument("--model-endpoint", default=None)
@@ -2730,14 +2738,7 @@ def preview_hybrid_mentions(
                     config.model_execution.max_output_tokens,
                     256,
                 ),
-                generation_parameters=(
-                    ExecutionSetting(
-                        "max_output_tokens",
-                        config.model_execution.max_output_tokens,
-                    ),
-                    ExecutionSetting("seed", 17),
-                    ExecutionSetting("temperature", 0),
-                ),
+                generation_parameters=generation_parameters(config.model_execution),
             ),
             ledger=repository,
             archive=archive,
@@ -2883,6 +2884,7 @@ def discover_hybrid_event_triggers(*, config: PipelineConfig, parent_preview_id:
     with sqlite_ledger_transaction(config.ledger_path) as repository:
         result = run_hybrid_event_trigger_preview(
             command=HybridEventTriggerCommand(
+                short_answer_limit=short_answer_limit(config.model_execution),
                 parent_preview_id=parent_preview_id,
                 model_profile=ContextModelProfile(
                     config.model_execution.profile_name or "lm-studio",
@@ -2890,11 +2892,7 @@ def discover_hybrid_event_triggers(*, config: PipelineConfig, parent_preview_id:
                     config.model_execution.max_output_tokens,
                     256,
                 ),
-                generation_parameters=(
-                    ExecutionSetting("max_output_tokens", config.model_execution.max_output_tokens),
-                    ExecutionSetting("seed", 17),
-                    ExecutionSetting("temperature", 0),
-                ),
+                generation_parameters=generation_parameters(config.model_execution),
             ),
             ledger=repository,
             archive=archive,
@@ -2956,11 +2954,7 @@ def build_hybrid_event_semantics(
                     config.model_execution.max_output_tokens,
                     256,
                 ),
-                generation_parameters=(
-                    ExecutionSetting("max_output_tokens", config.model_execution.max_output_tokens),
-                    ExecutionSetting("seed", 17),
-                    ExecutionSetting("temperature", 0),
-                ),
+                generation_parameters=generation_parameters(config.model_execution),
             ),
             ledger=repository,
             archive=archive,
