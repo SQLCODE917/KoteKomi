@@ -426,6 +426,9 @@ Push and pull request checks do not use this secret.
 
 ## 21. Exact occurrence selection and reuse
 
+- Run `uv run pytest packages/application/tests/test_identity_occurrence_acceptance.py packages/pipelines/tests/test_r20_ingestion_transition.py -q` for the [local decision boundary](2026-12-13-exact-occurrence-reuse.md#local-identity-decisions).
+  Check that an unresolved external candidate cannot propose a match, while explicit local review can still identify the same eligible occurrence.
+
 - Run `uv run pytest packages/pipelines/tests/test_operator_journey.py -k cli_commands_drive` and verify that the command selects the subject at 49..60 from two HealthyJoCo mentions and saves its exact evidence.
 - Follow [Select and reuse an exact occurrence across Events](2026-12-13-exact-occurrence-reuse.md) for the shared Ledger replay and retention criteria.
 - Run `uv run pytest packages/application/tests/test_identity_occurrence_acceptance.py packages/adapters/tests/test_identity_occurrence_acceptance.py packages/pipelines/tests/test_cli.py packages/pipelines/tests/test_ipi_production_promotion.py -q`.

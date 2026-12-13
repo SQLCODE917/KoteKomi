@@ -29,11 +29,11 @@ from kotekomi_application.assertion_construction import AssertionConstructionInp
 from kotekomi_application.decontextualization_composition import ObjectContentCompletion
 from kotekomi_application.evidence_targets import ensure_evidence_target
 from kotekomi_application.identity_occurrence_acceptance import (
-    GroundingCandidate,
     IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceProposalInput,
+    IngestedGroundingCandidate,
     accept_identity_occurrence,
-    propose_identity_occurrence,
+    propose_reviewed_identity_occurrence,
 )
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
@@ -51,15 +51,16 @@ class EventConstructionReviewConflict(EventConstructionReviewError):
     """An approved review for this Event records a different decision."""
 
 
-@dataclass(frozen=True)
-class ReviewCandidateIdentity:
-    """One review-selectable identity candidate with its exact occurrence."""
+class ReviewCandidateIdentity(IngestedGroundingCandidate):
+    """An eligible occurrence with the selected Event's role context."""
 
-    start: int
-    end: int
-    exact_text: str
-    identity_name: str
     subject_role: bool = False
+
+    @property
+    def identity_name(self) -> str:
+        """The packet's existing display label does not constitute a decision."""
+        label = self.alternatives[0].label if self.alternatives else None
+        return label or self.exact_text
 
 
 @dataclass(frozen=True)
@@ -277,15 +278,12 @@ def record_event_construction_decision(
         exact_text=candidate.exact_text,
         node_id=packet.paragraph_node_id,
     )
-    grounding = GroundingCandidate(
-        candidate_kind="knowledge_base_entity",
-        eligible=True,
-        ambiguous=False,
-        identity_name=candidate.identity_name,
-    )
-    proposal_id = "pcg_" + digest[:24]
-    proposal = propose_identity_occurrence(
-        grounding, proposal_input, proposal_id=proposal_id, now=now
+    proposal = propose_reviewed_identity_occurrence(
+        candidate,
+        proposal_input,
+        node_start_char=packet.node_start_char,
+        proposal_id="pcg_" + digest[:24],
+        now=now,
     )
     repository.save_proposed_change(proposal)
     occurrence = accept_identity_occurrence(proposal, repository, agent=decision.reviewer, now=now)

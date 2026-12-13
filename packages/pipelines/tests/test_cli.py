@@ -244,6 +244,8 @@ def _review_decide_config(tmp_path: Path) -> PipelineConfig:
 
 
 def _review_decide_packet() -> EventReviewPacket:
+    from kotekomi_application.hybrid_entity_grounding import EntityGroundingEligibilityStatus
+
     source_text = "Amodei criticized the policy."
     digest = hashlib.sha256(source_text.encode()).hexdigest()
     return EventReviewPacket(
@@ -274,7 +276,8 @@ def _review_decide_packet() -> EventReviewPacket:
                 start=0,
                 end=6,
                 exact_text="Amodei",
-                identity_name="Amodei",
+                eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+                alternatives=(),
                 subject_role=True,
             ),
         ),
@@ -296,7 +299,7 @@ def test_review_decide_requires_one_matching_occurrence(
     start = text.rindex("Amodei")
     digest = hashlib.sha256(text.encode()).hexdigest()
     (first,) = packet.candidates
-    second = replace(first, start=start, end=start + 6, subject_role=False)
+    second = first.model_copy(update={"start": start, "end": start + 6, "subject_role": False})
     repeated = replace(
         packet,
         source_text=text,
