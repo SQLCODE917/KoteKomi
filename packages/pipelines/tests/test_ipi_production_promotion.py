@@ -655,6 +655,11 @@ def test_shared_occurrence_across_events(
         assert target and target.exact_text == "Anthropic"
         assert (target.start_char, target.end_char) == (expected_start, expected_start + 9)
         before = ledger.list_proposed_changes()
+        (proposal,) = [
+            c for c in before if c.proposed_json.get("record_type") == "IdentityOccurrence"
+        ]
+        assert proposal.proposed_json["basis"] == "operator"
+        assert proposal.proposed_json["identity_name"] == "Anthropic"
         organizations = ledger.list_organizations()
 
     assert decide(participated, "new:Other", "second") == 2

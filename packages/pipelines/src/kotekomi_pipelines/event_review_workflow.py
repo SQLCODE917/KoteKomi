@@ -297,10 +297,7 @@ def _build_event_review_packet(
         sorted(
             (
                 ReviewCandidateIdentity(
-                    start=candidate.start,
-                    end=candidate.end,
-                    exact_text=candidate.exact_text,
-                    identity_name=candidate.candidate.identity_name or candidate.exact_text,
+                    **candidate.model_dump(),
                     subject_role=(candidate.start, candidate.end) == subject_span,
                 )
                 for candidate in ingested_grounding_candidates(

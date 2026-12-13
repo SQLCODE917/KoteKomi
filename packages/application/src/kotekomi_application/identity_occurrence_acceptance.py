@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal, Protocol
+from typing import Literal, Protocol, Self
 
 from kotekomi_domain import (
     Actor,
@@ -30,9 +30,15 @@ from kotekomi_domain import (
     ReviewStatus,
 )
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.evidence_targets import EvidenceTargetStore, ensure_evidence_target
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityStatus,
+    EntityLinkCandidate,
+    HybridEntityGroundingPreview,
+    LinkedEntityClassEvidence,
+)
 
 _RECORD_TYPE = "IdentityOccurrence"
 
@@ -90,7 +96,36 @@ class IngestedGroundingCandidate(BaseModel):
     start: int
     end: int
     exact_text: str
-    candidate: GroundingCandidate
+    eligibility: EntityGroundingEligibilityStatus
+    alternatives: tuple[EntityLinkCandidate, ...]
+    linked_entity_classes: LinkedEntityClassEvidence | None = None
+
+    @model_validator(mode="after")
+    def validate_occurrence(self) -> Self:
+        if self.start < 0 or not self.exact_text or self.end - self.start != len(self.exact_text):
+            raise ValueError("A review candidate requires a valid occurrence.")
+        if self.eligibility is not EntityGroundingEligibilityStatus.ELIGIBLE:
+            raise ValueError("Only eligible mentions can enter identity review.")
+        if any(item.rank != rank for rank, item in enumerate(self.alternatives, 1)):
+            raise ValueError("External ranks must be contiguous from one.")
+        if self.linked_entity_classes is not None and (
+            not self.alternatives
+            or self.linked_entity_classes.wikidata_id != self.alternatives[0].wikidata_id
+        ):
+            raise ValueError("Class evidence must describe the first external identity.")
+        return self
+
+    @property
+    def candidate(self) -> GroundingCandidate:
+        """Only a single external identity can support a grounding proposal."""
+        first = self.alternatives[0] if self.alternatives else None
+        ambiguous = len({item.wikidata_id for item in self.alternatives}) != 1
+        return GroundingCandidate(
+            candidate_kind="knowledge_base_entity" if first and first.wikidata_id else "nil",
+            eligible=self.eligibility is EntityGroundingEligibilityStatus.ELIGIBLE,
+            ambiguous=ambiguous,
+            identity_name=first.label if first and not ambiguous else None,
+        )
 
 
 def ingested_grounding_candidates(
@@ -105,11 +140,6 @@ def ingested_grounding_candidates(
     Only candidates HP-3 marked eligible are returned, each bound to its exact
     paragraph occurrence. A candidate is never accepted here; review decides.
     """
-    from kotekomi_application.hybrid_entity_grounding import (
-        EntityGroundingEligibilityStatus,
-        EntityLinkCandidateKind,
-        HybridEntityGroundingPreview,
-    )
     from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
     from kotekomi_application.ingestion_inspection import paragraph_segments
 
@@ -119,7 +149,7 @@ def ingested_grounding_candidates(
     if not isinstance(preview, HybridEntityGroundingPreview):
         raise ValueError("Persisted HP-3 output has an unexpected record type.")
     eligible = {
-        item.candidate_id
+        item.candidate_id: item
         for item in preview.eligibility
         if item.status is EntityGroundingEligibilityStatus.ELIGIBLE
     }
@@ -134,25 +164,22 @@ def ingested_grounding_candidates(
         segment = segments.get(link.source_segment_id)
         if segment is None:
             raise ValueError("HP-3 link evidence names an unknown SourceSegment.")
-        if segment.exact_text[link.start : link.end] != link.text:
+        eligibility = eligible[link.candidate_id]
+        if (
+            eligibility.source_segment_id != link.source_segment_id
+            or link.end > len(segment.exact_text)
+            or hashlib.sha256(segment.exact_text.encode()).hexdigest() != link.source_text_sha256
+            or segment.exact_text[link.start : link.end] != link.text
+        ):
             raise ValueError("HP-3 link evidence is not source-exact.")
-        top = link.candidates[0] if link.candidates else None
-        kind = (
-            "knowledge_base_entity"
-            if top is not None and top.kind is EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY
-            else "nil"
-        )
         candidates.append(
             IngestedGroundingCandidate(
                 start=segment.start_char + link.start,
                 end=segment.start_char + link.end,
                 exact_text=link.text,
-                candidate=GroundingCandidate(
-                    candidate_kind=kind,
-                    eligible=True,
-                    ambiguous=False,
-                    identity_name=top.label if top is not None else None,
-                ),
+                eligibility=eligibility.status,
+                alternatives=link.candidates,
+                linked_entity_classes=link.linked_entity_classes,
             )
         )
     return tuple(candidates)
@@ -200,18 +227,55 @@ def propose_identity_occurrence(
             IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
             "The grounding candidate is not a specific, unambiguous identity.",
         )
-    if proposal.decision == "new_identity" and not proposal.identity_name:
+    return _identity_proposal(proposal, proposal_id, now, "grounding")
+
+
+def propose_reviewed_identity_occurrence(
+    occurrence: IngestedGroundingCandidate,
+    proposal: IdentityOccurrenceProposalInput,
+    *,
+    node_start_char: int,
+    proposal_id: str,
+    now: datetime,
+) -> ProposedChange:
+    """An operator identifies a local participant independently of any external match."""
+    if (
+        occurrence.eligibility is not EntityGroundingEligibilityStatus.ELIGIBLE
+        or proposal.exact_text != occurrence.exact_text
+        or proposal.start_char != node_start_char + occurrence.start
+        or proposal.end_char != node_start_char + occurrence.end
+    ):
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
+            "The operator must select one eligible source occurrence.",
+        )
+    return _identity_proposal(proposal, proposal_id, now, "operator")
+
+
+def _identity_proposal(
+    proposal: IdentityOccurrenceProposalInput,
+    proposal_id: str,
+    now: datetime,
+    basis: Literal["grounding", "operator"],
+) -> ProposedChange:
+    if proposal.decision == "existing_identity":
+        if not (proposal.existing_identity_id or "").strip():
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
+                "An existing identity proposal requires one identity ID.",
+            )
+    elif (
+        proposal.decision != "new_identity"
+        or not (proposal.identity_name or "").strip()
+        or proposal.existing_identity_id is not None
+    ):
         raise IdentityOccurrenceHold(
             IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
             "A new identity proposal requires one identity name.",
         )
-    if proposal.decision == "existing_identity" and not proposal.existing_identity_id:
-        raise IdentityOccurrenceHold(
-            IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
-            "An existing identity proposal requires one identity ID.",
-        )
     proposed_json: dict[str, JsonValue] = {
         "record_type": _RECORD_TYPE,
+        "basis": basis,
         "identity_kind": proposal.identity_kind.value,
         "decision": proposal.decision,
         "identity_name": proposal.identity_name,

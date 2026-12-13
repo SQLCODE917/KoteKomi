@@ -82,3 +82,18 @@ The operator workflow example now uses the classifications accepted by the parse
 | Preserve what the operator selected | `event_construction_review.py` turns a displayed candidate back into a GroundingCandidate with fixed eligibility and ambiguity flags. | Trace which HP-3 facts survived selection and separate them from the human decision before changing candidate coverage. |
 | Limit Ledger reads | Packet construction lists all occurrences for accepted IDs and the SQLite Event lookup loads all reviews. The new evidence lookup filters JSON in SQLite and has no dedicated index. | Measure a populated Ledger before adding an index or changing which accepted identities are shown. |
 | Document evidence ID rules together | The statement hashes joined fields and the mention hashes sorted JSON. Both now compare the full canonical selectors before reuse. | Preserve existing review links and test both ID recipes before any consolidation. |
+
+## Local identity decisions
+
+An eligible Source mention and a correct external identity are separate decisions.
+The original review handler constructed a knowledge base match with fixed eligibility and ambiguity flags even when the operator supplied a local name.
+Keep the captured eligibility and ordered evidence with each exact mention internally.
+Preserve the existing packet display, selection rule, identity IDs, acceptance checks and per-Event provenance.
+Record `basis=operator` on a local occurrence proposal and `basis=grounding` on a proposal derived from an external match.
+Missing, NIL or competing alternatives must block automatic identification while leaving an eligible exact mention available to the operator.
+A reviewer must still supply a local name or existing ID.
+A decision binds no Wikidata ID.
+
+Use the [shared replay](#development-replay) as a regression check.
+Require the same thirteen reviews and eleven occurrences in both orders with no change in the five pending Assertions.
+Inspect the approved occurrence proposals for the operator basis and leave automatic acceptance disabled.
