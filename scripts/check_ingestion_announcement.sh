@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Human-started whole-tree checks with durable terminal records. No model calls.
+# Local whole-tree checks with durable terminal records. No model calls.
 set -euo pipefail
 
 check_dir="${1:?Usage: bash scripts/check_ingestion_announcement.sh OUTPUT_DIRECTORY}"

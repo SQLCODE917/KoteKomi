@@ -1,30 +1,52 @@
 # Long-Running Operations
 
-## Purpose
+## Execution authority
 
-Keep model time and human attention out of passive monitoring loops.
+The implementing agent runs the checks for an authorized objective using existing permissions and tools.
+Duration, remote execution and the absence of a background runner do not require a human start.
+This replaces routine start and monitoring instructions in older designs.
+Preserve explicit human assessments, live-run restrictions and approval gates.
 
-Preserve enough evidence to inspect each completed operation deterministically.
+| Work | Who acts |
+|---|---|
+| Focused tests, static checks, captured-input replay and isolated reproductions | The agent runs them, inspects results and fixes failures within scope. |
+| Full PR suite | GitHub Actions runs it. The agent [verifies the current PR](implement-tdd-workflow.md#long-checks-and-ci). |
+| Live inference or fresh ingestion | The agent runs it within the authorized inputs, destination, runtime and spending limits. |
+| New or disputed meanings, user acceptance testing (UAT) and adoption | The operator decides. The agent prepares the evidence and records the decision. |
 
-## Operation Handoff
+Prefer captured inputs and disposable state for development.
+Keep private inputs within approved environments and credentials out of logs and PRs.
+Obtain missing authorization before spending money, disclosing inputs externally or changing accepted records in the operator’s Ledger.
+Access to a secret grants no additional authority.
 
-Treat an operation as long-running when it can exceed 60 seconds.
+## Start, wait and recover
 
-Treat an operation as long-running when it depends on a model runtime or remote service.
+1. Choose a bounded deadline and define success before starting.
+   Use the existing command or workflow and a fresh output location for local checks.
+2. Start once. Retain the tested revision, command or workflow, log location and outcome.
+   Record the run identifier for jobs that provide one.
+   Use ordinary logs outside the checkout or the GitHub run link.
+3. Prefer a completion notification or a blocking wait with a timeout.
+   If only status queries exist, use spaced checks with backoff under the same deadline.
+   Continue independent work while waiting. Avoid busy loops.
+4. Inspect the terminal status and expected outputs before claiming success.
+   Diagnose a failure, correct it within scope and rerun affected checks.
+   Count retries against the agreed limits.
+5. On interruption or timeout, look up the original operation by identifier before considering a retry.
+   A wait timeout leaves the result unknown unless the runner confirms termination.
+   Never duplicate an uncertain write or paid invocation.
 
-Give the human one exact command to start the operation.
+If observation must stop, report the revision, run link or identifier, last known status and remaining check.
+Resume from that run at the next opportunity.
+Promise automatic follow-up only if a notification can resume the work.
 
-Give the human every expected output path known before execution.
+## Operation handoff
 
-Give the human one bounded command that reports terminal status.
-
-Give the human one bounded command that reports durable evidence.
-
-State the exact success criteria.
-
-Do not monitor the operation after the handoff.
-
-Resume inspection after the human reports a terminal result.
+Exhaust authorized execution paths before asking the operator to run a command.
+If only the operator can access a machine or input, isolate that step.
+Supply the exact command, expected paths, success criteria and a bounded status check.
+Request only the missing result or access, then resume verification yourself.
+Keep secrets and private Source text out of the handoff.
 
 ## Durable Evidence
 
@@ -66,11 +88,7 @@ Do not infer correlation from timestamps or directory order.
 
 Do not discover one run by parsing human-readable logs.
 
-## Agent Workflow
-
-Run focused unit and contract tests directly.
-
-Hand off full test suites, canonical ingestions, and live model experiments.
+## Product inspection commands
 
 Use `kotekomi ingestions show <run-id> --format json` as an ingestion completion probe.
 
@@ -79,18 +97,3 @@ Use `kotekomi ingestions artifacts <run-id> --format jsonl` to inspect evidence 
 Use `kotekomi model runs --ingestion-run <run-id> --format json` for model diagnostics.
 
 Use `kotekomi extraction traces --ingestion-run <run-id> --format jsonl` for exact stage traces.
-
-Report a pushed branch and commit instead of polling CI, unless an authorized deterministic observer performs the bounded wait in [Implementing a TDD](implement-tdd-workflow.md#long-checks-and-ci).
-
-## Authorized job runner
-
-The operator can authorize a deterministic job runner to execute a long command.
-The runner uses the caller's existing permissions and enforces a bounded deadline.
-The runner retains command arguments, candidate revision, logs, exit status, and completion evidence.
-The agent submits the job once, ends its turn, and resumes from its completion report.
-The agent does not poll or automatically replay uncertain jobs.
-The project requires no specific runner or Spymaster dependency.
-A caller can still use the human-started workflow above.
-For development checks, use the existing verification commands and retain ordinary logs.
-Development jobs require no Harness lifecycle record.
-For CI, retain the matching current-head GitHub run and successful required checks.

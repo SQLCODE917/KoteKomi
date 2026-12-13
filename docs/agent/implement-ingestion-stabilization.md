@@ -79,7 +79,7 @@ Use this loop for each deliverable:
 Verification authorization for this unattended task:
 - Run deterministic local checks, full suites, and pinned historical reproduction
   yourself, including operations longer than 60 seconds.
-- This overrides the repository's human-start handoff for those checks only.
+- Follow [Long-Running Operations](long-running-operations.md) within this task's limits.
 - Use existing verification machinery for durable, validated results.
   Record the command, tested revision, completion status, and evidence location.
 - Keep subprocesses bounded and inspect terminal results; communicate meaningful
