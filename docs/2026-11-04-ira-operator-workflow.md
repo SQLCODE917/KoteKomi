@@ -90,7 +90,7 @@ the retained `compose_ingested_event` and the retained Assertion constructor.
 ```bash
 uv run kotekomi --config <config> review event-packet --run <igr_...> --event <sge_...>
 uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...> \
-  --candidate-text HealthyJoCo --identity-kind organization --identity new:HealthyJoCo \
+  --candidate-text HealthyJoCo --candidate-start 49 --identity-kind organization --identity new:HealthyJoCo \
   --predicate shared --assertion-type reported_observation \
   --source-authority secondary --attribution-basis direct_document --reviewer <name>
 uv run kotekomi --config <config> review recompose --run <igr_...> --event <sge_...>
