@@ -1079,10 +1079,8 @@ def build_decontextualized_proposition(
     if shared is not None:
         # Recheck the frozen answer before resolving any identity. A wider
         # selection could incorrectly give the first verb's object this role.
-        if {item.constituent_range for item in selected} != {
-            shared.subject_range,
-            shared.activity_range,
-        }:
+        ranges = tuple(item.constituent_range for item in selected)
+        if ranges != (shared.subject_range, shared.activity_range):
             return _held(
                 event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
             )
