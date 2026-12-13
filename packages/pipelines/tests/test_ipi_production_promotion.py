@@ -52,6 +52,7 @@ AUTHORIZATION_OBJECT = (
     "Anthropic's  Claude,  until  May  2025"
 )
 CASES = (
+    ("agreement", "Anthropic", "with the AI Safety Institute", "In the Biden administration"),
     ("participated", "Anthropic", "in a nuclear information safety evaluation", None),
     ("partnered", "Anthropic", "with Palantir and Amazon Web Services", "By November 2024"),
     (
@@ -205,6 +206,7 @@ def _decide(journey: Journey, predicate: str):
     candidate_text = {
         "announced": "Anthropic",
         "partnered": "Anthropic",
+        "agreement": "Anthropic",
         "participated": "Anthropic",
         "established": "Department  of  Defense",
         "criticized": "Amodei",
@@ -261,6 +263,16 @@ def test_captured_input_packet_to_replay(
     journey = _journey(tmp_path, predicate)
     packet = journey.packet()
     assert packet.subject_text == subject
+    if predicate == "agreement":
+        assert packet.hold_reason is None
+        assert (packet.trigger_start, packet.trigger_end) == (287, 296)
+        assert (packet.subject_start, packet.subject_end) == (262, 271)
+        assert (packet.object_start, packet.object_end) == (297, 325)
+        assert (packet.statement_start, packet.statement_end) == (233, 325)
+        assert packet.source_text[233:325] == (
+            "In the Biden administration, Anthropic had reached an agreement "
+            "with the AI Safety Institute"
+        )
     if predicate == "participated":
         assert packet.hold_reason is None
         assert (packet.subject_start, packet.subject_end) == (262, 271)
@@ -308,6 +320,7 @@ def test_captured_input_packet_to_replay(
         "polarity": "affirmed",
         "modality": "actual",
         **({"time": time} if time else {}),
+        **({"predicate_phrase": "reached an agreement"} if predicate == "agreement" else {}),
         **({"partners": ["Palantir", "Amazon Web Services"]} if predicate == "partnered" else {}),
     }
     assert assertion.status.value == "proposed"
@@ -322,7 +335,7 @@ def test_captured_input_packet_to_replay(
 
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         assert ledger.list_assertions() == ()
-        if predicate in {"participated", "partnered"}:
+        if predicate in {"agreement", "participated", "partnered"}:
             assert assertion.object_entity_id is None
             assert len(ledger.list_identity_occurrences()) == 1
             assert (
@@ -332,7 +345,40 @@ def test_captured_input_packet_to_replay(
                 )
                 == 1
             )
-        if predicate in {"participated", "partnered", "announced"}:
+        if predicate == "agreement":
+            # Simulate a paragraph where the upstream model promotes both
+            # heads. Only the noun can own the complete statement.
+            from kotekomi_application import assertion_inputs_from_review
+            from kotekomi_pipelines.ingestion_composition_stage import compose_paragraph_events
+            from kotekomi_pipelines.ingestion_token_artifact import load_ingestion_token_artifact
+
+            artifact = load_ingestion_token_artifact(
+                journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json",
+                paragraph_text=packet.source_text,
+            )
+            verb, noun = ("AHE-901", 276, 283), (packet.event_id, 287, 296)
+            for events in ((verb, noun), (noun, verb)):
+                records_by_head = compose_paragraph_events(
+                    repository=ledger,
+                    source_text=packet.source_text,
+                    tokens=artifact.tokens,
+                    events=events,
+                    assertion_inputs_by_event={
+                        event_id: assertion_inputs_from_review(
+                            review, relation_label=label, constructed_at=NOW
+                        )
+                        for event_id, label in ((verb[0], "reach"), (noun[0], "agreement"))
+                    },
+                    representation_id=packet.representation_id,
+                    text_view_id=packet.text_view_id,
+                    node_start_char=packet.node_start_char,
+                    store=CompositionOutcomeStore(tmp_path / "both-heads"),
+                )
+                by_id = {record.event_id: record for record in records_by_head}
+                assert by_id[verb[0]].hold_reason == "covered_by_nominal_event"
+                assert by_id[verb[0]].assertion is None
+                assert by_id[noun[0]].assertion == assertion
+        if predicate in {"agreement", "participated", "partnered", "announced"}:
             organization = ledger.get_organization(review.subject_identity_id)
             assert organization is not None and organization.name == "Anthropic"
         proposals = [

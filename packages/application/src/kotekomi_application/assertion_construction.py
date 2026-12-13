@@ -196,6 +196,8 @@ def construct_inspectable_assertion(
         attributed_to_id = resolved_reporter
 
     qualifiers: dict[str, JsonValue] = {}
+    if proposition.predicate_phrase is not None:
+        qualifiers["predicate_phrase"] = proposition.predicate_phrase.text
     if obj.partners is not None:
         qualifiers["partners"] = list(obj.partners)
     if proposition.polarity is not None:
@@ -240,6 +242,11 @@ def _deterministic_assertion_id(
             "event_id": proposition.event_id,
             "source_text_sha256": proposition.source_text_sha256,
             "relation_label": proposition.relation_label,
+            **(
+                {"predicate_phrase": proposition.predicate_phrase.text}
+                if proposition.predicate_phrase
+                else {}
+            ),
             "subject": proposition.subject.exact_fragment.text if proposition.subject else None,
             "object": proposition.object.exact_fragment.text if proposition.object else None,
             "polarity": proposition.polarity.value if proposition.polarity else None,

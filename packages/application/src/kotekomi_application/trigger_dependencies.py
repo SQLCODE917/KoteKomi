@@ -1,6 +1,20 @@
 """Shared dependency lookups for selection, review and composition."""
 
+from pydantic import BaseModel, ConfigDict
+
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.source_ranges import SourceRange
+
+
+class BoundArguments(BaseModel):
+    """Exact role boundaries for selection and subsequent evidence checks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    subject: EventEntityLinguisticToken
+    subject_range: SourceRange
+    object_head: EventEntityLinguisticToken
+    object_range: SourceRange
 
 
 def trigger_head_token(

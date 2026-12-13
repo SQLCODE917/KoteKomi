@@ -2,22 +2,9 @@
 
 from itertools import pairwise
 
-from pydantic import BaseModel, ConfigDict
-
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import dependency_subtree
-
-
-class SharedParticipation(BaseModel):
-    """Exact role boundaries for selection and subsequent evidence checks."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    subject: EventEntityLinguisticToken
-    subject_range: SourceRange
-    activity: EventEntityLinguisticToken
-    activity_range: SourceRange
+from kotekomi_application.trigger_dependencies import BoundArguments, dependency_subtree
 
 
 def derive_shared_participation(
@@ -25,7 +12,7 @@ def derive_shared_participation(
     tokens: tuple[EventEntityLinguisticToken, ...],
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
     source_text: str,
-) -> SharedParticipation | None:
+) -> BoundArguments | None:
     """Bind the two roles together or leave the normal selection and time rules intact."""
     if (
         head.lemma.casefold() != "participate"
@@ -112,13 +99,13 @@ def derive_shared_participation(
         or any(t.dependency_relation != "punct" for t in sentence if t.start >= activity.end)
     ):
         return None
-    return SharedParticipation(
+    return BoundArguments(
         subject=subject,
         subject_range=SourceRange(
             start=name[0].start, end=name[-1].end, text=source_text[name[0].start : name[-1].end]
         ),
-        activity=activity,
-        activity_range=SourceRange(
+        object_head=activity,
+        object_range=SourceRange(
             start=prep.start, end=activity.end, text=source_text[prep.start : activity.end]
         ),
     )

@@ -48,9 +48,15 @@ The same comparison on `6af6957` reproduced seven complete pending Assertions.
 The Candidate inventory already contained both exact phrases.
 Both orders now produce eight complete pending Assertions with no unsupported proposals.
 D09 and D10 reuse the same Anthropic occurrence with separate evidence. D09 stays held.
-The operator decides adoption after UAT.
-D09 still needs a separate decision on how to represent an agreement. D19 also needs purpose and contract sequence handling.
-Neither is part of D10.
+The operator accepted D10 and merged [#36](https://github.com/SQLCODE917/KoteKomi/pull/36).
+
+The operator authorized [D09](2026-12-13-nominal-event-arguments.md) with an independent transfer check.
+On `f2aee87`, both review orders reproduced the eight complete pending Assertions.
+The stored Event “agreement” has a proposed nominal head, a supporting verb and an attached counterpart.
+The current correction binds both parties and preserves the time without assigning the evaluation to the agreement.
+Both orders now produce nine complete pending Assertions. Only D09 changed. The independent check is pending.
+D19 still requires a separate treatment of purpose and sequence.
+The agent verifies the implementation. The operator supplies the reserved readings and decides adoption after UAT.
 
 ## Earlier baseline and priorities
 

@@ -1,7 +1,7 @@
 """Deterministic, model-free source-grounded Constituent selection (R19).
 
 The selector derives each required content role (subject or object) from the
-trigger head's dependents or a validated shared subject and activity.
+trigger head's dependents or an exact pair of roles spanning multiple heads.
 It reduces each role to its canonical boundary and selects one
 eligible Candidate per realized role (one per conjunct for a ``conj``
 coordination). It never reads a model answer, never substitutes the frozen
@@ -20,13 +20,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.nominal_predicate import derive_bound_arguments
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
     ConstituentSelectionAnswer,
     ConstituentSelectionStatus,
     ParserConstituent,
 )
-from kotekomi_application.shared_participation import derive_shared_participation
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -419,7 +419,7 @@ def _exact_role(
     boundary: SourceRange,
     inventory: ConstituentCandidateInventory,
 ) -> SourceGroundedRoleSelection:
-    """A shared role requires the whole phrase, never a neighboring or wider Candidate."""
+    """A bound role requires the whole phrase, never a neighboring or wider Candidate."""
     matches = [
         item
         for item in inventory.constituents
@@ -469,8 +469,8 @@ def select_source_grounded_constituents(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
     )
 
-    shared = derive_shared_participation(head, tokens, children, source_text)
-    if not subject_heads and not object_heads and shared is None:
+    bound = derive_bound_arguments(head, tokens, children, source_text)
+    if not subject_heads and not object_heads and bound is None:
         return SourceGroundedSelectionResult(
             event_id=event_id,
             status=SourceGroundedSelectionStatus.EMPTY,
@@ -492,19 +492,19 @@ def select_source_grounded_constituents(
         )
 
     try:
-        if shared is not None:
+        if bound is not None:
             realized_roles.extend(
                 (
                     _exact_role(
                         DecontextualizationRoleKind.SUBJECT,
-                        shared.subject,
-                        shared.subject_range,
+                        bound.subject,
+                        bound.subject_range,
                         inventory,
                     ),
                     _exact_role(
                         DecontextualizationRoleKind.OBJECT,
-                        shared.activity,
-                        shared.activity_range,
+                        bound.object_head,
+                        bound.object_range,
                         inventory,
                     ),
                 )

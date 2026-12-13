@@ -484,3 +484,11 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/application/tests/test_shared_participation.py packages/application/tests/test_source_grounded_selection.py packages/application/tests/test_decontextualization_composition.py -q`.
 - Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k participated -q`.
 - Verify the reviewed subject, exact activity, contiguous evidence, retry and saved inspection. Keep the agreement separate and reject incomplete or ambiguous coordination.
+
+## 26. Nominal Event arguments
+
+- Follow [Recover the parties to a nominal Event](2026-12-13-nominal-event-arguments.md).
+- Run `uv run pytest packages/application/tests/test_nominal_predicate.py packages/application/tests/test_shared_participation.py packages/application/tests/test_source_grounded_selection.py packages/application/tests/test_decontextualization_composition.py packages/application/tests/test_trigger_time_qualifier.py packages/application/tests/test_production_composition_ownership.py packages/application/tests/test_deterministic_residual_composition_completion.py packages/pipelines/tests/test_ingestion_composition_transition.py -q`.
+- Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k agreement -q`.
+- Check predicate wording, counterpart, time and exact evidence in saved inspection. When both heads occur, require one owner in either order.
+- Keep the independent transfer assessment separate from development regressions. Reusing the reserved answers cannot establish fresh transfer.

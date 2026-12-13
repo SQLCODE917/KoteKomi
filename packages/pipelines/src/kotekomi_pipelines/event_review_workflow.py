@@ -53,6 +53,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     build_profile,
 )
+from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
@@ -87,6 +88,7 @@ class _EventReviewContext:
     artifact: IngestionTokenArtifact
     inventory: ConstituentCandidateInventory
     view: TextView
+    covered_by_nominal: bool
 
 
 def _sha256(text: str) -> str:
@@ -178,7 +180,19 @@ def _load_event_review_context(
         event_expression_start=event.trigger_span.start,
         event_expression_end=event.trigger_span.end,
     )
-    return _EventReviewContext(paragraph, event, artifact, inventory, view)
+    covered = supporting_verb_spans(
+        artifact.tokens,
+        paragraph.text,
+        frozenset((item.trigger_span.start, item.trigger_span.end) for item in profile.events),
+    )
+    return _EventReviewContext(
+        paragraph,
+        event,
+        artifact,
+        inventory,
+        view,
+        (event.trigger_span.start, event.trigger_span.end) in covered,
+    )
 
 
 def _build_event_review_packet(
@@ -300,6 +314,8 @@ def _build_event_review_packet(
             else ("unsupported_predicate_complement" if governed_actions else None)
         )
     )
+    if context.covered_by_nominal:
+        preview_hold = "covered_by_nominal_event"
     subject_span = subject_range
     candidates = tuple(
         sorted(
@@ -486,6 +502,7 @@ def recompose_reviewed_event(
             text_view_id=artifact.text_view_id,
             node_start_char=paragraph.node_start_char,
             object_completion=packet.object_completion,
+            covered_by_nominal=context.covered_by_nominal,
         )
         if record.assertion is not None:
             target = repository.get_evidence_target(review.statement_evidence_target_id)

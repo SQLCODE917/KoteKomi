@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EventModality, EventPolarity
+from kotekomi_application.nominal_predicate import NominalPredicate
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
     ConstituentSelectionAnswer,
@@ -106,6 +107,7 @@ class DecontextualizationHoldReason(StrEnum):
     SOURCE_OFFSET_DRIFT = "source_offset_drift"
     UNSUPPORTED_TIME_PLACE = "unsupported_time_place"
     UNSUPPORTED_COORDINATION = "unsupported_coordination"
+    NOMINAL_ARGUMENT_MISMATCH = "nominal_argument_mismatch"
     OBJECT_COMPLEMENT_UNSUPPORTED = "unsupported_object_complement"
     OBJECT_COMPLEMENT_MISSING = "object_complement_required"
     UNSUPPORTED_PREDICATE_COMPLEMENT = "unsupported_predicate_complement"
@@ -264,6 +266,9 @@ class DecontextualizedProposition(BaseModel):
     source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
     relation_label: Annotated[str, Field(min_length=1)] | None = None
     relation_range: SourceRange | None = None
+    predicate_phrase: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     subject: DecontextualizedRole | None = None
     object: DecontextualizedRole | None = None
     polarity: EventPolarity | None = None
@@ -290,6 +295,7 @@ class DecontextualizedProposition(BaseModel):
                 for value in (
                     self.relation_label,
                     self.relation_range,
+                    self.predicate_phrase,
                     self.subject,
                     self.object,
                     self.polarity,
@@ -304,6 +310,16 @@ class DecontextualizedProposition(BaseModel):
             and self.subject.role is not DecontextualizationRoleKind.SUBJECT
         ):
             raise ValueError("The subject field must carry a subject role.")
+        if self.predicate_phrase is not None and (
+            self.relation_range is None
+            or self.object is None
+            or self.predicate_phrase.start >= self.relation_range.start
+            or self.predicate_phrase.end != self.relation_range.end
+            or not self.predicate_phrase.text.endswith(self.relation_range.text)
+        ):
+            raise ValueError(
+                "The predicate phrase must end at its nominal trigger and have an object."
+            )
         if self.object is not None and self.object.role is not DecontextualizationRoleKind.OBJECT:
             raise ValueError("The object field must carry an object role.")
         if (
@@ -1075,16 +1091,19 @@ def build_decontextualized_proposition(
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
     )
-    shared = arguments.participation
-    if shared is not None:
+    bound = arguments.bound
+    if bound is not None:
         # Recheck the frozen answer before resolving any identity. A wider
         # selection could incorrectly give the first verb's object this role.
         ranges = tuple(item.constituent_range for item in selected)
-        if ranges != (shared.subject_range, shared.activity_range):
-            return _held(
-                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
+        if ranges != (bound.subject_range, bound.object_range):
+            reason = (
+                DecontextualizationHoldReason.NOMINAL_ARGUMENT_MISMATCH
+                if isinstance(bound, NominalPredicate)
+                else DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
             )
-        subject_dependents = (shared.subject,)
+            return _held(event_id, source_text_sha256, reason)
+        subject_dependents = (bound.subject,)
     if subject_dependents and _has_coordination(subject_dependents[0], tokens):
         return _held(
             event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
@@ -1140,8 +1159,8 @@ def build_decontextualized_proposition(
         )
     pair = arguments.partners
     phrase = pair.phrase if pair is not None else announcement
-    if shared is not None:
-        phrase = shared.activity_range
+    if bound is not None:
+        phrase = bound.object_range
     if phrase is not None:
         # A resolved name inside a phrase cannot stand for its full content.
         object_role = DecontextualizedRole(
@@ -1304,6 +1323,7 @@ def build_decontextualized_proposition(
         source_text_sha256=source_text_sha256,
         relation_label=relation_label,
         relation_range=relation_range,
+        predicate_phrase=bound.predicate_phrase if isinstance(bound, NominalPredicate) else None,
         subject=subject_role,
         object=object_role,
         polarity=polarity,

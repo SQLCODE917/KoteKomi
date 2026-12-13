@@ -9,12 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.coordinated_partners import PartnerPair, derive_partner_pair
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.shared_participation import (
-    SharedParticipation,
-    derive_shared_participation,
-)
+from kotekomi_application.nominal_predicate import NominalPredicate, derive_bound_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
+    BoundArguments,
     announcement_clauses,
     children_by_head,
     dependency_subtree,
@@ -135,7 +133,7 @@ class TriggerArguments(BaseModel):
 
     time: TriggerTimeQualifier | None = None
     partners: PartnerPair | None = None
-    participation: SharedParticipation | None = None
+    bound: BoundArguments | None = None
 
 
 def derive_trigger_time_qualifier(
@@ -177,10 +175,38 @@ def derive_trigger_arguments(
         raise TriggerTimeUnsupported("The trigger head is not one token.")
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
-    participation = derive_shared_participation(head, tokens, children, source_text)
-    if participation is not None:
-        # This construction consumes the trigger's only oblique.
-        return TriggerArguments(participation=participation)
+    bound = derive_bound_arguments(head, tokens, children, source_text)
+    if isinstance(bound, NominalPredicate):
+        # A trailing time (for example "on Monday") cannot supply the object.
+        if _has_temporal_evidence((bound.object_head,)) or bound.object_head.lemma.casefold() in {
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        }:
+            raise TriggerTimeUnsupported("A time expression cannot supply a nominal complement.")
+        # The verb governs the introductory time.
+        times = [
+            t
+            for t in children.get(bound.verb.token_id, ())
+            if t.dependency_relation == "obl" and t != bound.object_head
+        ]
+        if not times:
+            return TriggerArguments(bound=bound)
+        if len(times) != 1 or times[0].sentence_id != head.sentence_id:
+            raise TriggerTimeUnsupported("Ambiguous time on a supporting verb.")
+        time = _time_from_oblique(
+            event_id, source_text, tokens, times[0], children, allow_period=True
+        )
+        if time.exact_range.end > bound.subject_range.start:
+            raise TriggerTimeUnsupported("Only a leading time can qualify this nominal Event.")
+        return TriggerArguments(bound=bound, time=time)
+    if bound is not None:
+        # Shared participation consumes its only oblique.
+        return TriggerArguments(bound=bound)
     partners = derive_partner_pair(head, children, source_text)
     clauses = announcement_clauses(head, dependents)
     adjuncts = [
@@ -207,6 +233,8 @@ def _time_from_oblique(
     tokens: tuple[EventEntityLinguisticToken, ...],
     adjunct: EventEntityLinguisticToken,
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+    *,
+    allow_period: bool = False,
 ) -> TriggerTimeQualifier:
     subtree = dependency_subtree(adjunct, children)
     identifiers = {token.token_id for token in subtree}
@@ -253,7 +281,19 @@ def _time_from_oblique(
     preposition = cases[0].lemma.casefold()
     if preposition not in _TEMPORAL_PREPOSITIONS:
         raise TriggerTimeUnsupported("The oblique does not open with a temporal preposition.")
-    if preposition != "prior" and not _has_temporal_evidence(subtree):
+    named_period = (
+        allow_period
+        and preposition in {"in", "during"}
+        and adjunct.lemma.casefold() in {"administration", "term", "tenure"}
+        and any(
+            t.part_of_speech == "PROPN" and t.head_token_id == adjunct.token_id for t in subtree
+        )
+        and all(
+            t.dependency_relation in {"case", "compound", "det", "punct", "flat"} or t == adjunct
+            for t in subtree
+        )
+    )
+    if preposition != "prior" and not named_period and not _has_temporal_evidence(subtree):
         raise TriggerTimeUnsupported("The oblique carries no temporal evidence.")
     kept = [token for token in subtree if token.dependency_relation != "punct"]
     if not kept:

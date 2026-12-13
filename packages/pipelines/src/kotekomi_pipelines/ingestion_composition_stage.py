@@ -23,6 +23,7 @@ from kotekomi_application import (
     compose_event_from_resolution,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
     build_constituent_candidate_inventory,
@@ -50,6 +51,7 @@ def compose_ingested_event(
     node_start_char: int = 0,
     pending_identity_ids: tuple[str, ...] = (),
     object_completion: ObjectContentCompletion | None = None,
+    covered_by_nominal: bool = False,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -64,6 +66,8 @@ def compose_ingested_event(
         text_view_id=text_view_id,
         node_start_char=node_start_char,
     )
+    if covered_by_nominal:
+        return _paragraph_hold(event_id, source_text_sha256, "covered_by_nominal_event")
     resolution = provider.resolve_references_with_diagnostics(
         event_id, source_text, source_text_sha256
     )
@@ -115,6 +119,9 @@ def compose_paragraph_events(
     source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
     pending = pending_identity_ids_by_event or {}
     records: list[EventCompositionRecord] = []
+    covered = supporting_verb_spans(
+        tokens, source_text, frozenset((start, end) for _, start, end in events)
+    )
     for event_id, trigger_start, trigger_end in events:
         record = _compose_one_paragraph_event(
             repository=repository,
@@ -122,6 +129,7 @@ def compose_paragraph_events(
             source_text=source_text,
             source_text_sha256=source_text_sha256,
             tokens=tokens,
+            covered_by_nominal=(trigger_start, trigger_end) in covered,
             trigger_start=trigger_start,
             trigger_end=trigger_end,
             assertion_inputs=assertion_inputs_by_event.get(event_id),
@@ -142,6 +150,7 @@ def _compose_one_paragraph_event(
     source_text: str,
     source_text_sha256: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
+    covered_by_nominal: bool,
     trigger_start: int,
     trigger_end: int,
     assertion_inputs: AssertionConstructionInputs | None,
@@ -170,6 +179,7 @@ def _compose_one_paragraph_event(
         source_text=source_text,
         source_text_sha256=source_text_sha256,
         inventory=inventory,
+        covered_by_nominal=covered_by_nominal,
         trigger_head_start=trigger_start,
         trigger_head_end=trigger_end,
         tokens=tokens,
