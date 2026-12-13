@@ -424,6 +424,26 @@ Once the workflow reaches `main`, select **Actions â†’ OpenAI extraction smoke â
 Only the synthetic check step receives the key.
 Push and pull request checks do not use this secret.
 
+## Optional local Wikidata lookup
+
+Run `uv run pytest packages/adapters/tests/test_wikidata_candidates.py packages/pipelines/tests/test_ipi_production_promotion.py -k "wikidata or snapshot" -q`.
+Follow the [operator guide](operator-ingestion.md) to compare packets with and without an export.
+Require an exact digest, all matching IDs outside the existing ranking, unchanged packet data after removing the additions and no review writes.
+
+### Development check on the AI industry export
+
+The implementing agent ran the operator guide's public industry query on 2026-12-13 without filtering by review names.
+The CSV contained 2,635 rows and 1,332 distinct Wikidata IDs.
+Its SHA-256 was `ec98dd0186626e16a79dbff03e5361c16ecbfc016e467741ec641f2eb21b0293`.
+Query results can change with Wikidata.
+The three captured paragraphs contained 53 distinct eligible mentions with 292 original ranked entries.
+The export supplied a new candidate at ten occurrences, including Q116758847 at all eight mentions of Anthropic and Q120599684 for the xAI alias.
+It also offered an AI division (Q30688088) for Google, where Q95 was already ranked.
+That extra choice illustrates why a label alone cannot establish identity.
+All existing ranked entries and packet fields were preserved, and packet inspection wrote no review, occurrence or Assertion.
+Treat these results as availability on one Document.
+No human choice improvement, general recall or extraction gain has been established.
+
 ## 21. Exact occurrence selection and reuse
 
 - Run `uv run pytest packages/application/tests/test_identity_occurrence_acceptance.py packages/pipelines/tests/test_r20_ingestion_transition.py -q` for the [local decision boundary](2026-12-13-exact-occurrence-reuse.md#local-identity-decisions).

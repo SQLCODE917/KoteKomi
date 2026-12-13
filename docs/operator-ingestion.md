@@ -138,6 +138,34 @@ uv run kotekomi ingestions show <igr_...>
 uv run kotekomi --config <config> review event-packet --run <igr_...> --event <sge_...>
 ```
 
+To look up additional candidates without another ingestion, pass a local Wikidata CSV to the same command.
+
+```bash
+uv run kotekomi --config <config> review event-packet --run <igr_...> --event <sge_...> --wikidata-snapshot docs/examples/wikidata-ai.csv
+```
+
+The [example](examples/wikidata-ai.csv) contains three hand-selected Wikidata entries for a known label, an alias and an already ranked identity.
+It demonstrates retrieval on known cases. KoteKomi loads it only when requested.
+The packet includes the file's SHA-256 and separate `supplemental_candidates` for each mention.
+Review the label, description and matched name. A current name can differ from the name used at the time of an Event.
+The lookup normalizes Unicode to NFC, folds case and collapses whitespace. It preserves distinct identities with the same name and omits already ranked IDs.
+No lookup changes a score, selects an identity or writes to the Ledger.
+
+To refresh coverage independently of ReFinED, run this example in the [Wikidata Query Service](https://query.wikidata.org/) and download CSV.
+It selects entities whose industry is artificial intelligence. Change the industry to suit the Document.
+Use a file of at most 8 MiB with the four columns in the order shown.
+Only the public query goes to Wikidata. The Pipeline reads the downloaded file locally.
+
+```sparql
+SELECT DISTINCT ?item ?itemLabel ?itemDescription ?alias WHERE {
+  ?item wdt:P452 wd:Q11660 .
+  ?item rdfs:label ?itemLabel . FILTER(LANG(?itemLabel) = "en")
+  OPTIONAL { ?item schema:description ?itemDescription . FILTER(LANG(?itemDescription) = "en") }
+  OPTIONAL { ?item skos:altLabel ?alias . FILTER(LANG(?alias) IN ("en", "mul")) }
+}
+ORDER BY ?item ?alias
+```
+
 3. Record the reviewed decision. `--identity new:<name>` proposes a new identity;
    `--identity existing:<act_...|org_...>` links an existing one. An accepted
    occurrence may sit inside the selected boundary, for example `US` inside `the US`:

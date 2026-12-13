@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TYPE_CHECKING, TextIO, cast
 
 from kotekomi_adapters import (
     DebertaNliAdapter,
@@ -269,6 +269,10 @@ from kotekomi_pipelines.model_runtime import (
     short_answer_limit,
 )
 from kotekomi_pipelines.source_lineage import propose_verbatim_republication_relation
+
+if TYPE_CHECKING:
+    from kotekomi_application import ReviewCandidateIdentity
+    from kotekomi_application.supplemental_candidates import CandidateSnapshot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1408,6 +1412,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     packet_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     packet_parser.add_argument("--event", dest="event_id", required=True)
+    packet_parser.add_argument(
+        "--wikidata-snapshot",
+        type=Path,
+        help="Optional local CSV of Wikidata labels and aliases for unranked suggestions.",
+    )
     packet_parser.add_argument(
         "--format", dest="output_format", choices=("json", "text"), default="json"
     )
@@ -4813,9 +4822,21 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
+def _supplemental_fields(
+    candidate: ReviewCandidateIdentity, snapshot: CandidateSnapshot | None
+) -> dict[str, object]:
+    if snapshot is None:
+        return {}
+    return {
+        "supplemental_candidates": [
+            match.model_dump(mode="json") for match in snapshot.for_occurrence(candidate)
+        ]
+    }
+
+
 def _review_event_packet(args: argparse.Namespace) -> int:
     """Print one ingested Event's review packet."""
-    import json as _json
+    from kotekomi_adapters.wikidata_candidates import read_wikidata_snapshot
 
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 
@@ -4830,7 +4851,15 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
     )
+    try:
+        snapshot = (
+            read_wikidata_snapshot(args.wikidata_snapshot) if args.wikidata_snapshot else None
+        )
+    except (OSError, ValueError) as error:
+        print(f"Cannot read Wikidata snapshot: {error}", file=sys.stderr)
+        return 2
     payload = {
+        **({"wikidata_snapshot_sha256": snapshot.sha256} if snapshot else {}),
         "ingestion_run_id": packet.ingestion_run_id,
         "event_id": packet.event_id,
         "paragraph_node_id": packet.paragraph_node_id,
@@ -4866,6 +4895,7 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         },
         "candidates": [
             {
+                **_supplemental_fields(candidate, snapshot),
                 "start": candidate.start,
                 "end": candidate.end,
                 "exact_text": candidate.exact_text,
@@ -4883,7 +4913,7 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "statement_text": packet.source_text[packet.statement_start : packet.statement_end],
         },
     }
-    print(_json.dumps(payload, indent=2, sort_keys=True))
+    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
 

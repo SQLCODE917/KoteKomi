@@ -685,3 +685,43 @@ def test_shared_occurrence_across_events(
             assert ledger.get_evidence_target(target.id) == target
             assert ledger.get_provenance_activity(activity.id) == activity
             assert ledger.list_assertions() == ()
+
+
+def test_wikidata_snapshot_only_supplements_the_packet(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kotekomi_pipelines import cli
+
+    journey = Journey(tmp_path)
+    journey.prepare()
+    _seed_capture(journey)
+    base = ["--config", str(journey.config), "review"]
+    scope = ["--run", RUN, "--event", "sge_674397629c985a79dfe04fff"]
+    assert cli.main([*base, "event-packet", *scope]) == 0
+    packet = json.loads(capsys.readouterr().out)
+    assert sum(c["exact_text"] == "Anthropic" for c in packet["candidates"]) == 8
+    snapshot = tmp_path / "entities.csv"
+    snapshot.write_text(
+        "item,itemLabel,itemDescription,alias\n"
+        "http://www.wikidata.org/entity/Q116758847,Anthropic,AI company,Anthropic PBC\n"
+        "http://www.wikidata.org/entity/Q240581,Anthropic principle,principle,Anthropic\n"
+    )
+    assert cli.main([*base, "event-packet", *scope, "--wikidata-snapshot", str(snapshot)]) == 0
+    enriched = json.loads(capsys.readouterr().out)
+    assert (
+        enriched.pop("wikidata_snapshot_sha256")
+        == hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    )
+    for c in enriched["candidates"]:
+        extra = c.pop("supplemental_candidates")
+        if c["exact_text"] == "Anthropic":
+            assert [item["wikidata_id"] for item in extra] == ["Q116758847"]
+            assert extra[0]["matched_name"] == "Anthropic"
+            assert "score" not in extra[0]
+        else:
+            assert extra == []
+    assert enriched == packet
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert ledger.list_event_construction_reviews() == ()
+        assert ledger.list_identity_occurrences() == ()
+        assert ledger.list_assertions() == ()
