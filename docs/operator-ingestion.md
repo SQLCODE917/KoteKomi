@@ -144,13 +144,26 @@ uv run kotekomi --config <config> review event-packet --run <igr_...> --event <s
 
 ```bash
 uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...> \
-  --candidate-text <exact candidate text> --identity-kind <actor|organization> \
+  --candidate-text "<exact candidate text>" --candidate-start <start> \
+  --identity-kind <actor|organization> \
   --identity <new:Name|existing:id> --predicate <predicate> \
   --assertion-type reported_observation \
   --source-authority secondary \
   --attribution-basis direct_document \
   --reviewer <name>
 ```
+
+Copy `exact_text` and `start` from the same entry in the packet's `candidates` list.
+The start counts characters from zero in the paragraph, including repeated spaces.
+For example, `--candidate-text Anthropic --candidate-start 262` selects that specific mention.
+You can omit the start when the text occurs in only one candidate.
+Ambiguous text or a mismatched start stops the decision before any write.
+
+When two Events refer to the same mention, select the same start and identity for both.
+You can use `--identity existing:<id>` with the first decision's `subject_identity_id`.
+Each Event gets a separate review and keeps its reviewer.
+Both reviews reference the original occurrence and its evidence.
+A different identity at that occurrence stops the decision.
 
 The command accepts the identity occurrence, its replayable `EvidenceTarget`, the
 occurrence association, and a `ProvenanceActivity` together, and stores one approved

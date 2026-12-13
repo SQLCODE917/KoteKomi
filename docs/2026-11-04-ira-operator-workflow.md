@@ -78,6 +78,9 @@ and the exact displayed spans. The reviewed-decision use case rejects a decision
 candidate is absent from the packet, and it rejects a second different decision for the
 same Event.
 
+For repeated candidate text, pass `--candidate-start` with the zero-based paragraph offset shown in the packet.
+See [exact selection and reuse](2026-12-13-exact-occurrence-reuse.md) and the [operator guide](operator-ingestion.md).
+
 Recomposition requires an approved review bound to the same source digest. It loads the
 pinned token artifact, the constituent inventory, and the accepted occurrence, then calls
 the retained `compose_ingested_event` and the retained Assertion constructor.
@@ -214,11 +217,11 @@ uv run kotekomi --config <config> ingest <press-release.pdf> --url <source-url>
 uv run kotekomi ingestions list
 uv run kotekomi --config <config> review event-packet --run <igr_...> --event <sge_...>
 uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...> \
-  --candidate-text <candidate> --identity-kind <actor|organization> \
-  --identity <new:Name|existing:act_...> --predicate <predicate> \
-  --assertion-type <reported_observation|reported_claim> \
+  --candidate-text "<candidate>" --candidate-start <start> \
+  --identity-kind <actor|organization> --identity <new:Name|existing:id> \
+  --predicate <predicate> --assertion-type reported_observation \
   --source-authority <primary|secondary|tertiary|unknown> \
-  --attribution-basis <direct_document|second_hand_report|anonymous_report|unknown> \
+  --attribution-basis direct_document \
   --reviewer <name>
 uv run kotekomi --config <config> review recompose --run <igr_...> --event <sge_...>
 uv run kotekomi review list --record-type Assertion

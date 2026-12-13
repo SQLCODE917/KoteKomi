@@ -27,7 +27,7 @@ from kotekomi_domain import (
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.decontextualization_composition import ObjectContentCompletion
-from kotekomi_application.evidence_targets import validate_evidence_target_record
+from kotekomi_application.evidence_targets import ensure_evidence_target
 from kotekomi_application.identity_occurrence_acceptance import (
     GroundingCandidate,
     IdentityOccurrenceAcceptanceLedger,
@@ -41,6 +41,10 @@ _REVIEW_RECORD_TYPE = "EventConstructionReview"
 
 class EventConstructionReviewError(ValueError):
     """A reviewed decision cannot apply to the selected Event."""
+
+
+class AmbiguousReviewCandidate(EventConstructionReviewError):
+    """Repeated candidate text requires an explicit paragraph start."""
 
 
 class EventConstructionReviewConflict(EventConstructionReviewError):
@@ -94,6 +98,22 @@ class EventReviewPacket:
     time_qualifier_start: int | None = None
     time_qualifier_end: int | None = None
     time_qualifier_text: str | None = None
+
+    def select_candidate(self, text: str, start: int | None) -> ReviewCandidateIdentity:
+        """Select one offered occurrence without relying on candidate order."""
+        matches = [
+            item
+            for item in self.candidates
+            if item.exact_text == text and (start is None or item.start == start)
+        ]
+        if not matches:
+            position = "" if start is None else f" at paragraph start {start}"
+            raise EventConstructionReviewError(f"No review candidate matches {text!r}{position}.")
+        if len(matches) > 1:
+            if start is None:
+                raise AmbiguousReviewCandidate(f"Repeated candidate {text!r}.")
+            raise EventConstructionReviewError("Multiple candidates share the same text and start.")
+        return matches[0]
 
 
 def packet_source_digest(packet: EventReviewPacket) -> str:
@@ -228,15 +248,8 @@ def record_event_construction_decision(
     validate_packet_bindings(packet)
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
-    candidate = next(
-        (
-            item
-            for item in packet.candidates
-            if item.start == decision.candidate_start and item.end == decision.candidate_end
-        ),
-        None,
-    )
-    if candidate is None or candidate.exact_text != decision.exact_text:
+    candidate = packet.select_candidate(decision.exact_text, decision.candidate_start)
+    if candidate.end != decision.candidate_end:
         raise EventConstructionReviewError(
             "The decision does not select one review candidate from this packet."
         )
@@ -296,8 +309,10 @@ def record_event_construction_decision(
         normalization_policy="utf8_identity_v1",
         node_ids=(packet.paragraph_node_id,),
     )
-    validate_evidence_target_record(statement_target, repository)
-    repository.save_evidence_target(statement_target)
+    try:
+        ensure_evidence_target(statement_target, repository)
+    except ValueError as error:
+        raise EventConstructionReviewError(str(error)) from error
 
     review_id = "ecr_" + digest[:24]
     provenance_id = (

@@ -694,7 +694,17 @@ def main(argv: list[str] | None = None) -> int:
         return _review_event_packet(args)
 
     if args.command == "review" and args.review_command == "decide":
-        return _review_decide(args)
+        from kotekomi_application import EventConstructionReviewError, IdentityOccurrenceHold
+        from kotekomi_application.event_construction_review import AmbiguousReviewCandidate
+
+        try:
+            return _review_decide(args)
+        except AmbiguousReviewCandidate as error:
+            print(f"{error} Supply --candidate-start from the packet.", file=sys.stderr)
+            return 2
+        except (EventConstructionReviewError, IdentityOccurrenceHold) as error:
+            print(str(error), file=sys.stderr)
+            return 2
 
     if args.command == "review" and args.review_command == "recompose":
         return _review_recompose(args)
@@ -1409,6 +1419,11 @@ def build_parser() -> argparse.ArgumentParser:
     decide_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     decide_parser.add_argument("--event", dest="event_id", required=True)
     decide_parser.add_argument("--candidate-text", required=True)
+    decide_parser.add_argument(
+        "--candidate-start",
+        type=int,
+        help="Zero-based paragraph start from the packet, required for repeated candidate text.",
+    )
     decide_parser.add_argument("--identity-kind", choices=("actor", "organization"), required=True)
     decide_parser.add_argument(
         "--identity",
@@ -4900,13 +4915,7 @@ def _review_decide(args: argparse.Namespace) -> int:
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
     )
-    candidate = next(
-        (item for item in packet.candidates if item.exact_text == args.candidate_text),
-        None,
-    )
-    if candidate is None:
-        print(f"no review candidate with text {args.candidate_text!r}", file=sys.stderr)
-        return 2
+    candidate = packet.select_candidate(args.candidate_text, args.candidate_start)
     kind, _, identity = args.identity.partition(":")
     if kind not in {"new", "existing"} or not identity:
         print("--identity requires new:<name> or existing:<id>", file=sys.stderr)

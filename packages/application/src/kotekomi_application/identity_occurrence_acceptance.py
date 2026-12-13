@@ -21,8 +21,6 @@ from typing import Literal, Protocol
 
 from kotekomi_domain import (
     Actor,
-    Document,
-    DocumentRepresentationBundle,
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
@@ -34,7 +32,7 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict
 
-from kotekomi_application.evidence_targets import validate_evidence_target_record
+from kotekomi_application.evidence_targets import EvidenceTargetStore, ensure_evidence_target
 
 _RECORD_TYPE = "IdentityOccurrence"
 
@@ -44,6 +42,7 @@ class IdentityOccurrenceHoldReason(StrEnum):
 
     CANDIDATE_NOT_ACCEPTABLE = "candidate_not_acceptable"
     INVALID_EXISTING_IDENTITY = "invalid_existing_identity"
+    OCCURRENCE_CONFLICT = "occurrence_conflict"
     IDENTITY_KIND_MISMATCH = "identity_kind_mismatch"
     EVIDENCE_UNREPLAYABLE = "evidence_unreplayable"
 
@@ -56,20 +55,17 @@ class IdentityOccurrenceHold(ValueError):
         self.reason = reason
 
 
-class IdentityOccurrenceAcceptanceLedger(Protocol):
+class IdentityOccurrenceAcceptanceLedger(EvidenceTargetStore, Protocol):
     """The Ledger capabilities the acceptance path reads and writes."""
 
     def get_actor(self, record_id: str) -> Actor | None: ...
     def get_organization(self, record_id: str) -> Organization | None: ...
-    def get_evidence_target(self, record_id: str) -> EvidenceTarget | None: ...
-    def get_document(self, record_id: str) -> Document | None: ...
-    def get_document_representation_bundle(
-        self, record_id: str
-    ) -> DocumentRepresentationBundle | None: ...
-    def get_proposed_change(self, record_id: str) -> ProposedChange | None: ...
+    def list_identity_occurrences_for_evidence(
+        self, evidence_target_id: str
+    ) -> tuple[IdentityOccurrence, ...]: ...
+    def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None: ...
     def save_actor(self, record: Actor) -> None: ...
     def save_organization(self, record: Organization) -> None: ...
-    def save_evidence_target(self, record: EvidenceTarget) -> None: ...
     def save_identity_occurrence(self, record: IdentityOccurrence) -> None: ...
     def save_provenance_activity(self, record: ProvenanceActivity) -> None: ...
     def save_proposed_change(self, record: ProposedChange) -> None: ...
@@ -275,36 +271,68 @@ def accept_identity_occurrence(
             "The proposal occurrence payload is malformed.",
         )
     evidence_target = _build_evidence_target(occurrence_json)
+    bindings = repository.list_identity_occurrences_for_evidence(evidence_target.id)
+    if len(bindings) > 1:
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+            "Multiple accepted occurrences reference this evidence.",
+        )
+    existing = bindings[0] if bindings else None
     try:
-        validate_evidence_target_record(evidence_target, repository)
+        ensure_evidence_target(evidence_target, repository, require_existing=existing is not None)
     except ValueError as error:
         raise IdentityOccurrenceHold(
             IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE, str(error)
         ) from error
 
-    identity_id = _resolve_identity(proposed, repository, now)
+    kind = IdentityOccurrenceKind(str(proposed["identity_kind"]))
+    identity_id = _resolve_identity(proposed, kind, repository, now, existing)
     occurrence_id = "ioc_" + _digest(identity_id, evidence_target.id)[:24]
     provenance_id = "prv_" + _digest("accept_identity_occurrence", occurrence_id)[:24]
-    occurrence = IdentityOccurrence(
-        id=occurrence_id,
-        identity_id=identity_id,
-        identity_kind=IdentityOccurrenceKind(str(proposed["identity_kind"])),
-        evidence_target_id=evidence_target.id,
-        provenance_activity_id=provenance_id,
-        created_at=now,
-        updated_at=now,
-    )
-    provenance = ProvenanceActivity(
-        id=provenance_id,
-        activity_type="accept_identity_occurrence",
-        agent=agent,
-        output_ids=(identity_id, evidence_target.id, occurrence_id),
-        occurred_at=now,
-    )
+    outputs = (identity_id, evidence_target.id, occurrence_id)
+    activity = repository.get_provenance_activity(provenance_id)
+    if existing is not None:
+        if (
+            existing.id != occurrence_id
+            or existing.evidence_target_id != evidence_target.id
+            or existing.provenance_activity_id != provenance_id
+            or activity is None
+            or activity.id != provenance_id
+            or activity.activity_type != "accept_identity_occurrence"
+            or activity.output_ids != outputs
+            or activity.input_ids
+        ):
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+                "Stored occurrence or acceptance provenance does not match this evidence.",
+            )
+        occurrence = existing
+    else:
+        if activity is not None:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+                "Acceptance provenance already exists without its occurrence.",
+            )
+        occurrence = IdentityOccurrence(
+            id=occurrence_id,
+            identity_id=identity_id,
+            identity_kind=kind,
+            evidence_target_id=evidence_target.id,
+            provenance_activity_id=provenance_id,
+            created_at=now,
+            updated_at=now,
+        )
+        repository.save_provenance_activity(
+            ProvenanceActivity(
+                id=provenance_id,
+                activity_type="accept_identity_occurrence",
+                agent=agent,
+                output_ids=outputs,
+                occurred_at=now,
+            )
+        )
+        repository.save_identity_occurrence(occurrence)
 
-    repository.save_evidence_target(evidence_target)
-    repository.save_provenance_activity(provenance)
-    repository.save_identity_occurrence(occurrence)
     repository.save_proposed_change(
         proposed_change.model_copy(
             update={
@@ -353,34 +381,44 @@ def _build_evidence_target(occurrence: Mapping[str, JsonValue]) -> EvidenceTarge
 
 def _resolve_identity(
     proposed: Mapping[str, JsonValue],
+    kind: IdentityOccurrenceKind,
     repository: IdentityOccurrenceAcceptanceLedger,
     now: datetime,
+    existing: IdentityOccurrence | None,
 ) -> str:
-    kind = IdentityOccurrenceKind(str(proposed["identity_kind"]))
-    decision = str(proposed["decision"])
-    if decision == "existing_identity":
-        identity_id = str(proposed["existing_identity_id"])
-        if kind is IdentityOccurrenceKind.ACTOR:
-            if repository.get_actor(identity_id) is None:
-                raise IdentityOccurrenceHold(
-                    IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
-                    f"Actor record {identity_id} does not exist.",
-                )
-        else:
-            if repository.get_organization(identity_id) is None:
-                raise IdentityOccurrenceHold(
-                    IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
-                    f"Organization record {identity_id} does not exist.",
-                )
-        return identity_id
+    actor = kind is IdentityOccurrenceKind.ACTOR
+    new_identity = proposed["decision"] == "new_identity"
     name = str(proposed["identity_name"])
-    if kind is IdentityOccurrenceKind.ACTOR:
-        identity_id = "act_" + _digest("actor", name)[:24]
-        if repository.get_actor(identity_id) is None:
-            repository.save_actor(Actor(id=identity_id, name=name, created_at=now, updated_at=now))
+    if new_identity:
+        identity_id = ("act_" if actor else "org_") + _digest(kind.value, name)[:24]
+    else:
+        identity_id = str(proposed["existing_identity_id"])
+
+    if existing is not None and (
+        existing.identity_id != identity_id or existing.identity_kind != kind
+    ):
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+            "This occurrence is already assigned to a different identity or kind.",
+        )
+    identity = (
+        repository.get_actor(identity_id) if actor else repository.get_organization(identity_id)
+    )
+    if identity is not None:
+        if identity.id != identity_id or (new_identity and identity.name != name):
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
+                "The stored identity does not match the requested identity.",
+            )
         return identity_id
-    identity_id = "org_" + _digest("organization", name)[:24]
-    if repository.get_organization(identity_id) is None:
+    if existing is not None or not new_identity:
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
+            f"Missing {kind.value} record {identity_id}.",
+        )
+    if actor:
+        repository.save_actor(Actor(id=identity_id, name=name, created_at=now, updated_at=now))
+    else:
         repository.save_organization(
             Organization(id=identity_id, name=name, created_at=now, updated_at=now)
         )
