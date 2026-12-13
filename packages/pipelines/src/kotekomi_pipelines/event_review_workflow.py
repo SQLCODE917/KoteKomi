@@ -23,7 +23,6 @@ from kotekomi_application import (
     EventCompositionRecord,
     EventConstructionDecisionInput,
     EventConstructionReviewError,
-    EventEntityLinguisticToken,
     EventReviewPacket,
     ObjectComplementUnsupported,
     ReviewCandidateIdentity,
@@ -40,6 +39,7 @@ from kotekomi_application import (
     validate_packet_bindings,
 )
 from kotekomi_application.decontextualization_composition import (
+    derive_announcement_content,
     derive_unrepresented_governed_actions,
 )
 from kotekomi_application.evidence_targets import (
@@ -207,8 +207,15 @@ def _build_event_review_packet(
     subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
     object_completion = None
     complement_hold: str | None = None
-    if object_range is not None:
-        try:
+    try:
+        announcement = derive_announcement_content(
+            source_text=paragraph.text,
+            tokens=artifact.tokens,
+            trigger_span=(event.trigger_span.start, event.trigger_span.end),
+        )
+        if announcement is not None:
+            object_range = (announcement.start, announcement.end)
+        elif object_range is not None:
             object_completion = derive_object_content_completion(
                 event_id=event_id,
                 source_text=paragraph.text,
@@ -220,8 +227,8 @@ def _build_event_review_packet(
                     text=paragraph.text[slice(*object_range)],
                 ),
             )
-        except ObjectComplementUnsupported:
-            complement_hold = "unsupported_object_complement"
+    except ObjectComplementUnsupported:
+        complement_hold = "unsupported_object_complement"
     if object_range is None:
         completed_object_range: tuple[int, int] | None = None
     elif object_completion is None:
@@ -274,10 +281,7 @@ def _build_event_review_packet(
         )
     except TriggerTimeUnsupported:
         time_qualifier = None
-        if _trigger_carries_oblique(
-            artifact.tokens, event.trigger_span.start, event.trigger_span.end
-        ):
-            time_hold = "unsupported_time_place"
+        time_hold = "unsupported_time_place"
     time_range = (
         None
         if time_qualifier is None
@@ -369,30 +373,6 @@ def _build_event_review_packet(
     )
     validate_packet_bindings(packet)
     return packet
-
-
-def _trigger_carries_oblique(
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    trigger_head_start: int,
-    trigger_head_end: int,
-) -> bool:
-    """Return whether the trigger head directly governs one oblique dependent."""
-    head = next(
-        (
-            token
-            for token in tokens
-            if token.start <= trigger_head_start and trigger_head_end <= token.end
-        ),
-        None,
-    )
-    if head is None:
-        return False
-    return any(
-        token.head_token_id == head.token_id
-        and token.sentence_id == head.sentence_id
-        and token.dependency_relation == "obl"
-        for token in tokens
-    )
 
 
 def _statement_start(
@@ -504,6 +484,17 @@ def recompose_reviewed_event(
             object_completion=packet.object_completion,
         )
         if record.assertion is not None:
+            target = repository.get_evidence_target(review.statement_evidence_target_id)
+            if target is None or (
+                target.text_view_id != packet.text_view_id
+                or target.start_char != packet.node_start_char + packet.statement_start
+                or target.end_char != packet.node_start_char + packet.statement_end
+                or target.exact_text
+                != packet.source_text[packet.statement_start : packet.statement_end]
+            ):
+                raise EventConstructionReviewError(
+                    "The reviewed statement evidence does not match the current statement."
+                )
             _upsert_assertion_proposal(record.assertion, review, repository, now)
     # The transaction commits the canonical proposal before the derived outcome.
     CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)

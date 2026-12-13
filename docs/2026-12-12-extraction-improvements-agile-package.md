@@ -32,6 +32,16 @@ No inference about effort or transfer follows from this one review.
 
 ## Current baseline and priorities
 
+The operator authorized a separate bounded [announcement correction](2026-12-13-announcement-content.md) after the identity work.
+On `2aad34e`, the 20-statement replay reproduced the five complete pending Assertions below.
+The correction recovered D13 in both orders, preserving the earlier five and leaving D14 held.
+Adoption awaits operator UAT. The blinded ranking result remains closed.
+The next candidate is D07 because its subject already resolves.
+Require both partners and the time bound in one faithful statement before counting a recovery.
+That work needs its own scope decision.
+
+## Earlier baseline and priorities
+
 [Complete recipient actions](2026-12-12-complete-recipient-action.md) recovered the DHS authorization in D11 and preserved the previous four successes.
 [Exact occurrence reuse](2026-12-13-exact-occurrence-reuse.md) resolved the five wrong offsets and removed the dependence on review order that isolated Ledgers concealed.
 At the merge of [#28](https://github.com/SQLCODE917/KoteKomi/pull/28) into `ccfc83c`, the shared replay baseline is 13 saved reviews, 11 occurrences, five complete pending Assertions, eight holds, six deferrals and one missing Event.
