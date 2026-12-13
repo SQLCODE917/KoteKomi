@@ -477,3 +477,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k 'partnered or announced or announcement' -q`.
 - Verify both names in one pending Assertion after retry and saved inspection. Only the reviewed subject receives an identity.
 - Require the exact “By November 2024” qualifier, exclusion of the services description and continued holds for unrepresented content.
+
+## 25. Shared participation
+
+- Follow [Preserve the subject and activity of a coordinated participation statement](2026-12-13-shared-participation.md).
+- Run `uv run pytest packages/application/tests/test_shared_participation.py packages/application/tests/test_source_grounded_selection.py packages/application/tests/test_decontextualization_composition.py -q`.
+- Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k participated -q`.
+- Verify the reviewed subject, exact activity, contiguous evidence, retry and saved inspection. Keep the agreement separate and reject incomplete or ambiguous coordination.

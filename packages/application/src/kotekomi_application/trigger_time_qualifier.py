@@ -1,4 +1,4 @@
-"""Separate a validated partnership argument from the trigger's time expression."""
+"""Separate validated oblique arguments from the trigger's time expression."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.coordinated_partners import PartnerPair, derive_partner_pair
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.shared_participation import (
+    SharedParticipation,
+    derive_shared_participation,
+)
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     announcement_clauses,
@@ -125,12 +129,13 @@ def _has_temporal_evidence(tokens: tuple[EventEntityLinguisticToken, ...]) -> bo
 
 
 class TriggerArguments(BaseModel):
-    """The time and counterpart phrase must come from the same assignment of tokens."""
+    """Time and content must come from the same assignment of tokens."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     time: TriggerTimeQualifier | None = None
     partners: PartnerPair | None = None
+    participation: SharedParticipation | None = None
 
 
 def derive_trigger_time_qualifier(
@@ -172,6 +177,10 @@ def derive_trigger_arguments(
         raise TriggerTimeUnsupported("The trigger head is not one token.")
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
+    participation = derive_shared_participation(head, tokens, children, source_text)
+    if participation is not None:
+        # This construction consumes the trigger's only oblique.
+        return TriggerArguments(participation=participation)
     partners = derive_partner_pair(head, children, source_text)
     clauses = announcement_clauses(head, dependents)
     adjuncts = [

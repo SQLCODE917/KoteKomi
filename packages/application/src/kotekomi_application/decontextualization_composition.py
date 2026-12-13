@@ -1075,6 +1075,16 @@ def build_decontextualized_proposition(
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
     )
+    shared = arguments.participation
+    if shared is not None:
+        # Recheck the frozen answer before resolving any identity. A wider
+        # selection could incorrectly give the first verb's object this role.
+        ranges = tuple(item.constituent_range for item in selected)
+        if ranges != (shared.subject_range, shared.activity_range):
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
+            )
+        subject_dependents = (shared.subject,)
     if subject_dependents and _has_coordination(subject_dependents[0], tokens):
         return _held(
             event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
@@ -1130,8 +1140,10 @@ def build_decontextualized_proposition(
         )
     pair = arguments.partners
     phrase = pair.phrase if pair is not None else announcement
+    if shared is not None:
+        phrase = shared.activity_range
     if phrase is not None:
-        # One resolved name cannot stand for a whole clause or both partners.
+        # A resolved name inside a phrase cannot stand for its full content.
         object_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.OBJECT,
             exact_fragment=phrase,
