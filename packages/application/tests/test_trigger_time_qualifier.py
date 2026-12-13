@@ -295,3 +295,36 @@ def test_packet_time_bindings_require_complete_fields_and_statement_coverage() -
         validate_packet_bindings(replace(packet, time_qualifier_text="in 2013"))
     with pytest.raises(EventConstructionReviewError, match="non-whitespace text"):
         validate_packet_bindings(replace(packet, time_qualifier_text=" " * 7))
+
+
+def test_announcement_time_requires_connected_modifiers() -> None:
+    source = "The following month we announce that orders resume"
+    tokens = _synthetic_time(
+        source,
+        (
+            ("The", "det", "t3"),
+            ("following", "amod", "t3"),
+            ("month", "obl:unmarked", "t5"),
+            ("we", "nsubj", "t5"),
+            ("announce", "root", None),
+            ("that", "mark", "t8"),
+            ("orders", "nsubj", "t8"),
+            ("resume", "ccomp", "t5"),
+        ),
+    )
+    start = source.index("announce")
+
+    def derive(words: tuple[EventEntityLinguisticToken, ...]):
+        return derive_trigger_time_qualifier(
+            event_id="AHE-001",
+            source_text=source,
+            tokens=words,
+            trigger_head_start=start,
+            trigger_head_end=start + len("announce"),
+        )
+
+    result = derive(tokens)
+    assert result is not None and result.exact_range.text == "The following month"
+    disconnected = tokens[1].model_copy(update={"head_token_id": "t4"})
+    with pytest.raises(TriggerTimeUnsupported):
+        derive((tokens[0], disconnected, *tokens[2:]))

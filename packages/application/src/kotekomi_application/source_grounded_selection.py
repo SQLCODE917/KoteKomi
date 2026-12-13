@@ -27,6 +27,11 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    direct_dependents,
+    trigger_head_token,
+)
 
 _SHA256 = r"^[a-f0-9]{64}$"
 _EventId = Annotated[
@@ -123,38 +128,6 @@ class SourceGroundedSelectionError(ValueError):
     def __init__(self, gap: SourceGroundedBoundaryGap) -> None:
         super().__init__(f"Source-grounded selection boundary gap: {gap.value}")
         self.gap = gap
-
-
-def _trigger_head_token(
-    head_start: int,
-    head_end: int,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> EventEntityLinguisticToken | None:
-    matches = [token for token in tokens if token.start <= head_start and head_end <= token.end]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def _dependents(
-    head: EventEntityLinguisticToken,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> tuple[EventEntityLinguisticToken, ...]:
-    return tuple(
-        token
-        for token in tokens
-        if token.head_token_id == head.token_id and token.sentence_id == head.sentence_id
-    )
-
-
-def _children_by_head(
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> dict[str, tuple[EventEntityLinguisticToken, ...]]:
-    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
-    for token in tokens:
-        if token.head_token_id is not None:
-            grouped.setdefault(token.head_token_id, []).append(token)
-    return {token_id: tuple(items) for token_id, items in grouped.items()}
 
 
 def _is_required_content(token: EventEntityLinguisticToken) -> bool:
@@ -454,7 +427,7 @@ def select_source_grounded_constituents(
     if hashlib.sha256(source_text.encode()).hexdigest() != inventory.source_text_sha256:
         raise ValueError("Source-grounded selection source digest drifted from its text.")
 
-    head = _trigger_head_token(trigger_head_start, trigger_head_end, tokens)
+    head = trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         return SourceGroundedSelectionResult(
             event_id=event_id,
@@ -462,8 +435,8 @@ def select_source_grounded_constituents(
             boundary_gap=SourceGroundedBoundaryGap.MULTI_HEAD_AMBIGUITY,
         )
 
-    dependents = _dependents(head, tokens)
-    children = _children_by_head(tokens)
+    dependents = direct_dependents(head, tokens)
+    children = children_by_head(tokens)
     tokens_by_id = {token.token_id: token for token in tokens}
 
     subject_heads = tuple(

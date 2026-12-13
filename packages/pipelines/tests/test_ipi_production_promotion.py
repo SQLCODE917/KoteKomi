@@ -52,6 +52,12 @@ AUTHORIZATION_OBJECT = (
     "Anthropic's  Claude,  until  May  2025"
 )
 CASES = (
+    (
+        "announced",
+        "Anthropic",
+        "that it would allow national security customers to use Claude Gov.",
+        "The following month",
+    ),
     ("authorized", "The Department of Homeland Security", AUTHORIZATION_OBJECT, None),
     (
         "established",
@@ -195,13 +201,17 @@ def _decide(journey: Journey, predicate: str):
 
     packet = journey.packet()
     candidate_text = {
+        "announced": "Anthropic",
         "established": "Department  of  Defense",
         "criticized": "Amodei",
         "integrated": "Trump administration",
         "authorized": "Department of Homeland Security",
     }[predicate]
     candidate = next(
-        candidate for candidate in packet.candidates if candidate.exact_text == candidate_text
+        candidate
+        for candidate in packet.candidates
+        if candidate.exact_text == candidate_text
+        and (predicate != "announced" or candidate.start == packet.subject_start)
     )
     return record_review_decision(
         ledger_path=journey.ledger,
@@ -218,7 +228,7 @@ def _decide(journey: Journey, predicate: str):
             else IdentityOccurrenceKind.ORGANIZATION,
             identity_decision="new_identity",
             existing_identity_id=None,
-            identity_name=candidate.identity_name,
+            identity_name="Anthropic" if predicate == "announced" else candidate.identity_name,
             predicate=predicate,
             assertion_type=AssertionType.REPORTED_OBSERVATION,
             source_authority=SourceAuthority.SECONDARY,
@@ -247,6 +257,11 @@ def test_captured_input_packet_to_replay(
     journey = _journey(tmp_path, predicate)
     packet = journey.packet()
     assert packet.subject_text == subject
+    if predicate == "announced":
+        assert packet.hold_reason is None
+        assert (packet.subject_start, packet.subject_end) == (817, 826)
+        assert (packet.object_start, packet.object_end) == (837, 903)
+        assert (packet.statement_start, packet.statement_end) == (796, 903)
     if predicate == "authorized":
         assert packet.event_id == "sge_988e0f4478a351967c708e3e"
         assert packet.hold_reason is None
@@ -288,6 +303,9 @@ def test_captured_input_packet_to_replay(
 
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         assert ledger.list_assertions() == ()
+        if predicate == "announced":
+            organization = ledger.get_organization(review.subject_identity_id)
+            assert organization is not None and organization.name == "Anthropic"
         proposals = [
             p
             for p in ledger.list_proposed_changes()
@@ -725,3 +743,31 @@ def test_wikidata_snapshot_only_supplements_the_packet(
         assert ledger.list_event_construction_reviews() == ()
         assert ledger.list_identity_occurrences() == ()
         assert ledger.list_assertions() == ()
+
+
+def test_announcement_requires_reviewed_evidence_for_the_full_clause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reopening a shorter pre-change review must not extend its approved evidence."""
+    from kotekomi_application import EventConstructionReviewError
+    from kotekomi_pipelines import event_review_workflow
+
+    def absent_in_old_packet(**_kwargs: object) -> None:
+        return None
+
+    journey = _journey(tmp_path, "announced")
+    with monkeypatch.context() as old:
+        old.setattr(event_review_workflow, "derive_announcement_content", absent_in_old_packet)
+        old.setattr(event_review_workflow, "derive_trigger_time_qualifier", absent_in_old_packet)
+        review = _decide(journey, "announced")
+
+    with pytest.raises(EventConstructionReviewError, match="reviewed statement evidence"):
+        journey.recompose()
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        evidence = ledger.get_evidence_target(review.statement_evidence_target_id)
+        assert evidence is not None and evidence.exact_text == "Anthropic announced"
+        assert ledger.list_assertions() == ()
+        assert not any(
+            change.proposed_json.get("record_type") == "Assertion"
+            for change in ledger.list_proposed_changes()
+        )

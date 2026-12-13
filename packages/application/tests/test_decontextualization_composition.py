@@ -743,3 +743,83 @@ def test_time_content_participates_in_assertion_identity() -> None:
         _deterministic_assertion_id(without_time, "src_test")
         == "ast_48d8e477d315b6cdfda7508d7348878f"
     )
+
+
+def _announcement(
+    *, change: tuple[str, str] | None = None, unparsed_gap: bool = False
+) -> DecontextualizedProposition:
+    source = "Mira announced that North would not reopen."
+    if unparsed_gap:
+        source = source.replace("North", "North allegedly")
+    tokens = _words(
+        source,
+        [
+            ("Mira", "announced", "nsubj", "mira"),
+            ("announced", None, "root", "announce"),
+            ("that", "reopen", "mark", "that"),
+            ("North", "reopen", "nsubj", "north"),
+            ("would", "reopen", "aux", "would"),
+            ("not", "reopen", "advmod", "not"),
+            ("reopen", "announced", "ccomp", "reopen"),
+        ],
+    )
+    tokens = tuple(
+        token.model_copy(
+            update={
+                "part_of_speech": "VERB"
+                if token.text in {"announced", "reopen"}
+                else token.part_of_speech,
+                **(
+                    {"dependency_relation": change[1]} if change and token.text == change[0] else {}
+                ),
+            }
+        )
+        for token in tokens
+    )
+    return _compose(
+        event_id="AHE-903",
+        source=source,
+        tokens=tokens,
+        constituents=(_constituent(source, "AHE-903", ("t1",), "Mira", "Mira"),),
+        selected_indexes=(1,),
+        entities=(
+            _entity("EGE-901", "actor", "Mira", source, "Mira", "Mira"),
+            _entity("EGE-902", "organization", "North", source, "North", "North"),
+        ),
+        head_lemma="announce",
+    )
+
+
+def test_announcement_preserves_embedded_negation_and_modality_as_content() -> None:
+    result = _announcement()
+    assert result.subject is not None and result.subject.entity_ref == "EGE-901"
+    assert result.relation_label == "announce"
+    assert result.modality is EventModality.ACTUAL
+    assert result.polarity is EventPolarity.AFFIRMED
+    assert result.object is not None and result.object.entity_ref is None
+    assert result.object.object_value == "that North would not reopen"
+    assert result.attribution is not None
+    assert result.attribution.kind is DecontextualizationAttributionKind.SOURCE_NARRATOR
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("that", "advmod"),
+        ("North", "obj"),
+        ("would", "ccomp"),
+        ("announced", "conj"),
+        ("Mira", "obl:unmarked"),
+    ],
+)
+def test_unsupported_announcement_stays_held(change: tuple[str, str]) -> None:
+    result = _announcement(change=change)
+    assert result.status is DecontextualizationStatus.HELD
+    assert result.object is None
+
+
+def test_announcement_rejects_disconnected_content() -> None:
+    assert (
+        _announcement(unparsed_gap=True).hold_reason
+        is DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED
+    )

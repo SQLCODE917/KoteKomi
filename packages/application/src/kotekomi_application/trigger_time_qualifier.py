@@ -14,6 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import (
+    announcement_clauses,
+    children_by_head,
+    dependency_subtree,
+    trigger_head_token,
+)
 
 _EventId = Annotated[
     str, Field(pattern=r"^(?:(?:TGE|AHE)-[0-9]{3}|sge_[A-Za-z0-9][A-Za-z0-9_-]*)$")
@@ -112,39 +118,6 @@ class TriggerTimeQualifier(BaseModel):
         return self
 
 
-def _trigger_head_token(
-    start: int, end: int, tokens: tuple[EventEntityLinguisticToken, ...]
-) -> EventEntityLinguisticToken | None:
-    matches = [token for token in tokens if token.start <= start and end <= token.end]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def _children_by_head(
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> dict[str, tuple[EventEntityLinguisticToken, ...]]:
-    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
-    for token in tokens:
-        if token.head_token_id is not None:
-            grouped.setdefault(token.head_token_id, []).append(token)
-    return {key: tuple(value) for key, value in grouped.items()}
-
-
-def _subtree(
-    head: EventEntityLinguisticToken,
-    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
-) -> tuple[EventEntityLinguisticToken, ...]:
-    collected = [head]
-    pending = [head]
-    while pending:
-        current = pending.pop()
-        for child in children.get(current.token_id, ()):
-            collected.append(child)
-            pending.append(child)
-    return tuple(sorted(collected, key=lambda token: (token.start, token.end)))
-
-
 def _has_temporal_evidence(tokens: tuple[EventEntityLinguisticToken, ...]) -> bool:
     for token in tokens:
         lemma = token.lemma.casefold()
@@ -171,22 +144,47 @@ def derive_trigger_time_qualifier(
             raise ValueError("Time derivation token coordinates are outside the source text.")
         if source_text[token.start : token.end] != token.text:
             raise ValueError("Time derivation token text disagrees with the source text.")
-    head = _trigger_head_token(trigger_head_start, trigger_head_end, tokens)
+    head = trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         raise TriggerTimeUnsupported("The trigger head is not one token.")
-    children = _children_by_head(tokens)
+    children = children_by_head(tokens)
+    dependents = children.get(head.token_id, ())
+    clauses = announcement_clauses(head, dependents)
     adjuncts = [
         child
-        for child in children.get(head.token_id, ())
-        if child.dependency_relation == _TRIGGER_ADJUNCT_RELATION
-        and child.sentence_id == head.sentence_id
+        for child in dependents
+        if child.sentence_id == head.sentence_id
+        and (
+            child.dependency_relation == _TRIGGER_ADJUNCT_RELATION
+            or (clauses and child.dependency_relation == "obl:unmarked")
+        )
     ]
     if not adjuncts:
         return None
     if len(adjuncts) > 1:
         raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
     adjunct = adjuncts[0]
-    subtree = _subtree(adjunct, children)
+    subtree = dependency_subtree(adjunct, children)
+    identifiers = {token.token_id for token in subtree}
+    span_start = subtree[0].start
+    span_end = subtree[-1].end
+    for token in tokens:
+        if span_start <= token.start and token.end <= span_end:
+            if token.token_id not in identifiers:
+                raise TriggerTimeUnsupported("The oblique subtree is not contiguous.")
+    if adjunct.dependency_relation == "obl:unmarked":
+        # Preserve the relative expression as written. Its anchor can be unknown.
+        start, end = subtree[0].start, adjunct.end
+        text = source_text[start:end]
+        if (
+            not re.fullmatch(r"the\s+following\s+(?:day|week|month|year)", text, re.IGNORECASE)
+            or any(t.sentence_id != head.sentence_id for t in subtree)
+            or any(t.end > end and t.dependency_relation != "punct" for t in subtree)
+        ):
+            raise TriggerTimeUnsupported("Unsupported unmarked announcement time.")
+        return TriggerTimeQualifier(
+            event_id=event_id, exact_range=SourceRange(start=start, end=end, text=text)
+        )
     unmarked_years = [token for token in subtree if token.dependency_relation == "nmod:unmarked"]
     if unmarked_years and (
         len(unmarked_years) != 1
@@ -205,13 +203,6 @@ def derive_trigger_time_qualifier(
     for token in subtree:
         if token.dependency_relation == "nmod":
             raise TriggerTimeUnsupported("The oblique carries a second prepositional complement.")
-    identifiers = {token.token_id for token in subtree}
-    span_start = subtree[0].start
-    span_end = subtree[-1].end
-    for token in tokens:
-        if span_start <= token.start and token.end <= span_end:
-            if token.token_id not in identifiers:
-                raise TriggerTimeUnsupported("The oblique subtree is not contiguous.")
     cases = [token for token in subtree if token.dependency_relation == "case"]
     if len(cases) != 1:
         raise TriggerTimeUnsupported("The oblique requires exactly one case marker.")

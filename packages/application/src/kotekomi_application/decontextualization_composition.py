@@ -14,7 +14,8 @@ One Event becomes either:
 The relation label is the dependency-token lemma of the Event trigger head only,
 never a model answer. The subject and object roles come from the selected core
 event constituents whose token spans contain the trigger head's ``nsubj`` and
-``obj``/``iobj``/``obl`` dependents respectively. Attribution reuses the
+``obj``/``iobj`` dependents respectively. An explicit announcement can instead carry
+its reported clause as a source-exact value. Attribution reuses the
 reporting-predicate detection patterns introduced by the deterministic
 trigger-scope split: a reporting predicate governing the trigger clause yields a
 ``targeted`` attribution naming the carrier reporter; no reporting predicate yields
@@ -25,8 +26,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from enum import StrEnum
+from itertools import pairwise
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -40,6 +43,13 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import (
+    announcement_clauses,
+    children_by_head,
+    dependency_subtree,
+    direct_dependents,
+    trigger_head_token,
+)
 from kotekomi_application.trigger_scope_split import (
     ADJUNCT_RELATIONS,
     CARRIER_FUNCTION_RELATIONS,
@@ -64,7 +74,6 @@ _EntityId = Annotated[
 
 _SUBJECT_DEPENDENCY_RELATIONS = frozenset({"nsubj", "nsubj:pass"})
 _OBJECT_DEPENDENCY_RELATIONS = frozenset({"obj", "iobj"})
-_TIME_PLACE_DEPENDENCY_RELATIONS = frozenset({"obl"})
 _NEGATION_LEMMAS = frozenset({"not", "n't"})
 _MODAL_MODALITY: tuple[tuple[str, EventModality], ...] = (
     ("can", EventModality.POSSIBLE),
@@ -369,28 +378,6 @@ def _selected_constituents(
     return tuple(inventory.constituents[index - 1] for index in answer.selected_label_indexes)
 
 
-def _trigger_head_token(
-    head_start: int,
-    head_end: int,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> EventEntityLinguisticToken | None:
-    matches = [token for token in tokens if token.start <= head_start and head_end <= token.end]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def _dependents(
-    head: EventEntityLinguisticToken,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> tuple[EventEntityLinguisticToken, ...]:
-    return tuple(
-        token
-        for token in tokens
-        if token.head_token_id == head.token_id and token.sentence_id == head.sentence_id
-    )
-
-
 def _maximal_constituent(
     token: EventEntityLinguisticToken,
     head: EventEntityLinguisticToken,
@@ -523,15 +510,9 @@ def _governed_action_subtrees(
     tokens: tuple[EventEntityLinguisticToken, ...],
 ) -> tuple[tuple[EventEntityLinguisticToken, ...], ...]:
     """Keep token ownership for completion as well as the missing-action check."""
-    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
-    for token in tokens:
-        if token.head_token_id is not None and token.sentence_id == head.sentence_id:
-            grouped.setdefault(token.head_token_id, []).append(token)
-    children: dict[str, tuple[EventEntityLinguisticToken, ...]] = {
-        token_id: tuple(value) for token_id, value in grouped.items()
-    }
+    children = children_by_head(tuple(t for t in tokens if t.sentence_id == head.sentence_id))
     subtrees: list[tuple[EventEntityLinguisticToken, ...]] = []
-    for complement in _dependents(head, tokens):
+    for complement in direct_dependents(head, tokens):
         if complement.dependency_relation != "xcomp" or complement.part_of_speech != "VERB":
             continue
         markers = tuple(
@@ -572,7 +553,7 @@ def derive_unrepresented_governed_actions(
             raise ValueError("Governed-action token coordinates are outside the source text.")
         if source_text[token.start : token.end] != token.text:
             raise ValueError("Governed-action token text disagrees with the source text.")
-    head = _trigger_head_token(trigger_head_start, trigger_head_end, tokens)
+    head = trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         return ()
     actions: list[SourceRange] = []
@@ -591,13 +572,7 @@ def _reporting_carrier(
     tokens: tuple[EventEntityLinguisticToken, ...],
 ) -> tuple[SourceRange | None, _ReportingCarrierStatus]:
     by_id = {token.token_id: token for token in tokens}
-    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
-    for token in tokens:
-        if token.head_token_id is not None:
-            grouped.setdefault(token.head_token_id, []).append(token)
-    children: dict[str, tuple[EventEntityLinguisticToken, ...]] = {
-        token_id: tuple(value) for token_id, value in grouped.items()
-    }
+    children = children_by_head(tokens)
 
     sentence_tokens = tuple(token for token in tokens if token.sentence_id == head.sentence_id)
     ancestor_ids = {token.token_id for token in _clause_ancestors(head, by_id)}
@@ -775,7 +750,7 @@ def _recipient_action_range(
     selected: SourceRange,
 ) -> SourceRange | None:
     """Extend only an independent, unambiguous direct object through its entire action."""
-    trigger = _trigger_head_token(*trigger_span, tokens)
+    trigger = trigger_head_token(*trigger_span, tokens)
     if (
         trigger is None
         or trigger.dependency_relation != "root"
@@ -790,7 +765,7 @@ def _recipient_action_range(
     # separate scope handling. Keep the existing hold for these shapes.
     relations = sorted(
         t.dependency_relation
-        for t in _dependents(trigger, tokens)
+        for t in direct_dependents(trigger, tokens)
         if t.dependency_relation not in {"discourse", "punct"}
     )
     if relations != ["nsubj", "obj", "xcomp"] or _has_coordination(recipient, tokens):
@@ -824,6 +799,63 @@ def _recipient_action_range(
     ):
         return None
     return SourceRange(start=selected.start, end=cursor, text=source_text[selected.start : cursor])
+
+
+def derive_announcement_content(
+    *,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    trigger_span: tuple[int, int],
+) -> SourceRange | None:
+    """Preserve one explicit reported clause without asserting its contents."""
+    head = trigger_head_token(*trigger_span, tokens)
+    if head is None:
+        return None
+    dependents = direct_dependents(head, tokens)
+    clauses = announcement_clauses(head, dependents)
+    if not clauses:
+        return None
+    if (
+        head.dependency_relation != "root"
+        or head.head_token_id is not None
+        or head.part_of_speech != "VERB"
+        or len(clauses) != 1
+        or sum(t.dependency_relation == "nsubj" for t in dependents) != 1
+        or any(
+            t.dependency_relation not in {"nsubj", "ccomp", "punct", "obl", "obl:unmarked"}
+            and not (t.dependency_relation == "discourse" and t.text.isdecimal())
+            for t in dependents
+        )
+    ):
+        raise ObjectComplementUnsupported("The announcement requires one independent report.")
+
+    clause = clauses[0]
+    children = children_by_head(tokens)
+    arguments = children.get(clause.token_id, ())
+    markers = [t for t in arguments if t.dependency_relation == "mark"]
+    words = dependency_subtree(clause, children)
+    if (
+        clause.part_of_speech != "VERB"
+        or markers != [words[0]]
+        or words[0].text.casefold() != "that"
+        or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
+        or any(t.sentence_id != head.sentence_id for t in words)
+        or any(
+            t.dependency_relation in {"conj", "parataxis", "ccomp"} for t in words if t != clause
+        )
+        or words[0].start <= head.end
+        or source_text[head.end : words[0].start].strip()
+    ):
+        raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
+    if any(a.end > b.start or source_text[a.end : b.start].strip() for a, b in pairwise(words)):
+        raise ObjectComplementUnsupported("Disconnected announcement content.")
+    fragment = _source_exact_range(source_text, words, tokens)
+    if fragment is None:
+        raise ObjectComplementUnsupported("The clause overlaps another argument.")
+    # A parser can attach numbered references after a sentence-final period
+    # to the last name in the clause. Keep that name's original token intact.
+    text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
+    return SourceRange(start=fragment.start, end=fragment.start + len(text), text=text)
 
 
 def derive_object_content_completion(
@@ -986,7 +1018,7 @@ def build_decontextualized_proposition(
                 DecontextualizationHoldReason.SOURCE_OFFSET_DRIFT,
             )
 
-    head = _trigger_head_token(trigger_head_start, trigger_head_end, tokens)
+    head = trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         return _held(
             event_id,
@@ -998,37 +1030,26 @@ def build_decontextualized_proposition(
     relation_range = SourceRange(
         start=head.start, end=head.end, text=source_text[head.start : head.end]
     )
-    dependents = _dependents(head, tokens)
+    dependents = direct_dependents(head, tokens)
 
     object_dependents = tuple(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
     )
     copula_dependents = tuple(token for token in dependents if token.dependency_relation == "cop")
-    time_place_dependents = tuple(
-        token
-        for token in dependents
-        if token.dependency_relation in _TIME_PLACE_DEPENDENCY_RELATIONS
-    )
     is_copular = bool(copula_dependents) and not object_dependents
 
-    # REQ-CMP-05: trigger-head oblique content is not an object role. One simple
-    # time expression reaches the Assertion as a qualifier; everything else holds.
-    adjunct_qualifier: TriggerTimeQualifier | None = None
-    if time_place_dependents:
-        try:
-            adjunct_qualifier = derive_trigger_time_qualifier(
-                event_id=event_id,
-                source_text=source_text,
-                tokens=tokens,
-                trigger_head_start=trigger_head_start,
-                trigger_head_end=trigger_head_end,
-            )
-        except TriggerTimeUnsupported:
-            return _held(
-                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
-            )
-        if adjunct_qualifier is None:
-            raise ValueError("A plain oblique must derive a qualifier or a typed hold.")
+    try:
+        adjunct_qualifier = derive_trigger_time_qualifier(
+            event_id=event_id,
+            source_text=source_text,
+            tokens=tokens,
+            trigger_head_start=trigger_head_start,
+            trigger_head_end=trigger_head_end,
+        )
+    except TriggerTimeUnsupported:
+        return _held(
+            event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
+        )
 
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
@@ -1074,7 +1095,26 @@ def build_decontextualized_proposition(
         )
 
     object_role: DecontextualizedRole | None = None
-    if is_copular:
+    try:
+        announcement = derive_announcement_content(
+            source_text=source_text,
+            tokens=tokens,
+            trigger_span=(trigger_head_start, trigger_head_end),
+        )
+    except ObjectComplementUnsupported:
+        return _held(
+            event_id,
+            source_text_sha256,
+            DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
+        )
+    if announcement is not None:
+        # A name inside reported speech cannot stand for the entire clause.
+        object_role = DecontextualizedRole(
+            role=DecontextualizationRoleKind.OBJECT,
+            exact_fragment=announcement,
+            object_value=announcement.text,
+        )
+    elif is_copular:
         copula = copula_dependents[0]
         relation_label = copula.text.casefold()
         relation_range = SourceRange(
