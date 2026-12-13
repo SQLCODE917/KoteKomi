@@ -4870,6 +4870,14 @@ def _review_event_packet(args: argparse.Namespace) -> int:
                 "end": candidate.end,
                 "exact_text": candidate.exact_text,
                 "identity_name": candidate.identity_name,
+                "coarse_mention_type": candidate.coarse_mention_type,
+                "type_consistency": candidate.type_consistency.value,
+                "type_evidence": candidate.type_evidence.model_dump(mode="json")
+                if candidate.type_evidence is not None
+                else None,
+                "linked_entity_classes": candidate.linked_entity_classes.model_dump(mode="json")
+                if candidate.linked_entity_classes is not None
+                else None,
             }
             for candidate in packet.candidates
         ],

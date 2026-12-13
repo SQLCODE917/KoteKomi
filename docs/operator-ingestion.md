@@ -153,6 +153,14 @@ uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...
   --reviewer <name>
 ```
 
+Each packet candidate reports `type_consistency` for the linker's first external identity.
+Inspect `type_evidence` for predicted classes, confidence values and the native class check.
+The `linked_entity_classes` field names the Wikidata ID and its classes.
+A `compatible` result indicates a passed check and can describe many different identities.
+A `conflicting` result flags a possible mismatch.
+Missing predictions, missing linked classes, no check or a NIL first candidate give `insufficient_evidence`.
+All three outcomes leave the operator free to select a local identity.
+
 Copy `exact_text` and `start` from the same entry in the packet's `candidates` list.
 The start counts characters from zero in the paragraph, including repeated spaces.
 For example, `--candidate-text Anthropic --candidate-start 262` selects that specific mention.

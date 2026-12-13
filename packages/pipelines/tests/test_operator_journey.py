@@ -384,6 +384,11 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
     assert len(mentions) == 2
     (selected,) = [c for c in mentions if c["start"] == subject["start"]]
     assert selected["end"] == subject["end"]
+    assert selected["type_consistency"] == "conflicting"
+    assert selected["type_evidence"]["failed_class_check"] is True
+    assert selected["type_evidence"]["predicted_types"][0]["confidence"] == 0.86
+    assert selected["linked_entity_classes"]["wikidata_id"] == "Q1000001"
+    assert "alternatives" not in selected
 
     assert (
         cli.main(

@@ -27,7 +27,7 @@ REFINED_PACKAGE_VERSION = "1.0"
 REFINED_RESOURCE_MANIFEST_SHA256 = (
     "75ca7833e4fbcc94bf05b129c591d7656900f1f61edb55cdb0b20f2d6518094b"
 )
-REFINED_RUNTIME_IDENTITY = "isolated:refined-worker-exchange-v1"
+REFINED_RUNTIME_IDENTITY = "isolated:refined-linking-type-evidence-v2"
 EXCHANGE_SCHEMA_VERSION = "model_worker_exchange_v1"
 _EXCHANGE_FIELDS = {"schema_version", "request_id", "payload"}
 _REQUEST_ID_PATTERN = re.compile(r"^rwr_[a-f0-9]{32}$")
@@ -46,7 +46,7 @@ _REQUEST_FIELDS = {
 }
 _MENTION_FIELDS = {"candidate_id", "text", "start", "end"}
 _OPTIONS = {
-    "apply_class_check": False,
+    "apply_class_check": True,
     "prune_ner_types": True,
     "return_special_spans": False,
 }
@@ -97,7 +97,7 @@ def _exchange_response(request_id: str, payload: dict[str, object]) -> dict[str,
 def process_request(value: object) -> dict[str, object]:
     request = _mapping("request", value)
     _require_fields("request", request, _REQUEST_FIELDS)
-    if request["schema_version"] != "refined_entity_linking_request_v1":
+    if request["schema_version"] != "refined_entity_linking_request_v2":
         raise WorkerFailure("unsupported_protocol", "Worker request schema is unsupported.")
     identity = _mapping("identity", request["identity"])
     _require_identity(identity)
@@ -127,7 +127,7 @@ def process_request(value: object) -> dict[str, object]:
         returned = processor.process_text(
             source_text,
             spans=spans,
-            apply_class_check=False,
+            apply_class_check=True,
             prune_ner_types=True,
             return_special_spans=False,
         )
@@ -146,7 +146,7 @@ def process_request(value: object) -> dict[str, object]:
         evidences.append(_evidence(processor, candidate_id, span))
     assert _load_elapsed_ms is not None
     return {
-        "schema_version": "refined_entity_linking_response_v3",
+        "schema_version": "refined_entity_linking_response_v4",
         "status": "completed",
         "identity": identity,
         "load_elapsed_ms": _load_elapsed_ms,
@@ -236,6 +236,13 @@ def _evidence(processor: Any, candidate_id: str, span: Any) -> dict[str, object]
         "coarse_mention_type": span.coarse_mention_type,
         "candidates": candidates,
         "linked_entity_classes": _linked_entity_classes(processor, predicted_id),
+        "type_evidence": {
+            "predicted_types": [
+                {"class_id": code, "label": label, "confidence": float(confidence)}
+                for code, label, confidence in (span.predicted_entity_types or ())
+            ],
+            "failed_class_check": span.failed_class_check,
+        },
     }
 
 
@@ -349,7 +356,7 @@ def _failure_response(error: Exception) -> dict[str, object]:
     else:
         code, message = "worker_failure", f"{type(error).__name__}: {error}"
     return {
-        "schema_version": "refined_entity_linking_response_v3",
+        "schema_version": "refined_entity_linking_response_v4",
         "status": "blocked",
         "failure": code,
         "diagnostics": [message],

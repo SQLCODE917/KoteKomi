@@ -19,6 +19,7 @@ from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkingRuntimeResponseError,
     ExternalEntityClass,
     LinkedEntityClassEvidence,
+    MentionTypeEvidence,
 )
 
 from kotekomi_adapters.correlated_worker_transport import (
@@ -33,7 +34,7 @@ REFINED_ENTITY_SET = "wikipedia"
 REFINED_RESOURCE_MANIFEST_SHA256 = (
     "75ca7833e4fbcc94bf05b129c591d7656900f1f61edb55cdb0b20f2d6518094b"
 )
-REFINED_RUNTIME_IDENTITY = "isolated:refined-worker-exchange-v1"
+REFINED_RUNTIME_IDENTITY = "isolated:refined-linking-type-evidence-v2"
 
 _REQUEST_FIELDS = {
     "schema_version",
@@ -61,6 +62,7 @@ _EVIDENCE_FIELDS = {
     "start",
     "end",
     "coarse_mention_type",
+    "type_evidence",
     "candidates",
     "linked_entity_classes",
 }
@@ -156,7 +158,7 @@ def _parse_execution(
     request: EntityLinkingInput,
 ) -> EntityLinkingExecution:
     response = _decode_canonical_response(payload_bytes)
-    if response.get("schema_version") != "refined_entity_linking_response_v3":
+    if response.get("schema_version") != "refined_entity_linking_response_v4":
         raise ValueError("ReFinED entity-linking response schema is unsupported.")
     if response.get("status") != "completed":
         _require_fields("failure response", response, _FAILURE_FIELDS)
@@ -208,7 +210,7 @@ def _request_payload(
     identity: EntityLinkerIdentity,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
-        "schema_version": "refined_entity_linking_request_v1",
+        "schema_version": "refined_entity_linking_request_v2",
         "source_segment_id": request.source_segment_id,
         "source_text_sha256": request.source_text_sha256,
         "source_text": request.source_text,
@@ -216,7 +218,7 @@ def _request_payload(
         "data_dir": str(config.data_dir),
         "download_files": False,
         "options": {
-            "apply_class_check": False,
+            "apply_class_check": True,
             "prune_ner_types": True,
             "return_special_spans": False,
         },
@@ -241,6 +243,9 @@ def _parse_evidence(value: object) -> EntityLinkerEvidence:
         start=_integer(evidence, "start"),
         end=_integer(evidence, "end"),
         coarse_mention_type=_optional_string(evidence, "coarse_mention_type"),
+        type_evidence=MentionTypeEvidence.model_validate_json(
+            _canonical_json(evidence["type_evidence"])
+        ),
         candidates=tuple(_parse_candidate(item) for item in candidate_items),
         linked_entity_classes=(
             None
