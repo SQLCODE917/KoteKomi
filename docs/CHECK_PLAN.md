@@ -2,7 +2,9 @@
 
 Ordinary PR work runs focused tests while editing and `./scripts/verify.sh fast` before review.
 Full PR CI runs the complete suite; a second local full run or independent receipt is not required.
-Use the checks below when they exercise the changed behavior.
+The agent runs checks that exercise the changed behavior under [Long-Running Operations](agent/long-running-operations.md).
+For workflow changes, walk through a routine check, a failed or stale CI run and a disputed extraction.
+Confirm who acts, what evidence permits completion and where human judgment is required.
 
 Canonical full verification entry point: run `./scripts/verify.sh` from the
 repository root. This single script is what CI (`.github/workflows/ci.yml`)
@@ -270,7 +272,7 @@ An index download failure stops the job before installation or verification.
 - verify first-use multiprocessing startup inside Textual with `uv run pytest packages/pipelines/tests/test_replay_process_startup.py packages/pipelines/tests/test_replay_cancellation.py`; the cold-start test must use a fresh interpreter with no earlier worker launch, complete without `bad value(s) in fds_to_keep`, and preserve bounded worker cancellation
 - verify warning output with `uv run pytest packages/pipelines/tests/test_replay_output.py packages/pipelines/tests/test_replay_tui.py`; Python warning blocks must retain their message, category, filename and line number across worker transport and Textual, remain inspectable through the scrollable `w` output view after later progress messages, and allow returning to annotations after completion
 
-- operator-run R20 check (human-started, not polled): `uv run kotekomi --config <kotekomi.toml> ingest <source-file> --url <url>` then `uv run kotekomi-live-replay --state-root <state-root>`; success requires a `composition` section for each Event that realized a trigger, each naming a hold reason or a composed Assertion with a supporting span, plus `<state-root>/token-artifacts/` and `<state-root>/composition-outcomes/`; after a reviewed occurrence is accepted, `uv run python scripts/recompose_ingested_event.py --request <request.json> --ledger <ledger.db> --out <out.json>` must change that Event from held to composed on reload
+- R20 live check under the approved operator protocol: `uv run kotekomi --config <kotekomi.toml> ingest <source-file> --url <url>` then `uv run kotekomi-live-replay --state-root <state-root>`; success requires a `composition` section for each Event that realized a trigger, each naming a hold reason or a composed Assertion with a supporting span, plus `<state-root>/token-artifacts/` and `<state-root>/composition-outcomes/`; after a reviewed occurrence is accepted, `uv run python scripts/recompose_ingested_event.py --request <request.json> --ledger <ledger.db> --out <out.json>` must change that Event from held to composed on reload
 - R20 is complete for its stated bar: same-view reference resolution is supported and cross-view resolution is explicitly held; historical R17 and R18 contracts are unchanged and the current-test contract rebind stays separate; independent held-out validation remains an outstanding package requirement, so R20 completion is not evidence of general extraction reliability
 
 ## 11. Ingestion stabilization
@@ -320,9 +322,9 @@ An index download failure stops the job before installation or verification.
 - Run `uv run pytest packages/application/tests/test_source_grounded_selection_completion.py packages/application/tests/test_source_grounded_selection.py -q`; require exact-match priority, one attached contiguous covering phrase, complete Department of Defense and semiconductor-restrictions content, and preserved ambiguous/missing/unsupported gaps.
 - Run `uv run pytest packages/application/tests/test_trigger_time_qualifier.py packages/application/tests/test_decontextualization_composition.py -q`; require direct and JSON rejection of whitespace-only time, explicit source-binding errors, foreign-Event rejection, exact dates and relative time, unsupported-oblique holds, and preserved no-time identity from `7dc9a44`.
 - Run `uv run pytest packages/application/tests/test_r19_regression_composition.py packages/application/tests/test_production_composition_ownership.py packages/adapters/tests/test_composition_outcome_store.py packages/adapters/tests/test_replay_composition_display.py -q`; preserve construction, persistence, no-time composition, and replay contracts.
-- Human-started captured-input checks: `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_operator_journey.py -q`; use durable logs and JUnit XML, then inspect the terminal result under [Long-Running Operations](agent/long-running-operations.md).
+- Run the captured-input checks with `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_operator_journey.py -q`; use durable logs and JUnit XML, then inspect the terminal result under [Long-Running Operations](agent/long-running-operations.md).
 - The portable captures seed ingestion inputs, not accepted review prerequisites or composition outcomes; require supported packet, decision, recomposition, one matching pending Assertion ProposedChange, no accepted Assertion, replay-valid statement evidence including time, idempotent retry, and preserved transaction failures.
-- Run whole-tree `uv run ruff format --check .`, `uv run ruff check .`, and `uv run pyright`; the human starts `uv run pytest --junitxml=<durable-output>/pytest.xml` with a captured exit code and log before readiness.
+- Use the [current PR checks](agent/implement-tdd-workflow.md#long-checks-and-ci) for whole-tree verification.
 - Captured-input regression success verifies these development inputs only; IPI's recorded development result was 0/8 to 3/8, reserved remained 0/8, and delegated assessment established no human-effort reduction.
 - Retain **Target not met** for the IPI package; a new improvement cycle, live ingestion, reserved tuning, push, or merge requires a separate scope or authorization.
 
@@ -334,7 +336,7 @@ An index download failure stops the job before installation or verification.
 - Run `uv run pytest packages/pipelines/tests/test_announcement_review.py -q`; require ingestion inputs only, supported identity and classification decisions, one matching pending Assertion ProposedChange after retry, complete statement evidence, separate supported acceptance, reloaded accepted Assertion references and evidence links, ProvenanceActivity, and saved replay showing the approved proposal.
 - Preserve the three promoted development cases, ordinary no-time identity, and participial completion through section 14's checks.
 - Promotion failure-injection checks must also prove evidence-validation rollback when proposal persistence fails and reuse after a derived-outcome failure.
-- Human-started whole-tree verification: `bash scripts/check_ingestion_announcement.sh /private/tmp/kotekomi-announcement-verification`; inspect `revision.txt`, `working-tree.txt`, `exit-code.txt`, per-step logs, and `pytest.xml` after terminal completion.
+- For a separate local reproduction requiring JUnit, use `out=$(mktemp -d) && bash scripts/check_ingestion_announcement.sh "$out"`; inspect `revision.txt`, `working-tree.txt`, `exit-code.txt`, per-step logs, and `pytest.xml` in `$out` after terminal completion.
 - Require zero exit status for schema generation and drift, formatting, lint, typecheck, and the full suite; skipped tests require documented reasons.
 - Keep the new accepted-Assertion evidence separate from independent validation, human-effort reduction, and the successor's additional-case target.
 
@@ -343,8 +345,8 @@ An index download failure stops the job before installation or verification.
 - Contract: [Review command context reuse](2026-11-11-review-command-context-reuse.md).
 - Run `uv run pytest packages/pipelines/tests/test_announcement_review.py -q -s`; require one paragraph load, token load, and candidate inventory construction per recomposition, a fresh load on retry, rejection of a corrupted token artifact on a later command, and preserved Assertion acceptance and saved replay.
 - Run the captured promotion, operator journey, and supported command regressions from sections 14 and 15; retain stale Source rejection, current review prerequisites, retry idempotency, transaction rollback, and recovery after a derived-file failure.
-- Human-started whole-tree verification reuses the existing command: `bash scripts/check_ingestion_announcement.sh /private/tmp/kotekomi-context-verification-v2`.
-- Inspect revision, clean working tree, per-step logs, terminal exit code, and JUnit after the human reports completion; require schema consistency and passing whole-tree formatting, lint, typecheck, and full-suite results with documented skips.
+- Use PR CI for whole-tree verification. For local reproduction, reuse the command in section 15 with a fresh output directory.
+- Inspect revision, clean working tree, per-step logs, terminal exit code, and JUnit after local reproduction completes; require schema consistency and passing whole-tree formatting, lint, typecheck, and full-suite results with documented skips.
 - Record observed command durations separately from whole-suite duration and unmeasured human effort.
 - Keep implementation frozen before selecting the successor's two additional development statements; run their delegated assessment after integration.
 

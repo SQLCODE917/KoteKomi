@@ -27,5 +27,5 @@ They are not generated from composition output.
 `Prior to the dispute` remains an exact relative-time expression.
 These are captured-input integration regressions, not fresh ingestion or independent accuracy evidence.
 
-Run the potentially long regressions under the human-started full-suite procedure in
-[the promotion design](../../../../../docs/2026-11-10-ipi-production-promotion.md).
+Run the captured regressions under [Long-Running Operations](../../../../../docs/agent/long-running-operations.md).
+Use PR CI for the full suite.

@@ -132,7 +132,12 @@ Present the evidence and the smallest concrete decision needed.
 
 ## Assessment Integrity
 
-Agree reference meanings from complete source context rather than generated results.
+The operator supplies or approves each extraction oracle, the expected meaning grounded in complete Source context.
+The agent encodes those decisions, replays cases and reports mismatches against the frozen expectations.
+For a missing or disputed meaning, present the Source context and the smallest unresolved question.
+Preserve blinding by withholding candidate outputs and condition labels until the protocol permits disclosure.
+Keep unresolved cases visible and separate from human judgments.
+An agent-authored test can demonstrate a mechanism. Only the operator can approve its meaning as a reference.
 Fix in-scope statements, admissible omissions, denominators, and targets before the comparison they govern.
 Retain missed Events, unsupported statements, and unfinished attempts in the declared population.
 Account for unsuccessful effort and waiting under the approved protocol.

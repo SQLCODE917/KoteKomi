@@ -57,21 +57,25 @@ A test result describes the commit it tested; new code requires current evidence
 
 ## Long checks and CI
 
-An authorized background runner can execute checks under the caller's existing permissions.
-Submit once, end the agent turn, and continue from the completion notification.
-Keep command output and exit status outside the checkout.
-Do not poll from model turns or blindly replay an uncertain command.
-Without a runner, hand the command to the operator under [Long-Running Operations](long-running-operations.md).
+The agent follows [Long-Running Operations](long-running-operations.md) through completion without a second instruction.
+Use GitHub Actions or an authenticated GitHub client to find the `pull_request` CI run for the current PR head.
+Limit the wait to 30 minutes per run, for example with a bounded `gh run watch <run-id> --repo <owner/name> --exit-status`.
+Use the GitHub integration if the local CLI lacks access.
 
-For CI, a deterministic observer can use `gh run watch <run-id> --repo <owner/name> --exit-status` with a 30-minute deadline.
-Use the PR workflow for the current head and check its terminal result before recommending merge.
-If it fails, inspect the failing job and fix the cause on the same branch.
-If observation ends without a terminal result, report it as pending rather than restarting implementation.
-GitHub retains CI evidence; do not copy it into a second lifecycle store.
+Inspect failed jobs and logs, fix defects on the same branch and verify the new head.
+Retry only failed jobs for a confirmed transient failure within budget.
+Treat missing, cancelled, stale or unfinished required checks as unverified.
+Before recommending merge, recheck the PR head and require successful current CI, including `verify`.
+Retain the run link in the review summary.
 
 ## UAT and completion
 
-After code approval and successful required checks, provide concrete UAT steps and mark the PR ready for review.
+After code approval and successful required checks, mark the PR ready for review.
+Prepare the smallest user acceptance test (UAT) that exercises the promised outcome.
+Give the operator the starting state, action, expected observable result and evidence to inspect.
+Automate setup, replay and comparison wherever the protocol permits.
+Leave the experience and acceptance decision to the operator.
+For a policy change, use a concrete decision scenario.
 State what the evidence establishes and what remains unverified against the promised outcome.
 Preparation for that outcome is not completion; a documented prerequisite suffices only when the package promises that decision scope.
 Do not add future features or unrelated verification obligations to close the current slice.

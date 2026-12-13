@@ -40,12 +40,14 @@ Workflow documents and historical Harness TDDs do not impose task/run bookkeepin
 The package defines binding outcomes and constraints; the implementing agent owns discovery and contract-preserving adaptation.
 Use the workflow's [discovery rules](docs/agent/implement-tdd-workflow.md#understand-and-adapt) to distinguish a changed requirement from a corrected implementation proposal.
 
-Run focused checks directly.
-An authorized deterministic runner can execute long checks and notify the existing conversation on completion.
-End the agent turn while waiting; do not poll from model turns.
-Without a runner, hand long commands to the operator under [Long-Running Operations](docs/agent/long-running-operations.md).
-Use full PR CI as the full-suite merge gate and retain its GitHub result.
-Do not repeat the suite to create an independent receipt.
+Once the operator authorizes an objective, the implementing agent plans, implements, verifies and fixes the work within scope.
+Run routine checks without further permission, including long checks and CI follow-up.
+Follow [Long-Running Operations](docs/agent/long-running-operations.md) for execution, deadlines, recovery and access limits.
+Use [PR verification](docs/agent/implement-tdd-workflow.md#long-checks-and-ci) for the full-suite result.
+
+The human operator supplies or approves extraction oracles (expected meanings), performs user acceptance testing (UAT) and decides adoption.
+The agent prepares the cases and compares results against approved expectations.
+Preserve explicit review gates, scope limits and the operator's merge decision.
 
 Product operations still retain their declared Ledger and Archive evidence.
 Development check logs do not need a new product record or lifecycle record.
@@ -70,7 +72,7 @@ Create a shared helper when real callers need it, not to anticipate hypothetical
 | implementing a TDD | `docs/agent/implement-tdd-workflow.md`, `docs/agent/testing.md` |
 | capability work, Pipeline changes, experiments, or Agile packages | `docs/agent/pipeline-improvement.md` |
 | diagnosing PDF authoritative text | `docs/agent/pdf-authoritative-text-fidelity.md`, `docs/agent/adapters.md`, `docs/agent/testing.md` |
-| long work, CI handoff, or post-run inspection | `docs/agent/long-running-operations.md` |
+| long work, CI verification, or post-run inspection | `docs/agent/long-running-operations.md` |
 
 ## Authority Order
 
