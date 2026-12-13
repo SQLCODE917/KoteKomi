@@ -1,6 +1,12 @@
 # Review ranked identity suggestions for an Event
 
-Proposed first increment of the [extraction package](2026-12-12-extraction-improvements-agile-package.md).
+**Target not met.**
+The [paired outcomes and decision](2026-12-12-extraction-improvements-agile-package.md#decision-after-the-blinded-review) close this experiment.
+[Exact occurrence selection and reuse](2026-12-13-exact-occurrence-reuse.md) shipped separately.
+The design below records the original proposal and baseline behavior.
+
+## Original proposal
+
 The operator must see competing external identities and select the intended occurrence before recording a local identity.
 
 ## Current path and first change
