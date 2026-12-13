@@ -469,3 +469,11 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_announcement_review.py -k 'announced or announcement' -q`.
 - Require one pending proposal on retry, complete statement evidence, matching saved inspection and rejection of shorter prior evidence.
 - Check that a negation or modal inside the reported clause stays inside it and that disconnected time modifiers cause a hold.
+
+## 24. Coordinated partnership
+
+- Follow [Preserve two named partners and a time bound](2026-12-13-coordinated-partners.md).
+- Run `uv run pytest packages/application/tests/test_coordinated_partners.py packages/application/tests/test_trigger_time_qualifier.py packages/application/tests/test_decontextualization_composition.py -q`.
+- Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k 'partnered or announced or announcement' -q`.
+- Verify both names in one pending Assertion after retry and saved inspection. Only the reviewed subject receives an identity.
+- Require the exact “By November 2024” qualifier, exclusion of the services description and continued holds for unrepresented content.

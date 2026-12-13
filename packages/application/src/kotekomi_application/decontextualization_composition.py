@@ -60,7 +60,7 @@ from kotekomi_application.trigger_scope_split import (
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeQualifier,
     TriggerTimeUnsupported,
-    derive_trigger_time_qualifier,
+    derive_trigger_arguments,
 )
 
 _SHA256 = r"^[a-f0-9]{64}$"
@@ -201,9 +201,24 @@ class DecontextualizedRole(BaseModel):
     entity_ref: _EntityId | None = None
     object_value: Annotated[str, Field(min_length=1)] | None = None
     subject_value: Annotated[str, Field(min_length=1)] | None = None
+    partners: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if self.partners is not None:
+            left, right = self.partners
+            if (
+                self.role is not DecontextualizationRoleKind.OBJECT
+                or self.object_value != self.exact_fragment.text
+                or not left.strip()
+                or not right.strip()
+                or left.casefold().split() == right.casefold().split()
+                or not re.fullmatch(
+                    rf"(?i:with)\s+{re.escape(left)}\s+(?i:and)\s+{re.escape(right)}",
+                    self.exact_fragment.text,
+                )
+            ):
+                raise ValueError("Partner names must match the complete coordinated object.")
         if self.role is DecontextualizationRoleKind.SUBJECT:
             if self.object_value is not None:
                 raise ValueError("A subject role cannot carry an object value.")
@@ -291,6 +306,12 @@ class DecontextualizedProposition(BaseModel):
             raise ValueError("The subject field must carry a subject role.")
         if self.object is not None and self.object.role is not DecontextualizationRoleKind.OBJECT:
             raise ValueError("The object field must carry an object role.")
+        if (
+            self.object is not None
+            and self.object.partners is not None
+            and self.relation_label != "partner"
+        ):
+            raise ValueError("Only a partnership can carry partner names.")
         if self.adjunct_qualifier is not None and self.adjunct_qualifier.event_id != self.event_id:
             raise ValueError("A time qualifier must identify the proposition's Event.")
         return self
@@ -1039,7 +1060,7 @@ def build_decontextualized_proposition(
     is_copular = bool(copula_dependents) and not object_dependents
 
     try:
-        adjunct_qualifier = derive_trigger_time_qualifier(
+        arguments = derive_trigger_arguments(
             event_id=event_id,
             source_text=source_text,
             tokens=tokens,
@@ -1107,12 +1128,15 @@ def build_decontextualized_proposition(
             source_text_sha256,
             DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
         )
-    if announcement is not None:
-        # A name inside reported speech cannot stand for the entire clause.
+    pair = arguments.partners
+    phrase = pair.phrase if pair is not None else announcement
+    if phrase is not None:
+        # One resolved name cannot stand for a whole clause or both partners.
         object_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.OBJECT,
-            exact_fragment=announcement,
-            object_value=announcement.text,
+            exact_fragment=phrase,
+            object_value=phrase.text,
+            partners=pair.names if pair is not None else None,
         )
     elif is_copular:
         copula = copula_dependents[0]
@@ -1273,7 +1297,7 @@ def build_decontextualized_proposition(
         polarity=polarity,
         modality=modality,
         attribution=attribution,
-        adjunct_qualifier=adjunct_qualifier,
+        adjunct_qualifier=arguments.time,
         status=DecontextualizationStatus.PROPOSITION,
     )
 

@@ -1,9 +1,4 @@
-"""Deterministic derivation of one Event's trigger time qualifier.
-
-The composer refuses an Event whose trigger head carries a plain oblique
-dependent. This module separates the one case the Assertion can represent: a
-simple source-exact time expression. Everything else stays a typed hold.
-"""
+"""Separate a validated partnership argument from the trigger's time expression."""
 
 from __future__ import annotations
 
@@ -12,6 +7,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.coordinated_partners import PartnerPair, derive_partner_pair
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
@@ -128,6 +124,15 @@ def _has_temporal_evidence(tokens: tuple[EventEntityLinguisticToken, ...]) -> bo
     return False
 
 
+class TriggerArguments(BaseModel):
+    """The time and counterpart phrase must come from the same assignment of tokens."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    time: TriggerTimeQualifier | None = None
+    partners: PartnerPair | None = None
+
+
 def derive_trigger_time_qualifier(
     *,
     event_id: str,
@@ -136,7 +141,25 @@ def derive_trigger_time_qualifier(
     trigger_head_start: int,
     trigger_head_end: int,
 ) -> TriggerTimeQualifier | None:
-    """Return one exact time expression, None without an oblique, or raise."""
+    """Return the time remaining after assigning any supported counterpart phrase."""
+    return derive_trigger_arguments(
+        event_id=event_id,
+        source_text=source_text,
+        tokens=tokens,
+        trigger_head_start=trigger_head_start,
+        trigger_head_end=trigger_head_end,
+    ).time
+
+
+def derive_trigger_arguments(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    trigger_head_start: int,
+    trigger_head_end: int,
+) -> TriggerArguments:
+    """Classify direct obliques before interpreting any of them as time."""
     if not 0 <= trigger_head_start < trigger_head_end <= len(source_text):
         raise ValueError("Trigger coordinates are outside the source text.")
     for token in tokens:
@@ -149,21 +172,33 @@ def derive_trigger_time_qualifier(
         raise TriggerTimeUnsupported("The trigger head is not one token.")
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
+    partners = derive_partner_pair(head, children, source_text)
     clauses = announcement_clauses(head, dependents)
     adjuncts = [
         child
         for child in dependents
         if child.sentence_id == head.sentence_id
+        and (partners is None or child.token_id != partners.head_id)
         and (
             child.dependency_relation == _TRIGGER_ADJUNCT_RELATION
             or (clauses and child.dependency_relation == "obl:unmarked")
         )
     ]
     if not adjuncts:
-        return None
+        return TriggerArguments(partners=partners)
     if len(adjuncts) > 1:
         raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
-    adjunct = adjuncts[0]
+    time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
+    return TriggerArguments(time=time, partners=partners)
+
+
+def _time_from_oblique(
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    adjunct: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> TriggerTimeQualifier:
     subtree = dependency_subtree(adjunct, children)
     identifiers = {token.token_id for token in subtree}
     span_start = subtree[0].start
@@ -178,7 +213,7 @@ def derive_trigger_time_qualifier(
         text = source_text[start:end]
         if (
             not re.fullmatch(r"the\s+following\s+(?:day|week|month|year)", text, re.IGNORECASE)
-            or any(t.sentence_id != head.sentence_id for t in subtree)
+            or any(t.sentence_id != adjunct.sentence_id for t in subtree)
             or any(t.end > end and t.dependency_relation != "punct" for t in subtree)
         ):
             raise TriggerTimeUnsupported("Unsupported unmarked announcement time.")

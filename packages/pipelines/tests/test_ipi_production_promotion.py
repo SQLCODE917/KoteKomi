@@ -52,6 +52,7 @@ AUTHORIZATION_OBJECT = (
     "Anthropic's  Claude,  until  May  2025"
 )
 CASES = (
+    ("partnered", "Anthropic", "with Palantir and Amazon Web Services", "By November 2024"),
     (
         "announced",
         "Anthropic",
@@ -202,6 +203,7 @@ def _decide(journey: Journey, predicate: str):
     packet = journey.packet()
     candidate_text = {
         "announced": "Anthropic",
+        "partnered": "Anthropic",
         "established": "Department  of  Defense",
         "criticized": "Amodei",
         "integrated": "Trump administration",
@@ -211,7 +213,7 @@ def _decide(journey: Journey, predicate: str):
         candidate
         for candidate in packet.candidates
         if candidate.exact_text == candidate_text
-        and (predicate != "announced" or candidate.start == packet.subject_start)
+        and (candidate_text != "Anthropic" or candidate.start == packet.subject_start)
     )
     return record_review_decision(
         ledger_path=journey.ledger,
@@ -228,7 +230,7 @@ def _decide(journey: Journey, predicate: str):
             else IdentityOccurrenceKind.ORGANIZATION,
             identity_decision="new_identity",
             existing_identity_id=None,
-            identity_name="Anthropic" if predicate == "announced" else candidate.identity_name,
+            identity_name="Anthropic" if candidate_text == "Anthropic" else candidate.identity_name,
             predicate=predicate,
             assertion_type=AssertionType.REPORTED_OBSERVATION,
             source_authority=SourceAuthority.SECONDARY,
@@ -257,6 +259,11 @@ def test_captured_input_packet_to_replay(
     journey = _journey(tmp_path, predicate)
     packet = journey.packet()
     assert packet.subject_text == subject
+    if predicate == "partnered":
+        assert packet.hold_reason is None
+        assert (packet.subject_start, packet.subject_end) == (102, 111)
+        assert (packet.object_start, packet.object_end) == (134, 171)
+        assert (packet.statement_start, packet.statement_end) == (84, 171)
     if predicate == "announced":
         assert packet.hold_reason is None
         assert (packet.subject_start, packet.subject_end) == (817, 826)
@@ -290,6 +297,7 @@ def test_captured_input_packet_to_replay(
         "polarity": "affirmed",
         "modality": "actual",
         **({"time": time} if time else {}),
+        **({"partners": ["Palantir", "Amazon Web Services"]} if predicate == "partnered" else {}),
     }
     assert assertion.status.value == "proposed"
     assert (
@@ -303,7 +311,17 @@ def test_captured_input_packet_to_replay(
 
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         assert ledger.list_assertions() == ()
-        if predicate == "announced":
+        if predicate == "partnered":
+            assert assertion.object_entity_id is None
+            assert len(ledger.list_identity_occurrences()) == 1
+            assert (
+                sum(
+                    p.proposed_json.get("record_type") == "Assertion"
+                    for p in ledger.list_proposed_changes()
+                )
+                == 1
+            )
+        if predicate in {"partnered", "announced"}:
             organization = ledger.get_organization(review.subject_identity_id)
             assert organization is not None and organization.name == "Anthropic"
         proposals = [
@@ -750,6 +768,7 @@ def test_announcement_requires_reviewed_evidence_for_the_full_clause(
 ) -> None:
     """Reopening a shorter pre-change review must not extend its approved evidence."""
     from kotekomi_application import EventConstructionReviewError
+    from kotekomi_application.trigger_time_qualifier import TriggerArguments
     from kotekomi_pipelines import event_review_workflow
 
     def absent_in_old_packet(**_kwargs: object) -> None:
@@ -758,7 +777,11 @@ def test_announcement_requires_reviewed_evidence_for_the_full_clause(
     journey = _journey(tmp_path, "announced")
     with monkeypatch.context() as old:
         old.setattr(event_review_workflow, "derive_announcement_content", absent_in_old_packet)
-        old.setattr(event_review_workflow, "derive_trigger_time_qualifier", absent_in_old_packet)
+
+        def old_arguments(**_kwargs: object) -> TriggerArguments:
+            return TriggerArguments()
+
+        old.setattr(event_review_workflow, "derive_trigger_arguments", old_arguments)
         review = _decide(journey, "announced")
 
     with pytest.raises(EventConstructionReviewError, match="reviewed statement evidence"):

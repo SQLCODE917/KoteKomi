@@ -196,6 +196,8 @@ def construct_inspectable_assertion(
         attributed_to_id = resolved_reporter
 
     qualifiers: dict[str, JsonValue] = {}
+    if obj.partners is not None:
+        qualifiers["partners"] = list(obj.partners)
     if proposition.polarity is not None:
         qualifiers["polarity"] = proposition.polarity.value
     if proposition.modality is not None:
@@ -245,6 +247,11 @@ def _deterministic_assertion_id(
             **(
                 {"time": proposition.adjunct_qualifier.exact_range.text}
                 if proposition.adjunct_qualifier
+                else {}
+            ),
+            **(
+                {"partners": proposition.object.partners}
+                if proposition.object is not None and proposition.object.partners is not None
                 else {}
             ),
             "source_id": source_id,

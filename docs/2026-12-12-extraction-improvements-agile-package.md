@@ -35,10 +35,16 @@ No inference about effort or transfer follows from this one review.
 The operator authorized a separate bounded [announcement correction](2026-12-13-announcement-content.md) after the identity work.
 On `2aad34e`, the 20-statement replay reproduced the five complete pending Assertions below.
 The correction recovered D13 in both orders, preserving the earlier five and leaving D14 held.
-Adoption awaits operator UAT. The blinded ranking result remains closed.
-The next candidate is D07 because its subject already resolves.
-Require both partners and the time bound in one faithful statement before counting a recovery.
-That work needs its own scope decision.
+The operator accepted the announcement correction and merged [#34](https://github.com/SQLCODE917/KoteKomi/pull/34).
+The blinded ranking result remains closed.
+
+The operator then authorized [D07](2026-12-13-coordinated-partners.md).
+On `a909894`, both review orders reproduced six complete pending Assertions.
+Preserving both partners and their time bound raised this count to seven without additional unsupported proposals.
+The operator decides adoption after UAT.
+D10 remains a candidate only if a single correction can retain both the shared subject and activity.
+D19 also needs purpose and contract sequence handling.
+Neither case is part of this change.
 
 ## Earlier baseline and priorities
 

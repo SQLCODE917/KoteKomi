@@ -32,7 +32,6 @@ from kotekomi_application import (
     assertion_inputs_from_review,
     build_constituent_candidate_inventory,
     derive_object_content_completion,
-    derive_trigger_time_qualifier,
     ingested_grounding_candidates,
     record_event_construction_decision,
     select_source_grounded_constituents,
@@ -54,6 +53,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     build_profile,
 )
+from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
     EventConstructionReview,
@@ -205,6 +205,26 @@ def _build_event_review_packet(
     subject_range = role_ranges.get("subject")
     object_range = role_ranges.get("object")
     subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
+    time_hold: str | None = None
+    try:
+        arguments = derive_trigger_arguments(
+            event_id=event_id,
+            source_text=paragraph.text,
+            tokens=artifact.tokens,
+            trigger_head_start=event.trigger_span.start,
+            trigger_head_end=event.trigger_span.end,
+        )
+        time_qualifier = arguments.time
+        partners = arguments.partners
+    except TriggerTimeUnsupported:
+        partners = None
+        time_qualifier = None
+        time_hold = "unsupported_time_place"
+    time_range = (
+        None
+        if time_qualifier is None
+        else (time_qualifier.exact_range.start, time_qualifier.exact_range.end)
+    )
     object_completion = None
     complement_hold: str | None = None
     try:
@@ -213,8 +233,9 @@ def _build_event_review_packet(
             tokens=artifact.tokens,
             trigger_span=(event.trigger_span.start, event.trigger_span.end),
         )
-        if announcement is not None:
-            object_range = (announcement.start, announcement.end)
+        phrase = partners.phrase if partners is not None else announcement
+        if phrase is not None:
+            object_range = (phrase.start, phrase.end)
         elif object_range is not None:
             object_completion = derive_object_content_completion(
                 event_id=event_id,
@@ -270,23 +291,6 @@ def _build_event_review_packet(
             trigger_head_end=event.trigger_span.end,
             represented_ranges=tuple(represented_role_ranges),
         )
-    time_hold: str | None = None
-    try:
-        time_qualifier = derive_trigger_time_qualifier(
-            event_id=event_id,
-            source_text=paragraph.text,
-            tokens=artifact.tokens,
-            trigger_head_start=event.trigger_span.start,
-            trigger_head_end=event.trigger_span.end,
-        )
-    except TriggerTimeUnsupported:
-        time_qualifier = None
-        time_hold = "unsupported_time_place"
-    time_range = (
-        None
-        if time_qualifier is None
-        else (time_qualifier.exact_range.start, time_qualifier.exact_range.end)
-    )
     preview_hold = (
         time_hold
         if time_hold is not None
