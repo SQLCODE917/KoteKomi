@@ -39,6 +39,50 @@ class _Envelope(BaseModel):
     model_config = ConfigDict(strict=True)
 
 
+class _ErrorDetails(_Envelope):
+    code: str | None = None
+    type: str | None = None
+
+
+class _ErrorResponse(_Envelope):
+    error: _ErrorDetails
+
+
+_LIMIT_REASONS = frozenset(
+    {
+        "credit_balance_exhausted",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "slow_down",
+    }
+)
+
+
+def _limit_diagnostic(route: str, body: bytes) -> str:
+    operation = {
+        "/responses/input_tokens": "token counting",
+        "/responses": "generation",
+        f"/models/{OPENAI_MODEL}": "model lookup",
+    }[route]
+    # A specific billing code can accompany the broader insufficient_quota type.
+    reason = "unknown"
+    try:
+        error = _ErrorResponse.model_validate_json(body).error
+    except ValidationError:
+        pass
+    else:
+        for value in (error.code, error.type):
+            if value in _LIMIT_REASONS:
+                reason = value
+                break
+    return f"OpenAI returned HTTP 429 during {operation} ({reason})."
+
+
 class _Model(_Envelope):
     id: str
     object: Literal["model"]
@@ -131,6 +175,8 @@ class OpenAIModelRuntime:
                 headers={"Authorization": "Bearer " + key},
                 json=payload,
             )
+            if response.status_code == 429:
+                raise ModelRuntimeResponseError(_limit_diagnostic(route, response.content))
             if response.status_code != 200:
                 raise ModelRuntimeResponseError(f"OpenAI returned HTTP {response.status_code}.")
             return response.content

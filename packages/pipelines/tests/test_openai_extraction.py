@@ -187,5 +187,7 @@ def test_no_retry_or_unsafe_provider_diagnostics(
     error = ModelRuntimeDeadlineExceeded if failure == "timeout" else ModelRuntimeResponseError
     with pytest.raises(error) as raised:
         runtime.run_model_task(task)
+    if failure == "rate":
+        assert str(raised.value) == "OpenAI returned HTTP 429 during generation (unknown)."
     assert "test-only" not in str(raised.value)
     assert len(requests) == 2
