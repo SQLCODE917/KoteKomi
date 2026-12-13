@@ -28,6 +28,11 @@ from kotekomi_application import (
     ModelTaskResponse,
     UniversalPartOfSpeech,
 )
+from kotekomi_application.hybrid_entity_grounding import (
+    ContextualType,
+    ExternalEntityClass,
+    MentionTypeEvidence,
+)
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
 
@@ -132,7 +137,16 @@ class ChosenEntityLinker:
                         ),
                     ),
                     linked_entity_classes=LinkedEntityClassEvidence(
-                        wikidata_id="Q1000001", classes=()
+                        wikidata_id="Q1000001",
+                        classes=(ExternalEntityClass(class_id="Q5", label="human"),),
+                    ),
+                    type_evidence=MentionTypeEvidence(
+                        predicted_types=(
+                            ContextualType(
+                                class_id="Q43229", label="organization", confidence=0.86
+                            ),
+                        ),
+                        failed_class_check=True,
                     ),
                 )
             )

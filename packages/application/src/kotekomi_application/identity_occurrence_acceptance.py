@@ -38,6 +38,9 @@ from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkCandidate,
     HybridEntityGroundingPreview,
     LinkedEntityClassEvidence,
+    MentionTypeEvidence,
+    TypeConsistency,
+    type_consistency,
 )
 
 _RECORD_TYPE = "IdentityOccurrence"
@@ -99,6 +102,12 @@ class IngestedGroundingCandidate(BaseModel):
     eligibility: EntityGroundingEligibilityStatus
     alternatives: tuple[EntityLinkCandidate, ...]
     linked_entity_classes: LinkedEntityClassEvidence | None = None
+    coarse_mention_type: str | None = None
+    type_evidence: MentionTypeEvidence | None = None
+
+    @property
+    def type_consistency(self) -> TypeConsistency:
+        return type_consistency(self.type_evidence, self.linked_entity_classes)
 
     @model_validator(mode="after")
     def validate_occurrence(self) -> Self:
@@ -180,6 +189,8 @@ def ingested_grounding_candidates(
                 eligibility=eligibility.status,
                 alternatives=link.candidates,
                 linked_entity_classes=link.linked_entity_classes,
+                coarse_mention_type=link.coarse_mention_type,
+                type_evidence=link.type_evidence,
             )
         )
     return tuple(candidates)

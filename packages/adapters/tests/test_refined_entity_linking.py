@@ -67,7 +67,7 @@ def test_refined_linker_sends_offline_caller_spans_and_preserves_all_ranks() -> 
 
     assert transport.requests[0]["download_files"] is False
     assert transport.requests[0]["options"] == {
-        "apply_class_check": False,
+        "apply_class_check": True,
         "prune_ner_types": True,
         "return_special_spans": False,
     }
@@ -83,6 +83,10 @@ def test_refined_linker_sends_offline_caller_spans_and_preserves_all_ranks() -> 
         (2, EntityLinkCandidateKind.NIL, None),
     ]
     assert candidates[0].wikipedia_title == "National Institute of Standards and Technology"
+    types = execution.batch.evidences[0].type_evidence
+    assert types is not None and types.failed_class_check is False
+    assert types.predicted_types[0].class_id == "Q43229"
+    assert types.predicted_types[0].confidence == 0.92
     assert execution.raw_output
 
 
@@ -126,7 +130,7 @@ def test_refined_linker_rejects_malformed_external_output(failure: str) -> None:
 def test_refined_linker_exposes_typed_worker_failure() -> None:
     transport = FakeTransport(
         {
-            "schema_version": "refined_entity_linking_response_v3",
+            "schema_version": "refined_entity_linking_response_v4",
             "status": "blocked",
             "failure": "resources_unavailable",
             "diagnostics": ["Pinned resources are unavailable."],
@@ -168,6 +172,8 @@ def test_worker_does_not_duplicate_nil_when_refined_already_ranked_it() -> None:
     nil_entity = SimpleNamespace(wikidata_entity_id=None)
     span = SimpleNamespace(
         predicted_entity=nil_entity,
+        predicted_entity_types=[("Q43229", "organization", 0.92)],
+        failed_class_check=None,
         entity_linking_model_confidence_score=0.4,
         top_k_predicted_entities=[(nil_entity, 0.4)],
         coarse_mention_type="ORG",
@@ -182,6 +188,8 @@ def test_worker_does_not_duplicate_nil_when_refined_already_ranked_it() -> None:
     assert [item["kind"] for item in evidence["candidates"]] == ["nil"]
     assert evidence["coarse_mention_type"] == "ORG"
     assert evidence["linked_entity_classes"] is None
+    assert evidence["type_evidence"]["failed_class_check"] is None
+    assert evidence["type_evidence"]["predicted_types"][0]["class_id"] == "Q43229"
 
 
 def test_worker_exposes_sorted_wikidata_classes_for_predicted_identity() -> None:
@@ -254,7 +262,7 @@ def _config() -> RefinedEntityLinkingConfig:
 
 def _response(request: EntityLinkingInput) -> dict[str, object]:
     return {
-        "schema_version": "refined_entity_linking_response_v3",
+        "schema_version": "refined_entity_linking_response_v4",
         "status": "completed",
         "identity": EntityLinkerIdentity(
             producer_id="refined:1.0",
@@ -275,6 +283,12 @@ def _response(request: EntityLinkingInput) -> dict[str, object]:
                 "start": 0,
                 "end": 4,
                 "coarse_mention_type": "ORG",
+                "type_evidence": {
+                    "predicted_types": [
+                        {"class_id": "Q43229", "label": "organization", "confidence": 0.92}
+                    ],
+                    "failed_class_check": False,
+                },
                 "linked_entity_classes": {
                     "wikidata_id": "Q176691",
                     "classes": [{"class_id": "Q43229", "label": "organization"}],
@@ -311,3 +325,49 @@ def _load_worker_module() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_class_check_penalty_never_replaces_the_ranked_score() -> None:
+    worker = _load_worker_module()
+    entity = SimpleNamespace(
+        wikidata_entity_id="Q240581", human_readable_name=None, parsed_string=None
+    )
+    span = SimpleNamespace(
+        text="Anthropic",
+        start=0,
+        ln=9,
+        coarse_mention_type="ORG",
+        predicted_entity=entity,
+        predicted_entity_types=[("Q4830453", "business", 0.91)],
+        failed_class_check=True,
+        entity_linking_model_confidence_score=-1.0,
+        top_k_predicted_entities=[(entity, 0.8263), (None, 0.1737)],
+    )
+
+    def classes(qcodes: list[str]) -> list[SimpleNamespace]:
+        assert qcodes == ["Q240581"]
+        return [SimpleNamespace(tolist=lambda: [1])]
+
+    processor = SimpleNamespace(
+        preprocessor=SimpleNamespace(
+            qcode_to_wiki={"Q240581": "Anthropic principle"},
+            class_handler=SimpleNamespace(get_classes_idx_for_qcode_batch=classes),
+            index_to_class={1: "Q7184903"},
+            class_to_label={"Q7184903": "abstract object"},
+        )
+    )
+    row = worker._evidence(processor, "mnc_fixture", span)
+    assert row["type_evidence"]["failed_class_check"] is True
+    assert [c["score"] for c in row["candidates"]] == [0.8263, 0.1737]
+
+
+@pytest.mark.parametrize("bad_value", ["false", 1, 0])
+def test_malformed_class_check_is_rejected(bad_value: object) -> None:
+    request = _request("NIST worked.")
+    response = _response(request)
+    evidence: Any = response["evidences"][0]  # type: ignore[index]
+    evidence["type_evidence"]["failed_class_check"] = bad_value
+    transport = FakeTransport(response)
+    with pytest.raises(ValueError, match="failed_class_check"):
+        RefinedEntityLinkingAdapter(_config(), transport=transport).link(request)
+    assert transport.discarded

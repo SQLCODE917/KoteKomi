@@ -384,6 +384,12 @@ An index download failure stops the job before installation or verification.
 - run `./scripts/verify.sh aggregate fast=success shard=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
 - compare summed passed, failed, and skipped counts from each shard log against the baseline run; `-rs` prints every skip reason so execution parity is visible
 
+## ReFinED contextual type evidence
+
+Run `uv run pytest packages/adapters/tests/test_refined_entity_linking.py packages/application/tests/test_hybrid_entity_grounding.py packages/pipelines/tests/test_operator_journey.py -q`.
+Check raw ranked scores after a failed check, all three advisory outcomes, unchanged eligibility and the operator's ability to complete the conflicting HealthyJoCo review.
+Verify archived results without contextual predictions retain their evidence IDs and report insufficient evidence.
+
 ## 20. Recipient and governed action
 
 - Follow [Complete a recipient and its governed action](2026-12-12-complete-recipient-action.md) for the supported extension to the [incomplete authorization hold](2026-11-19-hold-incomplete-authorization.md).
