@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
-from typing import cast
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from kotekomi_application import (
     GroundingCandidate,
-    IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceHold,
     IdentityOccurrenceHoldReason,
     IdentityOccurrenceProposalInput,
@@ -127,8 +125,15 @@ class _Ledger:
     ) -> DocumentRepresentationBundle | None:
         return self._bundle
 
-    def get_proposed_change(self, record_id: str) -> ProposedChange | None:
-        return self.proposals.get(record_id)
+    def list_identity_occurrences_for_evidence(
+        self, evidence_target_id: str
+    ) -> tuple[IdentityOccurrence, ...]:
+        return tuple(
+            r for r in self.occurrences.values() if r.evidence_target_id == evidence_target_id
+        )
+
+    def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None:
+        return self.provenance.get(record_id)
 
     def save_actor(self, record: Actor) -> None:
         self.actors[record.id] = record
@@ -147,11 +152,6 @@ class _Ledger:
 
     def save_proposed_change(self, record: ProposedChange) -> None:
         self.proposals[record.id] = record
-
-
-def _ledger() -> tuple[_Ledger, IdentityOccurrenceAcceptanceLedger]:
-    ledger = _Ledger()
-    return ledger, cast(IdentityOccurrenceAcceptanceLedger, ledger)
 
 
 def _proposal(
@@ -184,19 +184,11 @@ def test_nil_candidate_produces_a_typed_hold() -> None:
 
 
 def test_acceptance_commits_new_identity_atomically() -> None:
-    ledger, repository = _ledger()
-    candidate = GroundingCandidate(
-        candidate_kind="knowledge_base_entity",
-        eligible=True,
-        ambiguous=False,
-        identity_name="Mira",
-    )
-    proposal = propose_identity_occurrence(
-        candidate, _proposal(), proposal_id="pcg_new_mira", now=NOW
-    )
+    ledger = _Ledger()
+    proposal = _mira_proposal("pcg_new_mira")
     assert proposal.review_status is ReviewStatus.PENDING
 
-    occurrence = accept_identity_occurrence(proposal, repository, agent="kotekomi_agent", now=NOW)
+    occurrence = accept_identity_occurrence(proposal, ledger, agent="kotekomi_agent", now=NOW)
 
     assert occurrence.identity_kind is IdentityOccurrenceKind.ACTOR
     assert occurrence.identity_id in ledger.actors
@@ -213,7 +205,7 @@ def test_acceptance_commits_new_identity_atomically() -> None:
 
 
 def test_acceptance_links_an_existing_identity() -> None:
-    ledger, repository = _ledger()
+    ledger = _Ledger()
     ledger.actors["act_existing"] = Actor(id="act_existing", name="Mira")
     candidate = GroundingCandidate(
         candidate_kind="knowledge_base_entity",
@@ -228,7 +220,7 @@ def test_acceptance_links_an_existing_identity() -> None:
         now=NOW,
     )
 
-    occurrence = accept_identity_occurrence(proposal, repository, agent="kotekomi_agent", now=NOW)
+    occurrence = accept_identity_occurrence(proposal, ledger, agent="kotekomi_agent", now=NOW)
 
     assert occurrence.identity_id == "act_existing"
     assert tuple(ledger.actors) == ("act_existing",)
@@ -236,7 +228,7 @@ def test_acceptance_links_an_existing_identity() -> None:
 
 
 def test_acceptance_rolls_back_on_unreplayable_evidence() -> None:
-    ledger, repository = _ledger()
+    ledger = _Ledger()
     candidate = GroundingCandidate(
         candidate_kind="knowledge_base_entity",
         eligible=True,
@@ -263,9 +255,83 @@ def test_acceptance_rolls_back_on_unreplayable_evidence() -> None:
     )
 
     with pytest.raises(IdentityOccurrenceHold) as error:
-        accept_identity_occurrence(proposal, repository, agent="kotekomi_agent", now=NOW)
+        accept_identity_occurrence(proposal, ledger, agent="kotekomi_agent", now=NOW)
 
     assert error.value.reason is IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE
     assert ledger.evidence_targets == {}
     assert ledger.occurrences == {}
     assert ledger.actors == {}
+
+
+def _mira_proposal(proposal_id: str) -> ProposedChange:
+    candidate = GroundingCandidate(
+        candidate_kind="knowledge_base_entity", eligible=True, ambiguous=False, identity_name="Mira"
+    )
+    return propose_identity_occurrence(candidate, _proposal(), proposal_id=proposal_id, now=NOW)
+
+
+def test_reuse_keeps_original_acceptance_and_binds_the_later_proposal() -> None:
+    ledger = _Ledger()
+    first = accept_identity_occurrence(_mira_proposal("pcg_first"), ledger, agent="one", now=NOW)
+    target = ledger.evidence_targets[first.evidence_target_id]
+    original = ledger.provenance[first.provenance_activity_id]
+    later = NOW + timedelta(days=1)
+    second = accept_identity_occurrence(
+        _mira_proposal("pcg_second"), ledger, agent="two", now=later
+    )
+    assert second == first
+    assert ledger.evidence_targets == {target.id: target}
+    assert ledger.provenance == {original.id: original}
+    assert ledger.occurrences == {first.id: first}
+    approved = ledger.proposals["pcg_second"]
+    assert approved.accepted_json == first.model_dump(mode="json")
+    assert approved.updated_at == later
+    assert approved.provenance_activity_id == original.id
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("selector", IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE),
+        ("missing_target", IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE),
+        ("missing_identity", IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY),
+        ("missing_provenance", IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT),
+        ("wrong_outputs", IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT),
+        ("duplicate", IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT),
+        ("kind", IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT),
+        ("same_name_different_id", IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT),
+    ],
+)
+def test_reuse_rejects_conflicting_or_damaged_bindings(
+    damage: str, reason: IdentityOccurrenceHoldReason
+) -> None:
+    ledger = _Ledger()
+    first = accept_identity_occurrence(_mira_proposal("pcg_first"), ledger, agent="one", now=NOW)
+    proposal = _mira_proposal("pcg_second")
+    if damage == "selector":
+        target = ledger.evidence_targets[first.evidence_target_id]
+        ledger.evidence_targets[target.id] = target.model_copy(update={"prefix_text": "changed"})
+    elif damage == "missing_target":
+        ledger.evidence_targets.clear()
+    elif damage == "missing_identity":
+        ledger.actors.clear()
+    elif damage == "missing_provenance":
+        ledger.provenance.clear()
+    elif damage == "wrong_outputs":
+        activity = ledger.provenance[first.provenance_activity_id]
+        ledger.provenance[activity.id] = activity.model_copy(update={"output_ids": ("ioc_other",)})
+    elif damage == "duplicate":
+        ledger.occurrences["ioc_other"] = first.model_copy(update={"id": "ioc_other"})
+    elif damage == "kind":
+        proposal.proposed_json["identity_kind"] = "organization"
+    elif damage == "same_name_different_id":
+        ledger.actors["act_other"] = Actor(id="act_other", name="Mira")
+        proposal.proposed_json.update(
+            decision="existing_identity", existing_identity_id="act_other", identity_name=None
+        )
+
+    with pytest.raises(IdentityOccurrenceHold) as error:
+        accept_identity_occurrence(proposal, ledger, agent="two", now=NOW + timedelta(days=1))
+    assert error.value.reason is reason
+    assert set(ledger.proposals) == {"pcg_first"}
+    assert not ledger.organizations

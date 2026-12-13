@@ -378,7 +378,12 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
     )
     packet_json = json.loads(capsys.readouterr().out)
     assert packet_json["hold_reason"] == "assertion_inputs_unavailable"
-    assert packet_json["candidates"][0]["exact_text"] == "HealthyJoCo"
+    subject = packet_json["subject"]
+    assert subject == {"text": "HealthyJoCo", "start": 49, "end": 60}
+    mentions = [c for c in packet_json["candidates"] if c["exact_text"] == subject["text"]]
+    assert len(mentions) == 2
+    (selected,) = [c for c in mentions if c["start"] == subject["start"]]
+    assert selected["end"] == subject["end"]
 
     assert (
         cli.main(
@@ -391,7 +396,9 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
                 "--event",
                 journey.event_id,
                 "--candidate-text",
-                "HealthyJoCo",
+                selected["exact_text"],
+                "--candidate-start",
+                str(selected["start"]),
                 "--identity-kind",
                 "organization",
                 "--identity",
@@ -412,6 +419,13 @@ def test_cli_commands_drive_the_journey_without_json_authoring(
     )
     decided = json.loads(capsys.readouterr().out)
     assert decided["predicate"] == "shared"
+    paragraph_start = journey.packet().node_start_char
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        evidence = repository.get_evidence_target(decided["evidence_target_id"])
+        assert evidence is not None
+        assert evidence.exact_text == subject["text"]
+        assert evidence.start_char == paragraph_start + subject["start"]
+        assert evidence.end_char == paragraph_start + subject["end"]
 
     assert (
         cli.main(

@@ -423,3 +423,10 @@ For GitHub Actions, set the repository Actions secret `OPENAI_API_KEY`.
 Once the workflow reaches `main`, select **Actions → OpenAI extraction smoke → Run workflow** on `main`.
 Only the synthetic check step receives the key.
 Push and pull request checks do not use this secret.
+
+## 21. Exact occurrence selection and reuse
+
+- Run `uv run pytest packages/pipelines/tests/test_operator_journey.py -k cli_commands_drive` and verify that the command selects the subject at 49..60 from two HealthyJoCo mentions and saves its exact evidence.
+- Follow [Select and reuse an exact occurrence across Events](2026-12-13-exact-occurrence-reuse.md) for the shared Ledger replay and retention criteria.
+- Run `uv run pytest packages/application/tests/test_identity_occurrence_acceptance.py packages/adapters/tests/test_identity_occurrence_acceptance.py packages/pipelines/tests/test_cli.py packages/pipelines/tests/test_ipi_production_promotion.py -q`.
+- Confirm that conflicting decisions roll back, repeated text requires its exact start, and two Events at one occurrence keep separate reviews with the original evidence and provenance.

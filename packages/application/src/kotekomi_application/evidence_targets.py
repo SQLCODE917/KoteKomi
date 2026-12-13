@@ -33,9 +33,12 @@ class EvidenceTargetReferenceLedger(Protocol):
     def get_document(self, record_id: str) -> Document | None: ...
 
 
-class EvidenceTargetLedger(EvidenceTargetReferenceLedger, Protocol):
+class EvidenceTargetStore(EvidenceTargetReferenceLedger, Protocol):
     def get_evidence_target(self, record_id: str) -> EvidenceTarget | None: ...
     def save_evidence_target(self, record: EvidenceTarget) -> None: ...
+
+
+class EvidenceTargetLedger(EvidenceTargetStore, Protocol):
     def get_evidence_validation_attempt(
         self, record_id: str
     ) -> EvidenceValidationAttempt | None: ...
@@ -139,6 +142,20 @@ def validate_evidence_target_record(
 ) -> None:
     """Fail fast when an unsaved immutable EvidenceTarget cannot be replayed."""
     _validate_evidence_target(evidence_target, ledger_repository)
+
+
+def ensure_evidence_target(
+    target: EvidenceTarget, repository: EvidenceTargetStore, *, require_existing: bool = False
+) -> None:
+    """Replay all selectors and preserve the first immutable record on reuse."""
+    validate_evidence_target_record(target, repository)
+    stored = repository.get_evidence_target(target.id)
+    if stored is None:
+        if require_existing:
+            raise ValueError("IdentityOccurrence references a missing EvidenceTarget.")
+        repository.save_evidence_target(target)
+    elif canonical_evidence_target_digest(stored) != canonical_evidence_target_digest(target):
+        raise ValueError("Stored EvidenceTarget selectors differ from the reviewed evidence.")
 
 
 def verify_evidence_target(

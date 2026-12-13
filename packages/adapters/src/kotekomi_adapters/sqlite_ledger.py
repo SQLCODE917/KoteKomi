@@ -1693,6 +1693,16 @@ class SQLiteLedgerRepository:
     def list_identity_occurrences(self) -> tuple[IdentityOccurrence, ...]:
         return self._list(IDENTITY_OCCURRENCE_SPEC)
 
+    def list_identity_occurrences_for_evidence(
+        self, evidence_target_id: str
+    ) -> tuple[IdentityOccurrence, ...]:
+        rows = self._connection.execute(
+            "SELECT payload_json FROM identity_occurrences "
+            "WHERE json_extract(payload_json, '$.evidence_target_id') = ? ORDER BY id",
+            (evidence_target_id,),
+        )
+        return tuple(IdentityOccurrence.model_validate_json(row[0]) for row in rows)
+
     def save_event_construction_review(self, record: EventConstructionReview) -> None:
         self._save(EVENT_CONSTRUCTION_REVIEW_SPEC, record)
 

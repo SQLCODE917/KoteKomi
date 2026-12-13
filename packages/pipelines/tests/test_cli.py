@@ -286,6 +286,46 @@ def _review_decide_packet() -> EventReviewPacket:
     )
 
 
+def test_review_decide_requires_one_matching_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dataclasses import replace
+
+    packet = _review_decide_packet()
+    text = packet.source_text + " Amodei responded."
+    start = text.rindex("Amodei")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    (first,) = packet.candidates
+    second = replace(first, start=start, end=start + 6, subject_role=False)
+    repeated = replace(
+        packet,
+        source_text=text,
+        source_text_sha256=digest,
+        text_view_digest=digest,
+        candidates=(first, second),
+    )
+
+    def fake_config(**_: object) -> PipelineConfig:
+        return _review_decide_config(tmp_path)
+
+    def fake_packet(**_: object) -> EventReviewPacket:
+        return repeated
+
+    def reject_record(**_: object) -> None:
+        pytest.fail("invalid selection reached storage")
+
+    monkeypatch.setattr(cli, "load_config", fake_config)
+    monkeypatch.setattr(event_review_workflow, "build_event_review_packet", fake_packet)
+    monkeypatch.setattr(event_review_workflow, "record_review_decision", reject_record)
+    assert repeated.select_candidate("Amodei", 0) == first
+    assert repeated.select_candidate("Amodei", start) == second
+    assert main(_review_decide_arguments()) == 2
+    assert "--candidate-start" in capsys.readouterr().err
+    for offset in ("-1", "1", str(len(text))):
+        assert main([*_review_decide_arguments(), "--candidate-start", offset]) == 2
+        assert "No review candidate" in capsys.readouterr().err
+
+
 def test_review_decide_classification_parser_offers_only_supported_choices() -> None:
     parser = cli.build_parser()
 

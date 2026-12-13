@@ -599,3 +599,84 @@ def test_captured_time_journey_preserves_transaction_failures(
         assert proposals[0].review_status.value == "pending"
         assert ledger.list_assertions() == ()
         assert len(ledger.list_evidence_validation_attempts()) == validation_count + 1
+
+
+def test_shared_occurrence_across_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kotekomi_pipelines import cli
+
+    journey = Journey(tmp_path)
+    journey.prepare()
+    _seed_capture(journey)
+    agreement = "sge_674397629c985a79dfe04fff"
+    participated = "sge_9ca65e5cc36e7f3e0665b235"
+
+    def decide(event: str, identity: str, reviewer: str) -> int:
+        return cli.main(
+            [
+                "--config",
+                str(journey.config),
+                "review",
+                "decide",
+                "--run",
+                RUN,
+                "--event",
+                event,
+                "--candidate-text",
+                "Anthropic",
+                "--candidate-start",
+                "262",
+                "--identity-kind",
+                "organization",
+                "--identity",
+                identity,
+                "--predicate",
+                "agreement" if event == agreement else "participated",
+                "--assertion-type",
+                "reported_observation",
+                "--source-authority",
+                "secondary",
+                "--attribution-basis",
+                "direct_document",
+                "--reviewer",
+                reviewer,
+            ]
+        )
+
+    journey.event_id = agreement
+    expected_start = journey.packet().node_start_char + 262
+    assert decide(agreement, "new:Anthropic", "first") == 0
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        (occurrence,) = ledger.list_identity_occurrences()
+        target = ledger.get_evidence_target(occurrence.evidence_target_id)
+        activity = ledger.get_provenance_activity(occurrence.provenance_activity_id)
+        assert activity and activity.agent == "first"
+        assert target and target.exact_text == "Anthropic"
+        assert (target.start_char, target.end_char) == (expected_start, expected_start + 9)
+        before = ledger.list_proposed_changes()
+        organizations = ledger.list_organizations()
+
+    assert decide(participated, "new:Other", "second") == 2
+    assert "occurrence_conflict" in capsys.readouterr().err
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert ledger.get_event_construction_review_for_event(participated) is None
+        assert ledger.list_proposed_changes() == before
+        assert ledger.list_organizations() == organizations
+
+    for _ in range(2):
+        assert decide(participated, f"existing:{occurrence.identity_id}", "second") == 0
+        with sqlite_ledger_transaction(journey.ledger) as ledger:
+            reviews = ledger.list_event_construction_reviews()
+            assert len(reviews) == 2
+            assert {r.identity_occurrence_id for r in reviews} == {occurrence.id}
+            assert {r.evidence_target_id for r in reviews} == {target.id}
+            assert {r.reviewer for r in reviews} == {"first", "second"}
+            assert len({r.provenance_activity_id for r in reviews}) == 2
+            for review in reviews:
+                audit = ledger.get_provenance_activity(review.provenance_activity_id)
+                assert audit and audit.agent == review.reviewer and review.id in audit.output_ids
+            assert ledger.list_identity_occurrences() == (occurrence,)
+            assert ledger.get_evidence_target(target.id) == target
+            assert ledger.get_provenance_activity(activity.id) == activity
+            assert ledger.list_assertions() == ()
