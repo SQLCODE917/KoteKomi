@@ -1,8 +1,8 @@
 """Deterministic, model-free source-grounded Constituent selection (R19).
 
 The selector derives each required content role (subject or object) from the
-trigger head's direct dependents, reduces each role to its canonical boundary
-through one reviewed, Event-independent role-boundary policy, and selects one
+trigger head's dependents or a validated shared subject and activity.
+It reduces each role to its canonical boundary and selects one
 eligible Candidate per realized role (one per conjunct for a ``conj``
 coordination). It never reads a model answer, never substitutes the frozen
 Reference selected set, and never reads a reviewed ``expected_source_range`` or
@@ -26,6 +26,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.shared_participation import derive_shared_participation
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -412,6 +413,28 @@ def _realize_role(
     )
 
 
+def _exact_role(
+    role: DecontextualizationRoleKind,
+    head: EventEntityLinguisticToken,
+    boundary: SourceRange,
+    inventory: ConstituentCandidateInventory,
+) -> SourceGroundedRoleSelection:
+    """A shared role requires the whole phrase, never a neighboring or wider Candidate."""
+    matches = [
+        item
+        for item in inventory.constituents
+        if head.token_id in item.token_ids and item.constituent_range == boundary
+    ]
+    if len(matches) != 1:
+        raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.NO_COVERING_CANDIDATE)
+    selected = SourceGroundedConjunctSelection(
+        canonical_boundary=boundary, selected_label=_label_for(inventory, matches[0])
+    )
+    return SourceGroundedRoleSelection(
+        role=role, argument_head_token_id=head.token_id, conjuncts=(selected,)
+    )
+
+
 def select_source_grounded_constituents(
     *,
     event_id: str,
@@ -421,7 +444,7 @@ def select_source_grounded_constituents(
     trigger_head_end: int,
     tokens: tuple[EventEntityLinguisticToken, ...],
 ) -> SourceGroundedSelectionResult:
-    """Select one Candidate per realized role from the trigger-head dependents."""
+    """Select one Candidate per realized role, including validated shared roles."""
     if inventory.event_id != event_id:
         raise ValueError("Source-grounded selection received an inventory for another Event.")
     if hashlib.sha256(source_text.encode()).hexdigest() != inventory.source_text_sha256:
@@ -446,7 +469,8 @@ def select_source_grounded_constituents(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
     )
 
-    if not subject_heads and not object_heads:
+    shared = derive_shared_participation(head, tokens, children, source_text)
+    if not subject_heads and not object_heads and shared is None:
         return SourceGroundedSelectionResult(
             event_id=event_id,
             status=SourceGroundedSelectionStatus.EMPTY,
@@ -468,6 +492,23 @@ def select_source_grounded_constituents(
         )
 
     try:
+        if shared is not None:
+            realized_roles.extend(
+                (
+                    _exact_role(
+                        DecontextualizationRoleKind.SUBJECT,
+                        shared.subject,
+                        shared.subject_range,
+                        inventory,
+                    ),
+                    _exact_role(
+                        DecontextualizationRoleKind.OBJECT,
+                        shared.activity,
+                        shared.activity_range,
+                        inventory,
+                    ),
+                )
+            )
         if subject_heads:
             realized_roles.append(
                 _realize_role(

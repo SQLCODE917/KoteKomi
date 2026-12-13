@@ -41,10 +41,16 @@ The blinded ranking result remains closed.
 The operator then authorized [D07](2026-12-13-coordinated-partners.md).
 On `a909894`, both review orders reproduced six complete pending Assertions.
 Preserving both partners and their time bound raised this count to seven without additional unsupported proposals.
+The operator accepted both partners and merged [#35](https://github.com/SQLCODE917/KoteKomi/pull/35).
+
+The operator authorized [D10](2026-12-13-shared-participation.md) to recover both the shared subject and the activity.
+The same comparison on `6af6957` reproduced seven complete pending Assertions.
+The Candidate inventory already contained both exact phrases.
+Both orders now produce eight complete pending Assertions with no unsupported proposals.
+D09 and D10 reuse the same Anthropic occurrence with separate evidence. D09 stays held.
 The operator decides adoption after UAT.
-D10 remains a candidate only if a single correction can retain both the shared subject and activity.
-D19 also needs purpose and contract sequence handling.
-Neither case is part of this change.
+D09 still needs a separate decision on how to represent an agreement. D19 also needs purpose and contract sequence handling.
+Neither is part of D10.
 
 ## Earlier baseline and priorities
 

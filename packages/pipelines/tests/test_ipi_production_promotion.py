@@ -52,6 +52,7 @@ AUTHORIZATION_OBJECT = (
     "Anthropic's  Claude,  until  May  2025"
 )
 CASES = (
+    ("participated", "Anthropic", "in a nuclear information safety evaluation", None),
     ("partnered", "Anthropic", "with Palantir and Amazon Web Services", "By November 2024"),
     (
         "announced",
@@ -204,6 +205,7 @@ def _decide(journey: Journey, predicate: str):
     candidate_text = {
         "announced": "Anthropic",
         "partnered": "Anthropic",
+        "participated": "Anthropic",
         "established": "Department  of  Defense",
         "criticized": "Amodei",
         "integrated": "Trump administration",
@@ -259,6 +261,15 @@ def test_captured_input_packet_to_replay(
     journey = _journey(tmp_path, predicate)
     packet = journey.packet()
     assert packet.subject_text == subject
+    if predicate == "participated":
+        assert packet.hold_reason is None
+        assert (packet.subject_start, packet.subject_end) == (262, 271)
+        assert (packet.object_start, packet.object_end) == (347, 389)
+        assert (packet.statement_start, packet.statement_end) == (262, 389)
+        assert packet.source_text[packet.statement_start : packet.statement_end] == (
+            "Anthropic had reached an agreement with the AI Safety Institute "
+            "and had participated in a nuclear information safety evaluation"
+        )
     if predicate == "partnered":
         assert packet.hold_reason is None
         assert (packet.subject_start, packet.subject_end) == (102, 111)
@@ -311,7 +322,7 @@ def test_captured_input_packet_to_replay(
 
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         assert ledger.list_assertions() == ()
-        if predicate == "partnered":
+        if predicate in {"participated", "partnered"}:
             assert assertion.object_entity_id is None
             assert len(ledger.list_identity_occurrences()) == 1
             assert (
@@ -321,7 +332,7 @@ def test_captured_input_packet_to_replay(
                 )
                 == 1
             )
-        if predicate in {"partnered", "announced"}:
+        if predicate in {"participated", "partnered", "announced"}:
             organization = ledger.get_organization(review.subject_identity_id)
             assert organization is not None and organization.name == "Anthropic"
         proposals = [
