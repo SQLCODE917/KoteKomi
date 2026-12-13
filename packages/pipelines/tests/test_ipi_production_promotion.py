@@ -47,7 +47,12 @@ from packages.pipelines.tests.test_operator_journey import NOW, Journey
 
 FIXTURE = Path(__file__).parent / "fixtures" / "ipi_promotion"
 RUN = "igr_c4b8a09978114e49bb63e8c7df73a005"
+AUTHORIZATION_OBJECT = (
+    "its  workers  to  use  commercial  artificial  intelligence  systems,  including "
+    "Anthropic's  Claude,  until  May  2025"
+)
 CASES = (
+    ("authorized", "The Department of Homeland Security", AUTHORIZATION_OBJECT, None),
     (
         "established",
         "The  Department  of  Defense",
@@ -242,6 +247,13 @@ def test_captured_input_packet_to_replay(
     journey = _journey(tmp_path, predicate)
     packet = journey.packet()
     assert packet.subject_text == subject
+    if predicate == "authorized":
+        assert packet.event_id == "sge_988e0f4478a351967c708e3e"
+        assert packet.hold_reason is None
+        assert packet.object_completion is not None
+        assert packet.object_completion.selected_object_range.text == "its  workers"
+        assert (packet.object_start, packet.object_end) == (445, 564)
+        assert (packet.statement_start, packet.statement_end) == (396, 564)
     assert packet.object_text == object_text
     assert packet.time_qualifier_text == time
     assert packet.accepted_identity_ids == ()
@@ -319,13 +331,17 @@ def test_captured_input_packet_to_replay(
         if record.record_id == assertion.id
     ]
     assert records
+    assert records[-1].data["object"] == object_text
     assert records[-1].data["qualifiers"] == assertion.qualifiers
     assert records[-1].data["proposals"] == [{"id": proposal.id, "review_status": "pending"}]
 
 
-def test_captured_incomplete_authorization_holds_to_saved_replay(tmp_path: Path) -> None:
-    """The captured authorization loses its permitted action, so review holds it."""
+def test_disconnected_authorization_holds_to_saved_replay(tmp_path: Path) -> None:
+    """A token inside the action attached elsewhere must prevent completion."""
     journey = _journey(tmp_path, "authorized")
+    _overlay_capture_token(
+        journey, token_id="t76", dependency_relation="advmod", head_token_id="t71"
+    )
     packet = journey.packet()
 
     assert packet.event_id == "sge_988e0f4478a351967c708e3e"

@@ -383,15 +383,13 @@ An index download failure stops the job before installation or verification.
 - run `./scripts/verify.sh aggregate fast=success shard=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
 - compare summed passed, failed, and skipped counts from each shard log against the baseline run; `-rs` prints every skip reason so execution parity is visible
 
-## 20. Hold incomplete authorization
+## 20. Recipient and governed action
 
-- Contract: [Hold Incomplete Authorization](2026-11-19-hold-incomplete-authorization.md).
-- Run `uv run pytest packages/application/tests/test_governed_action_hold.py -q`; require the captured authorization shape and a second trigger verb to hold with `unsupported_predicate_complement`, the supported object completion, another-trigger complement, bare direct complement, indirect-object-only, and no-direct-object controls to compose, and a missing subject to retain `subject_unavailable`.
-- Run `uv run pytest packages/application/tests/test_object_content_completion.py packages/application/tests/test_entity_object_complement_hold.py packages/application/tests/test_announcement_completion.py packages/pipelines/tests/test_unsupported_complement_hold.py -q`; require the supported object completion, the unsupported-object-complement hold, and the complete announcement path to remain unchanged.
-- Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py::test_captured_incomplete_authorization_holds_to_saved_replay packages/pipelines/tests/test_ipi_production_promotion.py::test_mixed_blocker_keeps_the_earlier_hold_authoritative packages/pipelines/tests/test_ipi_production_promotion.py::test_indirect_object_selection_does_not_activate_the_governed_action_hold -q`; require the captured DHS Event to preview the hold, record statement evidence through paragraph-relative 564, persist one held outcome with no Assertion or Assertion ProposedChange, and replay the same hold; require an unsupported trigger oblique to keep `unsupported_time_place` authoritative in the packet readback and saved replay while retaining the governed-action evidence; require an indirect-object-only capture to keep its existing composition behavior.
-- A pre-change trace at specification commit `01c930dc4a466c369e204f46e24de8bb89d27b58` must reach composition for the captured Event, emit `authorized` with object `its  workers`, and create one Assertion proposal; the candidate must instead hold with no Assertion proposal.
-- Human-started captured-input check: `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_operator_journey.py -q`; use a durable log and JUnit XML, then inspect the terminal result under [Long-Running Operations](agent/long-running-operations.md).
-- The captured Event is a development regression on disposable state; it is not independent accuracy evidence and does not expand complete-Assertion coverage.
+- Follow [Complete a recipient and its governed action](2026-12-12-complete-recipient-action.md) for the supported extension to the [incomplete authorization hold](2026-11-19-hold-incomplete-authorization.md).
+- Run `uv run pytest packages/application/tests/test_governed_action_hold.py -q`. Require complete Source text for both predicates, rejection of partial overlap, holds on ambiguous or disconnected actions and unchanged subject and time precedence.
+- Run `uv run pytest packages/application/tests/test_object_content_completion.py packages/application/tests/test_entity_object_complement_hold.py packages/application/tests/test_announcement_completion.py packages/pipelines/tests/test_unsupported_complement_hold.py -q`. Keep noun completion and entity-backed object protections intact.
+- Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -q`. Require the captured DHS packet, review, retry and saved inspection to preserve the recipient and permitted action through paragraph offset 564 in one pending Assertion ProposedChange with validated evidence and no accepted Assertion. A disconnected action must hold. Preserve the existing time and indirect-object controls.
+- These development checks support no claim of transfer to other Documents.
 
 ## 21. Report Composition failure after capture
 

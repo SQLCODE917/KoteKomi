@@ -213,6 +213,7 @@ def _build_event_review_packet(
                 event_id=event_id,
                 source_text=paragraph.text,
                 tokens=artifact.tokens,
+                trigger_span=(event.trigger_span.start, event.trigger_span.end),
                 selected_object_range=SourceRange(
                     start=object_range[0],
                     end=object_range[1],
