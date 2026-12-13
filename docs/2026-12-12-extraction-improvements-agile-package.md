@@ -1,12 +1,58 @@
 # Improve the Assertions an operator can review
 
-Proposed against `d49021d`.
-Start with [identity review](2026-12-12-review-ranked-identities.md).
-This planning change authorizes no production writes or live inference.
-The operator approves thresholds and reviewed meanings before comparison.
+## Decision after the blinded review
+
+**Target not met for [ranked identity review](2026-12-12-review-ranked-identities.md).**
+Keep the ranking display out of production.
+The operator read the passages before choosing participants and reviewed the packets with version labels hidden.
+The implementing agent assisted with presentation, recorded the choices and replayed them through the CLI.
+The frozen comparison used `15df21d` and [the ranking experiment](https://github.com/SQLCODE917/KoteKomi/pull/23) at `ccef3db`.
+One Document supplied 20 statements, including five earlier cases and 15 new ones.
+There were 19 Events to review in each condition and one missing Event.
+These comparisons used stored inputs without new inference.
+
+| Measure | Baseline | Ranked first pass | Ranked after correcting Amodei |
+| --- | ---: | ---: | ---: |
+| Correct choices of 19 | 11 | 8 | 9 |
+| Wrong choices | 2 | 1 | 0 |
+| Deferrals | 6 | 10 | 10 |
+| Wrong offsets among saved choices | 5/13 | 0/9 | 0/9 |
+| Complete pending Assertions of 20 | 4 | 3 | 4 |
+| Unsupported pending Assertions | 0 | 1 | 0 |
+
+The operator corrected Mark to Dario after the first pass.
+Keep that sensitivity check separate from the original comparison.
+Neither pass gained a complete statement.
+Both lost correct choices, so fewer wrong choices alone fail the narrower retention rule.
+The original versions each recovered zero of the 15 new cases.
+One lacked an Event, four lacked both selected roles, two had boundary failures and four had only a subject.
+Of the four with both roles, two had time or place warnings, one lost the permitted action and one remained blocked by attribution after resolving the pronoun.
+A different identity display could not repair those omissions.
+No inference about effort or transfer follows from this one review.
+
+## Current baseline and priorities
+
+[Complete recipient actions](2026-12-12-complete-recipient-action.md) recovered the DHS authorization in D11 and preserved the previous four successes.
+[Exact occurrence reuse](2026-12-13-exact-occurrence-reuse.md) resolved the five wrong offsets and removed the dependence on review order that isolated Ledgers concealed.
+At the merge of [#28](https://github.com/SQLCODE917/KoteKomi/pull/28) into `ccfc83c`, the shared replay baseline is 13 saved reviews, 11 occurrences, five complete pending Assertions, eight holds, six deferrals and one missing Event.
+Both orders gave zero unsupported proposals and zero accepted Assertions.
+Use a shared disposable Ledger per capture and condition for subsequent comparisons.
+Preserve the first-pass result above as historical evidence.
+
+1. Separate explicit local identification from external grounding while keeping the reviewed offsets and saved outcomes fixed.
+2. Evaluate supplemental identity coverage independently of contextual type diagnostics.
+   Keep type conflicts advisory and existing rankings unchanged.
+   Count recovery on an independently selected snapshot, collisions and newly misleading options before scoring any human benefit.
+   A hand-selected company list establishes lookup behavior only.
+3. Keep shared-subject work paused.
+   Supplying Anthropic for “participated” still left the evaluation phrase outside the object selection.
+   Revisit only when a bounded correction can carry that phrase through recomposition.
+   Competing interpretations remain untested and frame selection is still inactive.
+
+The original scope and stopping rules below remain the record of the comparison.
 Keep the [Pipeline improvement policy](agent/pipeline-improvement.md) and existing approval gates.
 
-## Why start here
+## Original rationale
 
 The operator opens an Event packet, identifies a participant and records a decision.
 Recomposition proposes an Assertion, one atomic statement, for separate approval.
@@ -109,4 +155,5 @@ Mark a missed target as `Target not met` and request a scope decision.
 After retention, rebaseline and rank remaining failures by recoverable statements, risk, cost and evidence.
 The package permits at most two production cycles.
 A third cycle needs explicit scope approval.
-Only the first TDD is active.
+The first comparison is closed.
+Any further comparison needs its own baseline and explicit retention decision.
