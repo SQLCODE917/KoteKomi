@@ -163,8 +163,8 @@ class ObjectContentCompletion(BaseModel):
     """One validated completion of a selected object phrase.
 
     The selected object range stays exactly as the selector produced it; the completed
-    range starts at that range and adds one contiguous participial complement or
-    nominal appositive description.
+    range starts at that range and adds one contiguous participial complement,
+    nominal appositive description or governed action.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -518,6 +518,34 @@ def _subtree_ids(
     return frozenset(found)
 
 
+def _governed_action_subtrees(
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> tuple[tuple[EventEntityLinguisticToken, ...], ...]:
+    """Keep token ownership for completion as well as the missing-action check."""
+    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
+    for token in tokens:
+        if token.head_token_id is not None and token.sentence_id == head.sentence_id:
+            grouped.setdefault(token.head_token_id, []).append(token)
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]] = {
+        token_id: tuple(value) for token_id, value in grouped.items()
+    }
+    subtrees: list[tuple[EventEntityLinguisticToken, ...]] = []
+    for complement in _dependents(head, tokens):
+        if complement.dependency_relation != "xcomp" or complement.part_of_speech != "VERB":
+            continue
+        markers = tuple(
+            child
+            for child in children.get(complement.token_id, ())
+            if child.dependency_relation == "mark" and child.lemma.casefold() == "to"
+        )
+        if not markers:
+            continue
+        subtree = _subtree_ids(complement.token_id, children)
+        subtrees.append(tuple(token for token in tokens if token.token_id in subtree))
+    return tuple(subtrees)
+
+
 def derive_unrepresented_governed_actions(
     *,
     source_text: str,
@@ -534,11 +562,8 @@ def derive_unrepresented_governed_actions(
     the exact source range from the ``to`` marker through the action subtree so
     callers can hold instead of composing a truncated proposition.
 
-    The rule reads only token ownership and dependency shape: one direct
-    ``xcomp`` dependent of the trigger head, verbal, with one ``to`` ``mark``
-    dependent, whose subtree does not overlap a represented role range. It never
-    matches a verb lemma, a captured Event ID, or source wording, and it does not
-    reach noun-attached clauses or complements governed by another trigger.
+    Each verbal ``xcomp`` with a ``to`` marker needs full coverage by a single role.
+    This excludes noun-attached clauses and complements of other triggers.
     """
     if not 0 <= trigger_head_start < trigger_head_end <= len(source_text):
         raise ValueError("Trigger coordinates are outside the source text.")
@@ -550,31 +575,11 @@ def derive_unrepresented_governed_actions(
     head = _trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         return ()
-    grouped: dict[str, list[EventEntityLinguisticToken]] = {}
-    for token in tokens:
-        if token.head_token_id is not None and token.sentence_id == head.sentence_id:
-            grouped.setdefault(token.head_token_id, []).append(token)
-    children: dict[str, tuple[EventEntityLinguisticToken, ...]] = {
-        token_id: tuple(value) for token_id, value in grouped.items()
-    }
     actions: list[SourceRange] = []
-    for complement in _dependents(head, tokens):
-        if complement.dependency_relation != "xcomp" or complement.part_of_speech != "VERB":
-            continue
-        markers = tuple(
-            child
-            for child in children.get(complement.token_id, ())
-            if child.dependency_relation == "mark" and child.lemma.casefold() == "to"
-        )
-        if len(markers) != 1:
-            continue
-        subtree = _subtree_ids(complement.token_id, children)
-        action_tokens = tuple(token for token in tokens if token.token_id in subtree) + (
-            markers[0],
-        )
+    for action_tokens in _governed_action_subtrees(head, tokens):
         start = min(token.start for token in action_tokens)
         end = max(token.end for token in action_tokens)
-        if any(start < fragment.end and fragment.start < end for fragment in represented_ranges):
+        if any(fragment.start <= start and end <= fragment.end for fragment in represented_ranges):
             continue
         actions.append(SourceRange(start=start, end=end, text=source_text[start:end]))
     return tuple(sorted(actions, key=lambda action: (action.start, action.end)))
@@ -762,19 +767,79 @@ def _nominal_appositive_range(
     return SourceRange(start=selected.start, end=end, text=source_text[selected.start : end])
 
 
+def _recipient_action_range(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    trigger_span: tuple[int, int],
+    recipient: EventEntityLinguisticToken,
+    selected: SourceRange,
+) -> SourceRange | None:
+    """Extend only an independent, unambiguous direct object through its entire action."""
+    trigger = _trigger_head_token(*trigger_span, tokens)
+    if (
+        trigger is None
+        or trigger.dependency_relation != "root"
+        or trigger.part_of_speech != "VERB"
+        or recipient.head_token_id != trigger.token_id
+        or recipient.sentence_id != trigger.sentence_id
+        or recipient.dependency_relation != "obj"
+        or recipient.end != selected.end
+    ):
+        return None
+    # An embedded, modal, coordinated or otherwise qualified predicate needs
+    # separate scope handling. Keep the existing hold for these shapes.
+    relations = sorted(
+        t.dependency_relation
+        for t in _dependents(trigger, tokens)
+        if t.dependency_relation not in {"discourse", "punct"}
+    )
+    if relations != ["nsubj", "obj", "xcomp"] or _has_coordination(recipient, tokens):
+        return None
+    actions = _governed_action_subtrees(trigger, tokens)
+    if len(actions) != 1:
+        return None
+    action = sorted(actions[0], key=lambda t: t.start)
+    markers = [t for t in action if t.dependency_relation == "mark"]
+    if markers != [action[0]] or not source_text[selected.end : action[0].start].isspace():
+        return None
+    cursor = selected.end
+    for token in action:
+        if (
+            token.start < cursor
+            or source_text[cursor : token.start].strip()
+            or (
+                token.dependency_relation in _COMPLEMENT_CLAUSE_RELATIONS
+                and token.head_token_id != trigger.token_id
+            )
+            or token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
+        ):
+            return None
+        cursor = token.end
+    # A following unattached phrase could be a lost restriction on the action.
+    if any(
+        token.sentence_id == trigger.sentence_id
+        and token.start >= cursor
+        and token.dependency_relation != "punct"
+        for token in tokens
+    ):
+        return None
+    return SourceRange(start=selected.start, end=cursor, text=source_text[selected.start : cursor])
+
+
 def derive_object_content_completion(
     *,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     selected_object_range: SourceRange,
+    trigger_span: tuple[int, int] | None = None,
 ) -> ObjectContentCompletion | None:
-    """Return one validated participial or nominal-appositive object completion.
+    """Return one Source-bound noun completion or trigger-governed action.
 
     The object head keeps its selection. A single ``acl`` or nominal ``appos`` dependent
-    contributes one contiguous complement. An ordinary object without such a dependent
-    returns ``None`` and continues through the existing path. Ambiguous, coordinated, or
-    non-contiguous complements raise, so the caller can hold explicitly.
+    contributes one contiguous complement. With a trigger, a direct recipient
+    may instead extend through one complete action. Unrepresented actions
+    remain subject to the independent predicate-complement hold.
     """
     if (
         not 0 <= selected_object_range.start < selected_object_range.end <= len(source_text)
@@ -816,7 +881,18 @@ def derive_object_content_completion(
         if token.head_token_id == head.token_id and token.dependency_relation in {"acl", "appos"}
     ]
     if not complements:
-        return None
+        if trigger_span is None:
+            return None
+        completed = _recipient_action_range(
+            source_text, tokens, trigger_span, head, selected_object_range
+        )
+        if completed is None:
+            return None
+        return ObjectContentCompletion(
+            event_id=event_id,
+            selected_object_range=selected_object_range,
+            completed_range=completed,
+        )
     if len(complements) > 1:
         raise ObjectComplementUnsupported("The object head has more than one content complement.")
     complement = complements[0]
@@ -1030,6 +1106,7 @@ def build_decontextualized_proposition(
                     source_text=source_text,
                     tokens=tokens,
                     selected_object_range=fragment,
+                    trigger_span=(trigger_head_start, trigger_head_end),
                 )
             except ObjectComplementUnsupported:
                 return _held(

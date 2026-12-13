@@ -184,10 +184,8 @@ def _governed_action_constituents(source: str, trigger: str) -> tuple[ParserCons
     ("trigger", "trigger_lemma"),
     [("authorized", "authorize"), ("permitted", "permit")],
 )
-def test_governed_verbal_complement_outside_the_object_holds(
-    trigger: str, trigger_lemma: str
-) -> None:
-    """The captured authorization shape drops its action; a new verb must hold too."""
+def test_governed_action_requires_the_exact_completion(trigger: str, trigger_lemma: str) -> None:
+    """Two predicates must preserve the action without a verb-specific rule."""
     source = GOVERNED_ACTION_SOURCE.replace("authorized", trigger)
     tokens = _governed_action_tokens(source, trigger, trigger_lemma)
     entities = (
@@ -210,7 +208,7 @@ def test_governed_verbal_complement_outside_the_object_holds(
         head_lemma=trigger_lemma,
     )
     assert result.status is DecontextualizationStatus.HELD
-    assert result.hold_reason is DecontextualizationHoldReason.UNSUPPORTED_PREDICATE_COMPLEMENT
+    assert result.hold_reason is DecontextualizationHoldReason.OBJECT_COMPLEMENT_MISSING
     assert result.relation_label is None and result.subject is None and result.object is None
 
     actions = derive_unrepresented_governed_actions(
@@ -225,6 +223,121 @@ def test_governed_verbal_complement_outside_the_object_holds(
     )
     assert len(actions) == 1
     assert actions[0].text == ("to use commercial artificial intelligence systems until May 2025")
+
+    recipient = _span(source, "its", "workers")
+    completion = derive_object_content_completion(
+        event_id="AHE-911",
+        source_text=source,
+        tokens=tokens,
+        selected_object_range=recipient,
+        trigger_span=(source.index(trigger), source.index(trigger) + len(trigger)),
+    )
+    assert completion is not None
+    assert completion.selected_object_range == recipient
+    assert completion.completed_range == _span(source, "its", "2025")
+    completed = _compose(
+        event_id="AHE-911",
+        source=source,
+        tokens=tokens,
+        constituents=_governed_action_constituents(source, trigger),
+        selected_indexes=(1, 2, 3),
+        entities=entities,
+        head_lemma=trigger_lemma,
+        object_completion=completion,
+    )
+    assert completed.status is DecontextualizationStatus.PROPOSITION
+    assert completed.object is not None
+    assert completed.object.object_value == completion.completed_range.text
+
+
+def test_partial_overlap_cannot_discharge_the_missing_action_or_be_submitted() -> None:
+    source = GOVERNED_ACTION_SOURCE
+    tokens = _governed_action_tokens(source, "authorized", "authorize")
+    partial = _span(source, "its", "to")
+    actions = derive_unrepresented_governed_actions(
+        source_text=source,
+        tokens=tokens,
+        trigger_head_start=tokens[5].start,
+        trigger_head_end=tokens[5].end,
+        represented_ranges=(partial,),
+    )
+    assert actions == (_span(source, "to", "2025"),)
+    with pytest.raises(ValueError, match="does not match its permitted derivation"):
+        _compose(
+            event_id="AHE-911",
+            source=source,
+            tokens=tokens,
+            constituents=_governed_action_constituents(source, "authorized"),
+            selected_indexes=(1, 2, 3),
+            entities=(
+                _entity("EGE-911", "organization", "Department", source, "Department", "Security"),
+            ),
+            head_lemma="authorize",
+            object_completion=ObjectContentCompletion(
+                event_id="AHE-911",
+                selected_object_range=_span(source, "its", "workers"),
+                completed_range=partial,
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    ("word", "relation", "parent"),
+    [
+        ("authorized", "ccomp", "said"),
+        ("systems", "conj", "use"),
+        ("systems", "xcomp", "authorized"),
+        ("commercial", "advmod", "workers"),
+        ("May", "nmod", "workers"),
+    ],
+)
+def test_ambiguous_or_disconnected_action_stays_held(word: str, relation: str, parent: str) -> None:
+    source = GOVERNED_ACTION_SOURCE
+    if parent == "said":
+        source = "Lee said " + source
+    tokens = _governed_action_tokens(source, "authorized", "authorize")
+    if parent == "said":
+        reporting = _typed_words(
+            source,
+            [
+                ("Lee", "said", "nsubj", "Lee", "PROPN"),
+                ("said", None, "root", "say", "VERB"),
+            ],
+        )
+        tokens += (
+            reporting[0].model_copy(update={"token_id": "t18", "head_token_id": "t19"}),
+            reporting[1].model_copy(update={"token_id": "t19"}),
+        )
+    parent_id = next(t.token_id for t in tokens if t.text == parent)
+    tokens = tuple(
+        t.model_copy(update={"dependency_relation": relation, "head_token_id": parent_id})
+        if t.text == word
+        else t
+        for t in tokens
+    )
+    trigger = tokens[5]
+    assert (
+        derive_object_content_completion(
+            event_id="AHE-911",
+            source_text=source,
+            tokens=tokens,
+            selected_object_range=_span(source, "its", "workers"),
+            trigger_span=(trigger.start, trigger.end),
+        )
+        is None
+    )
+    result = _compose(
+        event_id="AHE-911",
+        source=source,
+        tokens=tokens,
+        constituents=_governed_action_constituents(source, "authorized"),
+        selected_indexes=(1, 2, 3),
+        entities=(
+            _entity("EGE-911", "organization", "Department", source, "Department", "Security"),
+        ),
+        head_lemma="authorize",
+    )
+    assert result.hold_reason is DecontextualizationHoldReason.UNSUPPORTED_PREDICATE_COMPLEMENT
 
 
 def test_missing_subject_identity_precedes_the_governed_action_hold() -> None:
