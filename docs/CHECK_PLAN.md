@@ -500,3 +500,11 @@ No human choice improvement, general recall or extraction gain has been establis
 - Check that the review packet covers the entire action. Recompose twice and inspect the saved proposal and exact evidence. Refuse a review that ends at the governing verb.
 - Check the embedded trigger separately. A plan or denial cannot establish that the described action occurred. Preserve independently supported actions.
 - Keep fresh transfer readings blind until all answers are recorded. Report missed triggers and safe holds separately.
+
+## 28. Subject boundaries and honorifics
+
+- Follow [Preserve an honorific in the reviewed subject](2026-12-14-subject-honorifics.md).
+- Run `uv run pytest packages/application/tests/test_subject_honorifics.py packages/application/tests/test_source_grounded_selection.py packages/application/tests/test_source_grounded_selection_completion.py packages/application/tests/test_action_complements.py packages/pipelines/tests/test_operator_journey.py -q`.
+- In separate Ledgers, review the offered full subject and the exact complete name. Check the selected occurrence, full statement evidence, one pending Assertion after retry, and saved inspection.
+- Reject partial or misplaced names before writing. Hold ambiguous or disconnected titles and preserve ordinary descriptive titles.
+- Keep held complements separate from subject errors. Compare the frozen implementation to its parent before evaluating fresh cases.

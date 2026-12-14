@@ -49,6 +49,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
@@ -452,16 +453,18 @@ def _maximal_constituent(
 def _resolve_entity(
     exact_fragment: SourceRange,
     entities: tuple[DecontextualizationEntityRef, ...],
+    *,
+    name: SourceRange | None = None,
 ) -> str | None:
-    matches = [
-        entity.entity_id
-        for entity in entities
-        for occurrence in entity.accepted_source_occurrences
-        if exact_fragment.start <= occurrence.start and occurrence.end <= exact_fragment.end
-    ]
-    distinct = set(matches)
-    if len(distinct) == 1:
-        return next(iter(distinct))
+    matches: set[str] = set()
+    for entity in entities:
+        for occurrence in entity.accepted_source_occurrences:
+            if exact_fragment.start <= occurrence.start and occurrence.end <= exact_fragment.end:
+                if name is not None and occurrence not in (name, exact_fragment):
+                    return None
+                matches.add(entity.entity_id)
+    if len(matches) == 1:
+        return next(iter(matches))
     return None
 
 
@@ -1056,7 +1059,11 @@ def build_decontextualized_proposition(
             source_text_sha256,
             DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
         )
-    subject_entity = _resolve_entity(subject_constituent.constituent_range, entities)
+    subject_entity = _resolve_entity(
+        subject_constituent.constituent_range,
+        entities,
+        name=name_after_honorific(subject_constituent.constituent_range, tokens),
+    )
     if subject_entity is not None:
         subject_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.SUBJECT,
