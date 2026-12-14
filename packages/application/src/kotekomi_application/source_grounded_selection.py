@@ -18,6 +18,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.nominal_predicate import derive_bound_arguments
@@ -530,7 +531,22 @@ def select_source_grounded_constituents(
                     ),
                 )
             )
-        if subject_heads:
+        group = explicit_subject_group(source_text, head, tokens)
+        if (
+            subject_heads
+            and group is not None
+            and not all(
+                any(item.constituent_range == member.phrase for item in inventory.constituents)
+                for member in group.members
+            )
+        ):
+            # A dependency subtree can cover the entire list but omit a titled conjunct.
+            realized_roles.append(
+                _exact_role(
+                    DecontextualizationRoleKind.SUBJECT, subject_heads[0], group.phrase, inventory
+                )
+            )
+        elif subject_heads:
             realized_roles.append(
                 _realize_role(
                     role=DecontextualizationRoleKind.SUBJECT,

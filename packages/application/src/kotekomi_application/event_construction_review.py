@@ -19,13 +19,16 @@ from kotekomi_domain import (
     AttributionBasis,
     EventConstructionReview,
     EvidenceTarget,
+    IdentityOccurrence,
     IdentityOccurrenceKind,
     ProvenanceActivity,
     ReviewStatus,
     SourceAuthority,
 )
+from kotekomi_domain.models import ReviewedEventSubject
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
+from kotekomi_application.coordinated_subjects import SubjectMember
 from kotekomi_application.decontextualization_composition import ObjectContentCompletion
 from kotekomi_application.evidence_targets import ensure_evidence_target
 from kotekomi_application.identity_occurrence_acceptance import (
@@ -100,6 +103,8 @@ class EventReviewPacket:
     time_qualifier_end: int | None = None
     time_qualifier_text: str | None = None
     subject_name_start: int | None = None
+    subject_members: tuple[SubjectMember, ...] = ()
+    unsupported_coordination: bool = False
 
     def select_candidate(self, text: str, start: int | None) -> ReviewCandidateIdentity:
         """Select one offered occurrence without relying on candidate order."""
@@ -144,6 +149,28 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")
         _check_span(packet, packet.subject_start, packet.subject_end, packet.subject_text)
+    if packet.subject_members:
+        members = packet.subject_members
+        if (
+            len(members) < 2
+            or packet.subject_name_start is not None
+            or packet.subject_start != members[0].phrase.start
+            or packet.subject_end != members[-1].phrase.end
+            or packet.statement_start > members[0].phrase.start
+            or packet.statement_end < members[-1].phrase.end
+        ):
+            raise EventConstructionReviewError(
+                "The statement must cover the whole coordinated subject."
+            )
+        previous = -1
+        for member in members:
+            span = member.phrase
+            _check_span(packet, span.start, span.end, span.text)
+            if not previous < span.start <= member.name_start < span.end:
+                raise EventConstructionReviewError(
+                    "Coordinated names must be distinct and in source order."
+                )
+            previous = span.end
     if packet.subject_name_start is not None:
         if (
             packet.subject_start is None
@@ -204,8 +231,8 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
 
 
 @dataclass(frozen=True)
-class EventConstructionDecisionInput:
-    """The operator's reviewed decisions for one Event."""
+class SubjectDecision:
+    """One exact occurrence and the identity chosen for it."""
 
     candidate_start: int
     candidate_end: int
@@ -214,27 +241,44 @@ class EventConstructionDecisionInput:
     identity_decision: Literal["new_identity", "existing_identity"]
     identity_name: str | None
     existing_identity_id: str | None
+
+
+@dataclass(frozen=True)
+class EventConstructionDecisionInput(SubjectDecision):
+    """One action and every explicitly reviewed subject."""
+
     predicate: str
     assertion_type: AssertionType
     source_authority: SourceAuthority
     attribution_basis: AttributionBasis
     reviewer: str
+    additional_subjects: tuple[SubjectDecision, ...] = ()
+
+    @property
+    def choices(self) -> tuple[SubjectDecision, ...]:
+        return tuple(sorted((self, *self.additional_subjects), key=lambda c: c.candidate_start))
 
 
 def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisionInput) -> str:
+    choices = [
+        {
+            "candidate_start": c.candidate_start,
+            "candidate_end": c.candidate_end,
+            "exact_text": c.exact_text,
+            "identity_kind": c.identity_kind.value,
+            "identity_decision": c.identity_decision,
+            "identity_name": c.identity_name,
+            "existing_identity_id": c.existing_identity_id,
+        }
+        for c in decision.choices
+    ]
     payload = json.dumps(
         {
             "event_id": packet.event_id,
             "ingestion_run_id": packet.ingestion_run_id,
             "paragraph_node_id": packet.paragraph_node_id,
             "source_text_sha256": packet.source_text_sha256,
-            "candidate_start": decision.candidate_start,
-            "candidate_end": decision.candidate_end,
-            "exact_text": decision.exact_text,
-            "identity_kind": decision.identity_kind.value,
-            "identity_decision": decision.identity_decision,
-            "identity_name": decision.identity_name,
-            "existing_identity_id": decision.existing_identity_id,
+            **(choices[0] if len(choices) == 1 else {"subjects": choices}),
             "predicate": decision.predicate,
             "assertion_type": decision.assertion_type.value,
             "source_authority": decision.source_authority.value,
@@ -273,15 +317,27 @@ def record_event_construction_decision(
     validate_packet_bindings(packet)
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
-    candidate = packet.select_candidate(decision.exact_text, decision.candidate_start)
-    if candidate.end != decision.candidate_end:
-        raise EventConstructionReviewError(
-            "The decision does not select one review candidate from this packet."
-        )
-    if packet.subject_name_start is not None and not candidate.subject_role:
-        raise EventConstructionReviewError(
-            "Select the complete subject name with or without its honorific."
-        )
+    choices = decision.choices
+    if packet.unsupported_coordination:
+        raise EventConstructionReviewError("The coordinated subject cannot be reviewed safely.")
+    if len(choices) != (len(packet.subject_members) or 1):
+        raise EventConstructionReviewError("Choose one occurrence for each named subject.")
+    candidates: list[ReviewCandidateIdentity] = []
+    for index, choice in enumerate(choices):
+        candidate = packet.select_candidate(choice.exact_text, choice.candidate_start)
+        if candidate.end != choice.candidate_end:
+            raise EventConstructionReviewError(
+                "The decision does not select one review candidate from this packet."
+            )
+        if packet.subject_name_start is not None and not candidate.subject_role:
+            raise EventConstructionReviewError(
+                "Select the complete subject name with or without its honorific."
+            )
+        if packet.subject_members and not packet.subject_members[index].matches(
+            candidate.start, candidate.end
+        ):
+            raise EventConstructionReviewError("Choose each complete subject exactly once.")
+        candidates.append(candidate)
     digest = decision_sha256(packet, decision)
     existing = repository.get_event_construction_review_for_event(packet.event_id)
     if existing is not None:
@@ -291,30 +347,41 @@ def record_event_construction_decision(
             "An approved review for this Event records a different decision."
         )
 
-    proposal_input = IdentityOccurrenceProposalInput(
-        identity_kind=decision.identity_kind,
-        decision=decision.identity_decision,
-        existing_identity_id=decision.existing_identity_id,
-        identity_name=decision.identity_name,
-        source_id=packet.source_id,
-        document_id=packet.document_id,
-        representation_id=packet.representation_id,
-        text_view_id=packet.text_view_id,
-        text_view_digest=packet.text_view_digest,
-        start_char=packet.node_start_char + candidate.start,
-        end_char=packet.node_start_char + candidate.end,
-        exact_text=candidate.exact_text,
-        node_id=packet.paragraph_node_id,
-    )
-    proposal = propose_reviewed_identity_occurrence(
-        candidate,
-        proposal_input,
-        node_start_char=packet.node_start_char,
-        proposal_id="pcg_" + digest[:24],
-        now=now,
-    )
-    repository.save_proposed_change(proposal)
-    occurrence = accept_identity_occurrence(proposal, repository, agent=decision.reviewer, now=now)
+    occurrences: list[IdentityOccurrence] = []
+    for index, (choice, candidate) in enumerate(zip(choices, candidates, strict=True)):
+        proposal_digest = (
+            digest if index == 0 else hashlib.sha256(f"{digest}:{index}".encode()).hexdigest()
+        )
+        proposal_input = IdentityOccurrenceProposalInput(
+            identity_kind=choice.identity_kind,
+            decision=choice.identity_decision,
+            existing_identity_id=choice.existing_identity_id,
+            identity_name=choice.identity_name,
+            source_id=packet.source_id,
+            document_id=packet.document_id,
+            representation_id=packet.representation_id,
+            text_view_id=packet.text_view_id,
+            text_view_digest=packet.text_view_digest,
+            start_char=packet.node_start_char + candidate.start,
+            end_char=packet.node_start_char + candidate.end,
+            exact_text=candidate.exact_text,
+            node_id=packet.paragraph_node_id,
+        )
+        proposal = propose_reviewed_identity_occurrence(
+            candidate,
+            proposal_input,
+            node_start_char=packet.node_start_char,
+            proposal_id="pcg_" + proposal_digest[:24],
+            now=now,
+        )
+        repository.save_proposed_change(proposal)
+        occurrence = accept_identity_occurrence(
+            proposal, repository, agent=decision.reviewer, now=now
+        )
+        occurrences.append(occurrence)
+    if len({o.identity_id for o in occurrences}) != len(occurrences):
+        raise EventConstructionReviewError("Coordinated subjects must have distinct identities.")
+    occurrence = occurrences[0]
     statement_start = packet.node_start_char + packet.statement_start
     statement_end = packet.node_start_char + packet.statement_end
     statement_text = packet.source_text[packet.statement_start : packet.statement_end]
@@ -360,6 +427,14 @@ def record_event_construction_decision(
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,
         subject_identity_kind=occurrence.identity_kind,
+        additional_subjects=tuple(
+            ReviewedEventSubject(
+                identity_id=o.identity_id,
+                occurrence_id=o.id,
+                evidence_target_id=o.evidence_target_id,
+            )
+            for o in occurrences[1:]
+        ),
         predicate=decision.predicate,
         assertion_type=decision.assertion_type,
         source_authority=decision.source_authority,
@@ -376,7 +451,10 @@ def record_event_construction_decision(
             id=provenance_id,
             activity_type="record_event_construction_review",
             agent=decision.reviewer,
-            output_ids=(review_id, occurrence.id, occurrence.evidence_target_id),
+            output_ids=(
+                review_id,
+                *(item for o in occurrences for item in (o.id, o.evidence_target_id)),
+            ),
             occurred_at=now,
         )
     )
@@ -390,7 +468,10 @@ def assertion_inputs_from_review(
     """Build the retained Assertion construction inputs from a review."""
     return AssertionConstructionInputs(
         predicate_by_label={relation_label: review.predicate},
-        identity_by_entity={review.subject_identity_id: review.subject_identity_id},
+        identity_by_entity={s.identity_id: s.identity_id for s in review.subjects},
+        reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
+        if review.additional_subjects
+        else (),
         assertion_type=review.assertion_type,
         source_authority=review.source_authority,
         attribution_basis=review.attribution_basis,

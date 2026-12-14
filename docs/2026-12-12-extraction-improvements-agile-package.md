@@ -65,6 +65,9 @@ All six edited controls remained held.
 The operator authorized [subject boundaries and honorifics](2026-12-14-subject-honorifics.md).
 All three affirmative misses started at subject selection.
 Two have separate complement limitations.
+The operator accepted and merged [#39](https://github.com/SQLCODE917/KoteKomi/pull/39) after four new complete statements and four held contrasts.
+The next [coordinated subjects change](2026-12-14-coordinated-subjects.md) keeps all explicit participants on one Event.
+Shared surnames and relative clauses remain separate.
 D19 still requires a separate treatment of purpose and sequence.
 The agent verifies the implementation. The operator supplies the reserved readings and decides adoption after UAT.
 

@@ -30,6 +30,7 @@ from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
     paragraph_source_segments,
 )
+from kotekomi_application.event_participants import matches_reviewed_event
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -464,6 +465,7 @@ def submit_planned_proposal_batch(
         if existing_activity is None or len(existing_changes) != len(proposed_changes):
             raise ValueError(f"{error_label} found a partially published proposal batch.")
         _validate_existing_publication(
+            ledger=ledger,
             proposed_changes=proposed_changes,
             provenance_activity_id=provenance_activity_id,
             activity_type=activity_type,
@@ -1049,6 +1051,7 @@ def _decision_id(
 
 def _validate_existing_publication(
     *,
+    ledger: HybridProposalLedger,
     proposed_changes: tuple[PlannedProposedChange, ...],
     provenance_activity_id: str,
     activity_type: str,
@@ -1069,7 +1072,10 @@ def _validate_existing_publication(
     for planned in proposed_changes:
         existing = actual[planned.id]
         if (
-            existing.proposed_json != planned.proposed_json
+            (
+                existing.proposed_json != planned.proposed_json
+                and not matches_reviewed_event(existing, planned.proposed_json, ledger)
+            )
             or existing.source_id != planned.source_id
             or existing.document_id != planned.document_id
             or existing.provenance_activity_id != planned.provenance_activity_id

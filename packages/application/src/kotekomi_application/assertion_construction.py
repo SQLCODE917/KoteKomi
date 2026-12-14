@@ -31,6 +31,7 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizationStatus,
     DecontextualizedProposition,
 )
+from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 
 _EventId = Annotated[
     str, Field(pattern=r"^(?:(?:TGE|AHE)-[0-9]{3}|sge_[A-Za-z0-9][A-Za-z0-9_-]*)$")
@@ -88,6 +89,7 @@ class AssertionConstructionInputs:
     source_id: str
     evidence_target_id: str
     constructed_at: datetime
+    reviewed_subject_ids: tuple[str, ...] = ()
 
 
 def construct_inspectable_assertion(
@@ -196,6 +198,17 @@ def construct_inspectable_assertion(
         attributed_to_id = resolved_reporter
 
     qualifiers: dict[str, JsonValue] = {}
+    if subject.participant_refs:
+        if subject.participant_refs != inputs.reviewed_subject_ids or any(
+            inputs.identity_by_entity.get(item) != item for item in subject.participant_refs
+        ):
+            return AssertionConstructionOutcome(
+                event_id=proposition.event_id,
+                status=AssertionConstructionStatus.BLOCKED,
+                block_reason=AssertionBlockReason.UNRESOLVED_SUBJECT_IDENTITY,
+            )
+        qualifiers["subject_ids"] = list(subject.participant_refs)
+        qualifiers["event_id"] = source_grounded_event_record_id(proposition.event_id)
     if proposition.predicate_phrase is not None:
         qualifiers["predicate_phrase"] = proposition.predicate_phrase.text
     if obj.action_verb is not None:
@@ -250,6 +263,11 @@ def _deterministic_assertion_id(
                 else {}
             ),
             "subject": proposition.subject.exact_fragment.text if proposition.subject else None,
+            **(
+                {"subject_ids": proposition.subject.participant_refs}
+                if proposition.subject and proposition.subject.participant_refs
+                else {}
+            ),
             "object": proposition.object.exact_fragment.text if proposition.object else None,
             "polarity": proposition.polarity.value if proposition.polarity else None,
             "modality": proposition.modality.value if proposition.modality else None,
