@@ -28,6 +28,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.subject_names import is_honorific, name_after_honorific
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
@@ -332,7 +333,7 @@ def _select_conjunct(
         if not _is_supported_direct_dependent(dependent):
             raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNSUPPORTED_RELATION)
 
-    boundary = _source_range(source_text, _canonical_boundary_tokens(head, children), tokens_by_id)
+    required = _canonical_boundary_tokens(head, children)
     candidates = [
         item
         for item in inventory.constituents
@@ -343,6 +344,18 @@ def _select_conjunct(
         for token in children.get(head.token_id, ())
         if token.dependency_relation == "nmod:desc"
     ]
+    if any(is_honorific(title) for title in titles):
+        if len(titles) != 1 or children.get(titles[0].token_id):
+            raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNSUPPORTED_RELATION)
+        boundary = _source_range(
+            source_text,
+            required | {titles[0].token_id},
+            tokens_by_id,
+        )
+        if name_after_honorific(boundary, tokens_by_id.values()) is None:
+            raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNSUPPORTED_RELATION)
+        return _exact_conjunct(head, boundary, inventory)
+    boundary = _source_range(source_text, required, tokens_by_id)
     if titles:
         title_ids: set[str] = set()
         pending = list(titles)
@@ -413,13 +426,11 @@ def _realize_role(
     )
 
 
-def _exact_role(
-    role: DecontextualizationRoleKind,
+def _exact_conjunct(
     head: EventEntityLinguisticToken,
     boundary: SourceRange,
     inventory: ConstituentCandidateInventory,
-) -> SourceGroundedRoleSelection:
-    """A bound role requires the whole phrase, never a neighboring or wider Candidate."""
+) -> SourceGroundedConjunctSelection:
     matches = [
         item
         for item in inventory.constituents
@@ -427,9 +438,19 @@ def _exact_role(
     ]
     if len(matches) != 1:
         raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.NO_COVERING_CANDIDATE)
-    selected = SourceGroundedConjunctSelection(
+    return SourceGroundedConjunctSelection(
         canonical_boundary=boundary, selected_label=_label_for(inventory, matches[0])
     )
+
+
+def _exact_role(
+    role: DecontextualizationRoleKind,
+    head: EventEntityLinguisticToken,
+    boundary: SourceRange,
+    inventory: ConstituentCandidateInventory,
+) -> SourceGroundedRoleSelection:
+    """A bound role requires the whole phrase, never a neighboring or wider Candidate."""
+    selected = _exact_conjunct(head, boundary, inventory)
     return SourceGroundedRoleSelection(
         role=role, argument_head_token_id=head.token_id, conjuncts=(selected,)
     )

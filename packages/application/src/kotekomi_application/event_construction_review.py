@@ -99,6 +99,7 @@ class EventReviewPacket:
     time_qualifier_start: int | None = None
     time_qualifier_end: int | None = None
     time_qualifier_text: str | None = None
+    subject_name_start: int | None = None
 
     def select_candidate(self, text: str, start: int | None) -> ReviewCandidateIdentity:
         """Select one offered occurrence without relying on candidate order."""
@@ -143,6 +144,29 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")
         _check_span(packet, packet.subject_start, packet.subject_end, packet.subject_text)
+    if packet.subject_name_start is not None:
+        if (
+            packet.subject_start is None
+            or packet.subject_end is None
+            or not packet.subject_start < packet.subject_name_start < packet.subject_end
+        ):
+            raise EventConstructionReviewError("The name must follow the title inside the subject.")
+        if (
+            not packet.statement_start
+            <= packet.subject_start
+            < packet.subject_end
+            <= packet.statement_end
+        ):
+            raise EventConstructionReviewError("The statement must include the complete subject.")
+        for candidate in packet.candidates:
+            matches = (
+                candidate.start in (packet.subject_start, packet.subject_name_start)
+                and candidate.end == packet.subject_end
+            )
+            if candidate.subject_role != matches:
+                raise EventConstructionReviewError(
+                    "The candidate disagrees with the titled subject."
+                )
     if packet.object_start is not None and packet.object_end is not None:
         if packet.object_text is None:
             raise EventConstructionReviewError("An object span requires its object text.")
@@ -253,6 +277,10 @@ def record_event_construction_decision(
     if candidate.end != decision.candidate_end:
         raise EventConstructionReviewError(
             "The decision does not select one review candidate from this packet."
+        )
+    if packet.subject_name_start is not None and not candidate.subject_role:
+        raise EventConstructionReviewError(
+            "Select the complete subject name with or without its honorific."
         )
     digest = decision_sha256(packet, decision)
     existing = repository.get_event_construction_review_for_event(packet.event_id)

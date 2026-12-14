@@ -54,6 +54,7 @@ from kotekomi_application.ingestion_inspection import (
     build_profile,
 )
 from kotekomi_application.nominal_predicate import supporting_verb_spans
+from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
@@ -316,13 +317,22 @@ def _build_event_review_packet(
     )
     if context.covered_by_nominal:
         preview_hold = "covered_by_nominal_event"
-    subject_span = subject_range
+    subject_spans: set[tuple[int, int]] = set()
+    name = None
+    if subject_range is not None and subject_text is not None:
+        subject_spans.add(subject_range)
+        name = name_after_honorific(
+            SourceRange(start=subject_range[0], end=subject_range[1], text=subject_text),
+            artifact.tokens,
+        )
+        if name is not None:
+            subject_spans.add((name.start, name.end))
     candidates = tuple(
         sorted(
             (
                 ReviewCandidateIdentity(
                     **candidate.model_dump(),
-                    subject_role=(candidate.start, candidate.end) == subject_span,
+                    subject_role=(candidate.start, candidate.end) in subject_spans,
                 )
                 for candidate in ingested_grounding_candidates(
                     text=paragraph.text,
@@ -370,6 +380,7 @@ def _build_event_review_packet(
         subject_start=None if subject_range is None else subject_range[0],
         subject_end=None if subject_range is None else subject_range[1],
         subject_text=subject_text,
+        subject_name_start=None if name is None else name.start,
         object_start=(None if completed_object_range is None else completed_object_range[0]),
         object_end=(None if completed_object_range is None else completed_object_range[1]),
         object_text=object_text,

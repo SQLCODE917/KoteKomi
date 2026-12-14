@@ -59,6 +59,12 @@ The [independent D09 check](https://github.com/SQLCODE917/KoteKomi/pull/37) reco
 Four controls contained useful refusals, plans, denials or deliberation. The noun probe withheld all four.
 The operator authorized [action complements](2026-12-14-action-complements.md) to preserve those meanings through review.
 The parent reproduced nine complete pending Assertions in both orders.
+The operator accepted and merged [#38](https://github.com/SQLCODE917/KoteKomi/pull/38).
+It recovered all four reviewed actions and three of six fresh affirmative clauses.
+All six edited controls remained held.
+The operator authorized [subject boundaries and honorifics](2026-12-14-subject-honorifics.md).
+All three affirmative misses started at subject selection.
+Two have separate complement limitations.
 D19 still requires a separate treatment of purpose and sequence.
 The agent verifies the implementation. The operator supplies the reserved readings and decides adoption after UAT.
 
