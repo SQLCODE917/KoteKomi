@@ -42,6 +42,7 @@ from kotekomi_application.clause_content import (
 from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EventModality, EventPolarity
+from kotekomi_application.multiword_predicates import complete_action_candidate
 from kotekomi_application.nominal_predicate import NominalPredicate
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
@@ -335,16 +336,26 @@ class DecontextualizedProposition(BaseModel):
             and self.subject.role is not DecontextualizationRoleKind.SUBJECT
         ):
             raise ValueError("The subject field must carry a subject role.")
-        if self.predicate_phrase is not None and (
-            self.relation_range is None
-            or self.object is None
-            or self.predicate_phrase.start >= self.relation_range.start
-            or self.predicate_phrase.end != self.relation_range.end
-            or not self.predicate_phrase.text.endswith(self.relation_range.text)
-        ):
-            raise ValueError(
-                "The predicate phrase must end at its nominal trigger and have an object."
-            )
+        if self.predicate_phrase is not None:
+            phrase = self.predicate_phrase
+            trigger = self.relation_range
+            if trigger is None:
+                raise ValueError("A predicate phrase requires a trigger.")
+            if self.object is None:
+                if (
+                    phrase.start != trigger.start
+                    or phrase.end <= trigger.end
+                    or not phrase.text.startswith(trigger.text)
+                ):
+                    raise ValueError("A complete action must start at its verb.")
+            elif (
+                phrase.start >= trigger.start
+                or phrase.end != trigger.end
+                or not phrase.text.endswith(trigger.text)
+            ):
+                raise ValueError(
+                    "The predicate phrase must end at its nominal trigger and have an object."
+                )
         if self.object is not None and self.object.role is not DecontextualizationRoleKind.OBJECT:
             raise ValueError("The object field must carry an object role.")
         if (
@@ -974,6 +985,7 @@ def build_decontextualized_proposition(
     subject_value_authorizations: tuple[DecontextualizationExclusion, ...] = (),
     object_completion: ObjectContentCompletion | None = None,
     reviewed_subject_ids: tuple[str, ...] = (),
+    reviewed_predicate_phrase: str | None = None,
 ) -> DecontextualizedProposition:
     """Compose one Event's decontextualized proposition or a typed hold.
 
@@ -1306,12 +1318,32 @@ def build_decontextualized_proposition(
             reporter_ref=reporter,
         )
 
+    phrase = bound.predicate_phrase if isinstance(bound, NominalPredicate) else None
+    if reviewed_predicate_phrase is not None:
+        if object_role is None or object_role.entity_ref is not None or phrase is not None:
+            return _held(
+                event_id,
+                source_text_sha256,
+                DecontextualizationHoldReason.UNSUPPORTED_PREDICATE_COMPLEMENT,
+            )
+        fragment = object_role.exact_fragment
+        phrase = complete_action_candidate(
+            source_text, head, tokens, (fragment.start, fragment.end)
+        )
+        if phrase is None or phrase.text != reviewed_predicate_phrase:
+            return _held(
+                event_id,
+                source_text_sha256,
+                DecontextualizationHoldReason.UNSUPPORTED_PREDICATE_COMPLEMENT,
+            )
+        object_role = None
+
     return DecontextualizedProposition(
         event_id=event_id,
         source_text_sha256=source_text_sha256,
         relation_label=relation_label,
         relation_range=relation_range,
-        predicate_phrase=bound.predicate_phrase if isinstance(bound, NominalPredicate) else None,
+        predicate_phrase=phrase,
         subject=subject_role,
         object=object_role,
         polarity=polarity,

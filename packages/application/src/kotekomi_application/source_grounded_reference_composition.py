@@ -147,6 +147,9 @@ def compose_event_from_resolution(
         subject_value_authorizations=resolution.references.subject_value_authorizations,
         object_completion=object_completion,
         reviewed_subject_ids=assertion_inputs.reviewed_subject_ids,
+        reviewed_predicate_phrase=assertion_inputs.predicate_review.predicate_phrase
+        if assertion_inputs.predicate_review
+        else None,
     )
 
     if proposition.status is DecontextualizationStatus.PROPOSITION:

@@ -25,7 +25,7 @@ from kotekomi_domain import (
     ReviewStatus,
     SourceAuthority,
 )
-from kotekomi_domain.models import ReviewedEventSubject
+from kotekomi_domain.models import ReviewedEventSubject, complete_action_predicate
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.coordinated_subjects import SubjectMember
@@ -38,6 +38,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     accept_identity_occurrence,
     propose_reviewed_identity_occurrence,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
 
@@ -105,6 +106,19 @@ class EventReviewPacket:
     subject_name_start: int | None = None
     subject_members: tuple[SubjectMember, ...] = ()
     unsupported_coordination: bool = False
+    predicate_candidate: SourceRange | None = None
+    reviewed_predicate_phrase: str | None = None
+
+    @property
+    def suggested_predicate(self) -> str | None:
+        if self.predicate_candidate is None:
+            return None
+        return complete_action_predicate(self.predicate_candidate.text)
+
+    def chosen_phrase(self, predicate: str) -> str | None:
+        if self.predicate_candidate and predicate == self.suggested_predicate:
+            return self.predicate_candidate.text
+        return None
 
     def select_candidate(self, text: str, start: int | None) -> ReviewCandidateIdentity:
         """Select one offered occurrence without relying on candidate order."""
@@ -198,6 +212,21 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if packet.object_text is None:
             raise EventConstructionReviewError("An object span requires its object text.")
         _check_span(packet, packet.object_start, packet.object_end, packet.object_text)
+    if packet.predicate_candidate is not None:
+        phrase = packet.predicate_candidate
+        _check_span(packet, phrase.start, phrase.end, phrase.text)
+        if (
+            phrase.start != packet.trigger_start
+            or phrase.end != packet.object_end
+            or packet.object_start is None
+            or packet.trigger_end >= packet.object_start
+            or packet.object_text is None
+            or not packet.source_text[packet.trigger_end : packet.object_start].isspace()
+            or not packet.statement_start <= phrase.start < phrase.end <= packet.statement_end
+        ):
+            raise EventConstructionReviewError(
+                "The predicate must cover the verb and its exact complement."
+            )
     time_fields = (
         packet.time_qualifier_start,
         packet.time_qualifier_end,
@@ -280,6 +309,11 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             "source_text_sha256": packet.source_text_sha256,
             **(choices[0] if len(choices) == 1 else {"subjects": choices}),
             "predicate": decision.predicate,
+            **(
+                {"predicate_phrase": phrase}
+                if (phrase := packet.chosen_phrase(decision.predicate))
+                else {}
+            ),
             "assertion_type": decision.assertion_type.value,
             "source_authority": decision.source_authority.value,
             "attribution_basis": decision.attribution_basis.value,
@@ -317,6 +351,9 @@ def record_event_construction_decision(
     validate_packet_bindings(packet)
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
+    chosen_phrase = packet.chosen_phrase(decision.predicate)
+    if chosen_phrase and decision.assertion_type is not AssertionType.REPORTED_OBSERVATION:
+        raise EventConstructionReviewError("A complete action requires a reported observation.")
     choices = decision.choices
     if packet.unsupported_coordination:
         raise EventConstructionReviewError("The coordinated subject cannot be reviewed safely.")
@@ -329,6 +366,8 @@ def record_event_construction_decision(
             raise EventConstructionReviewError(
                 "The decision does not select one review candidate from this packet."
             )
+        if chosen_phrase and not candidate.subject_role:
+            raise EventConstructionReviewError("Select an exact subject for the complete action.")
         if packet.subject_name_start is not None and not candidate.subject_role:
             raise EventConstructionReviewError(
                 "Select the complete subject name with or without its honorific."
@@ -436,6 +475,7 @@ def record_event_construction_decision(
             for o in occurrences[1:]
         ),
         predicate=decision.predicate,
+        predicate_phrase=chosen_phrase,
         assertion_type=decision.assertion_type,
         source_authority=decision.source_authority,
         attribution_basis=decision.attribution_basis,
@@ -468,6 +508,7 @@ def assertion_inputs_from_review(
     """Build the retained Assertion construction inputs from a review."""
     return AssertionConstructionInputs(
         predicate_by_label={relation_label: review.predicate},
+        predicate_review=review if review.predicate_phrase is not None else None,
         identity_by_entity={s.identity_id: s.identity_id for s in review.subjects},
         reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
         if review.additional_subjects

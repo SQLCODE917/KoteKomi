@@ -184,7 +184,7 @@ class _WikiAuditEdgeRecord(BaseModel):
     subject_label: str
     subject_path: str | None
     predicate: str
-    object_label: str
+    object_label: str | None
     object_path: str | None
     qualifiers: tuple[_WikiAuditQualifierRecord, ...]
 
@@ -323,7 +323,7 @@ class WikiOntologyEdge:
     subject_label: str
     subject_path: str | None
     predicate: str
-    object_label: str
+    object_label: str | None
     object_path: str | None
     qualifiers: tuple[WikiOntologyQualifier, ...]
 
@@ -1619,7 +1619,9 @@ def _assertion_object(
     assertion: Assertion | ProposedAssertion,
     by_id: dict[str, CandidateViewRecord],
     paths: dict[str, str],
-) -> tuple[str, str | None]:
+) -> tuple[str | None, str | None]:
+    if assertion.object_entity_id is None and assertion.object_value is None:
+        return None, None
     if assertion.object_entity_id is None:
         return _display_value(assertion.object_value), None
     object_record = by_id[assertion.object_entity_id]

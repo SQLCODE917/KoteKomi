@@ -1870,6 +1870,14 @@ class ReviewedEventSubject(DomainModel):
     evidence_target_id: EvidenceTargetId
 
 
+def complete_action_predicate(phrase: str) -> str:
+    """Canonical search key for the exact words of a reviewed action."""
+    words = phrase.casefold().split()
+    if len(words) < 2 or any(not re.fullmatch(r"[a-z]+", word) for word in words):
+        raise ValueError("A complete action must contain multiple words.")
+    return "_".join(words)
+
+
 class EventConstructionReview(DomainModel):
     """One approved construction decision for one ingested Event.
 
@@ -1893,6 +1901,7 @@ class EventConstructionReview(DomainModel):
     subject_identity_id: ActorId | OrganizationId
     subject_identity_kind: IdentityOccurrenceKind
     additional_subjects: tuple[ReviewedEventSubject, ...] = ()
+    predicate_phrase: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate: NonEmptyStr
     assertion_type: AssertionType
     source_authority: SourceAuthority
@@ -1917,6 +1926,11 @@ class EventConstructionReview(DomainModel):
 
     @model_validator(mode="after")
     def validate_review(self) -> Self:
+        if self.predicate_phrase is not None and (
+            self.predicate != complete_action_predicate(self.predicate_phrase)
+            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        ):
+            raise ValueError("A complete action requires its matching reported predicate.")
         if self.additional_subjects:
             subjects = self.subjects
             if any(
@@ -2243,7 +2257,27 @@ class Assertion(DomainModel):
 
         has_object_entity = self.object_entity_id is not None
         has_object_value = self.object_value is not None
-        if has_object_entity == has_object_value:
+        if "predicate_review_id" in self.qualifiers:
+            review_id = self.qualifiers["predicate_review_id"]
+            phrase = self.qualifiers.get("predicate_phrase")
+            if (
+                has_object_entity
+                or has_object_value
+                or not isinstance(review_id, str)
+                or not re.fullmatch(r"ecr_[A-Za-z0-9][A-Za-z0-9_-]*", review_id)
+                or not isinstance(phrase, str)
+                or self.predicate != complete_action_predicate(phrase)
+                or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or self.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+                or len(self.source_ids) != 1
+                or len(self.evidence_target_ids) != 1
+                or self.qualifiers.get("polarity") != "affirmed"
+                or self.qualifiers.get("modality") != "actual"
+            ):
+                raise ValueError(
+                    "A complete action requires its predicate, review and evidence, no object."
+                )
+        elif has_object_entity == has_object_value:
             raise ValueError("Assertion must have exactly one object entity or object value.")
 
         if is_accepted_status(self.status) and not self.provenance_activity_ids:
@@ -2368,7 +2402,9 @@ class ProposedAssertion(DomainModel):
             epistemic_scope=self.epistemic_scope,
             subject_entity_id=self.subject_entity_id,
             subject_value=self.subject_value,
-            predicate="proposed_relation",
+            predicate=self.relation_label
+            if "predicate_review_id" in self.qualifiers
+            else "proposed_relation",
             object_entity_id=self.object_entity_id,
             object_value=self.object_value,
             status=AssertionStatus.PROPOSED,

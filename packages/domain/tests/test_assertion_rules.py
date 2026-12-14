@@ -326,3 +326,33 @@ def test_proposed_assertion_applies_direct_assertion_evidence_rules() -> None:
 
     with pytest.raises(ValidationError, match="Direct Assertion"):
         ProposedAssertion.model_validate(values | {"relation_label": "reports a conflict"})
+
+
+def test_only_reviewed_complete_actions_can_omit_the_object() -> None:
+    kwargs = valid_assertion_kwargs()
+    kwargs.update(
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        predicate="led_the_way",
+        object_entity_id=None,
+        qualifiers={
+            "predicate_phrase": "led the way",
+            "predicate_review_id": "ecr_checked",
+            "polarity": "affirmed",
+            "modality": "actual",
+        },
+    )
+    assert Assertion(**kwargs).object_value is None
+    invalid: tuple[dict[str, Any], ...] = (
+        {"qualifiers": {}},
+        {"qualifiers": {"predicate_phrase": "led the way"}},
+        {"qualifiers": {**kwargs["qualifiers"], "predicate_review_id": "wrong"}},
+        {"qualifiers": {**kwargs["qualifiers"], "modality": "possible"}},
+        {"predicate": "led"},
+        {"object_value": "the way"},
+        {"object_entity_id": "org_way"},
+        {"evidence_target_ids": ()},
+        {"assertion_type": AssertionType.SOURCE_CLAIM},
+    )
+    for changes in invalid:
+        with pytest.raises(ValidationError, match="object"):
+            Assertion.model_validate(kwargs | changes)

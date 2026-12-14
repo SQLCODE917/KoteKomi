@@ -3293,8 +3293,8 @@ def _candidate_wiki_audit_text(result: CandidateWikiRecordAudit) -> str:
         lines.append("Ontology edges:")
         for edge in record.ontology_edges:
             lines.append(
-                f"  {edge.assertion_id}: {edge.subject_label} --{edge.predicate}--> "
-                f"{edge.object_label}"
+                f"  {edge.assertion_id}: {edge.subject_label} --{edge.predicate}"
+                + (f"--> {edge.object_label}" if edge.object_label is not None else "")
             )
             lines.extend(f"    {item.key}: {item.value}" for item in edge.qualifiers)
     if record.proposed_change_ids:
@@ -4889,6 +4889,17 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "text": packet.source_text[packet.statement_start : packet.statement_end],
         },
         "relation_label": packet.relation_label,
+        **(
+            {
+                "predicate_candidate": {
+                    **packet.predicate_candidate.model_dump(mode="json"),
+                    "predicate": packet.suggested_predicate,
+                    "object": None,
+                }
+            }
+            if packet.predicate_candidate
+            else {}
+        ),
         "subject_members": [
             {**member.phrase.model_dump(mode="json"), "name_start": member.name_start}
             for member in packet.subject_members
@@ -4898,7 +4909,14 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "end": packet.subject_end,
             "text": packet.subject_text,
         },
-        "object": {
+        **(
+            {"predicate_phrase": packet.reviewed_predicate_phrase}
+            if packet.reviewed_predicate_phrase
+            else {}
+        ),
+        "object": None
+        if packet.reviewed_predicate_phrase
+        else {
             "start": packet.object_start,
             "end": packet.object_end,
             "text": packet.object_text,
@@ -5034,6 +5052,9 @@ def _review_decide(args: argparse.Namespace) -> int:
                     }
                 ),
                 "predicate": review.predicate,
+                **(
+                    {"predicate_phrase": review.predicate_phrase} if review.predicate_phrase else {}
+                ),
             },
             indent=2,
             sort_keys=True,
@@ -5078,6 +5099,11 @@ def _review_recompose(args: argparse.Namespace) -> int:
                 ),
                 "assertion_status": None if assertion is None else assertion.status.value,
                 "predicate": None if assertion is None else assertion.predicate,
+                **(
+                    {"predicate_phrase": assertion.qualifiers["predicate_phrase"], "object": None}
+                    if assertion and "predicate_review_id" in assertion.qualifiers
+                    else {}
+                ),
             },
             indent=2,
             sort_keys=True,

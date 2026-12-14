@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 
 from kotekomi_domain import (
     Actor,
@@ -20,6 +20,7 @@ from kotekomi_domain import (
     Document,
     Entity,
     Event,
+    EventConstructionReview,
     EvidenceNecessity,
     EvidencePolarity,
     EvidenceTarget,
@@ -41,6 +42,7 @@ from kotekomi_application.evidence_targets import (
     deterministic_assertion_evidence_link_id,
     verify_evidence_target,
 )
+from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 from kotekomi_application.review_queue_packet import (
     ReviewNextInput,
     ReviewPacket,
@@ -981,6 +983,45 @@ def _prepared_assertion_evidence_links(
     return tuple(links)
 
 
+@runtime_checkable
+class PredicateReviews(Protocol):
+    def get_event_construction_review(self, record_id: str) -> EventConstructionReview | None: ...
+
+
+def _validate_predicate_review(assertion: Assertion, ledger: ProposedChangeReviewLedger) -> None:
+    review_id = assertion.qualifiers.get("predicate_review_id")
+    if review_id is None:
+        return
+    if not isinstance(review_id, str) or not isinstance(ledger, PredicateReviews):
+        raise ValueError("A complete action requires a stored predicate review.")
+    review = ledger.get_event_construction_review(review_id)
+    if (
+        review is None
+        or review.id != review_id
+        or review.predicate != assertion.predicate
+        or review.predicate_phrase != assertion.qualifiers.get("predicate_phrase")
+        or assertion.evidence_target_ids != (review.statement_evidence_target_id,)
+        or assertion.source_ids != (review.source_id,)
+    ):
+        raise ValueError("The complete action differs from its predicate review.")
+    if review.additional_subjects:
+        statement = ledger.get_evidence_target(review.statement_evidence_target_id)
+        if (
+            assertion.qualifiers.get("subject_ids") != [s.identity_id for s in review.subjects]
+            or assertion.qualifiers.get("event_id")
+            != source_grounded_event_record_id(review.event_id)
+            or not isinstance(assertion.subject_value, str)
+            or statement is None
+            or not review.predicate_phrase
+            or not statement.exact_text.endswith(review.predicate_phrase)
+            or statement.exact_text[: -len(review.predicate_phrase)].rstrip()
+            != assertion.subject_value
+        ):
+            raise ValueError("The complete action has different participants.")
+    elif assertion.subject_entity_id != review.subject_identity_id:
+        raise ValueError("The complete action has a different subject.")
+
+
 def _validate_accepted_record_references(
     *,
     accepted_record: AcceptedReviewRecord,
@@ -1009,6 +1050,7 @@ def _validate_accepted_record_references(
         _require_source(ledger_repository, accepted_record.source_id, accepted_record.id)
         _require_document(ledger_repository, accepted_record.document_id, accepted_record.id)
     elif isinstance(accepted_record, Assertion):
+        _validate_predicate_review(accepted_record, ledger_repository)
         if accepted_record.subject_entity_id is not None:
             _require_entity_reference(
                 ledger_repository,

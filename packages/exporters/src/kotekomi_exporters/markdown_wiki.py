@@ -290,10 +290,14 @@ def _wiki_link_or_text(label: str, relative_path: str | None, current_path: str)
 def _relationship_edge(edge: WikiOntologyEdge, current_path: str) -> str:
     subject = _wiki_link_or_text(edge.subject_label, edge.subject_path, current_path)
     predicate = _markdown_text(edge.predicate)
+    if edge.object_label is None:
+        return f"{subject} — **{predicate}**"
     return f"{subject} — **{predicate}** → {_edge_object(edge, current_path)}"
 
 
 def _edge_object(edge: WikiOntologyEdge, current_path: str) -> str:
+    if edge.object_label is None:
+        raise ValueError("A displayed object requires a label.")
     if edge.object_path is not None:
         return _wiki_link_or_text(edge.object_label, edge.object_path, current_path)
     return f"**{_markdown_text(edge.object_label)}**"

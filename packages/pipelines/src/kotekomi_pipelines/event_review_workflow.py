@@ -55,6 +55,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     build_profile,
 )
+from kotekomi_application.multiword_predicates import complete_action_candidate
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
@@ -382,7 +383,14 @@ def _build_event_review_packet(
         if review is None and preview_hold is not None
         else (persisted_hold if persisted_hold is not None else preview_hold)
     )
+    candidate_phrase = (
+        complete_action_candidate(paragraph.text, head, artifact.tokens, completed_object_range)
+        if head and completed_object_range and subject_range and preview_hold is None
+        else None
+    )
     packet = EventReviewPacket(
+        predicate_candidate=candidate_phrase,
+        reviewed_predicate_phrase=review.predicate_phrase if review else None,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         paragraph_node_id=paragraph.paragraph_node_id,
@@ -518,6 +526,12 @@ def recompose_reviewed_event(
         if review.source_text_sha256 != artifact.source_text_sha256:
             raise EventConstructionReviewError(
                 "The approved review belongs to a different source revision."
+            )
+        if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
+            review.predicate
+        ):
+            raise EventConstructionReviewError(
+                "The reviewed predicate no longer matches this Event."
             )
         if packet.unsupported_coordination or len(packet.subject_members) != (
             len(review.subjects) if review.additional_subjects else 0
