@@ -472,8 +472,8 @@ def test_supported_object_completion_without_a_governed_action_composes() -> Non
     assert result.object.object_value == "a post praising fraud"
 
 
-def test_governed_to_complement_without_a_direct_object_does_not_hold() -> None:
-    """The rule requires an existing selected direct object."""
+def test_decision_without_a_recipient_keeps_its_action() -> None:
+    """A subject-controlled decision keeps the infinitive as its object."""
     source = "The agency decided to act."
     tokens = _typed_words(
         source,
@@ -501,7 +501,8 @@ def test_governed_to_complement_without_a_direct_object_does_not_hold() -> None:
     )
     assert result.status is DecontextualizationStatus.PROPOSITION
     assert result.hold_reason is None
-    assert result.object is None
+    assert result.object is not None
+    assert result.object.object_value == "to act"
 
 
 def test_indirect_object_only_selection_does_not_activate_the_governed_action_hold() -> None:

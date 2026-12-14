@@ -492,3 +492,11 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py -k agreement -q`.
 - Check predicate wording, counterpart, time and exact evidence in saved inspection. When both heads occur, require one owner in either order.
 - Keep the independent transfer assessment separate from development regressions. Reusing the reserved answers cannot establish fresh transfer.
+
+## 27. Action complements and factuality
+
+- Follow [Keep an action inside the statement that governs it](2026-12-14-action-complements.md).
+- Run `uv run pytest packages/application/tests/test_action_complements.py packages/application/tests/test_governed_action_hold.py packages/application/tests/test_object_content_completion.py packages/application/tests/test_announcement_completion.py packages/application/tests/test_source_grounded_selection.py packages/application/tests/test_decontextualization_composition.py packages/application/tests/test_nominal_predicate.py packages/application/tests/test_production_composition_ownership.py packages/application/tests/test_shared_participation.py packages/application/tests/test_trigger_time_qualifier.py packages/application/tests/test_deterministic_residual_composition_completion.py packages/pipelines/tests/test_ingestion_composition_transition.py -q`.
+- Check that the review packet covers the entire action. Recompose twice and inspect the saved proposal and exact evidence. Refuse a review that ends at the governing verb.
+- Check the embedded trigger separately. A plan or denial cannot establish that the described action occurred. Preserve independently supported actions.
+- Keep fresh transfer readings blind until all answers are recorded. Report missed triggers and safe holds separately.
