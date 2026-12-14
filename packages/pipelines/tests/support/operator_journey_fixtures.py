@@ -102,7 +102,8 @@ class ChosenAnalyzer:
 class ChosenEntityLinker:
     """Deterministic entity linker: one knowledge-base candidate for the subject."""
 
-    def __init__(self) -> None:
+    def __init__(self, subjects: tuple[str, ...] = (SUBJECT,)) -> None:
+        self.subjects = subjects
         self.identity = EntityLinkerIdentity(
             producer_id="operator-journey-linker",
             model_id="operator-journey-linker-model",
@@ -117,8 +118,9 @@ class ChosenEntityLinker:
     def link(self, request: Any) -> EntityLinkingExecution:
         evidences: list[EntityLinkerEvidence] = []
         for mention in request.mentions:
-            if mention.text != SUBJECT:
+            if mention.text not in self.subjects:
                 continue
+            wikidata_id = f"Q{1000001 + self.subjects.index(mention.text)}"
             evidences.append(
                 EntityLinkerEvidence(
                     candidate_id=mention.candidate_id,
@@ -130,14 +132,14 @@ class ChosenEntityLinker:
                         EntityLinkCandidate(
                             rank=1,
                             kind=EntityLinkCandidateKind.KNOWLEDGE_BASE_ENTITY,
-                            wikidata_id="Q1000001",
-                            wikipedia_title=SUBJECT,
-                            label=SUBJECT,
+                            wikidata_id=wikidata_id,
+                            wikipedia_title=mention.text,
+                            label=mention.text,
                             score=0.93,
                         ),
                     ),
                     linked_entity_classes=LinkedEntityClassEvidence(
-                        wikidata_id="Q1000001",
+                        wikidata_id=wikidata_id,
                         classes=(ExternalEntityClass(class_id="Q5", label="human"),),
                     ),
                     type_evidence=MentionTypeEvidence(
@@ -159,14 +161,18 @@ class ChosenEntityLinker:
         return EntityLinkingExecution(batch=batch, raw_output=batch.model_dump_json().encode())
 
 
-def install_ingestion_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
+def install_ingestion_fixtures(
+    monkeypatch: pytest.MonkeyPatch, *, subjects: tuple[str, ...] = (SUBJECT,)
+) -> None:
     """Install deterministic analyzer, linker, and model responses."""
     from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
     analyzer = ChosenAnalyzer()
     monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
-    monkeypatch.setattr(_RuntimeResources, "linker", property(lambda self: ChosenEntityLinker()))
+    monkeypatch.setattr(
+        _RuntimeResources, "linker", property(lambda self: ChosenEntityLinker(subjects))
+    )
     original = FixtureModelTaskRuntime.run_model_task
 
     def patched(self: Any, task: Any) -> ModelTaskResponse:
@@ -180,9 +186,8 @@ def install_ingestion_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
             chosen = b"N"
         elif schema == "event_binary_semantic_text_v1":
             chosen = b"Y"
-        elif (
-            schema == "hybrid_mention_interpretation_text_v2"
-            and b"candidate_text: " + SUBJECT.encode() in rendered
+        elif schema == "hybrid_mention_interpretation_text_v2" and any(
+            b"candidate_text: " + name.encode() in rendered for name in subjects
         ):
             chosen = (
                 b"candidate: c1\n"

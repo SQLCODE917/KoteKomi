@@ -39,6 +39,7 @@ from kotekomi_application.clause_content import (
 from kotekomi_application.clause_content import (
     derive_clause_content,
 )
+from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EventModality, EventPolarity
 from kotekomi_application.nominal_predicate import NominalPredicate
@@ -202,6 +203,7 @@ class DecontextualizedRole(BaseModel):
     role: DecontextualizationRoleKind
     exact_fragment: SourceRange
     entity_ref: _EntityId | None = None
+    participant_refs: tuple[_EntityId, ...] = Field(default=(), exclude_if=lambda value: not value)
     object_value: Annotated[str, Field(min_length=1)] | None = None
     subject_value: Annotated[str, Field(min_length=1)] | None = None
     action_verb: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -209,6 +211,15 @@ class DecontextualizedRole(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if self.participant_refs and (
+            self.role is not DecontextualizationRoleKind.SUBJECT
+            or self.subject_value != self.exact_fragment.text
+            or len(self.participant_refs) < 2
+            or len(set(self.participant_refs)) != len(self.participant_refs)
+        ):
+            raise ValueError(
+                "Coordinated subjects require distinct participants and the complete text."
+            )
         if self.action_verb is not None:
             fragment = self.exact_fragment
             verb = self.action_verb
@@ -962,6 +973,7 @@ def build_decontextualized_proposition(
     entities: tuple[DecontextualizationEntityRef, ...],
     subject_value_authorizations: tuple[DecontextualizationExclusion, ...] = (),
     object_completion: ObjectContentCompletion | None = None,
+    reviewed_subject_ids: tuple[str, ...] = (),
 ) -> DecontextualizedProposition:
     """Compose one Event's decontextualized proposition or a typed hold.
 
@@ -1041,7 +1053,14 @@ def build_decontextualized_proposition(
             )
             return _held(event_id, source_text_sha256, reason)
         subject_dependents = (bound.subject,)
-    if subject_dependents and _has_coordination(subject_dependents[0], tokens):
+    group = None
+    if reviewed_subject_ids:
+        group = explicit_subject_group(source_text, head, tokens)
+        if group is None or len(group.members) != len(reviewed_subject_ids):
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
+            )
+    elif subject_dependents and _has_coordination(subject_dependents[0], tokens):
         return _held(
             event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
         )
@@ -1059,31 +1078,58 @@ def build_decontextualized_proposition(
             source_text_sha256,
             DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
         )
-    subject_entity = _resolve_entity(
-        subject_constituent.constituent_range,
-        entities,
-        name=name_after_honorific(subject_constituent.constituent_range, tokens),
-    )
-    if subject_entity is not None:
-        subject_role = DecontextualizedRole(
-            role=DecontextualizationRoleKind.SUBJECT,
-            exact_fragment=subject_constituent.constituent_range,
-            entity_ref=subject_entity,
+    if group is not None:
+        selected_ranges = tuple(item.constituent_range for item in selected)
+        covered = group.phrase in selected_ranges or all(
+            member.phrase in selected_ranges for member in group.members
         )
-    elif _subject_value_authorized(
-        subject_constituent.constituent_range, subject_value_authorizations
-    ):
+        if not covered or len(set(reviewed_subject_ids)) != len(group.members):
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_COORDINATION
+            )
+        for member, expected in zip(group.members, reviewed_subject_ids, strict=True):
+            found = {
+                entity.entity_id
+                for entity in entities
+                for occurrence in entity.accepted_source_occurrences
+                if member.matches(occurrence.start, occurrence.end)
+            }
+            if found != {expected}:
+                return _held(
+                    event_id, source_text_sha256, DecontextualizationHoldReason.SUBJECT_UNAVAILABLE
+                )
         subject_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.SUBJECT,
-            exact_fragment=subject_constituent.constituent_range,
-            subject_value=subject_constituent.constituent_range.text,
+            exact_fragment=group.phrase,
+            subject_value=group.phrase.text,
+            participant_refs=reviewed_subject_ids,
         )
     else:
-        return _held(
-            event_id,
-            source_text_sha256,
-            DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
+        subject_entity = _resolve_entity(
+            subject_constituent.constituent_range,
+            entities,
+            name=name_after_honorific(subject_constituent.constituent_range, tokens),
         )
+        if subject_entity is not None:
+            subject_role = DecontextualizedRole(
+                role=DecontextualizationRoleKind.SUBJECT,
+                exact_fragment=subject_constituent.constituent_range,
+                entity_ref=subject_entity,
+            )
+        elif _subject_value_authorized(
+            subject_constituent.constituent_range, subject_value_authorizations
+        ):
+            subject_role = DecontextualizedRole(
+                role=DecontextualizationRoleKind.SUBJECT,
+                exact_fragment=subject_constituent.constituent_range,
+                subject_value=subject_constituent.constituent_range.text,
+            )
+        else:
+            return _held(
+                event_id,
+                source_text_sha256,
+                DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
+            )
 
     object_role: DecontextualizedRole | None = None
     try:

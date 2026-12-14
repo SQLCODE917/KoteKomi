@@ -1862,6 +1862,14 @@ class IdentityOccurrence(DomainModel):
         return self
 
 
+class ReviewedEventSubject(DomainModel):
+    """The accepted identity occurrence and its exact evidence for a named subject."""
+
+    identity_id: ActorId | OrganizationId
+    occurrence_id: IdentityOccurrenceId
+    evidence_target_id: EvidenceTargetId
+
+
 class EventConstructionReview(DomainModel):
     """One approved construction decision for one ingested Event.
 
@@ -1884,6 +1892,7 @@ class EventConstructionReview(DomainModel):
     identity_occurrence_id: IdentityOccurrenceId
     subject_identity_id: ActorId | OrganizationId
     subject_identity_kind: IdentityOccurrenceKind
+    additional_subjects: tuple[ReviewedEventSubject, ...] = ()
     predicate: NonEmptyStr
     assertion_type: AssertionType
     source_authority: SourceAuthority
@@ -1895,8 +1904,32 @@ class EventConstructionReview(DomainModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def subjects(self) -> tuple[ReviewedEventSubject, ...]:
+        return (
+            ReviewedEventSubject(
+                identity_id=self.subject_identity_id,
+                occurrence_id=self.identity_occurrence_id,
+                evidence_target_id=self.evidence_target_id,
+            ),
+            *self.additional_subjects,
+        )
+
     @model_validator(mode="after")
     def validate_review(self) -> Self:
+        if self.additional_subjects:
+            subjects = self.subjects
+            if any(
+                len(set(values)) != len(subjects)
+                for values in (
+                    [s.identity_id for s in subjects],
+                    [s.occurrence_id for s in subjects],
+                    [s.evidence_target_id for s in subjects],
+                )
+            ):
+                raise ValueError(
+                    "Event subjects require distinct identities, occurrences and evidence."
+                )
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
         if self.subject_identity_kind is IdentityOccurrenceKind.ACTOR and not (

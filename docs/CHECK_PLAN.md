@@ -508,3 +508,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - In separate Ledgers, review the offered full subject and the exact complete name. Check the selected occurrence, full statement evidence, one pending Assertion after retry, and saved inspection.
 - Reject partial or misplaced names before writing. Hold ambiguous or disconnected titles and preserve ordinary descriptive titles.
 - Keep held complements separate from subject errors. Compare the frozen implementation to its parent before evaluating fresh cases.
+
+## 29. Explicit coordinated subjects
+
+- Follow [One Event with explicit coordinated subjects](2026-12-14-coordinated-subjects.md).
+- Run `uv run pytest packages/application/tests/test_coordinated_subjects.py packages/pipelines/tests/test_coordinated_subject_review.py packages/pipelines/tests/test_operator_journey.py -q`.
+- Verify all exact choices in one review, participant order, failed writes, current evidence, one pending Event and one pending Assertion after retry.
+- Check single-subject regression cases separately from the frozen blind comparison.

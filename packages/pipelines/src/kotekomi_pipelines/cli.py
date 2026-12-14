@@ -1439,6 +1439,17 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="new:<name> to propose a new identity, or existing:<id> to link one.",
     )
+    decide_parser.add_argument(
+        "--also-subject",
+        action="append",
+        nargs=4,
+        default=[],
+        metavar=("TEXT", "START", "KIND", "IDENTITY"),
+        help=(
+            "Repeat for each additional subject using exact text, paragraph start, "
+            "actor or organization, and new:<name> or existing:<id>."
+        ),
+    )
     decide_parser.add_argument("--predicate", required=True)
     decide_parser.add_argument(
         "--assertion-type",
@@ -4878,6 +4889,10 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "text": packet.source_text[packet.statement_start : packet.statement_end],
         },
         "relation_label": packet.relation_label,
+        "subject_members": [
+            {**member.phrase.model_dump(mode="json"), "name_start": member.name_start}
+            for member in packet.subject_members
+        ],
         "subject": {
             "start": packet.subject_start,
             "end": packet.subject_end,
@@ -4900,6 +4915,7 @@ def _review_event_packet(args: argparse.Namespace) -> int:
                 "end": candidate.end,
                 "exact_text": candidate.exact_text,
                 "identity_name": candidate.identity_name,
+                "subject_role": candidate.subject_role,
                 "coarse_mention_type": candidate.coarse_mention_type,
                 "type_consistency": candidate.type_consistency.value,
                 "type_evidence": candidate.type_evidence.model_dump(mode="json")
@@ -4953,19 +4969,43 @@ def _review_decide(args: argparse.Namespace) -> int:
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
     )
-    candidate = packet.select_candidate(args.candidate_text, args.candidate_start)
-    kind, _, identity = args.identity.partition(":")
-    if kind not in {"new", "existing"} or not identity:
-        print("--identity requires new:<name> or existing:<id>", file=sys.stderr)
-        return 2
+    from dataclasses import asdict
+
+    from kotekomi_application.event_construction_review import (
+        EventConstructionReviewError,
+        SubjectDecision,
+    )
+
+    def choice(text: str, start: int | None, identity_kind: str, spec: str) -> SubjectDecision:
+        candidate = packet.select_candidate(text, start)
+        kind, _, identity = spec.partition(":")
+        if kind not in {"new", "existing"} or not identity:
+            raise EventConstructionReviewError("--identity requires new:<name> or existing:<id>")
+        if identity_kind not in {"actor", "organization"}:
+            raise EventConstructionReviewError("Each subject requires actor or organization.")
+        return SubjectDecision(
+            candidate_start=candidate.start,
+            candidate_end=candidate.end,
+            exact_text=candidate.exact_text,
+            identity_kind=IdentityOccurrenceKind(identity_kind),
+            identity_decision="new_identity" if kind == "new" else "existing_identity",
+            identity_name=identity if kind == "new" else None,
+            existing_identity_id=identity if kind == "existing" else None,
+        )
+
+    first = choice(args.candidate_text, args.candidate_start, args.identity_kind, args.identity)
+    additional: list[SubjectDecision] = []
+    for text, offset, kind, spec in args.also_subject:
+        try:
+            start = int(offset)
+        except ValueError as error:
+            raise EventConstructionReviewError(
+                "Each subject requires a paragraph start."
+            ) from error
+        additional.append(choice(text, start, kind, spec))
     decision = EventConstructionDecisionInput(
-        candidate_start=candidate.start,
-        candidate_end=candidate.end,
-        exact_text=candidate.exact_text,
-        identity_kind=IdentityOccurrenceKind(args.identity_kind),
-        identity_decision="new_identity" if kind == "new" else "existing_identity",
-        identity_name=identity if kind == "new" else None,
-        existing_identity_id=identity if kind == "existing" else None,
+        **asdict(first),
+        additional_subjects=tuple(additional),
         predicate=args.predicate,
         assertion_type=AssertionType(args.assertion_type),
         source_authority=SourceAuthority(args.source_authority),
@@ -4985,9 +5025,15 @@ def _review_decide(args: argparse.Namespace) -> int:
             {
                 "review_id": review.id,
                 "event_id": review.event_id,
-                "subject_identity_id": review.subject_identity_id,
+                **(
+                    {"subjects": [s.model_dump(mode="json") for s in review.subjects]}
+                    if decision.additional_subjects
+                    else {
+                        "subject_identity_id": review.subject_identity_id,
+                        "evidence_target_id": review.evidence_target_id,
+                    }
+                ),
                 "predicate": review.predicate,
-                "evidence_target_id": review.evidence_target_id,
             },
             indent=2,
             sort_keys=True,
@@ -5022,6 +5068,14 @@ def _review_recompose(args: argparse.Namespace) -> int:
                 "status": record.status.value,
                 "hold_reason": record.hold_reason,
                 "assertion_id": None if assertion is None else assertion.id,
+                **(
+                    {
+                        "subject_ids": assertion.qualifiers["subject_ids"],
+                        "event_record_id": assertion.qualifiers["event_id"],
+                    }
+                    if assertion and "subject_ids" in assertion.qualifiers
+                    else {}
+                ),
                 "assertion_status": None if assertion is None else assertion.status.value,
                 "predicate": None if assertion is None else assertion.predicate,
             },

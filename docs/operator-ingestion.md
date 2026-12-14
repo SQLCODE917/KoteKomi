@@ -181,6 +181,25 @@ uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...
   --reviewer <name>
 ```
 
+When the packet lists `subject_members`, select one occurrence for each member.
+Use the candidate text and start offset from that packet.
+Repeat `--also-subject TEXT START KIND IDENTITY` for each additional member.
+For “Mrs. Reynolds and Mr. Darcy welcomed the visitors.” the decision can look like this.
+
+```bash
+uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...> \
+  --candidate-text "Mrs. Reynolds" --candidate-start 0 \
+  --identity-kind actor --identity "new:Mrs. Reynolds" \
+  --also-subject "Mr. Darcy" 18 actor "new:Mr. Darcy" \
+  --predicate welcomed --assertion-type reported_observation \
+  --source-authority secondary --attribution-basis direct_document --reviewer operator
+```
+
+If any member lacks a matching candidate, defer the group.
+A partial decision saves no identities.
+Recomposition adds both participants to the same pending Event and proposes one Assertion about the group.
+Retrying the same choices in a different order preserves source order.
+
 Each packet candidate reports `type_consistency` for the linker's first external identity.
 Inspect `type_evidence` for predicted classes, confidence values and the native class check.
 The `linked_entity_classes` field names the Wikidata ID and its classes.

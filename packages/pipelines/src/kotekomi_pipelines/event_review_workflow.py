@@ -38,9 +38,11 @@ from kotekomi_application import (
     validate_packet_bindings,
 )
 from kotekomi_application.clause_content import derive_clause_content
+from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
+from kotekomi_application.event_participants import bind_event_participants
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     EvidenceValidationInput,
@@ -55,6 +57,7 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.subject_names import name_after_honorific
+from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
@@ -317,9 +320,26 @@ def _build_event_review_packet(
     )
     if context.covered_by_nominal:
         preview_hold = "covered_by_nominal_event"
+    head = trigger_head_token(event.trigger_span.start, event.trigger_span.end, artifact.tokens)
+    group = explicit_subject_group(paragraph.text, head, artifact.tokens) if head else None
+    coordinated = head is not None and any(
+        child.dependency_relation == "conj"
+        for subject in direct_dependents(head, artifact.tokens)
+        if subject.dependency_relation == "nsubj"
+        for child in direct_dependents(subject, artifact.tokens)
+    )
+    members = (
+        group.members if group and subject_range == (group.phrase.start, group.phrase.end) else ()
+    )
+    if coordinated and not members:
+        preview_hold = "unsupported_coordination"
     subject_spans: set[tuple[int, int]] = set()
     name = None
-    if subject_range is not None and subject_text is not None:
+    if members:
+        for member in members:
+            subject_spans.add((member.phrase.start, member.phrase.end))
+            subject_spans.add((member.name_start, member.phrase.end))
+    elif subject_range is not None and subject_text is not None:
         subject_spans.add(subject_range)
         name = name_after_honorific(
             SourceRange(start=subject_range[0], end=subject_range[1], text=subject_text),
@@ -381,6 +401,8 @@ def _build_event_review_packet(
         subject_end=None if subject_range is None else subject_range[1],
         subject_text=subject_text,
         subject_name_start=None if name is None else name.start,
+        subject_members=members,
+        unsupported_coordination=coordinated and not members,
         object_start=(None if completed_object_range is None else completed_object_range[0]),
         object_end=(None if completed_object_range is None else completed_object_range[1]),
         object_text=object_text,
@@ -497,6 +519,10 @@ def recompose_reviewed_event(
             raise EventConstructionReviewError(
                 "The approved review belongs to a different source revision."
             )
+        if packet.unsupported_coordination or len(packet.subject_members) != (
+            len(review.subjects) if review.additional_subjects else 0
+        ):
+            raise EventConstructionReviewError("Review every current subject before recomposition.")
         record = compose_ingested_event(
             repository=repository,
             event_id=event_id,
@@ -527,6 +553,8 @@ def recompose_reviewed_event(
                 raise EventConstructionReviewError(
                     "The reviewed statement evidence does not match the current statement."
                 )
+            if review.additional_subjects:
+                bind_event_participants(packet, review, record.assertion, repository, now)
             _upsert_assertion_proposal(record.assertion, review, repository, now)
     # The transaction commits the canonical proposal before the derived outcome.
     CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)
