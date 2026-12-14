@@ -79,3 +79,25 @@ def dependency_subtree(
             collected.append(child)
             pending.append(child)
     return tuple(sorted(collected, key=lambda token: (token.start, token.end)))
+
+
+def source_exact_range(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    sentence_tokens: tuple[EventEntityLinguisticToken, ...],
+) -> SourceRange | None:
+    if not tokens:
+        return None
+    selected_ids = {token.token_id for token in tokens}
+    ordered = sorted(tokens, key=lambda token: (token.start, token.end))
+    for token in ordered:
+        if source_text[token.start : token.end] != token.text:
+            raise ValueError("Decontextualization token offsets drifted from source text.")
+    start = ordered[0].start
+    end = ordered[-1].end
+    for token in sentence_tokens:
+        if token.token_id in selected_ids:
+            continue
+        if start < token.start and token.end < end:
+            return None
+    return SourceRange(start=start, end=end, text=source_text[start:end])

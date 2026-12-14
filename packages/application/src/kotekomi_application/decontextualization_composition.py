@@ -14,8 +14,8 @@ One Event becomes either:
 The relation label is the dependency-token lemma of the Event trigger head only,
 never a model answer. The subject and object roles come from the selected core
 event constituents whose token spans contain the trigger head's ``nsubj`` and
-``obj``/``iobj`` dependents respectively. An explicit announcement can instead carry
-its reported clause as a source-exact value. Attribution reuses the
+``obj``/``iobj`` dependents respectively. An announcement or subject-control verb can carry
+its clause as a source-exact value. Attribution reuses the
 reporting-predicate detection patterns introduced by the deterministic
 trigger-scope split: a reporting predicate governing the trigger clause yields a
 ``targeted`` attribution naming the carrier reporter; no reporting predicate yields
@@ -29,11 +29,16 @@ import json
 import re
 from collections.abc import Mapping
 from enum import StrEnum
-from itertools import pairwise
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.clause_content import (
+    ObjectComplementUnsupported as ObjectComplementUnsupported,
+)
+from kotekomi_application.clause_content import (
+    derive_clause_content,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EventModality, EventPolarity
 from kotekomi_application.nominal_predicate import NominalPredicate
@@ -45,10 +50,9 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
-    announcement_clauses,
     children_by_head,
-    dependency_subtree,
     direct_dependents,
+    source_exact_range,
     trigger_head_token,
 )
 from kotekomi_application.trigger_scope_split import (
@@ -166,10 +170,6 @@ class DecontextualizationExclusion(BaseModel):
     rationale: Annotated[str, Field(min_length=1)]
 
 
-class ObjectComplementUnsupported(ValueError):
-    """The object offers no completion this construction can represent."""
-
-
 class ObjectContentCompletion(BaseModel):
     """One validated completion of a selected object phrase.
 
@@ -203,10 +203,23 @@ class DecontextualizedRole(BaseModel):
     entity_ref: _EntityId | None = None
     object_value: Annotated[str, Field(min_length=1)] | None = None
     subject_value: Annotated[str, Field(min_length=1)] | None = None
+    action_verb: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
     partners: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if self.action_verb is not None:
+            fragment = self.exact_fragment
+            verb = self.action_verb
+            if (
+                self.role is not DecontextualizationRoleKind.OBJECT
+                or self.object_value != fragment.text
+                or self.partners is not None
+                or not fragment.start <= verb.start < verb.end <= fragment.end
+                or fragment.text[verb.start - fragment.start : verb.end - fragment.start]
+                != verb.text
+            ):
+                raise ValueError("An action verb must belong to its complete object value.")
         if self.partners is not None:
             left, right = self.partners
             if (
@@ -666,8 +679,8 @@ def _reporting_carrier(
         if token.token_id in complement_ids
         and token.dependency_relation not in COMPLEMENT_FUNCTION_RELATIONS
     )
-    carrier = _source_exact_range(source_text, carrier_tokens, sentence_tokens)
-    complement = _source_exact_range(source_text, complement_tokens, sentence_tokens)
+    carrier = source_exact_range(source_text, carrier_tokens, sentence_tokens)
+    complement = source_exact_range(source_text, complement_tokens, sentence_tokens)
     if carrier is None or complement is None:
         return None, _ReportingCarrierStatus.COMPLEMENT_MISSING
     return carrier, _ReportingCarrierStatus.COMPLETE
@@ -678,28 +691,6 @@ def _modality(dependents: tuple[EventEntityLinguisticToken, ...]) -> EventModali
         if any(token.lemma.casefold() == lemma for token in dependents):
             return modality
     return EventModality.ACTUAL
-
-
-def _source_exact_range(
-    source_text: str,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    sentence_tokens: tuple[EventEntityLinguisticToken, ...],
-) -> SourceRange | None:
-    if not tokens:
-        return None
-    selected_ids = {token.token_id for token in tokens}
-    ordered = sorted(tokens, key=lambda token: (token.start, token.end))
-    for token in ordered:
-        if source_text[token.start : token.end] != token.text:
-            raise ValueError("Decontextualization token offsets drifted from source text.")
-    start = ordered[0].start
-    end = ordered[-1].end
-    for token in sentence_tokens:
-        if token.token_id in selected_ids:
-            continue
-        if start < token.start and token.end < end:
-            return None
-    return SourceRange(start=start, end=end, text=source_text[start:end])
 
 
 _COMPLEMENT_CLAUSE_RELATIONS = frozenset(
@@ -836,63 +827,6 @@ def _recipient_action_range(
     ):
         return None
     return SourceRange(start=selected.start, end=cursor, text=source_text[selected.start : cursor])
-
-
-def derive_announcement_content(
-    *,
-    source_text: str,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    trigger_span: tuple[int, int],
-) -> SourceRange | None:
-    """Preserve one explicit reported clause without asserting its contents."""
-    head = trigger_head_token(*trigger_span, tokens)
-    if head is None:
-        return None
-    dependents = direct_dependents(head, tokens)
-    clauses = announcement_clauses(head, dependents)
-    if not clauses:
-        return None
-    if (
-        head.dependency_relation != "root"
-        or head.head_token_id is not None
-        or head.part_of_speech != "VERB"
-        or len(clauses) != 1
-        or sum(t.dependency_relation == "nsubj" for t in dependents) != 1
-        or any(
-            t.dependency_relation not in {"nsubj", "ccomp", "punct", "obl", "obl:unmarked"}
-            and not (t.dependency_relation == "discourse" and t.text.isdecimal())
-            for t in dependents
-        )
-    ):
-        raise ObjectComplementUnsupported("The announcement requires one independent report.")
-
-    clause = clauses[0]
-    children = children_by_head(tokens)
-    arguments = children.get(clause.token_id, ())
-    markers = [t for t in arguments if t.dependency_relation == "mark"]
-    words = dependency_subtree(clause, children)
-    if (
-        clause.part_of_speech != "VERB"
-        or markers != [words[0]]
-        or words[0].text.casefold() != "that"
-        or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
-        or any(t.sentence_id != head.sentence_id for t in words)
-        or any(
-            t.dependency_relation in {"conj", "parataxis", "ccomp"} for t in words if t != clause
-        )
-        or words[0].start <= head.end
-        or source_text[head.end : words[0].start].strip()
-    ):
-        raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
-    if any(a.end > b.start or source_text[a.end : b.start].strip() for a, b in pairwise(words)):
-        raise ObjectComplementUnsupported("Disconnected announcement content.")
-    fragment = _source_exact_range(source_text, words, tokens)
-    if fragment is None:
-        raise ObjectComplementUnsupported("The clause overlaps another argument.")
-    # A parser can attach numbered references after a sentence-final period
-    # to the last name in the clause. Keep that name's original token intact.
-    text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
-    return SourceRange(start=fragment.start, end=fragment.start + len(text), text=text)
 
 
 def derive_object_content_completion(
@@ -1146,7 +1080,7 @@ def build_decontextualized_proposition(
 
     object_role: DecontextualizedRole | None = None
     try:
-        announcement = derive_announcement_content(
+        clause = derive_clause_content(
             source_text=source_text,
             tokens=tokens,
             trigger_span=(trigger_head_start, trigger_head_end),
@@ -1158,7 +1092,7 @@ def build_decontextualized_proposition(
             DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
         )
     pair = arguments.partners
-    phrase = pair.phrase if pair is not None else announcement
+    phrase = pair.phrase if pair is not None else clause.phrase if clause else None
     if bound is not None:
         phrase = bound.object_range
     if phrase is not None:
@@ -1168,6 +1102,7 @@ def build_decontextualized_proposition(
             exact_fragment=phrase,
             object_value=phrase.text,
             partners=pair.names if pair is not None else None,
+            action_verb=clause.action_verb if clause else None,
         )
     elif is_copular:
         copula = copula_dependents[0]

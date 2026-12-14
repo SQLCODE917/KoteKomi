@@ -37,8 +37,8 @@ from kotekomi_application import (
     select_source_grounded_constituents,
     validate_packet_bindings,
 )
+from kotekomi_application.clause_content import derive_clause_content
 from kotekomi_application.decontextualization_composition import (
-    derive_announcement_content,
     derive_unrepresented_governed_actions,
 )
 from kotekomi_application.evidence_targets import (
@@ -242,12 +242,12 @@ def _build_event_review_packet(
     object_completion = None
     complement_hold: str | None = None
     try:
-        announcement = derive_announcement_content(
+        clause = derive_clause_content(
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_span=(event.trigger_span.start, event.trigger_span.end),
         )
-        phrase = partners.phrase if partners is not None else announcement
+        phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
             object_range = (phrase.start, phrase.end)
         elif object_range is not None:

@@ -833,7 +833,7 @@ def test_announcement_requires_reviewed_evidence_for_the_full_clause(
 
     journey = _journey(tmp_path, "announced")
     with monkeypatch.context() as old:
-        old.setattr(event_review_workflow, "derive_announcement_content", absent_in_old_packet)
+        old.setattr(event_review_workflow, "derive_clause_content", absent_in_old_packet)
 
         def old_arguments(**_kwargs: object) -> TriggerArguments:
             return TriggerArguments()

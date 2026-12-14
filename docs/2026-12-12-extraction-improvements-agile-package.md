@@ -54,7 +54,11 @@ The operator authorized [D09](2026-12-13-nominal-event-arguments.md) with an ind
 On `f2aee87`, both review orders reproduced the eight complete pending Assertions.
 The stored Event “agreement” has a proposed nominal head, a supporting verb and an attached counterpart.
 The current correction binds both parties and preserves the time without assigning the evaluation to the agreement.
-Both orders now produce nine complete pending Assertions. Only D09 changed. The independent check is pending.
+Both orders now produce nine complete pending Assertions. Only D09 changed.
+The [independent D09 check](https://github.com/SQLCODE917/KoteKomi/pull/37) recovered four of six affirmative clauses across four new pairs with no unsupported affirmative claims on six controls. The operator accepted and merged #37.
+Four controls contained useful refusals, plans, denials or deliberation. The noun probe withheld all four.
+The operator authorized [action complements](2026-12-14-action-complements.md) to preserve those meanings through review.
+The parent reproduced nine complete pending Assertions in both orders.
 D19 still requires a separate treatment of purpose and sequence.
 The agent verifies the implementation. The operator supplies the reserved readings and decides adoption after UAT.
 

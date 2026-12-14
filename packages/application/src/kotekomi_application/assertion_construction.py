@@ -198,6 +198,8 @@ def construct_inspectable_assertion(
     qualifiers: dict[str, JsonValue] = {}
     if proposition.predicate_phrase is not None:
         qualifiers["predicate_phrase"] = proposition.predicate_phrase.text
+    if obj.action_verb is not None:
+        qualifiers["action_complement"] = {"verb": obj.action_verb.text, "scope": "content_only"}
     if obj.partners is not None:
         qualifiers["partners"] = list(obj.partners)
     if proposition.polarity is not None:
@@ -259,6 +261,11 @@ def _deterministic_assertion_id(
             **(
                 {"partners": proposition.object.partners}
                 if proposition.object is not None and proposition.object.partners is not None
+                else {}
+            ),
+            **(
+                {"action_verb": proposition.object.action_verb.text}
+                if proposition.object is not None and proposition.object.action_verb is not None
                 else {}
             ),
             "source_id": source_id,
