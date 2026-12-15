@@ -207,6 +207,12 @@ The packet also offers `predicate_candidate` with the exact span “led the way�
 Use `--predicate led_the_way` in the same decision to select that reading.
 Use `--predicate led` to retain the literal object instead.
 The same choice applies to a single subject.
+The Event trigger can also be a noun.
+For “Miss Pross took charge”, the packet keeps “charge” as the trigger and offers `took_charge`.
+For “Caleb and Miriam made progress”, choose both subjects and `made_progress` on the same Event.
+Inspection highlights the full action after recomposition.
+Keep “with England” as the separate complement in “Portugal made an alliance with England”.
+Defer when the meaning is unclear.
 No phrase becomes a complete action without review.
 
 Only an affirmative verb and a matching unmodified noun phrase from the supported expressions can produce this suggestion.
