@@ -196,13 +196,13 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 ", ".join(status for _identity, status in composition.proposal_handles)
                 or "no proposal recorded"
             )
-            label = (
-                f"Assertion · {data['assertion_status']} · "
-                f"{data['subject']} → {data['predicate']} → {data['object']}"
-            )
+            statement = f"{data['subject']} → {data['predicate']}"
+            if data["object"] is not None:
+                statement += f" → {data['object']}"
+            label = f"Assertion · {data['assertion_status']} · {statement}"
             details = (
                 f"Assertion: {record.record_id}\n"
-                f"{data['subject']} → {data['predicate']} → {data['object']}\n"
+                f"{statement}\n"
                 f"Assertion state: {data['assertion_status']}\nReview: {reviews}\n"
                 f"Event: {data['event_id']}\n"
                 f"Evidence: {evidence_ids}\n"

@@ -200,6 +200,22 @@ A partial decision saves no identities.
 Recomposition adds both participants to the same pending Event and proposes one Assertion about the group.
 Retrying the same choices in a different order preserves source order.
 
+### Reviewing a complete action
+
+For “Emma Willard and Mary Lyon led the way”, the grammatical object is “the way”.
+The packet also offers `predicate_candidate` with the exact span “led the way”, the predicate `led_the_way` and no object.
+Use `--predicate led_the_way` in the same decision to select that reading.
+Use `--predicate led` to retain the literal object instead.
+The same choice applies to a single subject.
+No phrase becomes a complete action without review.
+
+Only an affirmative verb and a matching unmodified noun phrase from the supported expressions can produce this suggestion.
+Check the context before choosing. “Broke the ice” can describe a literal action.
+Recomposition verifies the source phrase and preserves it in `qualifiers.predicate_phrase`.
+The stored predicate and any subsequent approval must match the chosen search key.
+
+### Identity diagnostics
+
 Each packet candidate reports `type_consistency` for the linker's first external identity.
 Inspect `type_evidence` for predicted classes, confidence values and the native class check.
 The `linked_entity_classes` field names the Wikidata ID and its classes.

@@ -706,14 +706,19 @@ def _projection_text(
 ) -> str:
     labels = _record_labels(record, ledger_repository)
     if isinstance(record, Assertion):
+        subject_text = (
+            labels[0] if record.subject_entity_id is not None else str(record.subject_value)
+        )
         object_text = (
-            labels[1]
+            labels[-1]
             if record.object_entity_id is not None
             else json.dumps(record.object_value, sort_keys=True)
+            if record.object_value is not None
+            else ""
         )
         qualifiers = json.dumps(record.qualifiers, sort_keys=True)
         return " ".join(
-            (labels[0], record.predicate, object_text, qualifiers, record.current_assessment)
+            (subject_text, record.predicate, object_text, qualifiers, record.current_assessment)
         )
     if isinstance(record, Relationship):
         return " ".join((labels[0], record.predicate, labels[1]))

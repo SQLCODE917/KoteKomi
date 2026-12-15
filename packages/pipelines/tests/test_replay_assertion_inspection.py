@@ -331,3 +331,44 @@ def test_textual_assertion_shortcut_cycle_click_hide_and_copy(
             await pilot.press("q")
 
     asyncio.run(scenario())
+
+
+def test_reviewed_predicate_replay_highlights_whole_action_without_object() -> None:
+    text = "The US led the way."
+    profile = composed_profile()
+    (item,) = profile.composition
+    assert item.assertion
+    assertion = Assertion.model_validate(
+        {
+            **item.assertion.model_dump(),
+            "predicate": "led_the_way",
+            "object_value": None,
+            "qualifiers": {
+                **item.assertion.qualifiers,
+                "predicate_phrase": "led the way",
+                "predicate_review_id": "ecr_test",
+            },
+        }
+    )
+    item = replace(
+        item,
+        assertion=assertion,
+        object_span=None,
+        source_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+    )
+    profile = replace(
+        profile,
+        text=text,
+        events=(EventAnnotation(EVENT, Span(7, 10, "led"), "lead", "led", "led"),),
+        composition=(item,),
+    )
+    (annotation,) = (x for x in profile_annotations(profile) if x.stage == "composition")
+    assert annotation.label.endswith("The US → led_the_way")
+    assert {s.text for s in (annotation.span, *annotation.related_spans)} == {
+        "The US",
+        "led the way",
+    }
+    with pytest.raises(ValueError, match="object span"):
+        profile_annotations(
+            replace(profile, composition=(replace(item, object_span=Span(11, 18, "the way")),))
+        )

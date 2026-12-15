@@ -14,6 +14,7 @@ from kotekomi_application.ingestion_inspection import (
     CompositionAnnotation,
     InspectionRecord,
     ParagraphAnnotationProfile,
+    Span,
 )
 
 COMPOSITION_LAYER = "composition"
@@ -79,10 +80,23 @@ def composition_inspection_records(
         event = events.get(item.event_id)
         if event is None:
             raise ValueError("Composition inspection Event is missing from the paragraph.")
+        predicate_span = None
+        if item.assertion and "predicate_review_id" in item.assertion.qualifiers:
+            phrase = item.assertion.qualifiers["predicate_phrase"]
+            if (
+                not isinstance(phrase, str)
+                or not phrase.startswith(event.trigger_span.text)
+                or item.object_span is not None
+            ):
+                raise ValueError(
+                    "A complete predicate must include its trigger and have no object span."
+                )
+            start = event.trigger_span.start
+            predicate_span = Span(start, start + len(phrase), phrase)
         spans = tuple(
             dict.fromkeys(
                 span
-                for span in (event.trigger_span, item.span, item.object_span)
+                for span in (predicate_span or event.trigger_span, item.span, item.object_span)
                 if span is not None
             )
         )
@@ -96,7 +110,11 @@ def composition_inspection_records(
         record_id = item.event_id
         if item.status == "composed":
             assertion = item.assertion
-            if assertion is None or item.span is None or item.object_span is None:
+            if (
+                assertion is None
+                or item.span is None
+                or (item.object_span is None and predicate_span is None)
+            ):
                 raise ValueError(
                     "Composed inspection requires an Assertion and both argument spans."
                 )
@@ -109,7 +127,9 @@ def composition_inspection_records(
                     "predicate": assertion.predicate,
                     "object": assertion.object_value
                     if assertion.object_entity_id is None
-                    else item.object_span.text,
+                    else item.object_span.text
+                    if item.object_span
+                    else None,
                     "object_entity_id": assertion.object_entity_id,
                     "epistemic_scope": assertion.epistemic_scope.value,
                     "source_authority": assertion.source_authority.value,

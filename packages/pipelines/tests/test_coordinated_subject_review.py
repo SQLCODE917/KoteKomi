@@ -17,10 +17,18 @@ from kotekomi_application import (
 )
 from kotekomi_application.candidate_wiki import build_candidate_knowledge_view, plan_candidate_wiki
 from kotekomi_application.event_participants import matches_reviewed_event
+from kotekomi_application.ledger_retrieval import (
+    build_ledger_exact_lexical_representation,
+    build_ledger_retrieval_units,
+)
 from kotekomi_application.mention_proposer import (
     MentionProposal,
     MentionProposalBatch,
     MentionProposalInput,
+)
+from kotekomi_application.proposed_change_review import (
+    ReviewProposedChangeInput,
+    approve_proposed_change,
 )
 from kotekomi_domain import Event, ReviewStatus
 from kotekomi_pipelines import cli, event_review_workflow
@@ -30,11 +38,16 @@ from packages.pipelines.tests import test_operator_journey as operator
 from packages.pipelines.tests.support import operator_journey_fixtures as fixtures
 
 NAMES = ("Mrs. Reynolds", "Mr. Darcy")
-TEXT = "Mrs. Reynolds and Mr. Darcy welcomed the visitors."
+SUBJECT = "Mrs. Reynolds and Mr. Darcy"
 
 
 def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-    assert request.source_text == TEXT
+    text = request.source_text
+    verb, lemma, noun = (
+        ("led", "lead", "way")
+        if text.endswith("led the way.")
+        else ("welcomed", "welcome", "visitors")
+    )
     # The dependency tree captured at the previous blind review.
     rows = [
         ("Mrs.", "PROPN", "nmod:desc", 2),
@@ -42,15 +55,15 @@ def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnaly
         ("and", "CCONJ", "cc", 5),
         ("Mr.", "PROPN", "nmod:desc", 5),
         ("Darcy", "PROPN", "conj", 2),
-        ("welcomed", "VERB", "root", 0),
+        (verb, "VERB", "root", 0),
         ("the", "DET", "det", 8),
-        ("visitors", "NOUN", "obj", 6),
+        (noun, "NOUN", "obj", 6),
         (".", "PUNCT", "punct", 6),
     ]
     tokens: list[LinguisticToken] = []
     end = 0
     for i, (word, pos, dep, parent) in enumerate(rows, 1):
-        start = TEXT.index(word, end)
+        start = text.index(word, end)
         end = start + len(word)
         tokens.append(
             LinguisticToken(
@@ -59,14 +72,14 @@ def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnaly
                 text=word,
                 start=start,
                 end=end,
-                lemma="welcome" if i == 6 else word,
+                lemma=lemma if i == 6 else word,
                 part_of_speech=UniversalPartOfSpeech(pos),
                 dependency_relation=dep,
                 head_token_id=f"t{parent}" if parent else None,
             )
         )
     return LinguisticAnalysis(
-        hashlib.sha256(TEXT.encode()).hexdigest(),
+        hashlib.sha256(text.encode()).hexdigest(),
         "fixture",
         "fixture",
         "1",
@@ -87,8 +100,8 @@ def _mentions(self: object, proposal_input: MentionProposalInput) -> MentionProp
             MentionProposal(
                 proposal_input.source_segments[0].label,
                 n,
-                TEXT.index(n),
-                TEXT.index(n) + len(n),
+                SUBJECT.index(n),
+                SUBJECT.index(n) + len(n),
                 ("organization",),
                 0.98,
             )
@@ -97,15 +110,30 @@ def _mentions(self: object, proposal_input: MentionProposalInput) -> MentionProp
     )
 
 
+@pytest.mark.parametrize(
+    ("verb", "predicate", "obj"),
+    [
+        ("welcomed", "welcomed", "the visitors"),
+        ("led", "led_the_way", None),
+        ("led", "led", "the way"),
+    ],
+)
 def test_joint_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    verb: str,
+    predicate: str,
+    obj: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    filename = "led-the-way.pdf" if verb == "led" else "coordinated-subjects.pdf"
+    text = SUBJECT + (" led the way." if verb == "led" else " welcomed the visitors.")
     monkeypatch.setattr(
         operator,
         "PDF_FIXTURE",
-        Path(__file__).parent / "fixtures/source_files/coordinated-subjects.pdf",
+        Path(__file__).parent / "fixtures/source_files" / filename,
     )
-    monkeypatch.setattr(fixtures, "VERB", "welcomed")
+    monkeypatch.setattr(fixtures, "VERB", verb)
     monkeypatch.setattr(fixtures.ChosenAnalyzer, "analyze", _analysis)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", _mentions)
     fixtures.install_ingestion_fixtures(monkeypatch, subjects=NAMES)
@@ -137,7 +165,17 @@ def test_joint_review(
 
     packet = command("event-packet")
     assert [m["text"] for m in packet["subject_members"]] == list(NAMES)
-    assert packet["statement"]["text"] == TEXT[:-1]
+    assert packet["statement"]["text"] == text[:-1]
+    if verb == "led":
+        assert packet["predicate_candidate"] == {
+            "predicate": "led_the_way",
+            "text": "led the way",
+            "start": text.index("led"),
+            "end": len(text) - 1,
+            "object": None,
+        }
+    else:
+        assert "predicate_candidate" not in packet
 
     def decide(
         first: str, second: str | None = None, identity: str | None = None, expected: int = 0
@@ -146,7 +184,7 @@ def test_joint_review(
             [
                 "--also-subject",
                 second,
-                str(TEXT.index(second)),
+                str(text.index(second)),
                 "actor",
                 identity or "new:" + second,
             ]
@@ -158,13 +196,13 @@ def test_joint_review(
             "--candidate-text",
             first,
             "--candidate-start",
-            str(TEXT.index(first)),
+            str(text.index(first)),
             "--identity-kind",
             "actor",
             "--identity",
             "new:" + first,
             "--predicate",
-            "welcomed",
+            predicate,
             "--assertion-type",
             "reported_observation",
             "--source-authority",
@@ -207,11 +245,15 @@ def test_joint_review(
     assert command("recompose") == output
     record = CompositionOutcomeStore(j.state / "composition-outcomes").load(j.event_id)
     assert record and record.assertion
-    assert record.assertion.subject_value == "Mrs. Reynolds and Mr. Darcy"
-    assert (
-        record.assertion.subject_entity_id is None
-        and record.assertion.object_value == "the visitors"
-    )
+    if obj is None:
+        reviewed_packet = command("event-packet")
+        assert reviewed_packet["predicate_phrase"] == "led the way"
+        assert reviewed_packet["object"] is None
+    assert record.assertion.subject_value == SUBJECT
+    assert record.assertion.predicate == predicate
+    assert record.object_text == obj
+    assert (record.supporting_object_span is None) == (obj is None)
+    assert record.assertion.subject_entity_id is None and record.assertion.object_value == obj
     with sqlite_ledger_transaction(j.ledger) as ledger:
         (review,) = ledger.list_event_construction_reviews()
         assert len(ledger.list_identity_occurrences()) == 2
@@ -245,3 +287,33 @@ def test_joint_review(
         assert {d.relative_path for d in participants} == {
             p.relative_path for p in wiki.pages if p.record_id in event.participant_actor_ids
         }
+        if obj is None:
+            assert output["predicate_phrase"] == review.predicate_phrase == "led the way"
+            assert output["object"] is None
+            assert record.assertion.qualifiers["predicate_review_id"] == review.id
+            evidence = ledger.get_evidence_target(review.statement_evidence_target_id)
+            assert evidence and evidence.exact_text == text[:-1]
+            with pytest.raises(ValueError, match="complete action"):
+                approve_proposed_change(
+                    ReviewProposedChangeInput(
+                        assertion.id, "test", operator.NOW, canonical_predicate="led"
+                    ),
+                    ledger,
+                )
+            approve_proposed_change(
+                ReviewProposedChangeInput(
+                    assertion.id, "test", operator.NOW, canonical_predicate=predicate
+                ),
+                ledger,
+            )
+            units, _ = build_ledger_retrieval_units(ledger)
+            (unit,) = (u for u in units if u.source_record_id == record.assertion.id)
+            assert unit.predicate == predicate
+            projection = build_ledger_exact_lexical_representation(unit, ledger)
+            assert SUBJECT in projection.lexical_text and "led the way" in projection.lexical_text
+            assert "null" not in projection.lexical_text
+        else:
+            assert (
+                review.predicate_phrase is None
+                and "predicate_review_id" not in record.assertion.qualifiers
+            )

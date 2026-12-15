@@ -21,6 +21,7 @@ from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
     EpistemicScope,
+    EventConstructionReview,
     SourceAuthority,
 )
 from kotekomi_domain.models import JsonValue
@@ -90,6 +91,7 @@ class AssertionConstructionInputs:
     evidence_target_id: str
     constructed_at: datetime
     reviewed_subject_ids: tuple[str, ...] = ()
+    predicate_review: EventConstructionReview | None = None
 
 
 def construct_inspectable_assertion(
@@ -155,19 +157,28 @@ def construct_inspectable_assertion(
         )
 
     obj = proposition.object
-    if obj is None:
-        return AssertionConstructionOutcome(
-            event_id=proposition.event_id,
-            status=AssertionConstructionStatus.BLOCKED,
-            block_reason=AssertionBlockReason.MISSING_OBJECT,
-        )
     object_entity_id: str | None = None
     object_value: str | None = None
-    if obj.entity_ref is not None:
+    review = inputs.predicate_review
+    if review is not None:
+        if (
+            obj is not None
+            or proposition.predicate_phrase is None
+            or proposition.predicate_phrase.text != review.predicate_phrase
+            or review.event_id != proposition.event_id
+            or review.source_text_sha256 != proposition.source_text_sha256
+            or review.predicate != predicate
+            or review.source_id != inputs.source_id
+            or review.statement_evidence_target_id != inputs.evidence_target_id
+            or tuple(s.identity_id for s in review.subjects)
+            != (subject.participant_refs or (subject_entity_id,))
+        ):
+            raise ValueError("The complete action must match its construction review.")
+    elif obj is not None and obj.entity_ref is not None:
         object_entity_id = inputs.identity_by_entity.get(obj.entity_ref)
         if object_entity_id is None:
             object_value = obj.exact_fragment.text
-    elif obj.object_value is not None:
+    elif obj is not None and obj.object_value is not None:
         object_value = obj.object_value
     else:
         return AssertionConstructionOutcome(
@@ -211,9 +222,11 @@ def construct_inspectable_assertion(
         qualifiers["event_id"] = source_grounded_event_record_id(proposition.event_id)
     if proposition.predicate_phrase is not None:
         qualifiers["predicate_phrase"] = proposition.predicate_phrase.text
-    if obj.action_verb is not None:
+    if review is not None:
+        qualifiers["predicate_review_id"] = review.id
+    if obj is not None and obj.action_verb is not None:
         qualifiers["action_complement"] = {"verb": obj.action_verb.text, "scope": "content_only"}
-    if obj.partners is not None:
+    if obj is not None and obj.partners is not None:
         qualifiers["partners"] = list(obj.partners)
     if proposition.polarity is not None:
         qualifiers["polarity"] = proposition.polarity.value

@@ -515,3 +515,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/application/tests/test_coordinated_subjects.py packages/pipelines/tests/test_coordinated_subject_review.py packages/pipelines/tests/test_operator_journey.py -q`.
 - Verify all exact choices in one review, participant order, failed writes, current evidence, one pending Event and one pending Assertion after retry.
 - Check single-subject regression cases separately from the frozen blind comparison.
+
+## 30. Multiword predicates
+
+- Follow [Keep reviewed multiword predicates intact](2026-12-14-multiword-predicates.md).
+- Run the Domain Core tests, the Application Layer multiword predicate tests and the coordinated subject CLI journey.
+- Check the packet suggestion, literal alternative, stored review, statement evidence, proposal, retry and inspection. Reject unsupported removal of an object.
+- Check earlier composition cases in both orders. Keep the reserved comparison blind and separate from the two known cases.

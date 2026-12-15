@@ -84,7 +84,7 @@ An Assertion has either one subject entity or one subject value.
 
 An Assertion has one predicate.
 
-An Assertion has either one object entity or one object value.
+An Assertion has either one object entity or one object value, except that a reviewed complete multiword action has neither. This exception requires the exact predicate phrase, a matching canonical predicate, the construction review and statement evidence.
 
 An Assertion has an EpistemicScope.
 
