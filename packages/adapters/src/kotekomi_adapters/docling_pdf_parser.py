@@ -394,7 +394,9 @@ class DoclingPdfParser(PdfDocumentParser):
                     page_geometry,
                     excluded_pages=frozenset(selected_ocr_pages),
                 )
-                embedded_items = (*ordinary_items, *table_items)
+                embedded_items = _preserve_standalone_paragraph(
+                    (*ordinary_items, *table_items), source_preflight.pages
+                )
             try:
                 ocr_items, transformation_payloads = _ocr_selected_pages(
                     prepared.working_bytes,
@@ -1013,7 +1015,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v4",
+        "layout_contract_version": "canonical_pdf_layout_v5",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1474,6 +1476,23 @@ def _layout_region_from_bbox(bounding_box: Any, page: _PageGeometry) -> _LayoutR
         bottom,
         page.rotation,
     )
+
+
+def _preserve_standalone_paragraph(
+    items: tuple[_LayoutItem, ...], pages: tuple[PdfPagePreflight, ...]
+) -> tuple[_LayoutItem, ...]:
+    # On the short standard-font path a lone sentence can be labeled as a
+    # heading. Preserve the paragraph that OCR used to expose for review.
+    if len(pages) != 1 or len(items) != 1 or STANDARD_LATIN_WITHOUT_MAP not in pages[0].warnings:
+        return items
+    item = items[0]
+    if (
+        item.node_type == "heading"
+        and item.text.rstrip().endswith(".")
+        and len(item.text.split()) > 1
+    ):
+        return (replace(item, node_type="paragraph", heading_level=None),)
+    return items
 
 
 def _finalize_layout_items(

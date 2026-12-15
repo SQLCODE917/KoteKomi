@@ -18,6 +18,7 @@ from kotekomi_adapters.docling_pdf_parser import (
     _has_semantic_heading_text,
     _LayoutItem,
     _LayoutRegion,
+    _preserve_standalone_paragraph,
 )
 from kotekomi_application import (
     BuildIdentity,
@@ -30,6 +31,7 @@ from kotekomi_application import (
     capture_source,
     ingest_pdf,
 )
+from kotekomi_application.pdf_ingest import STANDARD_LATIN_WITHOUT_MAP, PdfPagePreflight
 from kotekomi_domain import (
     DocumentNode,
     DocumentVersionKind,
@@ -97,6 +99,23 @@ def _node_text(node: DocumentNode, views_by_id: dict[str, str]) -> str:
 def test_punctuation_only_heading_text_is_not_semantic() -> None:
     assert not _has_semantic_heading_text("###")
     assert _has_semantic_heading_text("1. Background")
+
+
+def test_short_embedded_sentence_remains_reviewable_without_flattening_headings() -> None:
+    region = _LayoutRegion(1, 612, 792, 54, 72, 300, 90, 0)
+    page = PdfPagePreflight(1, 612, 792, 0, 20, warnings=(STANDARD_LATIN_WITHOUT_MAP,))
+    sentence = _LayoutItem("The council met.", "heading", (region,), heading_level=1)
+    paragraph = _LayoutItem(sentence.text, "paragraph", (region,))
+    assert _preserve_standalone_paragraph((sentence,), (page,)) == (paragraph,)
+
+    title = _LayoutItem("Council Minutes", "heading", (region,), heading_level=1)
+    footer = _LayoutItem("Page one.", "furniture", (region,))
+    for items in ((title,), (footer,), (sentence, paragraph)):
+        assert _preserve_standalone_paragraph(items, (page,)) == items
+    ordinary = PdfPagePreflight(1, 612, 792, 0, 20)
+    assert _preserve_standalone_paragraph((sentence,), (ordinary,)) == (sentence,)
+    second = PdfPagePreflight(2, 612, 792, 0, 0)
+    assert _preserve_standalone_paragraph((sentence,), (page, second)) == (sentence,)
 
 
 def test_canonical_layout_preserves_heading_ancestry_across_page_boundaries() -> None:
