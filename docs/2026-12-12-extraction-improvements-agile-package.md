@@ -69,6 +69,12 @@ The operator accepted and merged [#39](https://github.com/SQLCODE917/KoteKomi/pu
 The operator accepted [#40](https://github.com/SQLCODE917/KoteKomi/pull/40) for [coordinated subjects](2026-12-14-coordinated-subjects.md).
 Three of six original clauses were complete. Two more had correct participants but split the action.
 The operator authorized [reviewed multiword predicates](2026-12-14-multiword-predicates.md) without a separate object.
+The operator accepted the two reviewed actions and merged [#41](https://github.com/SQLCODE917/KoteKomi/pull/41).
+The original blind comparison remains unscored because the sealed outputs were lost.
+The [noun Event review](2026-12-15-noun-event-review.md) extends review to an existing noun trigger.
+The operator can choose “took charge” or “made progress” with no separate object.
+The verb supplies the subjects while the selected noun keeps its Event identity.
+The similarity classifier and adjective modifiers remain separate.
 Shared surnames and relative clauses remain separate.
 D19 still requires a separate treatment of purpose and sequence.
 The agent verifies the implementation. The operator supplies the reserved readings and decides adoption after UAT.

@@ -38,6 +38,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     accept_identity_occurrence,
     propose_reviewed_identity_occurrence,
 )
+from kotekomi_application.multiword_predicates import reviewed_action_span
 from kotekomi_application.source_ranges import SourceRange
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
@@ -215,13 +216,18 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
     if packet.predicate_candidate is not None:
         phrase = packet.predicate_candidate
         _check_span(packet, phrase.start, phrase.end, phrase.text)
+        anchored = reviewed_action_span(
+            packet.source_text, packet.trigger_start, packet.trigger_end, phrase.text
+        )
+        if anchored != phrase:
+            raise EventConstructionReviewError("The action must match the selected trigger.")
+        verb_end = phrase.start + len(phrase.text.split(maxsplit=1)[0])
         if (
-            phrase.start != packet.trigger_start
-            or phrase.end != packet.object_end
+            phrase.end != packet.object_end
             or packet.object_start is None
-            or packet.trigger_end >= packet.object_start
+            or verb_end >= packet.object_start
             or packet.object_text is None
-            or not packet.source_text[packet.trigger_end : packet.object_start].isspace()
+            or not packet.source_text[verb_end : packet.object_start].isspace()
             or not packet.statement_start <= phrase.start < phrase.end <= packet.statement_end
         ):
             raise EventConstructionReviewError(

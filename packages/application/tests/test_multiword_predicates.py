@@ -2,7 +2,11 @@
 
 import pytest
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.multiword_predicates import complete_action_candidate
+from kotekomi_application.multiword_predicates import (
+    complete_action_candidate,
+    nominal_action_verb,
+    reviewed_action_span,
+)
 from kotekomi_domain.models import complete_action_predicate
 
 
@@ -95,3 +99,52 @@ def test_other_verb_dependents_prevent_an_unqualified_action(
         complete_action_candidate(text, tokens[2], tokens, (text.index("the"), len(text) - 1))
         is None
     )
+
+
+def test_nominal_review_requires_the_exact_unclaimed_dependency() -> None:
+    text = "Ana took charge."
+    tokens = _parse(text, "take")
+    verb, noun = tokens[1:3]
+    trigger = (noun.start, noun.end)
+    spans = frozenset({trigger})
+    assert nominal_action_verb(text, trigger, tokens, spans) == verb
+    assert nominal_action_verb(text, (noun.start + 1, noun.end), tokens, spans) is None
+    assert nominal_action_verb(text, trigger, tokens, spans | {(verb.start, verb.end)}) is None
+    for updates in ({"head_token_id": "t1"}, {"sentence_id": "s2"}, {"dependency_relation": "obl"}):
+        detached = (*tokens[:2], noun.model_copy(update=updates), tokens[-1])
+        assert nominal_action_verb(text, trigger, detached, spans) is None
+
+
+@pytest.mark.parametrize(
+    "verb,lemma,obj",
+    [
+        ("made", "make", "steady progress"),
+        ("took", "take", "the key"),
+        ("made", "make", "an alliance"),
+    ],
+)
+def test_nominal_review_rejects_qualified_or_literal_objects(
+    verb: str, lemma: str, obj: str
+) -> None:
+    text = f"Ana {verb} {obj}."
+    tokens = _parse(text, lemma)
+    if obj.startswith("steady"):
+        tokens = (
+            *tokens[:2],
+            tokens[2].model_copy(update={"part_of_speech": "ADJ", "dependency_relation": "amod"}),
+            *tokens[3:],
+        )
+    trigger = (tokens[-2].start, tokens[-2].end)
+    assert nominal_action_verb(text, trigger, tokens, frozenset({trigger})) is None
+
+
+def test_reviewed_span_uses_the_selected_occurrence() -> None:
+    text = "Ana took charge. Eva took charge."
+    phrase = "took charge"
+    start = text.rindex("took")
+    end = text.rindex(".")
+    result = reviewed_action_span(text, text.rindex("charge"), end, phrase)
+    assert result and (result.start, result.end) == (start, end)
+    assert reviewed_action_span(text, text.index("charge") + 1, text.index("."), phrase) is None
+    assert reviewed_action_span(text, text.rindex("charge"), end, "took control") is None
+    assert reviewed_action_span("Ana retook charge.", 11, 17, phrase) is None
