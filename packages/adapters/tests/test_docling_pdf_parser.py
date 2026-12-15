@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
 from kotekomi_application import PdfParseInput, PdfProcessingError
+from kotekomi_application.pdf_ingest import MISSING_FONT_MAP, STANDARD_LATIN_WITHOUT_MAP
 from kotekomi_domain import Document
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
@@ -94,6 +95,15 @@ def test_docling_geometry_accepts_float_precision_drift_and_rejects_material_cha
     material_change = (docling_pdf_parser._PageGeometry(1, 595.91, 841.92, 0),)
 
     docling_pdf_parser._validate_docling_page_geometry(precision_drift, source)
+    # pdfinfo -box displays the A4 MediaBox to two decimal places.
+    a4 = (docling_pdf_parser._PageGeometry(1, 595.28, 841.89, 0),)
+    docling_pdf_parser._validate_docling_page_geometry(
+        (docling_pdf_parser._PageGeometry(1, 595.2756, 841.8898, 0),), a4
+    )
+    with pytest.raises(ValueError, match="canonical source geometry"):
+        docling_pdf_parser._validate_docling_page_geometry(
+            (docling_pdf_parser._PageGeometry(1, 595.2749, 841.89, 0),), a4
+        )
     with pytest.raises(ValueError, match="canonical source geometry"):
         docling_pdf_parser._validate_docling_page_geometry(material_change, source)
 
@@ -167,3 +177,62 @@ def test_docling_parser_returns_a_typed_blocked_result_for_source_conditions(
     assert result.representation_bundle is None
     assert result.blocking_reasons == (expected_reason,)
     assert result.preflight.warnings == ("source_access_blocked", expected_reason)
+
+
+@pytest.mark.parametrize(
+    ("second_font", "expected"),
+    [
+        ("Times-Italic Type 1 WinAnsi no no no 3 0", STANDARD_LATIN_WITHOUT_MAP),
+        ("Courier-Bold Type 1 WinAnsi no no no 3 0", STANDARD_LATIN_WITHOUT_MAP),
+        ("Symbol Type 1 WinAnsi no no no 3 0", MISSING_FONT_MAP),
+        ("Helvetica Type 1 Custom no no no 3 0", MISSING_FONT_MAP),
+        ("Helvetica Type 1 WinAnsi yes no no 3 0", MISSING_FONT_MAP),
+        ("Helvetica TrueType WinAnsi yes yes no 3 0", MISSING_FONT_MAP),
+        ("[none] Type 3 Custom yes no no 3 0", MISSING_FONT_MAP),
+        ("Unrecognized font row", MISSING_FONT_MAP),
+    ],
+)
+def test_short_page_requires_the_whole_font_inventory(second_font: str, expected: str) -> None:
+    from kotekomi_adapters import docling_pdf_parser
+
+    first: list[str] = "Helvetica Type 1 WinAnsi no no no 2 0".split()
+    assert docling_pdf_parser._font_mapping_warnings((first, second_font.split())) == (expected,)
+
+
+def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
+    from kotekomi_domain import PdfExtractionPath, TextViewKind
+
+    from .fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
+
+    raw = _serialize_pdf(
+        (
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.2756 841.8898] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            _stream(b"BT /F1 14 Tf 72 720 Td (The board made little progress.) Tj ET\n"),
+        )
+    )
+    result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(
+            document=Document(
+                id="doc_short_pdf",
+                source_id="src_short_pdf",
+                content_sha256=hashlib.sha256(raw).hexdigest(),
+            ),
+            raw_bytes=raw,
+            policy_id="pdf_document_v1",
+            processing_task_fingerprint_id="ptf_short_pdf",
+            parsed_at=NOW,
+        )
+    )
+    assert result.preflight.pages[0].warnings == (STANDARD_LATIN_WITHOUT_MAP,)
+    assert result.transformation_payloads == ()
+    bundle = result.representation_bundle
+    assert bundle is not None
+    (logical,) = (v for v in bundle.text_views if v.kind is TextViewKind.LOGICAL)
+    assert logical.text == "The board made little progress."
+    assert bundle.source_regions
+    content = [node for node in bundle.nodes if node.parent_node_id is not None]
+    assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)

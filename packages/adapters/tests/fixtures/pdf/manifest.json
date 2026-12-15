@@ -581,7 +581,7 @@
   "gold_artifacts": [
     {
       "path": "gold/mixed_born_digital_scan_v1.json",
-      "sha256": "f17d202759018524e769a9f89d27f9a4887d800594ffb6c1836f42356e2c63a9"
+      "sha256": "981e3a159b72f4a24a2b5ddeeaa459bfa7044fc122a7980e4318b1137ef4185b"
     },
     {
       "path": "gold/complex_table_v1.json",

@@ -24,6 +24,15 @@ Two readers reproduced the same meaningless printable string in the existing Tru
 Never copy preflight text into the representation or patch individual characters.
 Keep extraction models, prompts, QANom at 0.45 and Event review unchanged.
 
+## Page geometry
+
+The embedded path exposed a second failure on the original A4 files.
+Poppler reports a width of 595.28 points for the original 595.2756 points.
+The earlier 0.001 point tolerance rejected that same page.
+Compare Docling dimensions within half of the two-decimal reporting unit, 0.005 points.
+Keep the source boxes, page identities, rotation checks and region bounds unchanged.
+Reject larger discrepancies.
+
 ## Verification and stopping rule
 
 1. Replay the eight original PDF byte streams from the private comparison on both revisions.

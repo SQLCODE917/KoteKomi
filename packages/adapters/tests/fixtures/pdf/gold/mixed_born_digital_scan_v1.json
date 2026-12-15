@@ -1,7 +1,7 @@
 {
   "fixture_id": "mixed_born_digital_scan_v1",
   "page_count": 3,
-  "selection_policy_version": "selective_pdf_page_policy_v1",
+  "selection_policy_version": "selective_pdf_page_policy_v2",
   "ocr_execution": {
     "engine": "rapidocr",
     "engine_version": "3.9.1",

@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from kotekomi_application.pdf_ingest import (
+    MISSING_FONT_MAP,
+    STANDARD_LATIN_WITHOUT_MAP,
     PdfAccessCredential,
     PdfDocumentParser,
     PdfExtractionPolicy,
@@ -66,7 +68,8 @@ from kotekomi_domain import (
 )
 
 HASH_ID_LENGTH = 24
-PAGE_GEOMETRY_TOLERANCE_POINTS = 0.001
+# pdfinfo -box rounds to hundredths of a point. Allow half one display unit.
+PAGE_GEOMETRY_TOLERANCE_POINTS = 0.005
 
 
 @dataclass(frozen=True)
@@ -1078,11 +1081,13 @@ def _validate_docling_page_geometry(
             math.isclose(
                 docling_page.width,
                 source_page.width,
+                rel_tol=0.0,
                 abs_tol=PAGE_GEOMETRY_TOLERANCE_POINTS,
             )
             and math.isclose(
                 docling_page.height,
                 source_page.height,
+                rel_tol=0.0,
                 abs_tol=PAGE_GEOMETRY_TOLERANCE_POINTS,
             )
         ):
@@ -2405,6 +2410,43 @@ def _embedded_text_metrics_by_page(
     return metrics
 
 
+# The twelve Latin members of the PDF standard 14. Symbol and ZapfDingbats
+# have their own encodings and do not provide this evidence.
+_STANDARD_LATIN_FONTS = frozenset(
+    {
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+    }
+)
+
+
+def _font_mapping_warnings(rows: tuple[list[str], ...]) -> tuple[str, ...]:
+    # pdffonts prints name, type (possibly multiple words), encoding,
+    # embedded, subset, Unicode map and the two object ID fields.
+    if not any(len(row) >= 3 and row[-3] == "no" for row in rows):
+        return ()
+    if all(
+        len(row) == 9
+        and row[0] in _STANDARD_LATIN_FONTS
+        and row[1:7] == ["Type", "1", "WinAnsi", "no", "no", "no"]
+        and row[7].isdigit()
+        and row[8].isdigit()
+        for row in rows
+    ):
+        return (STANDARD_LATIN_WITHOUT_MAP,)
+    return (MISSING_FONT_MAP,)
+
+
 def _font_mapping_warnings_by_page(
     raw_bytes: bytes,
     page_count: int,
@@ -2428,11 +2470,7 @@ def _font_mapping_warnings_by_page(
             font_rows = tuple(
                 line.split() for line in completed.stdout.splitlines()[2:] if line.strip()
             )
-            warnings[page_index] = (
-                ("font_unicode_mapping_unavailable",)
-                if any(len(fields) >= 3 and fields[-3] == "no" for fields in font_rows)
-                else ()
-            )
+            warnings[page_index] = _font_mapping_warnings(font_rows)
     return warnings
 
 
