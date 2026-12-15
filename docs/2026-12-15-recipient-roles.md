@@ -46,3 +46,7 @@ The operator reads the shuffled clauses before scoring.
 Require two additional complete reviewed results across two constructions, no loss of correct readings, no new unsupported claims and no wrong recipient links.
 Do not tune on the reserved set.
 The operator checks the saved roles and decides adoption.
+
+## Event selection
+
+[Preserve explicit transfers during Event selection](2026-12-15-transfer-similarity.md) covers contradictory verb and similarity judgments before review.

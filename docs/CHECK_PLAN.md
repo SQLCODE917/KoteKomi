@@ -535,3 +535,9 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run the Domain Core suite, the recipient role tests, the coordinated subject review tests and the operator journey.
 - Compare the stored subject, action, object, recipient and Event participants with their exact evidence and retry both decisions.
 - Check the frozen implementation on unfamiliar constructions and contrasts against the parent.
+
+## 33. Standing similarity and explicit transfers
+
+- Follow [Preserve explicit transfers during Event selection](2026-12-15-transfer-similarity.md).
+- Run `uv run pytest packages/application/tests/test_hybrid_event_semantics_preview.py packages/application/tests/test_recipient_roles.py packages/pipelines/tests/test_recipient_review.py`.
+- Check both word orders, a genuine comparison, a missing recipient, a selected noun and a malformed answer. Verify both original judgments and the final reason. Compare reviewed proposals with the same captured inputs on both revisions.

@@ -32,6 +32,7 @@ from kotekomi_application.context_planning import (
     paragraph_source_segments,
     verify_context_manifest,
 )
+from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -100,6 +101,7 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationAnalyzer,
     NominalizationCandidate,
 )
+from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_occurrences import SourceOccurrence
 from kotekomi_application.source_occurrences import source_occurrences as _source_occurrences
 from kotekomi_application.staged_model_extraction import (
@@ -114,12 +116,13 @@ from kotekomi_application.staged_model_extraction import (
     TaskSchemaRegistry,
     run_bounded_extraction,
 )
+from kotekomi_application.trigger_dependencies import children_by_head
 
 EVENT_HEAD_JUDGMENT_SCHEMA_ID = "event_head_judgment_text_v2"
 EVENT_VERB_ROLE_SCHEMA_ID = "event_verb_role_text_v1"
 EVENT_BINARY_SEMANTIC_SCHEMA_ID = "event_binary_semantic_text_v1"
 BOUNDED_ANSWER_MAX_OUTPUT_TOKENS = 2
-TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v2"
+TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v3"
 _EVENT_TYPE_LABEL = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+){0,3}$"
 _SUPPORT_VERBS = frozenset(
     {"conduct", "do", "express", "give", "hold", "make", "perform", "reach", "take"}
@@ -478,6 +481,7 @@ def run_hybrid_event_trigger_preview(
                 candidate_by_id,
                 token_by_id,
                 selected_noun_ids,
+                source_copy.text,
                 judge,
             )
             if decision is None:
@@ -764,6 +768,7 @@ def _route_verb_candidate(
     candidates: dict[str, EventHeadCandidate],
     token_by_id: dict[str, LinguisticToken],
     selected_noun_ids: set[str],
+    source_text: str,
     judge: object,
 ) -> EventTriggerDecision | None:
     run = cast(_Judge, judge)
@@ -800,6 +805,8 @@ def _route_verb_candidate(
     if similarity is None:
         return None
     if similarity.answer is EventRoutingAnswerValue.YES:
+        if not linked_noun and _has_explicit_recipient(candidate, token_by_id, source_text):
+            return _final_decision(candidate, True, "explicit_recipient_action", role)
         return _final_decision(candidate, False, "standing_similarity", similarity)
     if candidate.lemma.casefold() in _SUPPORT_VERBS and linked_noun:
         return _final_decision(
@@ -809,6 +816,21 @@ def _route_verb_candidate(
             role,
         )
     return _final_decision(candidate, True, "model_event_role", role)
+
+
+def _has_explicit_recipient(
+    candidate: EventHeadCandidate,
+    token_by_id: dict[str, LinguisticToken],
+    source_text: str,
+) -> bool:
+    """Resolve conflicting judgments with the same exact grammar used at review."""
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(_linguistic_token_payload(token))
+        for token in token_by_id.values()
+        if token.sentence_id == candidate.sentence_id
+    )
+    head = next(token for token in tokens if token.token_id == candidate.linguistic_token_id)
+    return recipient_arguments(head, tokens, children_by_head(tokens), source_text) is not None
 
 
 class _Judge(Protocol):
