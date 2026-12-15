@@ -122,10 +122,34 @@ EVENT_HEAD_JUDGMENT_SCHEMA_ID = "event_head_judgment_text_v2"
 EVENT_VERB_ROLE_SCHEMA_ID = "event_verb_role_text_v1"
 EVENT_BINARY_SEMANTIC_SCHEMA_ID = "event_binary_semantic_text_v1"
 BOUNDED_ANSWER_MAX_OUTPUT_TOKENS = 2
-TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v3"
+TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v4"
 _EVENT_TYPE_LABEL = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+){0,3}$"
 _SUPPORT_VERBS = frozenset(
     {"conduct", "do", "express", "give", "hold", "make", "perform", "reach", "take"}
+)
+# These predicates admit a comparison or standing relation even with a direct object.
+_STANDING_PREDICATES = frozenset(
+    {
+        "approximate",
+        "contain",
+        "correspond",
+        "echo",
+        "equal",
+        "fit",
+        "have",
+        "include",
+        "lack",
+        "match",
+        "mean",
+        "mirror",
+        "own",
+        "parallel",
+        "possess",
+        "reflect",
+        "resemble",
+        "rival",
+        "share",
+    }
 )
 _TEMPORAL_CASE_MARKERS = frozenset({"amid", "during"})
 
@@ -785,10 +809,15 @@ def _route_verb_candidate(
         == candidate.sentence_id
         for noun_id in selected_noun_ids
     )
-    has_content_complement = any(
-        token.head_token_id == candidate.linguistic_token_id
-        and token.dependency_relation in {"ccomp", "iobj", "obj", "obl", "xcomp"}
+    dependents = tuple(
+        token
         for token in token_by_id.values()
+        if token.head_token_id == candidate.linguistic_token_id
+        and token.sentence_id == candidate.sentence_id
+    )
+    has_content_complement = any(
+        token.dependency_relation in {"ccomp", "iobj", "obj", "obl", "xcomp"}
+        for token in dependents
     )
     if candidate.lemma.casefold() == "have" and not has_content_complement:
         return _final_decision(candidate, False, "bare_have_proform_or_state", role)
@@ -805,8 +834,11 @@ def _route_verb_candidate(
     if similarity is None:
         return None
     if similarity.answer is EventRoutingAnswerValue.YES:
-        if not linked_noun and _has_explicit_recipient(candidate, token_by_id, source_text):
-            return _final_decision(candidate, True, "explicit_recipient_action", role)
+        if not linked_noun:
+            if _has_explicit_recipient(candidate, token_by_id, source_text):
+                return _final_decision(candidate, True, "explicit_recipient_action", role)
+            if _supports_transitive_event(candidate, dependents, token_by_id):
+                return _final_decision(candidate, True, "transitive_event_role", role)
         return _final_decision(candidate, False, "standing_similarity", similarity)
     if candidate.lemma.casefold() in _SUPPORT_VERBS and linked_noun:
         return _final_decision(
@@ -816,6 +848,38 @@ def _route_verb_candidate(
             role,
         )
     return _final_decision(candidate, True, "model_event_role", role)
+
+
+def _supports_transitive_event(
+    candidate: EventHeadCandidate,
+    dependents: tuple[LinguisticToken, ...],
+    token_by_id: dict[str, LinguisticToken],
+) -> bool:
+    """Require a complete argument structure before preferring the Event judgment."""
+    lemma = candidate.lemma.casefold()
+    if (
+        candidate.dependency_relation != "root"
+        or candidate.dependency_head_token_id is not None
+        or lemma in _SUPPORT_VERBS
+    ):
+        return False
+    relations = {token.dependency_relation for token in dependents}
+    active = {"nsubj", "obj"} <= relations
+    passive = {"nsubj:pass", "aux:pass", "obl:agent"} <= relations
+    if not (active or passive):
+        return False
+    if lemma != "match" or not active:
+        return lemma not in _STANDING_PREDICATES
+
+    # Pairing requires a "with" argument attached to the verb, not a noun modifier.
+    obliques = {token.token_id for token in dependents if token.dependency_relation == "obl"}
+    return any(
+        token.head_token_id in obliques
+        and token.sentence_id == candidate.sentence_id
+        and token.dependency_relation == "case"
+        and token.lemma.casefold() == "with"
+        for token in token_by_id.values()
+    )
 
 
 def _has_explicit_recipient(

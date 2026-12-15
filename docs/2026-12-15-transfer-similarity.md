@@ -30,3 +30,7 @@ Keep unselected Events in the denominator.
 Run one separate check on eight unfamiliar clauses after implementation freezes.
 Keep the operator's UAT decision separate from the technical probes.
 Stop after this correction and report any remaining losses.
+
+## Follow-up
+
+[Resolve conflicting judgments on transitive verbs](2026-12-15-standing-similarity.md) extends the conflict rule beyond recipient constructions while retaining their original decision.

@@ -1100,10 +1100,18 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event() -
         ("mailed", "mail", "Felix flowers", b"E", b"?", None, None),
         ("gave", "give", "Felix flowers", b"E", b"Y", "standing_similarity", "flowers"),
         ("resembled", "resemble", "Felix", b"E", b"Y", "standing_similarity", None),
-        ("mailed", "mail", "flowers", b"E", b"Y", "standing_similarity", None),
+        ("mailed", "mail", "flowers", b"E", b"Y", "transitive_event_role", "mailed"),
+        ("packed", "pack", "flowers", b"E", b"Y", "transitive_event_role", "packed"),
+        ("packed", "pack", "flowers", b"S", b"Y", "model_non_event_role", None),
+        ("packed", "pack", "flowers", b"E", b"?", None, None),
+        ("mirrored", "mirror", "Felix", b"E", b"Y", "standing_similarity", None),
+        ("matched", "match", "Felix", b"E", b"Y", "standing_similarity", None),
+        ("matched", "match", "flowers with Felix", b"E", b"Y", "transitive_event_role", "matched"),
+        ("matched", "match", "flowers with stems", b"E", b"Y", "standing_similarity", None),
+        ("had", "have", "flowers", b"E", b"Y", "standing_similarity", None),
     ],
 )
-def test_similarity_conflict_requires_a_complete_recipient_construction(
+def test_similarity_conflict_preserves_supported_actions_and_comparisons(
     verb: str,
     lemma: str,
     complement: str,
@@ -1127,6 +1135,8 @@ def test_similarity_conflict_requires_a_complete_recipient_construction(
                 ),
                 "flowers": ("NOUN", "obj", "t2"),
                 "to": ("ADP", "case", "t5"),
+                "with": ("ADP", "case", "t5"),
+                "stems": ("NOUN", "nmod", "t3"),
             }
 
             def annotate(token: LinguisticToken) -> LinguisticToken:
@@ -1168,6 +1178,47 @@ def test_similarity_conflict_requires_a_complete_recipient_construction(
     )
     if expected_trigger == verb:
         assert decision["model_run_id"] == answers[0]["model_run_id"]
+
+
+@pytest.mark.parametrize(
+    ("ending", "relation", "expected"),
+    [("Maya", "obl:agent", ["hired"]), ("noon", "obl", [])],
+)
+def test_passive_similarity_conflict_requires_an_agent(
+    ending: str, relation: str, expected: list[str]
+) -> None:
+    class Analyzer:
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            analysis = _LinguisticAnalyzer().analyze(request)
+            grammar = (
+                ("PROPN", "nsubj:pass", "t3"),
+                ("AUX", "aux:pass", "t3"),
+                ("VERB", "root", None),
+                ("ADP", "case", "t5"),
+                ("PROPN" if ending == "Maya" else "NOUN", relation, "t3"),
+            )
+            tokens = tuple(
+                replace(
+                    token,
+                    part_of_speech=UniversalPartOfSpeech(pos),
+                    lemma="hire" if token.text == "hired" else token.lemma,
+                    dependency_relation=dep,
+                    head_token_id=head,
+                )
+                for token, (pos, dep, head) in zip(analysis.tokens, grammar, strict=True)
+            )
+            return replace(analysis, tokens=tokens)
+
+    runtime = _Runtime(
+        mentions=(),
+        trigger_output=b"event: o3 | hire\n",
+        semantic_output=b"",
+        route_outputs={("event_verb_similarity", "hired"): b"Y"},
+    )
+    _, _, result = _run_to_triggers(
+        f"Events\nFelix was hired by {ending}.", (), runtime, linguistic_analyzer=Analyzer()
+    )
+    assert [t.text for t in result.preview.triggers] == expected
 
 
 def test_uncorroborated_helper_answer_cannot_erase_a_source_bound_event() -> None:
