@@ -195,7 +195,7 @@ def test_docling_parser_returns_a_typed_blocked_result_for_source_conditions(
 def test_short_page_requires_the_whole_font_inventory(second_font: str, expected: str) -> None:
     from kotekomi_adapters import docling_pdf_parser
 
-    first: list[str] = "Helvetica Type 1 WinAnsi no no no 2 0".split()
+    first: list[str] = ["Helvetica", "Type", "1", "WinAnsi", "no", "no", "no", "2", "0"]
     assert docling_pdf_parser._font_mapping_warnings((first, second_font.split())) == (expected,)
 
 
