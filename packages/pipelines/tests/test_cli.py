@@ -433,6 +433,7 @@ def test_review_decide_classification_preserves_valid_command_arguments(
                 subject_identity_id="act_fixture",
                 predicate=decision.predicate,
                 predicate_phrase=None,
+                recipient=None,
                 evidence_target_id="evt_fixture",
             ),
         )
