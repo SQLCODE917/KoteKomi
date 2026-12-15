@@ -1,0 +1,219 @@
+"""Review both participants and a separate object on one pending Event."""
+
+# pyright: reportPrivateUsage=false
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
+from kotekomi_application import LinguisticAnalysis, LinguisticAnalysisInput
+from kotekomi_application.composition_inspection import composition_inspection_records
+from kotekomi_application.event_participants import matches_reviewed_event
+from kotekomi_application.ingestion_inspection import build_profile
+from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
+from kotekomi_application.proposed_change_review import (
+    ReviewProposedChangeInput,
+    approve_proposed_change,
+    edit_proposed_change,
+)
+from kotekomi_domain import Event, ReviewStatus
+from kotekomi_pipelines import cli, event_review_workflow
+from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
+from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+
+from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
+from packages.pipelines.tests import test_operator_journey as operator
+from packages.pipelines.tests.support import operator_journey_fixtures as fixtures
+
+
+def test_review_recipient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pdf = tmp_path / "letter.pdf"
+    pdf.write_bytes(
+        _serialize_pdf(
+            (
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                b"/Encoding /WinAnsiEncoding >>",
+                _stream(b"BT /F1 14 Tf 72 720 Td (Maya gave Atlas a letter.) Tj ET\n"),
+            )
+        )
+    )
+
+    def analyze(self: object, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+        return fixtures.dependency_analysis(
+            request.source_text,
+            [
+                ("Maya", "PROPN", "nsubj", 2),
+                ("gave", "VERB", "root", 0),
+                ("Atlas", "PROPN", "iobj", 2),
+                ("a", "DET", "det", 5),
+                ("letter", "NOUN", "obj", 2),
+                (".", "PUNCT", "punct", 2),
+            ],
+            "give",
+        )
+
+    names = ("Maya", "Atlas")
+
+    def mentions(self: object, proposal_input: MentionProposalInput) -> MentionProposalBatch:
+        return fixtures.named_mentions(names, proposal_input)
+
+    monkeypatch.setattr(operator, "PDF_FIXTURE", pdf)
+    monkeypatch.setattr(fixtures, "VERB", "gave")
+    monkeypatch.setattr(fixtures.ChosenAnalyzer, "analyze", analyze)
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", mentions)
+    fixtures.install_ingestion_fixtures(monkeypatch, subjects=names)
+    j = operator.Journey(tmp_path)
+    j.prepare()
+    result = j.ingest()
+    assert result.ingestion_code == 0
+    j.run_id = result.ingestion_run_id
+    (record,) = result.composition_records
+    j.event_id = record.event_id
+    capsys.readouterr()
+
+    def command(action: str, *args: str, expected: int = 0) -> dict[str, Any]:
+        status = cli.main(
+            [
+                "--config",
+                str(j.config),
+                "review",
+                action,
+                "--run",
+                j.run_id,
+                "--event",
+                j.event_id,
+                *args,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert status == expected, captured.err
+        return json.loads(captured.out) if not status else {}
+
+    packet = command("event-packet")
+    assert packet["recipient_candidate"] == {
+        "predicate": "gave",
+        "name": {"start": 10, "end": 15, "text": "Atlas"},
+    }
+    assert packet["object"]["text"] == "a letter"
+    assert packet["statement"]["text"] == "Maya gave Atlas a letter"
+    args = [
+        "--candidate-text",
+        "Maya",
+        "--candidate-start",
+        "0",
+        "--identity-kind",
+        "actor",
+        "--identity",
+        "new:Maya",
+        "--assertion-type",
+        "reported_observation",
+        "--source-authority",
+        "secondary",
+        "--attribution-basis",
+        "direct_document",
+        "--reviewer",
+        "operator",
+        "--predicate",
+        "gave",
+    ]
+    other = ["--recipient", "Atlas", "10", "organization", "new:Atlas"]
+    command("decide", *args, expected=2)
+    command("decide", *args, "--recipient", "Maya", "0", "actor", "new:Maya", expected=2)
+    command("decide", *args, *other[:-1], "existing:org_missing", expected=2)
+    command("decide", *args[:-1], "received", *other, expected=2)
+    with sqlite_ledger_transaction(j.ledger) as ledger:
+        assert (
+            not ledger.list_identity_occurrences() and not ledger.list_event_construction_reviews()
+        )
+        (before,) = (
+            x for x in ledger.list_proposed_changes() if x.proposed_json["record_type"] == "Event"
+        )
+    receipt = command("decide", *args, *other)
+    assert command("decide", *args, *other) == receipt
+    command("decide", *args, *other[:-1], "new:Other", expected=2)
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("simulated proposal write failure")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(event_review_workflow, "_upsert_assertion_proposal", fail)
+        with pytest.raises(RuntimeError, match="simulated"):
+            j.recompose()
+    with sqlite_ledger_transaction(j.ledger) as ledger:
+        assert ledger.get_proposed_change(before.id) == before
+    output = command("recompose")
+    assert command("recompose") == output
+    assert output["object"] == "a letter" and output["recipient_text"] == "Atlas"
+    (paragraph,) = load_paragraph_inputs(j.ledger, j.archive, ingestion_run_id=j.run_id)
+    profile = build_profile(
+        text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    annotations = CompositionOutcomeStore(j.state / "composition-outcomes").annotations(
+        (j.event_id,)
+    )
+    (item,) = composition_inspection_records(replace(profile, composition=annotations))
+    assert item.data["recipient"] == "Atlas"
+    assert {s.text for s in item.spans} == {"Maya", "gave", "a letter", "Atlas"}
+    with sqlite_ledger_transaction(j.ledger) as ledger:
+        (review,) = ledger.list_event_construction_reviews()
+        assert len(review.subjects) == 1 and review.recipient
+        assert len(ledger.list_identity_occurrences()) == 2
+        assert not ledger.list_events() and not ledger.list_assertions()
+        for ref, name in zip(review.participants, names, strict=True):
+            evidence = ledger.get_evidence_target(ref.evidence_target_id)
+            assert evidence and evidence.exact_text == name
+        changes = ledger.list_proposed_changes()
+        (proposal,) = (x for x in changes if x.proposed_json["record_type"] == "Event")
+        (assertion,) = (x for x in changes if x.proposed_json["record_type"] == "Assertion")
+        assert proposal.review_status == assertion.review_status == ReviewStatus.PENDING
+        assert proposal.id == before.id and matches_reviewed_event(
+            proposal, before.proposed_json, ledger
+        )
+        event = Event.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        assert event.participant_actor_ids == (review.subject_identity_id,)
+        assert event.participant_organization_ids == (review.recipient.identity_id,)
+        assert output["event_record_id"] == event.id
+        accept = ReviewProposedChangeInput(
+            assertion.id, "operator", operator.NOW, canonical_predicate="gave"
+        )
+        with pytest.raises(ValueError, match="matching Event"):
+            approve_proposed_change(accept, ledger)
+        assert item.record_id == output["assertion_id"]
+        source = annotations[0].assertion
+        assert source
+        edited = source.model_dump(mode="json")
+        edited["qualifiers"] = {"polarity": "affirmed", "modality": "actual"}
+        with pytest.raises(ValueError, match="remove the recipient review"):
+            edit_proposed_change(replace(accept, accepted_record_json=edited), ledger)
+        edited["qualifiers"] = {**source.qualifiers, "recipient_id": "act_other"}
+        with pytest.raises(ValueError, match="differs from its review"):
+            edit_proposed_change(replace(accept, accepted_record_json=edited), ledger)
+        approve_proposed_change(
+            ReviewProposedChangeInput(proposal.id, "operator", operator.NOW), ledger
+        )
+        with pytest.raises(ValueError, match="differs from its review"):
+            approve_proposed_change(replace(accept, canonical_predicate="received"), ledger)
+        approve_proposed_change(accept, ledger)
+    with sqlite_ledger_transaction(j.ledger) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert (
+            saved.qualifiers["recipient_id"]
+            == receipt["recipient"]["identity_id"]
+            == output["recipient_id"]
+        )
+        assert saved.subject_entity_id == receipt["subject_identity_id"]
+        assert saved.object_value == "a letter" and saved.predicate == "gave"

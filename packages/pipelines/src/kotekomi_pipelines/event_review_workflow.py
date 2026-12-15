@@ -58,6 +58,7 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
 from kotekomi_application.nominal_predicate import supporting_verb_spans
+from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
@@ -228,6 +229,7 @@ def _build_event_review_packet(
     assert bundle is not None
     start_head, end_head = context.argument_span
     selection = select_source_grounded_constituents(
+        review_recipient=not context.covered_by_nominal,
         event_id=event_id,
         source_text=paragraph.text,
         inventory=inventory,
@@ -239,15 +241,19 @@ def _build_event_review_packet(
     subject_range = role_ranges.get("subject")
     object_range = role_ranges.get("object")
     subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
+    recipient: RecipientArguments | None = None
     time_hold: str | None = None
     try:
         arguments = derive_trigger_arguments(
+            review_recipient=not context.covered_by_nominal,
             event_id=event_id,
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_head_start=start_head,
             trigger_head_end=end_head,
         )
+        if isinstance(arguments.bound, RecipientArguments):
+            recipient = arguments.bound
         time_qualifier = arguments.time
         partners = arguments.partners
     except TriggerTimeUnsupported:
@@ -270,7 +276,7 @@ def _build_event_review_packet(
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
             object_range = (phrase.start, phrase.end)
-        elif object_range is not None:
+        elif object_range is not None and recipient is None:
             object_completion = derive_object_content_completion(
                 event_id=event_id,
                 source_text=paragraph.text,
@@ -403,7 +409,15 @@ def _build_event_review_packet(
         if head and completed_object_range and subject_range and preview_hold is None
         else None
     )
+    required = _REQUIRED_DECISIONS
+    if recipient:
+        required = (*required, "recipient")
+        if not any(
+            (c.start, c.end) == (recipient.name.start, recipient.name.end) for c in candidates
+        ):
+            hold_reason = "recipient_identity_unavailable"
     packet = EventReviewPacket(
+        recipient_candidate=recipient,
         predicate_candidate=candidate_phrase,
         reviewed_predicate_phrase=review.predicate_phrase if review else None,
         ingestion_run_id=ingestion_run_id,
@@ -433,6 +447,7 @@ def _build_event_review_packet(
         statement_end=max(
             [
                 _statement_end(event, subject_range, completed_object_range, time_range),
+                recipient.name.end if recipient else 0,
                 *(action.end for action in governed_actions),
             ]
         ),
@@ -442,7 +457,7 @@ def _build_event_review_packet(
         time_qualifier_text=None if time_range is None else paragraph.text[slice(*time_range)],
         candidates=candidates,
         accepted_identity_ids=accepted,
-        required_decisions=() if review is not None else _REQUIRED_DECISIONS,
+        required_decisions=() if review is not None else required,
         hold_reason=hold_reason,
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
@@ -547,6 +562,10 @@ def recompose_reviewed_event(
             raise EventConstructionReviewError(
                 "The reviewed predicate no longer matches this Event."
             )
+        if (review.recipient is None) != (packet.recipient_candidate is None):
+            raise EventConstructionReviewError(
+                "The reviewed recipient no longer matches this Event."
+            )
         if packet.unsupported_coordination or len(packet.subject_members) != (
             len(review.subjects) if review.additional_subjects else 0
         ):
@@ -586,7 +605,7 @@ def recompose_reviewed_event(
                 raise EventConstructionReviewError(
                     "The reviewed statement evidence does not match the current statement."
                 )
-            if review.additional_subjects:
+            if review.additional_subjects or review.recipient:
                 bind_event_participants(packet, review, record.assertion, repository, now)
             _upsert_assertion_proposal(record.assertion, review, repository, now)
     # The transaction commits the canonical proposal before the derived outcome.

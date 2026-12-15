@@ -28,6 +28,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import is_honorific, name_after_honorific
 from kotekomi_application.trigger_dependencies import (
@@ -459,6 +460,7 @@ def _exact_role(
 
 def select_source_grounded_constituents(
     *,
+    review_recipient: bool = False,
     event_id: str,
     source_text: str,
     inventory: ConstituentCandidateInventory,
@@ -491,7 +493,9 @@ def select_source_grounded_constituents(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
     )
 
-    bound = derive_bound_arguments(head, tokens, children, source_text)
+    bound = derive_bound_arguments(
+        head, tokens, children, source_text, review_recipient=review_recipient
+    )
     if not subject_heads and not object_heads and bound is None:
         return SourceGroundedSelectionResult(
             event_id=event_id,
@@ -506,6 +510,10 @@ def select_source_grounded_constituents(
     realized_roles: list[SourceGroundedRoleSelection] = []
     answer_targets: set[str] = set()
 
+    if isinstance(bound, RecipientArguments):
+        # A bound construction owns both roles, including any indirect object.
+        subject_heads = ()
+        object_heads = ()
     if len(subject_heads) > 1 or len(object_heads) > 1:
         return SourceGroundedSelectionResult(
             event_id=event_id,

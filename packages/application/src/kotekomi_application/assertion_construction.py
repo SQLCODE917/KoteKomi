@@ -92,6 +92,7 @@ class AssertionConstructionInputs:
     constructed_at: datetime
     reviewed_subject_ids: tuple[str, ...] = ()
     predicate_review: EventConstructionReview | None = None
+    recipient_review: EventConstructionReview | None = None
 
 
 def construct_inspectable_assertion(
@@ -209,6 +210,32 @@ def construct_inspectable_assertion(
         attributed_to_id = resolved_reporter
 
     qualifiers: dict[str, JsonValue] = {}
+    recipient_review = inputs.recipient_review
+    if proposition.recipient or recipient_review:
+        if (
+            recipient_review is None
+            or recipient_review.recipient is None
+            or proposition.recipient is None
+            or proposition.relation_range is None
+            or recipient_review.event_id != proposition.event_id
+            or recipient_review.source_text_sha256 != proposition.source_text_sha256
+            or recipient_review.subject_identity_id != subject_entity_id
+            or recipient_review.predicate != predicate
+            or predicate != proposition.relation_range.text
+            or recipient_review.source_id != inputs.source_id
+            or recipient_review.statement_evidence_target_id != inputs.evidence_target_id
+            or recipient_review.recipient.object_value != object_value
+            or recipient_review.recipient.start != proposition.recipient.start
+            or recipient_review.recipient.exact_text != proposition.recipient.text
+        ):
+            raise ValueError("The recipient differs from the construction review.")
+        qualifiers.update(
+            recipient_id=recipient_review.recipient.identity_id,
+            recipient_review_id=recipient_review.id,
+            recipient_text=proposition.recipient.text,
+            recipient_start=proposition.recipient.start,
+            event_id=source_grounded_event_record_id(proposition.event_id),
+        )
     if subject.participant_refs:
         if subject.participant_refs != inputs.reviewed_subject_ids or any(
             inputs.identity_by_entity.get(item) != item for item in subject.participant_refs
@@ -279,6 +306,11 @@ def _deterministic_assertion_id(
             **(
                 {"subject_ids": proposition.subject.participant_refs}
                 if proposition.subject and proposition.subject.participant_refs
+                else {}
+            ),
+            **(
+                {"recipient": proposition.recipient.model_dump(), "event": proposition.event_id}
+                if proposition.recipient
                 else {}
             ),
             "object": proposition.object.exact_fragment.text if proposition.object else None,

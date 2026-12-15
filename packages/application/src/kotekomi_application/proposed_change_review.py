@@ -687,7 +687,7 @@ def edit_proposed_change(
         accepted_record=accepted_record,
         original_proposed_json=proposed_change.proposed_json,
     )
-    _validate_source_grounded_event_edit(proposed_change, accepted_record)
+    _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     _validate_accepted_record_references(
         accepted_record=accepted_record,
         pending_provenance_activity=provenance_activity,
@@ -730,15 +730,28 @@ def edit_proposed_change(
     )
 
 
-def _validate_source_grounded_event_edit(
+def _validate_reviewed_roles_on_edit(
     proposed_change: ProposedChange,
     accepted_record: AcceptedReviewRecord,
 ) -> None:
+    if isinstance(accepted_record, Assertion):
+        original = _proposal_record_json(proposed_change).get("qualifiers")
+        if isinstance(original, dict) and original.get(
+            "recipient_review_id"
+        ) != accepted_record.qualifiers.get("recipient_review_id"):
+            raise ValueError("An edit cannot replace or remove the recipient review.")
+        return
     if not isinstance(accepted_record, Event):
         return
     proposed_event = Event.model_validate_json(json.dumps(_proposal_record_json(proposed_change)))
     if not proposed_event.mentions:
         return
+    if proposed_change.original_proposed_json is not None and (
+        proposed_event.participant_actor_ids != accepted_record.participant_actor_ids
+        or proposed_event.participant_organization_ids
+        != accepted_record.participant_organization_ids
+    ):
+        raise ValueError("An edited Event must preserve its reviewed participants.")
     if accepted_record.mentions != proposed_event.mentions:
         raise ValueError("An edited source-grounded Event must preserve its EventMention evidence.")
 
@@ -988,6 +1001,41 @@ class PredicateReviews(Protocol):
     def get_event_construction_review(self, record_id: str) -> EventConstructionReview | None: ...
 
 
+def _validate_recipient_review(assertion: Assertion, ledger: ProposedChangeReviewLedger) -> None:
+    q = assertion.qualifiers
+    review_id = q.get("recipient_review_id")
+    if review_id is None:
+        return
+    if not isinstance(review_id, str) or not isinstance(ledger, PredicateReviews):
+        raise ValueError("A recipient needs a stored review.")
+    review = ledger.get_event_construction_review(review_id)
+    if (
+        review is None
+        or review.id != review_id
+        or review.recipient is None
+        or assertion.predicate != review.predicate
+        or assertion.subject_entity_id != review.subject_identity_id
+        or assertion.object_value != review.recipient.object_value
+        or assertion.source_ids != (review.source_id,)
+        or assertion.evidence_target_ids != (review.statement_evidence_target_id,)
+        or assertion.source_authority != review.source_authority
+        or assertion.attribution_basis != review.attribution_basis
+        or q.get("recipient_id") != review.recipient.identity_id
+        or q.get("recipient_start") != review.recipient.start
+        or q.get("recipient_text") != review.recipient.exact_text
+        or q.get("event_id") != source_grounded_event_record_id(review.event_id)
+    ):
+        raise ValueError("The recipient Assertion differs from its review.")
+    event = ledger.get_event(source_grounded_event_record_id(review.event_id))
+    if (
+        event is None
+        or event.participant_actor_ids != review.participant_actor_ids
+        or event.participant_organization_ids != review.participant_organization_ids
+    ):
+        raise ValueError("Approve the matching Event with its reviewed participants first.")
+    _require_entity_reference(ledger, review.recipient.identity_id, assertion.id)
+
+
 def _validate_predicate_review(assertion: Assertion, ledger: ProposedChangeReviewLedger) -> None:
     review_id = assertion.qualifiers.get("predicate_review_id")
     if review_id is None:
@@ -1051,6 +1099,7 @@ def _validate_accepted_record_references(
         _require_document(ledger_repository, accepted_record.document_id, accepted_record.id)
     elif isinstance(accepted_record, Assertion):
         _validate_predicate_review(accepted_record, ledger_repository)
+        _validate_recipient_review(accepted_record, ledger_repository)
         if accepted_record.subject_entity_id is not None:
             _require_entity_reference(
                 ledger_repository,

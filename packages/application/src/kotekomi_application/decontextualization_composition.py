@@ -50,6 +50,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import (
@@ -109,6 +110,7 @@ class DecontextualizationHoldReason(StrEnum):
     SELECTION_REJECTED = "selection_rejected"
     SELECTION_EMPTY = "selection_empty"
     TRIGGER_HEAD_UNRESOLVED = "trigger_head_unresolved"
+    RECIPIENT_UNAVAILABLE = "recipient_unavailable"
     SUBJECT_UNAVAILABLE = "subject_unavailable"
     ATTRIBUTION_AMBIGUOUS = "attribution_ambiguous"
     SOURCE_OFFSET_DRIFT = "source_offset_drift"
@@ -295,6 +297,7 @@ class DecontextualizedProposition(BaseModel):
     predicate_phrase: SourceRange | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    recipient: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
     subject: DecontextualizedRole | None = None
     object: DecontextualizedRole | None = None
     polarity: EventPolarity | None = None
@@ -322,6 +325,7 @@ class DecontextualizedProposition(BaseModel):
                     self.relation_label,
                     self.relation_range,
                     self.predicate_phrase,
+                    self.recipient,
                     self.subject,
                     self.object,
                     self.polarity,
@@ -986,6 +990,7 @@ def build_decontextualized_proposition(
     object_completion: ObjectContentCompletion | None = None,
     reviewed_subject_ids: tuple[str, ...] = (),
     reviewed_predicate_phrase: str | None = None,
+    reviewed_recipient_id: str | None = None,
 ) -> DecontextualizedProposition:
     """Compose one Event's decontextualized proposition or a typed hold.
 
@@ -1038,6 +1043,7 @@ def build_decontextualized_proposition(
 
     try:
         arguments = derive_trigger_arguments(
+            review_recipient=reviewed_recipient_id is not None,
             event_id=event_id,
             source_text=source_text,
             tokens=tokens,
@@ -1065,6 +1071,21 @@ def build_decontextualized_proposition(
             )
             return _held(event_id, source_text_sha256, reason)
         subject_dependents = (bound.subject,)
+    recipient = None
+    if isinstance(bound, RecipientArguments):
+        if (
+            reviewed_recipient_id is None
+            or _resolve_entity(bound.name, entities, name=bound.name) != reviewed_recipient_id
+        ):
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.RECIPIENT_UNAVAILABLE
+            )
+        recipient = bound.name
+        relation_range = SourceRange(
+            start=bound.verb.start, end=bound.verb.end, text=bound.verb.text
+        )
+    elif reviewed_recipient_id is not None:
+        raise ValueError("The reviewed recipient is no longer supported.")
     group = None
     if reviewed_subject_ids:
         group = explicit_subject_group(source_text, head, tokens)
@@ -1344,6 +1365,7 @@ def build_decontextualized_proposition(
         relation_label=relation_label,
         relation_range=relation_range,
         predicate_phrase=phrase,
+        recipient=recipient,
         subject=subject_role,
         object=object_role,
         polarity=polarity,
