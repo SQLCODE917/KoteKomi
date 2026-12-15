@@ -74,6 +74,10 @@ The original blind comparison remains unscored because the sealed outputs were l
 The [noun Event review](2026-12-15-noun-event-review.md) extends review to an existing noun trigger.
 The operator can choose “took charge” or “made progress” with no separate object.
 The verb supplies the subjects while the selected noun keeps its Event identity.
+The operator accepted and merged [#42](https://github.com/SQLCODE917/KoteKomi/pull/42).
+Complete pending Assertions rose from two to four of eight on fresh clauses.
+Three Sources lost text before extraction.
+The next change addresses [short PDF pages](2026-12-15-short-pdf-text.md) and measures stored wording separately.
 The similarity classifier and adjective modifiers remain separate.
 Shared surnames and relative clauses remain separate.
 D19 still requires a separate treatment of purpose and sequence.
