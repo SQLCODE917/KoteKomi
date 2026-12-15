@@ -1440,6 +1440,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="new:<name> to propose a new identity, or existing:<id> to link one.",
     )
     decide_parser.add_argument(
+        "--recipient",
+        nargs=4,
+        action="append",
+        default=[],
+        metavar=("TEXT", "START", "KIND", "IDENTITY"),
+        help="Confirm one recipient by text, start, kind and identity, as for --also-subject.",
+    )
+    decide_parser.add_argument(
         "--also-subject",
         action="append",
         nargs=4,
@@ -4900,6 +4908,16 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             if packet.predicate_candidate
             else {}
         ),
+        **(
+            {
+                "recipient_candidate": {
+                    "name": packet.recipient_candidate.name.model_dump(mode="json"),
+                    "predicate": packet.recipient_candidate.verb.text,
+                }
+            }
+            if packet.recipient_candidate
+            else {}
+        ),
         "subject_members": [
             {**member.phrase.model_dump(mode="json"), "name_start": member.name_start}
             for member in packet.subject_members
@@ -4991,17 +5009,17 @@ def _review_decide(args: argparse.Namespace) -> int:
 
     from kotekomi_application.event_construction_review import (
         EventConstructionReviewError,
-        SubjectDecision,
+        ParticipantDecision,
     )
 
-    def choice(text: str, start: int | None, identity_kind: str, spec: str) -> SubjectDecision:
+    def choice(text: str, start: int | None, identity_kind: str, spec: str) -> ParticipantDecision:
         candidate = packet.select_candidate(text, start)
         kind, _, identity = spec.partition(":")
         if kind not in {"new", "existing"} or not identity:
             raise EventConstructionReviewError("--identity requires new:<name> or existing:<id>")
         if identity_kind not in {"actor", "organization"}:
-            raise EventConstructionReviewError("Each subject requires actor or organization.")
-        return SubjectDecision(
+            raise EventConstructionReviewError("Each participant requires actor or organization.")
+        return ParticipantDecision(
             candidate_start=candidate.start,
             candidate_end=candidate.end,
             exact_text=candidate.exact_text,
@@ -5012,18 +5030,24 @@ def _review_decide(args: argparse.Namespace) -> int:
         )
 
     first = choice(args.candidate_text, args.candidate_start, args.identity_kind, args.identity)
-    additional: list[SubjectDecision] = []
-    for text, offset, kind, spec in args.also_subject:
+
+    def participant(fields: list[str]) -> ParticipantDecision:
+        text, offset, kind, spec = fields
         try:
             start = int(offset)
         except ValueError as error:
             raise EventConstructionReviewError(
-                "Each subject requires a paragraph start."
+                "Each participant requires a paragraph start."
             ) from error
-        additional.append(choice(text, start, kind, spec))
+        return choice(text, start, kind, spec)
+
+    if len(args.recipient) > 1:
+        raise EventConstructionReviewError("Choose a single recipient.")
+    additional = [participant(fields) for fields in args.also_subject]
     decision = EventConstructionDecisionInput(
         **asdict(first),
         additional_subjects=tuple(additional),
+        recipient=participant(args.recipient[0]) if args.recipient else None,
         predicate=args.predicate,
         assertion_type=AssertionType(args.assertion_type),
         source_authority=SourceAuthority(args.source_authority),
@@ -5050,6 +5074,11 @@ def _review_decide(args: argparse.Namespace) -> int:
                         "subject_identity_id": review.subject_identity_id,
                         "evidence_target_id": review.evidence_target_id,
                     }
+                ),
+                **(
+                    {"recipient": review.recipient.model_dump(mode="json")}
+                    if review.recipient
+                    else {}
                 ),
                 "predicate": review.predicate,
                 **(
@@ -5095,6 +5124,17 @@ def _review_recompose(args: argparse.Namespace) -> int:
                         "event_record_id": assertion.qualifiers["event_id"],
                     }
                     if assertion and "subject_ids" in assertion.qualifiers
+                    else {}
+                ),
+                **(
+                    {
+                        "recipient_id": assertion.qualifiers["recipient_id"],
+                        "recipient_text": assertion.qualifiers["recipient_text"],
+                        "subject_id": assertion.subject_entity_id,
+                        "object": assertion.object_value,
+                        "event_record_id": assertion.qualifiers["event_id"],
+                    }
+                    if assertion and "recipient_id" in assertion.qualifiers
                     else {}
                 ),
                 "assertion_status": None if assertion is None else assertion.status.value,

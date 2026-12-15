@@ -99,10 +99,36 @@ def composition_inspection_records(
                     "A complete predicate must include its trigger and have no object span."
                 )
             predicate_span = Span(action.start, action.end, action.text)
+        recipient_span = None
+        if item.assertion and "recipient_id" in item.assertion.qualifiers:
+            start = item.assertion.qualifiers["recipient_start"]
+            name = item.assertion.qualifiers["recipient_text"]
+            if type(start) is not int or not isinstance(name, str):
+                raise ValueError("A recipient requires a source occurrence.")
+            recipient_span = Span(start, start + len(name), name)
+            if item.span is None or item.object_span is None:
+                raise ValueError("A recipient needs the subject and object spans.")
+            # The reviewed verb follows the subject even when the noun owns the Event.
+            tail = profile.text[item.span.end :]
+            action_start = len(profile.text) - len(tail.lstrip())
+            verb = item.assertion.predicate
+            action_end = action_start + len(verb)
+            if (
+                action_start == item.span.end
+                or action_end >= min(start, item.object_span.start)
+                or not profile.text[action_end : min(start, item.object_span.start)].isspace()
+            ):
+                raise ValueError("The recipient predicate must follow its subject.")
+            predicate_span = Span(action_start, action_end, verb)
         spans = tuple(
             dict.fromkeys(
                 span
-                for span in (predicate_span or event.trigger_span, item.span, item.object_span)
+                for span in (
+                    predicate_span or event.trigger_span,
+                    item.span,
+                    item.object_span,
+                    recipient_span,
+                )
                 if span is not None
             )
         )
@@ -149,6 +175,15 @@ def composition_inspection_records(
                     ],
                 }
             )
+            if recipient_span:
+                data["recipient"] = recipient_span.text
+                data["recipient_id"] = assertion.qualifiers["recipient_id"]
+                related_ids.extend(
+                    (
+                        str(assertion.qualifiers["recipient_id"]),
+                        str(assertion.qualifiers["event_id"]),
+                    )
+                )
             related_ids.extend((*assertion.source_ids, *assertion.evidence_target_ids))
             related_ids.extend(identity for identity, _status in item.proposal_handles)
         elif item.status == "held":

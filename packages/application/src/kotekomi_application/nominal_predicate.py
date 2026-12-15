@@ -3,6 +3,7 @@
 from itertools import pairwise
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.recipient_roles import RecipientArguments, recipient_arguments
 from kotekomi_application.shared_participation import derive_shared_participation
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
@@ -64,8 +65,14 @@ def derive_bound_arguments(
     tokens: tuple[EventEntityLinguisticToken, ...],
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
     source_text: str,
+    *,
+    review_recipient: bool = False,
 ) -> BoundArguments | None:
     """Recover a complete pair for constructions beyond direct subject/object selection."""
+    if review_recipient:
+        recipient = recipient_arguments(head, tokens, children, source_text)
+        if recipient is not None:
+            return recipient
     if head.part_of_speech != "NOUN" or head.dependency_relation != "obj":
         return derive_shared_participation(head, tokens, children, source_text)
 
@@ -166,8 +173,8 @@ def supporting_verb_spans(
     for token in tokens:
         if token.part_of_speech != "NOUN" or (token.start, token.end) not in event_spans:
             continue
-        pair = derive_bound_arguments(token, tokens, children, source_text)
-        if isinstance(pair, NominalPredicate):
+        pair = derive_bound_arguments(token, tokens, children, source_text, review_recipient=True)
+        if isinstance(pair, (NominalPredicate, RecipientArguments)):
             span = (pair.verb.start, pair.verb.end)
             if span in event_spans:
                 covered.add(span)

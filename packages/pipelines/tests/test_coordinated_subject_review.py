@@ -1,7 +1,6 @@
 """Review a single or joint action while keeping the original pending Event."""
 
 # pyright: reportPrivateUsage=false
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,8 +12,6 @@ from kotekomi_application import (
     EventConstructionReviewError,
     LinguisticAnalysis,
     LinguisticAnalysisInput,
-    LinguisticToken,
-    UniversalPartOfSpeech,
 )
 from kotekomi_application.candidate_wiki import build_candidate_knowledge_view, plan_candidate_wiki
 from kotekomi_application.event_participants import matches_reviewed_event
@@ -23,7 +20,6 @@ from kotekomi_application.ledger_retrieval import (
     build_ledger_retrieval_units,
 )
 from kotekomi_application.mention_proposer import (
-    MentionProposal,
     MentionProposalBatch,
     MentionProposalInput,
 )
@@ -50,7 +46,7 @@ def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnaly
             ("progress", "NOUN", "obj", 4),
             (".", "PUNCT", "punct", 4),
         ]
-        return _tokens(text, rows, "make")
+        return fixtures.dependency_analysis(text, rows, "make")
     if text.endswith("took charge."):
         rows = [
             ("Miss", "PROPN", "nsubj", 3),
@@ -59,7 +55,7 @@ def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnaly
             ("charge", "NOUN", "obj", 3),
             (".", "PUNCT", "punct", 3),
         ]
-        return _tokens(text, rows, "take")
+        return fixtures.dependency_analysis(text, rows, "take")
     verb, lemma, noun = (
         ("led", "lead", "way")
         if text.endswith("led the way.")
@@ -77,59 +73,7 @@ def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnaly
         (noun, "NOUN", "obj", 6),
         (".", "PUNCT", "punct", 6),
     ]
-    return _tokens(text, rows, lemma)
-
-
-def _tokens(text: str, rows: list[tuple[str, str, str, int]], lemma: str) -> LinguisticAnalysis:
-    tokens: list[LinguisticToken] = []
-    end = 0
-    for i, (word, pos, dep, parent) in enumerate(rows, 1):
-        start = text.index(word, end)
-        end = start + len(word)
-        tokens.append(
-            LinguisticToken(
-                token_id=f"t{i}",
-                sentence_id="s1",
-                text=word,
-                start=start,
-                end=end,
-                lemma=lemma if pos == "VERB" else word,
-                part_of_speech=UniversalPartOfSpeech(pos),
-                dependency_relation=dep,
-                head_token_id=f"t{parent}" if parent else None,
-            )
-        )
-    return LinguisticAnalysis(
-        hashlib.sha256(text.encode()).hexdigest(),
-        "fixture",
-        "fixture",
-        "1",
-        "f" * 64,
-        tuple(tokens),
-    )
-
-
-def _mentions(names: tuple[str, ...], proposal_input: MentionProposalInput) -> MentionProposalBatch:
-    subject = " and ".join(names)
-    return MentionProposalBatch(
-        "fixture:1",
-        "names",
-        "1",
-        (),
-        0,
-        0,
-        tuple(
-            MentionProposal(
-                proposal_input.source_segments[0].label,
-                n,
-                subject.index(n),
-                subject.index(n) + len(n),
-                ("organization",),
-                0.98,
-            )
-            for n in names
-        ),
-    )
+    return fixtures.dependency_analysis(text, rows, lemma)
 
 
 def _ingest(
@@ -140,7 +84,7 @@ def _ingest(
     names: tuple[str, ...],
 ) -> operator.Journey:
     def mentions(self: object, proposal_input: MentionProposalInput) -> MentionProposalBatch:
-        return _mentions(names, proposal_input)
+        return fixtures.named_mentions(names, proposal_input)
 
     monkeypatch.setattr(
         operator, "PDF_FIXTURE", Path(__file__).parent / "fixtures/source_files" / filename

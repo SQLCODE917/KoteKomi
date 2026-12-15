@@ -528,3 +528,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/application/tests/test_pdf_ingest.py packages/adapters/tests/test_docling_pdf_parser.py packages/adapters/tests/test_docling_pdf_ocr.py packages/adapters/tests/test_pdf_fixture_corpus.py`.
 - Check exact embedded wording on a short WinAnsi A4 page, OCR on damaged fonts and scans, and rejection outside the page-box rounding interval.
 - Compare reopened text and page evidence on the [reviewed and fresh documents](2026-12-15-short-pdf-text.md).
+
+## 32. Reviewed recipient roles
+
+- Follow [Review the recipient of an action](2026-12-15-recipient-roles.md).
+- Run the Domain Core suite, the recipient role tests, the coordinated subject review tests and the operator journey.
+- Compare the stored subject, action, object, recipient and Event participants with their exact evidence and retry both decisions.
+- Check the frozen implementation on unfamiliar constructions and contrasts against the parent.

@@ -124,6 +124,7 @@ def compose_event_from_resolution(
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds."""
     selection = select_source_grounded_constituents(
+        review_recipient=assertion_inputs.recipient_review is not None,
         event_id=event_id,
         source_text=source_text,
         inventory=inventory,
@@ -147,6 +148,9 @@ def compose_event_from_resolution(
         subject_value_authorizations=resolution.references.subject_value_authorizations,
         object_completion=object_completion,
         reviewed_subject_ids=assertion_inputs.reviewed_subject_ids,
+        reviewed_recipient_id=assertion_inputs.recipient_review.recipient.identity_id
+        if assertion_inputs.recipient_review and assertion_inputs.recipient_review.recipient
+        else None,
         reviewed_predicate_phrase=assertion_inputs.predicate_review.predicate_phrase
         if assertion_inputs.predicate_review
         else None,

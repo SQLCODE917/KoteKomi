@@ -1862,12 +1862,20 @@ class IdentityOccurrence(DomainModel):
         return self
 
 
-class ReviewedEventSubject(DomainModel):
-    """The accepted identity occurrence and its exact evidence for a named subject."""
+class ReviewedEventParticipant(DomainModel):
+    """The accepted identity occurrence and its exact evidence for a named participant."""
 
     identity_id: ActorId | OrganizationId
     occurrence_id: IdentityOccurrenceId
     evidence_target_id: EvidenceTargetId
+
+
+class ReviewedRecipient(ReviewedEventParticipant):
+    """The named addressee and the separate object of this action."""
+
+    exact_text: NonEmptyStr
+    start: Annotated[int, Field(ge=0)]
+    object_value: NonEmptyStr
 
 
 def complete_action_predicate(phrase: str) -> str:
@@ -1900,7 +1908,8 @@ class EventConstructionReview(DomainModel):
     identity_occurrence_id: IdentityOccurrenceId
     subject_identity_id: ActorId | OrganizationId
     subject_identity_kind: IdentityOccurrenceKind
-    additional_subjects: tuple[ReviewedEventSubject, ...] = ()
+    additional_subjects: tuple[ReviewedEventParticipant, ...] = ()
+    recipient: ReviewedRecipient | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_phrase: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate: NonEmptyStr
     assertion_type: AssertionType
@@ -1914,9 +1923,9 @@ class EventConstructionReview(DomainModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     @property
-    def subjects(self) -> tuple[ReviewedEventSubject, ...]:
+    def subjects(self) -> tuple[ReviewedEventParticipant, ...]:
         return (
-            ReviewedEventSubject(
+            ReviewedEventParticipant(
                 identity_id=self.subject_identity_id,
                 occurrence_id=self.identity_occurrence_id,
                 evidence_target_id=self.evidence_target_id,
@@ -1924,15 +1933,33 @@ class EventConstructionReview(DomainModel):
             *self.additional_subjects,
         )
 
+    @property
+    def participants(self) -> tuple[ReviewedEventParticipant, ...]:
+        return (*self.subjects, self.recipient) if self.recipient else self.subjects
+
+    @property
+    def participant_actor_ids(self) -> tuple[str, ...]:
+        return tuple(p.identity_id for p in self.participants if p.identity_id.startswith("act_"))
+
+    @property
+    def participant_organization_ids(self) -> tuple[str, ...]:
+        return tuple(p.identity_id for p in self.participants if p.identity_id.startswith("org_"))
+
     @model_validator(mode="after")
     def validate_review(self) -> Self:
+        if self.recipient and (
+            self.additional_subjects
+            or self.predicate_phrase
+            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        ):
+            raise ValueError("A recipient requires a single subject and a separate object.")
         if self.predicate_phrase is not None and (
             self.predicate != complete_action_predicate(self.predicate_phrase)
             or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
         ):
             raise ValueError("A complete action requires its matching reported predicate.")
-        if self.additional_subjects:
-            subjects = self.subjects
+        if self.additional_subjects or self.recipient:
+            subjects = self.participants
             if any(
                 len(set(values)) != len(subjects)
                 for values in (
@@ -1942,7 +1969,7 @@ class EventConstructionReview(DomainModel):
                 )
             ):
                 raise ValueError(
-                    "Event subjects require distinct identities, occurrences and evidence."
+                    "Event participants require distinct identities, occurrences and evidence."
                 )
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
@@ -2257,6 +2284,37 @@ class Assertion(DomainModel):
 
         has_object_entity = self.object_entity_id is not None
         has_object_value = self.object_value is not None
+        if any(key.startswith("recipient_") for key in self.qualifiers):
+            q = self.qualifiers
+            start = q.get("recipient_start")
+            if (
+                not self.subject_entity_id
+                or not self.object_value
+                or self.subject_entity_id == q.get("recipient_id")
+                or "subject_ids" in q
+                or "predicate_review_id" in q
+                or not isinstance(q.get("recipient_text"), str)
+                or not str(q["recipient_text"]).strip()
+                or type(start) is not int
+                or start < 0
+                or any(
+                    not isinstance(q.get(key), str) or not re.fullmatch(pattern, str(q[key]))
+                    for key, pattern in (
+                        ("recipient_id", r"(act|org)_[A-Za-z0-9][A-Za-z0-9_-]*"),
+                        ("recipient_review_id", r"ecr_[A-Za-z0-9][A-Za-z0-9_-]*"),
+                        ("event_id", r"evt_[A-Za-z0-9][A-Za-z0-9_-]*"),
+                    )
+                )
+                or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or self.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+                or len(self.source_ids) != 1
+                or len(self.evidence_target_ids) != 1
+                or q.get("polarity") != "affirmed"
+                or q.get("modality") != "actual"
+            ):
+                raise ValueError(
+                    "A recipient needs a distinct identity, exact name, object, Event and review."
+                )
         if "predicate_review_id" in self.qualifiers:
             review_id = self.qualifiers["predicate_review_id"]
             phrase = self.qualifiers.get("predicate_phrase")

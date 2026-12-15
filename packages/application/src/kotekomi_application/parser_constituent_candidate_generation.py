@@ -26,8 +26,10 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
+from kotekomi_application.trigger_dependencies import children_by_head, trigger_head_token
 
 _SHA256 = r"^[a-f0-9]{64}$"
 type _EventId = Annotated[
@@ -317,6 +319,13 @@ def build_constituent_candidate_inventory(
     spans.add((event_expression_start, event_expression_end))
     spans.update(_token_sub_span_spans(tokens))
     spans.update(_head_phrase_projection_spans(source_text=source_text, tokens=tokens))
+
+    # A recipient attached to a noun belongs outside the transferred item.
+    head = trigger_head_token(event_expression_start, event_expression_end, tokens)
+    if head is not None:
+        recipient = recipient_arguments(head, tokens, children_by_head(tokens), source_text)
+        if recipient:
+            spans.add((recipient.object_range.start, recipient.object_range.end))
 
     constituents: list[ParserConstituent] = []
     for start, end in sorted(spans):

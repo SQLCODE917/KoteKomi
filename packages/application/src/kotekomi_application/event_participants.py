@@ -1,4 +1,4 @@
-"""Attach reviewed subjects to the existing pending Event in the assertion transaction."""
+"""Attach reviewed participants to the existing pending Event in the assertion transaction."""
 
 import json
 from datetime import datetime
@@ -51,7 +51,7 @@ def _with_participants(
         or record.get("id") != event_id
         or not isinstance(lineage, dict)
         or lineage.get("source_grounded_event_id") != review.event_id
-        or not review.additional_subjects
+        or len(review.participants) < 2
     ):
         raise EventConstructionReviewError("The Event proposal does not match the reviewed Event.")
     event = Event.model_validate_json(json.dumps(record))
@@ -64,12 +64,8 @@ def _with_participants(
             "Cannot replace existing Event participants or mentions."
         )
     updated: dict[str, JsonValue] = dict(record)
-    updated["participant_actor_ids"] = [
-        s.identity_id for s in review.subjects if s.identity_id.startswith("act_")
-    ]
-    updated["participant_organization_ids"] = [
-        s.identity_id for s in review.subjects if s.identity_id.startswith("org_")
-    ]
+    updated["participant_actor_ids"] = list(review.participant_actor_ids)
+    updated["participant_organization_ids"] = list(review.participant_organization_ids)
     Event.model_validate_json(json.dumps(updated))
     return {**original, "record": updated}
 
@@ -106,16 +102,34 @@ def bind_event_participants(
     now: datetime,
 ) -> None:
     event_id = source_grounded_event_record_id(review.event_id)
-    if (
-        assertion.qualifiers.get("event_id") != event_id
-        or assertion.subject_value != packet.subject_text
-        or assertion.qualifiers.get("subject_ids") != [s.identity_id for s in review.subjects]
-        or len(review.subjects) != len(packet.subject_members)
-    ):
-        raise EventConstructionReviewError(
-            "The composed subject differs from the reviewed participants."
-        )
-    for member, ref in zip(packet.subject_members, review.subjects, strict=True):
+    if assertion.qualifiers.get("event_id") != event_id:
+        raise EventConstructionReviewError("The composed Event differs from the review.")
+    spans: list[tuple[tuple[int, ...], int]]
+    if review.recipient:
+        roles = packet.recipient_candidate
+        if (
+            roles is None
+            or assertion.subject_entity_id != review.subject_identity_id
+            or assertion.qualifiers.get("recipient_id") != review.recipient.identity_id
+            or assertion.object_value != roles.object_range.text
+        ):
+            raise EventConstructionReviewError("The composed recipient differs from the review.")
+        subject = roles.subject_range
+        spans = [
+            ((subject.start, packet.subject_name_start or subject.start), subject.end),
+            ((roles.name.start,), roles.name.end),
+        ]
+    else:
+        if (
+            assertion.subject_value != packet.subject_text
+            or assertion.qualifiers.get("subject_ids") != [s.identity_id for s in review.subjects]
+            or len(review.subjects) != len(packet.subject_members)
+        ):
+            raise EventConstructionReviewError(
+                "The composed subject differs from the reviewed participants."
+            )
+        spans = [((m.phrase.start, m.name_start), m.phrase.end) for m in packet.subject_members]
+    for (starts, end), ref in zip(spans, review.participants, strict=True):
         occurrence = ledger.get_identity_occurrence(ref.occurrence_id)
         evidence = ledger.get_evidence_target(ref.evidence_target_id)
         if (
@@ -125,13 +139,13 @@ def bind_event_participants(
             or evidence is None
             or evidence.text_view_id != packet.text_view_id
             or evidence.source_id != packet.source_id
-            or not member.matches(
-                evidence.start_char - packet.node_start_char,
-                evidence.end_char - packet.node_start_char,
-            )
+            or evidence.document_id != packet.document_id
+            or evidence.node_ids != (packet.paragraph_node_id,)
+            or evidence.start_char - packet.node_start_char not in starts
+            or evidence.end_char - packet.node_start_char != end
         ):
             raise EventConstructionReviewError(
-                "The reviewed occurrence no longer matches this subject."
+                "The reviewed occurrence no longer matches this participant."
             )
         validate_evidence_target_record(evidence, ledger)
     changes = [

@@ -33,6 +33,11 @@ from kotekomi_application.hybrid_entity_grounding import (
     ExternalEntityClass,
     MentionTypeEvidence,
 )
+from kotekomi_application.mention_proposer import (
+    MentionProposal,
+    MentionProposalBatch,
+    MentionProposalInput,
+)
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
 
@@ -201,3 +206,59 @@ def install_ingestion_fixtures(
         return ModelTaskResponse(raw_output=chosen, execution_receipt=response.execution_receipt)
 
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", patched)
+
+
+def dependency_analysis(
+    text: str, rows: list[tuple[str, str, str, int]], lemma: str
+) -> LinguisticAnalysis:
+    tokens: list[LinguisticToken] = []
+    end = 0
+    for i, (word, pos, dep, parent) in enumerate(rows, 1):
+        start = text.index(word, end)
+        end = start + len(word)
+        tokens.append(
+            LinguisticToken(
+                token_id=f"t{i}",
+                sentence_id="s1",
+                text=word,
+                start=start,
+                end=end,
+                lemma=lemma if pos == "VERB" else word,
+                part_of_speech=UniversalPartOfSpeech(pos),
+                dependency_relation=dep,
+                head_token_id=f"t{parent}" if parent else None,
+            )
+        )
+    return LinguisticAnalysis(
+        hashlib.sha256(text.encode()).hexdigest(),
+        "fixture",
+        "fixture",
+        "1",
+        "f" * 64,
+        tuple(tokens),
+    )
+
+
+def named_mentions(
+    names: tuple[str, ...], proposal_input: MentionProposalInput
+) -> MentionProposalBatch:
+    text = proposal_input.source_segments[0].exact_text
+    return MentionProposalBatch(
+        "fixture:1",
+        "names",
+        "1",
+        (),
+        0,
+        0,
+        tuple(
+            MentionProposal(
+                proposal_input.source_segments[0].label,
+                n,
+                text.index(n),
+                text.index(n) + len(n),
+                ("organization",),
+                0.98,
+            )
+            for n in names
+        ),
+    )

@@ -156,6 +156,7 @@ def derive_trigger_time_qualifier(
 
 def derive_trigger_arguments(
     *,
+    review_recipient: bool = False,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -175,7 +176,9 @@ def derive_trigger_arguments(
         raise TriggerTimeUnsupported("The trigger head is not one token.")
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
-    bound = derive_bound_arguments(head, tokens, children, source_text)
+    bound = derive_bound_arguments(
+        head, tokens, children, source_text, review_recipient=review_recipient
+    )
     if isinstance(bound, NominalPredicate):
         # A trailing time (for example "on Monday") cannot supply the object.
         if _has_temporal_evidence((bound.object_head,)) or bound.object_head.lemma.casefold() in {
