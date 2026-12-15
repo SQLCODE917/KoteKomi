@@ -16,6 +16,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphAnnotationProfile,
     Span,
 )
+from kotekomi_application.multiword_predicates import reviewed_action_span
 
 COMPOSITION_LAYER = "composition"
 INSPECTION_LAYERS = (*STAGE_ORDER, COMPOSITION_LAYER)
@@ -83,16 +84,21 @@ def composition_inspection_records(
         predicate_span = None
         if item.assertion and "predicate_review_id" in item.assertion.qualifiers:
             phrase = item.assertion.qualifiers["predicate_phrase"]
+            trigger = event.trigger_span
+            action = (
+                reviewed_action_span(profile.text, trigger.start, trigger.end, phrase)
+                if isinstance(phrase, str)
+                else None
+            )
             if (
-                not isinstance(phrase, str)
-                or not phrase.startswith(event.trigger_span.text)
+                action is None
+                or profile.text[trigger.start : trigger.end] != trigger.text
                 or item.object_span is not None
             ):
                 raise ValueError(
                     "A complete predicate must include its trigger and have no object span."
                 )
-            start = event.trigger_span.start
-            predicate_span = Span(start, start + len(phrase), phrase)
+            predicate_span = Span(action.start, action.end, action.text)
         spans = tuple(
             dict.fromkeys(
                 span

@@ -9,6 +9,7 @@ from kotekomi_application.trigger_dependencies import (
     dependency_subtree,
     direct_dependents,
     source_exact_range,
+    trigger_head_token,
 )
 
 # Match verb lemmas, but retain determiners and noun number. In particular,
@@ -82,3 +83,62 @@ def complete_action_candidate(
     ):
         return None
     return source_exact_range(text, phrase, tokens)
+
+
+def nominal_action_verb(
+    text: str,
+    trigger: tuple[int, int],
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    event_spans: frozenset[tuple[int, int]],
+) -> EventEntityLinguisticToken | None:
+    """Use the governing verb for review while retaining the selected noun Event."""
+    noun = trigger_head_token(*trigger, tokens)
+    if (
+        noun is None
+        or (noun.start, noun.end) != trigger
+        or noun.part_of_speech != "NOUN"
+        or noun.dependency_relation != "obj"
+    ):
+        return None
+    verbs = [
+        token
+        for token in tokens
+        if token.token_id == noun.head_token_id and token.sentence_id == noun.sentence_id
+    ]
+    if len(verbs) != 1:
+        return None
+    verb = verbs[0]
+    if (verb.start, verb.end) in event_spans:
+        return None
+    # A separate complement belongs to the existing nominal construction.
+    # The complete-action matcher rejects both noun and verb attachments.
+    words = dependency_subtree(noun, children_by_head(tokens))
+    phrase = complete_action_candidate(text, verb, tokens, (words[0].start, noun.end))
+    return verb if phrase is not None else None
+
+
+def reviewed_action_span(
+    text: str, trigger_start: int, trigger_end: int, phrase: str
+) -> SourceRange | None:
+    """Anchor a saved action to its exact initial verb or final noun occurrence."""
+    words = phrase.split()
+    if len(words) < 2 or not 0 <= trigger_start < trigger_end <= len(text):
+        return None
+    trigger = text[trigger_start:trigger_end]
+    starts: list[int] = []
+    if trigger == words[0]:
+        starts.append(trigger_start)
+    if trigger == words[-1]:
+        starts.append(trigger_end - len(phrase))
+    matches = [
+        start
+        for start in starts
+        if start >= 0
+        and text.startswith(phrase, start)
+        and (start == 0 or not text[start - 1].isalnum())
+        and (start + len(phrase) == len(text) or not text[start + len(phrase)].isalnum())
+    ]
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    return SourceRange(start=start, end=start + len(phrase), text=phrase)

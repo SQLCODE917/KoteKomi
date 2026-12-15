@@ -80,14 +80,19 @@ class Journey:
         )
 
     def decide(
-        self, packet: EventReviewPacket, *, predicate: str = "shared", reviewer: str = "operator"
+        self,
+        packet: EventReviewPacket,
+        *,
+        predicate: str = "shared",
+        reviewer: str = "operator",
+        identity_kind: IdentityOccurrenceKind = IdentityOccurrenceKind.ORGANIZATION,
     ):
         candidate = packet.candidates[0]
         decision = EventConstructionDecisionInput(
             candidate_start=candidate.start,
             candidate_end=candidate.end,
             exact_text=candidate.exact_text,
-            identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+            identity_kind=identity_kind,
             identity_decision="new_identity",
             identity_name=candidate.identity_name,
             existing_identity_id=None,

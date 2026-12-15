@@ -333,19 +333,27 @@ def test_textual_assertion_shortcut_cycle_click_hide_and_copy(
     asyncio.run(scenario())
 
 
-def test_reviewed_predicate_replay_highlights_whole_action_without_object() -> None:
-    text = "The US led the way."
+@pytest.mark.parametrize(
+    ("phrase", "trigger", "lemma"),
+    [("led the way", "led", "lead"), ("took charge", "charge", "charge")],
+)
+def test_reviewed_predicate_replay_highlights_whole_action_without_object(
+    phrase: str, trigger: str, lemma: str
+) -> None:
+    text = f"The US {phrase}."
+    start = text.index(trigger)
+    predicate = phrase.replace(" ", "_")
     profile = composed_profile()
     (item,) = profile.composition
     assert item.assertion
     assertion = Assertion.model_validate(
         {
             **item.assertion.model_dump(),
-            "predicate": "led_the_way",
+            "predicate": predicate,
             "object_value": None,
             "qualifiers": {
                 **item.assertion.qualifiers,
-                "predicate_phrase": "led the way",
+                "predicate_phrase": phrase,
                 "predicate_review_id": "ecr_test",
             },
         }
@@ -359,16 +367,20 @@ def test_reviewed_predicate_replay_highlights_whole_action_without_object() -> N
     profile = replace(
         profile,
         text=text,
-        events=(EventAnnotation(EVENT, Span(7, 10, "led"), "lead", "led", "led"),),
+        events=(
+            EventAnnotation(
+                EVENT, Span(start, start + len(trigger), trigger), lemma, trigger, trigger
+            ),
+        ),
         composition=(item,),
     )
     (annotation,) = (x for x in profile_annotations(profile) if x.stage == "composition")
-    assert annotation.label.endswith("The US → led_the_way")
+    assert annotation.label.endswith(f"The US → {predicate}")
     assert {s.text for s in (annotation.span, *annotation.related_spans)} == {
         "The US",
-        "led the way",
+        phrase,
     }
     with pytest.raises(ValueError, match="object span"):
         profile_annotations(
-            replace(profile, composition=(replace(item, object_span=Span(11, 18, "the way")),))
+            replace(profile, composition=(replace(item, object_span=Span(11, 18, text[11:18])),))
         )

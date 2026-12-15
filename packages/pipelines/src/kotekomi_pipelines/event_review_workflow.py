@@ -42,6 +42,7 @@ from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
+from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.event_participants import bind_event_participants
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
@@ -55,7 +56,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     build_profile,
 )
-from kotekomi_application.multiword_predicates import complete_action_candidate
+from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
@@ -94,6 +95,12 @@ class _EventReviewContext:
     inventory: ConstituentCandidateInventory
     view: TextView
     covered_by_nominal: bool
+    action_verb: EventEntityLinguisticToken | None
+
+    @property
+    def argument_span(self) -> tuple[int, int]:
+        head = self.action_verb or self.event.trigger_span
+        return head.start, head.end
 
 
 def _sha256(text: str) -> str:
@@ -178,17 +185,23 @@ def _load_event_review_context(
     )
     node = next(node for node in bundle.nodes if node.id == paragraph.paragraph_node_id)
     view = next(view for view in bundle.text_views if view.id == node.text_view_id)
+    event_spans = frozenset(
+        (item.trigger_span.start, item.trigger_span.end) for item in profile.events
+    )
+    trigger = (event.trigger_span.start, event.trigger_span.end)
+    action_verb = nominal_action_verb(paragraph.text, trigger, artifact.tokens, event_spans)
+    head = action_verb or event.trigger_span
     inventory = build_constituent_candidate_inventory(
         source_text=paragraph.text,
         event_id=event_id,
         tokens=artifact.tokens,
-        event_expression_start=event.trigger_span.start,
-        event_expression_end=event.trigger_span.end,
+        event_expression_start=head.start,
+        event_expression_end=head.end,
     )
     covered = supporting_verb_spans(
         artifact.tokens,
         paragraph.text,
-        frozenset((item.trigger_span.start, item.trigger_span.end) for item in profile.events),
+        event_spans,
     )
     return _EventReviewContext(
         paragraph,
@@ -196,7 +209,8 @@ def _load_event_review_context(
         artifact,
         inventory,
         view,
-        (event.trigger_span.start, event.trigger_span.end) in covered,
+        trigger in covered,
+        action_verb,
     )
 
 
@@ -212,12 +226,13 @@ def _build_event_review_packet(
     event_id = event.event_id
     bundle = paragraph.bundle
     assert bundle is not None
+    start_head, end_head = context.argument_span
     selection = select_source_grounded_constituents(
         event_id=event_id,
         source_text=paragraph.text,
         inventory=inventory,
-        trigger_head_start=event.trigger_span.start,
-        trigger_head_end=event.trigger_span.end,
+        trigger_head_start=start_head,
+        trigger_head_end=end_head,
         tokens=artifact.tokens,
     )
     role_ranges = role_boundary_ranges(selection)
@@ -230,8 +245,8 @@ def _build_event_review_packet(
             event_id=event_id,
             source_text=paragraph.text,
             tokens=artifact.tokens,
-            trigger_head_start=event.trigger_span.start,
-            trigger_head_end=event.trigger_span.end,
+            trigger_head_start=start_head,
+            trigger_head_end=end_head,
         )
         time_qualifier = arguments.time
         partners = arguments.partners
@@ -250,7 +265,7 @@ def _build_event_review_packet(
         clause = derive_clause_content(
             source_text=paragraph.text,
             tokens=artifact.tokens,
-            trigger_span=(event.trigger_span.start, event.trigger_span.end),
+            trigger_span=(start_head, end_head),
         )
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
@@ -260,7 +275,7 @@ def _build_event_review_packet(
                 event_id=event_id,
                 source_text=paragraph.text,
                 tokens=artifact.tokens,
-                trigger_span=(event.trigger_span.start, event.trigger_span.end),
+                trigger_span=(start_head, end_head),
                 selected_object_range=SourceRange(
                     start=object_range[0],
                     end=object_range[1],
@@ -306,8 +321,8 @@ def _build_event_review_packet(
         governed_actions = derive_unrepresented_governed_actions(
             source_text=paragraph.text,
             tokens=artifact.tokens,
-            trigger_head_start=event.trigger_span.start,
-            trigger_head_end=event.trigger_span.end,
+            trigger_head_start=start_head,
+            trigger_head_end=end_head,
             represented_ranges=tuple(represented_role_ranges),
         )
     preview_hold = (
@@ -321,7 +336,7 @@ def _build_event_review_packet(
     )
     if context.covered_by_nominal:
         preview_hold = "covered_by_nominal_event"
-    head = trigger_head_token(event.trigger_span.start, event.trigger_span.end, artifact.tokens)
+    head = trigger_head_token(start_head, end_head, artifact.tokens)
     group = explicit_subject_group(paragraph.text, head, artifact.tokens) if head else None
     coordinated = head is not None and any(
         child.dependency_relation == "conj"
@@ -515,7 +530,6 @@ def recompose_reviewed_event(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
     )
     paragraph = context.paragraph
-    event = context.event
     artifact = context.artifact
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
@@ -537,17 +551,22 @@ def recompose_reviewed_event(
             len(review.subjects) if review.additional_subjects else 0
         ):
             raise EventConstructionReviewError("Review every current subject before recomposition.")
+        start_head, end_head = context.argument_span
         record = compose_ingested_event(
             repository=repository,
             event_id=event_id,
             source_text=paragraph.text,
             source_text_sha256=artifact.source_text_sha256,
             inventory=context.inventory,
-            trigger_head_start=event.trigger_span.start,
-            trigger_head_end=event.trigger_span.end,
+            trigger_head_start=start_head,
+            trigger_head_end=end_head,
             tokens=artifact.tokens,
             assertion_inputs=assertion_inputs_from_review(
-                review, relation_label=packet.relation_label, constructed_at=now
+                review,
+                relation_label=context.action_verb.lemma.casefold()
+                if context.action_verb
+                else packet.relation_label,
+                constructed_at=now,
             ),
             representation_id=paragraph.representation_id,
             text_view_id=artifact.text_view_id,
