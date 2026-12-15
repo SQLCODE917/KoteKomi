@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
@@ -1087,6 +1088,86 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event() -
         "o2": "support_verb_for_selected_nominal",
         "o3": "support_verb_nominal_head",
     }
+
+
+@pytest.mark.parametrize(
+    ("verb", "lemma", "complement", "role", "similarity", "reason", "expected_trigger"),
+    [
+        ("mailed", "mail", "Felix flowers", b"E", b"Y", "explicit_recipient_action", "mailed"),
+        ("mailed", "mail", "flowers to Felix", b"E", b"Y", "explicit_recipient_action", "mailed"),
+        ("mailed", "mail", "Felix flowers", b"E", b"N", "model_event_role", "mailed"),
+        ("mailed", "mail", "Felix flowers", b"S", b"Y", "model_non_event_role", None),
+        ("mailed", "mail", "Felix flowers", b"E", b"?", None, None),
+        ("gave", "give", "Felix flowers", b"E", b"Y", "standing_similarity", "flowers"),
+        ("resembled", "resemble", "Felix", b"E", b"Y", "standing_similarity", None),
+        ("mailed", "mail", "flowers", b"E", b"Y", "standing_similarity", None),
+    ],
+)
+def test_similarity_conflict_requires_a_complete_recipient_construction(
+    verb: str,
+    lemma: str,
+    complement: str,
+    role: bytes,
+    similarity: bytes,
+    reason: str | None,
+    expected_trigger: str | None,
+) -> None:
+    text = f"Events\nMaya {verb} {complement}."
+
+    class Analyzer:
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            analysis = _LinguisticAnalyzer().analyze(request)
+            grammar = {
+                "Maya": ("PROPN", "nsubj", "t2"),
+                verb: ("VERB", "root", None),
+                "Felix": (
+                    "PROPN",
+                    {"Felix": "obj", "Felix flowers": "iobj"}.get(complement, "obl"),
+                    "t2",
+                ),
+                "flowers": ("NOUN", "obj", "t2"),
+                "to": ("ADP", "case", "t5"),
+            }
+
+            def annotate(token: LinguisticToken) -> LinguisticToken:
+                pos, relation, head = grammar[token.text]
+                return replace(
+                    token,
+                    lemma=lemma if token.text == verb else token.lemma,
+                    part_of_speech=UniversalPartOfSpeech(pos),
+                    dependency_relation=relation,
+                    head_token_id=head,
+                )
+
+            return replace(analysis, tokens=tuple(map(annotate, analysis.tokens)))
+
+    runtime = _Runtime(
+        mentions=(),
+        trigger_output=f"event: o2 | {lemma}\n".encode(),
+        semantic_output=b"",
+        route_outputs={
+            ("event_verb_role", verb): role,
+            ("event_verb_similarity", verb): similarity,
+        },
+    )
+    _, _, result = _run_to_triggers(text, (), runtime, linguistic_analyzer=Analyzer())
+    assert [t.text for t in result.preview.triggers] == (
+        [expected_trigger] if expected_trigger else []
+    )
+    trace = next(t for t in result.preview.traces if t.stage_id == "event_trigger_reconciliation")
+    if reason is None:
+        assert trace.output["unclassified_occurrence_ids"] == ["o2"]
+        return
+    decisions = cast(list[JsonObject], trace.output["event_decisions"])
+    decision = next(d for d in decisions if d["occurrence_id"] == "o2")
+    assert decision["reason_code"] == reason
+    judgments = cast(list[JsonObject], trace.input["routing_judgments"])
+    answers = [j for j in judgments if j["occurrence_id"] == "o2"]
+    assert [j["answer"] for j in answers] == (
+        [role.decode(), similarity.decode()] if role == b"E" else ["S"]
+    )
+    if expected_trigger == verb:
+        assert decision["model_run_id"] == answers[0]["model_run_id"]
 
 
 def test_uncorroborated_helper_answer_cannot_erase_a_source_bound_event() -> None:
