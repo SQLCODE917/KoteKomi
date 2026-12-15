@@ -20,6 +20,7 @@ from kotekomi_application import (
     ingest_pdf,
     processing_task_fingerprint,
 )
+from kotekomi_application.pdf_ingest import MISSING_FONT_MAP, STANDARD_LATIN_WITHOUT_MAP
 from kotekomi_domain import (
     Document,
     PdfExtractionPath,
@@ -69,6 +70,35 @@ def test_pdf_access_credential_is_ephemeral_and_changes_task_identity_by_id() ->
     serialized_tasks = "".join(task.model_dump_json() for task in tasks)
     assert "super-secret" not in serialized_tasks
     assert "super-secret" not in repr(first_credential)
+
+
+@pytest.mark.parametrize(
+    ("length", "warning", "coverage", "glyphs", "expected"),
+    [
+        (0, STANDARD_LATIN_WITHOUT_MAP, 0.0, 0, PdfExtractionPath.OCR),
+        (1, STANDARD_LATIN_WITHOUT_MAP, 1.0, 0, PdfExtractionPath.OCR),
+        (63, STANDARD_LATIN_WITHOUT_MAP, 0.01, 0, PdfExtractionPath.OCR),
+        (63, STANDARD_LATIN_WITHOUT_MAP, 0.0, 1, PdfExtractionPath.OCR),
+        (63, STANDARD_LATIN_WITHOUT_MAP, 0.0, 0, PdfExtractionPath.EMBEDDED),
+        (63, MISSING_FONT_MAP, 0.0, 0, PdfExtractionPath.OCR),
+        (64, MISSING_FONT_MAP, 0.0, 0, PdfExtractionPath.EMBEDDED),
+    ],
+)
+def test_short_pdf_requires_clean_standard_text_without_images(
+    length: int, warning: str, coverage: float, glyphs: int, expected: PdfExtractionPath
+) -> None:
+    page = PdfPagePreflight(
+        1,
+        612,
+        792,
+        0,
+        length,
+        warnings=(warning,),
+        image_coverage=coverage,
+        glyph_issue_count=glyphs,
+        suspicious_glyph_rate=glyphs / length if length else 0.0,
+    )
+    assert PdfExtractionPolicy("pdf_document_v1").select_extraction_path(page) is expected
 
 
 def test_pdf_extraction_policy_emits_explicit_terminal_page_decisions() -> None:

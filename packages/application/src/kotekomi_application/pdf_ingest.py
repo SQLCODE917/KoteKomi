@@ -57,6 +57,8 @@ from kotekomi_application.representation_identity import (
 
 HASH_ID_LENGTH = 24
 PDF_INGEST_ACTIVITY = "pdf_document_ingest"
+MISSING_FONT_MAP = "font_unicode_mapping_unavailable"
+STANDARD_LATIN_WITHOUT_MAP = "standard_latin_winansi_without_unicode_map"
 
 
 @dataclass(frozen=True)
@@ -255,18 +257,20 @@ class PdfExtractionPolicy:
     """Versioned page-selection and terminal-accounting policy."""
 
     policy_id: str
-    policy_version = "selective_pdf_page_policy_v1"
+    policy_version = "selective_pdf_page_policy_v2"
 
     def select_extraction_path(self, page: PdfPagePreflight) -> PdfExtractionPath:
-        if (
-            page.embedded_text_character_count == 0
-            or page.suspicious_glyph_rate >= 0.01
-            or (
-                "font_unicode_mapping_unavailable" in page.warnings
-                and page.embedded_text_character_count < 64
-            )
-        ):
+        if page.embedded_text_character_count == 0 or page.suspicious_glyph_rate >= 0.01:
             return PdfExtractionPath.OCR
+        if page.embedded_text_character_count < 64:
+            if MISSING_FONT_MAP in page.warnings:
+                return PdfExtractionPath.OCR
+            # A standard encoding explains the missing map, but a short text
+            # layer over a scan may be only a page number or a caption.
+            if STANDARD_LATIN_WITHOUT_MAP in page.warnings and (
+                page.image_coverage > 0 or page.glyph_issue_count > 0
+            ):
+                return PdfExtractionPath.OCR
         return PdfExtractionPath.EMBEDDED
 
     def select_page_outcome(

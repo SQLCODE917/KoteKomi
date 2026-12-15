@@ -522,3 +522,9 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run the Domain Core tests, the Application Layer multiword predicate tests and the coordinated subject CLI journey.
 - Check the packet suggestion, literal alternative, stored review, statement evidence, proposal, retry and inspection. Reject unsupported removal of an object.
 - Check earlier composition cases in both orders. Keep the reserved comparison blind and separate from the two known cases.
+
+## 31. Short PDF text
+
+- Run `uv run pytest packages/application/tests/test_pdf_ingest.py packages/adapters/tests/test_docling_pdf_parser.py packages/adapters/tests/test_docling_pdf_ocr.py packages/adapters/tests/test_pdf_fixture_corpus.py`.
+- Check exact embedded wording on a short WinAnsi A4 page, OCR on damaged fonts and scans, and rejection outside the page-box rounding interval.
+- Compare reopened text and page evidence on the [reviewed and fresh documents](2026-12-15-short-pdf-text.md).
