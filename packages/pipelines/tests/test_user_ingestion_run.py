@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from dataclasses import replace
@@ -24,6 +25,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphStageProgress,
+    ParagraphInput,
     ParagraphSnapshot,
 )
 from kotekomi_domain import (
@@ -194,6 +196,66 @@ def test_user_ingest_accepts_project_pdf_and_text_files(
         == 0
     )
     assert "[CAPTURED]" in capsys.readouterr().out
+
+
+def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
+    """Reconcile replay with the page in #47 before comparing intelligence.
+
+    These anchors identify regions, not successful extraction. Reassess the
+    comparison when routing changes, even if the paragraph count stays at 15.
+    """
+    assert hashlib.sha256(PDF_FIXTURE_PATH.read_bytes()).hexdigest() == (
+        "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
+    )
+    bundle = paragraphs[0].bundle
+    assert bundle is not None
+    views = {view.id: view.text for view in bundle.text_views}
+    replay = {p.paragraph_node_id: p.text for p in paragraphs}
+    assert len(replay) == len(paragraphs)
+    # Each row identifies one saved region and the original units it touches.
+    # The image in 02 has no text node. The two parts of 04 route separately.
+    regions = (
+        ((1,), "A community where all"),
+        ((3,), "Danielle Pettit-Majewski, Director"),
+        ((4,), "PRESS RELEASE"),
+        ((4,), "For Immediate Release March 18, 2025"),
+        ((5,), "Contact"),
+        ((5,), ": Jamie Gade"),
+        ((5,), "Social Determinants of Health"),
+        ((5,), "Coordinator"),
+        ((5,), "Phone"),
+        ((5,), ":  319-688-5865"),
+        ((6,), "Johnson County Public Health's HealthyJoCo Releases"),
+        ((7,), "IOWA CITY, Iowa"),
+        ((8,), "The CHIP highlights"),
+        ((9,), "'Our community is full"),
+        ((10,), "HealthyJoCo invites"),
+        ((11,), "HealthyJoCo is a collaborative effort"),
+        ((12,), "###"),
+        ((13, 14), "Learn more about Johnson County Public Health Follow us on"),
+        ((15,), "855 S. DUBUQUE STREET"),
+    )
+    remaining = {
+        n.id: views[n.text_view_id][n.start_char : n.end_char]
+        for n in bundle.nodes
+        if n.node_type != "document"
+    }
+    touched: set[int] = set()
+    skipped: set[int] = set()
+    for units, anchor in regions:
+        matches = [key for key, text in remaining.items() if text.startswith(anchor)]
+        assert len(matches) == 1, anchor
+        key = matches[0]
+        text = remaining.pop(key)
+        if key in replay:
+            assert replay.pop(key) == text
+            touched.update(units)
+        else:
+            skipped.update(units)
+    assert not remaining and not replay
+    assert touched == {3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14}
+    assert skipped & touched == {4}
+    assert set(range(1, 16)) - touched - skipped == {2}
 
 
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
@@ -379,7 +441,9 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         assert phases == HYBRID_STAGE_ORDER
     snapshots: list[ParagraphSnapshot] = []
     presenter = create_inspection_session(ledger_path, on_snapshot=snapshots.append)
-    presenter.replay_stored(load_paragraph_inputs(ledger_path, archive_root), None)
+    paragraphs = load_paragraph_inputs(ledger_path, archive_root)
+    _check_release_coverage(paragraphs)
+    presenter.replay_stored(paragraphs, None)
     assert not presenter.presentation_failed
     final_profiles = {snapshot.ordinal: snapshot.profile for snapshot in snapshots}
     assert len(final_profiles) == report.required_paragraph_count

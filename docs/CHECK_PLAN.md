@@ -549,3 +549,13 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run `uv run pytest packages/application/tests/test_hybrid_event_semantics_preview.py packages/pipelines/tests/test_recipient_review.py packages/pipelines/tests/test_event_trigger_stage_local.py`.
 - Compare the same conflicting judgments for an ordinary object, an explicit pairing, passive voice, a standing comparison, a linked noun and a failed answer. Check the retained verb, trace reason and original judgments.
 - Reopen saved proposals and distinguish missing triggers, holds and complete statements. Keep the unfamiliar cases separate.
+
+## Whole-Document OpenAI comparison
+
+For Ledger #47, follow [the release protocol](2026-12-16-johnson-county-baseline.md#bounded-openai-comparison).
+The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
+specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
+push and a second run attempt cannot generate calls. Compare the release digest, model,
+usage, unaccounted reservations, saved paragraph coverage and reopened review packets.
+A failed check or incomplete run stays unscored. A disputed item stays open for operator
+review against the original page. Only the operator accepts UAT and merges.

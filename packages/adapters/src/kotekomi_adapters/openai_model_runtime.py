@@ -28,6 +28,8 @@ from kotekomi_application import (
 from kotekomi_domain import ModelInputAdmissionStatus
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .openai_budget import OpenAIExperimentBudget
+
 OPENAI_ENDPOINT = "https://api.openai.com/v1"
 OPENAI_MODEL = "gpt-5.4-mini-2026-03-17"
 OPENAI_SHORT_ANSWER_LIMIT = 16
@@ -131,6 +133,7 @@ class OpenAIModelRuntime:
         timeout_seconds: float,
         context_tokens: int,
         max_output_tokens: int,
+        budget: OpenAIExperimentBudget | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if endpoint != OPENAI_ENDPOINT or model != OPENAI_MODEL:
@@ -142,6 +145,7 @@ class OpenAIModelRuntime:
         self.context_tokens = context_tokens
         self.max_output_tokens = max_output_tokens
         self._timeout = timeout_seconds
+        self._budget = budget
         self._transport = transport
         self._counts: dict[str, int] = {}
 
@@ -183,6 +187,19 @@ class OpenAIModelRuntime:
 
     def _request[T: _Envelope](
         self, route: str, envelope: type[T], payload: dict[str, object] | None = None
+    ) -> T:
+        if self._budget and self._budget.stopped:
+            raise ModelRuntimeResponseError("OpenAI experiment stopped.")
+        try:
+            return self._validated_request(route, envelope, payload)
+        except ModelRuntimeError as error:
+            if self._budget:
+                self._budget.stopped = True
+                self._budget.failure = str(error)
+            raise
+
+    def _validated_request[T: _Envelope](
+        self, route: str, envelope: type[T], payload: dict[str, object] | None
     ) -> T:
         # Never propagate provider error bodies, request headers or Pydantic input previews.
         try:
@@ -301,6 +318,8 @@ class OpenAIModelRuntime:
             or measurement.loaded_context_limit != admission.loaded_context_limit
         ):
             raise ModelRuntimeResponseError("OpenAI input measurement differs from admission.")
+        if self._budget:
+            self._budget.reserve(self.context_tokens, limit)
         response = self._request(
             "/responses",
             _Response,
@@ -312,7 +331,11 @@ class OpenAIModelRuntime:
             },
         )
         if response.model != OPENAI_MODEL or response.usage.output_tokens > limit:
+            if self._budget:
+                self._budget.stopped = True
             raise ModelRuntimeResponseError("OpenAI response violated model or token limits.")
+        if self._budget:
+            self._budget.settle(response.usage.input_tokens, response.usage.output_tokens)
         return ModelTaskResponse(
             raw_output=response.output[0].content[0].text.encode("utf-8"),
             execution_receipt=ModelExecutionReceipt(
