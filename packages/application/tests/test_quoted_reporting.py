@@ -40,6 +40,7 @@ def test_fronted_quotation_keeps_exact_speaker_and_content() -> None:
 
     assert result is not None
     assert result.speaker.text == "Jamie Gade"
+    assert result.carrier.text == ("said Jamie Gade, Social Determinants of Health Coordinator.")
     assert result.quotation.text == (
         "'Our community is full of passionate people, strong organizations, and "
         "innovative solutions,'"

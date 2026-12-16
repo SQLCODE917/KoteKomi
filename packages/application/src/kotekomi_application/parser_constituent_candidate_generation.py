@@ -26,6 +26,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
 from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
@@ -335,6 +336,14 @@ def build_constituent_candidate_inventory(
         if quoted is not None:
             spans.add((quoted.speaker.start, quoted.speaker.end))
             spans.add((quoted.quotation.start, quoted.quotation.end))
+        prepositional = prepositional_predicate_arguments(
+            source_text=source_text,
+            predicate_head=head,
+            tokens=tokens,
+        )
+        if prepositional is not None:
+            spans.add((prepositional.subject.start, prepositional.subject.end))
+            spans.add((prepositional.object.start, prepositional.object.end))
 
     constituents: list[ParserConstituent] = []
     for start, end in sorted(spans):

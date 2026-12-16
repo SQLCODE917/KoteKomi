@@ -26,8 +26,19 @@ class QuotedReportingArguments(BaseModel):
 
     speaker: SourceRange
     quotation: SourceRange
+    carrier: SourceRange
     speaker_head_token_id: str
     quotation_head_token_id: str
+
+
+class ContinuedQuotationAttribution(BaseModel):
+    """One later quotation block linked to its preceding reporting carrier."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    speaker: SourceRange
+    carrier: SourceRange
+    continuation: SourceRange
 
 
 def quoted_reporting_arguments(
@@ -47,12 +58,7 @@ def quoted_reporting_arguments(
     by_id = {token.token_id: token for token in tokens}
     if by_id.get(reporting_head.token_id) != reporting_head:
         raise ValueError("Quoted reporting head is absent from the linguistic evidence.")
-    for token in tokens:
-        if (
-            not 0 <= token.start < token.end <= len(source_text)
-            or source_text[token.start : token.end] != token.text
-        ):
-            raise ValueError("Quoted reporting token disagrees with the source text.")
+    _validate_tokens(source_text, tokens)
 
     children = children_by_head(tokens)
     dependents = children.get(reporting_head.token_id, ())
@@ -87,12 +93,92 @@ def quoted_reporting_arguments(
     quotation = _range(source_text, quotation_ids, by_id)
     if speaker.start < quotation.end and quotation.start < speaker.end:
         return None
+    carrier_ids = _subtree_token_ids(reporting_head, children) - quotation_ids
+    carrier = _range(source_text, carrier_ids, by_id)
     return QuotedReportingArguments(
         speaker=speaker,
         quotation=quotation,
+        carrier=carrier,
         speaker_head_token_id=speaker_head.token_id,
         quotation_head_token_id=quotation_head.token_id,
     )
+
+
+def continued_quotation_attribution(
+    *,
+    source_text: str,
+    event_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> ContinuedQuotationAttribution | None:
+    """Link an Event inside an adjacent later quotation to one prior speaker.
+
+    The prior sentence must satisfy the direct-quotation contract.
+    Its reporting carrier must be followed immediately by a new quoted block.
+    The Event head must occur inside that block.
+    """
+    by_id = {token.token_id: token for token in tokens}
+    if by_id.get(event_head.token_id) != event_head:
+        raise ValueError("Continued quotation head is absent from the linguistic evidence.")
+    _validate_tokens(source_text, tokens)
+    candidates: list[ContinuedQuotationAttribution] = []
+    for token in tokens:
+        if (
+            token.start >= event_head.start
+            or token.lemma.casefold() not in REPORTING_PREDICATE_LEMMAS
+        ):
+            continue
+        reported = quoted_reporting_arguments(
+            source_text=source_text,
+            reporting_head=token,
+            tokens=tokens,
+        )
+        if reported is None or reported.carrier.end > event_head.start:
+            continue
+        continuation = _adjacent_quotation(
+            source_text=source_text,
+            after=reported.carrier.end,
+            containing_start=event_head.start,
+            containing_end=event_head.end,
+        )
+        if continuation is None:
+            continue
+        candidates.append(
+            ContinuedQuotationAttribution(
+                speaker=reported.speaker,
+                carrier=reported.carrier,
+                continuation=continuation,
+            )
+        )
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def _adjacent_quotation(
+    *, source_text: str, after: int, containing_start: int, containing_end: int
+) -> SourceRange | None:
+    cursor = after
+    while cursor < len(source_text) and source_text[cursor].isspace():
+        cursor += 1
+    if cursor >= len(source_text):
+        return None
+    opening = source_text[cursor]
+    closing = _QUOTE_PAIRS.get(opening)
+    if closing is None:
+        return None
+    end = source_text.find(closing, max(cursor + 1, containing_end))
+    if end < 0 or not cursor < containing_start < containing_end <= end:
+        return None
+    return SourceRange(start=cursor, end=end + 1, text=source_text[cursor : end + 1])
+
+
+def _validate_tokens(source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]) -> None:
+    for token in tokens:
+        if (
+            not 0 <= token.start < token.end <= len(source_text)
+            or source_text[token.start : token.end] != token.text
+        ):
+            raise ValueError("Quoted reporting token disagrees with the source text.")
 
 
 def _name_token_ids(

@@ -489,6 +489,10 @@ Verify the direct-quotation boundary preserves the exact quoted `ccomp`, keeps t
 proper-name speaker while excluding its appositive title, reuses those ranges through
 selection and composition, and leaves unquoted complements on the general route with
 `uv run pytest packages/application/tests/test_quoted_reporting.py`.
+Verify the adjacent later quotation preserves the complete `build upon` subject and object,
+inherits only one immediately preceding direct-quotation carrier, and blocks intervening
+narration with
+`uv run pytest packages/application/tests/test_continued_quoted_statement.py packages/application/tests/test_quoted_reporting.py`.
 The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
 specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
 push and a second run attempt cannot generate calls. Compare the release digest, model,

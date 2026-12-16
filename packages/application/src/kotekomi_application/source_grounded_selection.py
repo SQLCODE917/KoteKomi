@@ -28,6 +28,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
 from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
@@ -533,6 +534,54 @@ def select_source_grounded_constituents(
                 selected_label_indexes=indexes,
             ),
             realized_roles=quoted_roles,
+        )
+
+    prepositional = prepositional_predicate_arguments(
+        source_text=source_text,
+        predicate_head=head,
+        tokens=tokens,
+    )
+    if prepositional is not None:
+        try:
+            prepositional_roles = (
+                _exact_role(
+                    DecontextualizationRoleKind.SUBJECT,
+                    tokens_by_id[prepositional.subject_head_token_id],
+                    prepositional.subject,
+                    inventory,
+                ),
+                _exact_role(
+                    DecontextualizationRoleKind.OBJECT,
+                    tokens_by_id[prepositional.object_head_token_id],
+                    prepositional.object,
+                    inventory,
+                ),
+            )
+        except SourceGroundedSelectionError as error:
+            return SourceGroundedSelectionResult(
+                event_id=event_id,
+                status=SourceGroundedSelectionStatus.BOUNDARY_GAP,
+                boundary_gap=error.gap,
+            )
+        answer_targets = {
+            conjunct.selected_label
+            for role_selection in prepositional_roles
+            for conjunct in role_selection.conjuncts
+        }
+        indexes = tuple(
+            ordinal
+            for ordinal, item in enumerate(inventory.constituents, 1)
+            if _label_for(inventory, item) in answer_targets
+        )
+        return SourceGroundedSelectionResult(
+            event_id=event_id,
+            status=SourceGroundedSelectionStatus.SELECTED,
+            answer=ConstituentSelectionAnswer(
+                event_id=event_id,
+                status=ConstituentSelectionStatus.SELECTED,
+                selected_label_indexes=indexes,
+            ),
+            realized_roles=prepositional_roles,
         )
 
     subject_heads = tuple(

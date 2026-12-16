@@ -50,7 +50,11 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
-from kotekomi_application.quoted_reporting import quoted_reporting_arguments
+from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
+from kotekomi_application.quoted_reporting import (
+    continued_quotation_attribution,
+    quoted_reporting_arguments,
+)
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_honorific
@@ -68,6 +72,7 @@ from kotekomi_application.trigger_scope_split import (
     REPORTING_PREDICATE_LEMMAS,
 )
 from kotekomi_application.trigger_time_qualifier import (
+    TriggerArguments,
     TriggerTimeQualifier,
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -1040,6 +1045,11 @@ def build_decontextualized_proposition(
         reporting_head=head,
         tokens=tokens,
     )
+    prepositional = prepositional_predicate_arguments(
+        source_text=source_text,
+        predicate_head=head,
+        tokens=tokens,
+    )
 
     object_dependents = tuple(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
@@ -1047,23 +1057,32 @@ def build_decontextualized_proposition(
     copula_dependents = tuple(token for token in dependents if token.dependency_relation == "cop")
     is_copular = bool(copula_dependents) and not object_dependents
 
-    try:
-        arguments = derive_trigger_arguments(
-            review_recipient=reviewed_recipient_id is not None,
-            event_id=event_id,
-            source_text=source_text,
-            tokens=tokens,
-            trigger_head_start=trigger_head_start,
-            trigger_head_end=trigger_head_end,
-        )
-    except TriggerTimeUnsupported:
-        return _held(
-            event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
-        )
+    if prepositional is None:
+        try:
+            arguments = derive_trigger_arguments(
+                review_recipient=reviewed_recipient_id is not None,
+                event_id=event_id,
+                source_text=source_text,
+                tokens=tokens,
+                trigger_head_start=trigger_head_start,
+                trigger_head_end=trigger_head_end,
+            )
+        except TriggerTimeUnsupported:
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
+            )
+    else:
+        arguments = TriggerArguments()
 
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
     )
+    if prepositional is not None:
+        subject_dependents = (
+            next(
+                token for token in tokens if token.token_id == prepositional.subject_head_token_id
+            ),
+        )
     bound = arguments.bound
     if bound is not None:
         # Recheck the frozen answer before resolving any identity. A wider
@@ -1179,6 +1198,12 @@ def build_decontextualized_proposition(
             role=DecontextualizationRoleKind.OBJECT,
             exact_fragment=quoted.quotation,
             object_value=quoted.quotation.text,
+        )
+    elif prepositional is not None:
+        object_role = DecontextualizedRole(
+            role=DecontextualizationRoleKind.OBJECT,
+            exact_fragment=prepositional.object,
+            object_value=prepositional.object.text,
         )
     else:
         try:
@@ -1324,6 +1349,15 @@ def build_decontextualized_proposition(
     modality = _modality(dependents)
 
     carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
+    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
+        continued = continued_quotation_attribution(
+            source_text=source_text,
+            event_head=head,
+            tokens=tokens,
+        )
+        if continued is not None:
+            carrier = continued.carrier
+            carrier_status = _ReportingCarrierStatus.COMPLETE
     if carrier_status is _ReportingCarrierStatus.PREDICATE_AMBIGUOUS:
         return _held(
             event_id,
