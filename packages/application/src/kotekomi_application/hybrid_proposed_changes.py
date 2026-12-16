@@ -64,6 +64,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     DiscourseRole,
     HybridExtractionPreview,
     MentionCandidate,
+    MentionInterpretation,
     Referentiality,
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
@@ -273,6 +274,14 @@ class _TypedTarget:
     record_json: dict[str, JsonValue]
 
 
+@dataclass(frozen=True)
+class _SourceNameContext:
+    candidates_by_id: dict[str, MentionCandidate]
+    support_by_segment_id: dict[str, EvidenceTarget]
+    mentions_by_candidate_id: dict[str, InterpretedSourceMention]
+    mentions_by_segment_id: dict[str, tuple[InterpretedSourceMention, ...]]
+
+
 def build_hybrid_proposal_plan_record(
     *,
     parent_preview_id: str,
@@ -326,12 +335,26 @@ def build_hybrid_proposal_plan(
     decisions: list[ProposalAdmissionDecision] = []
     traces: list[ExtractionStageTrace] = []
     trigger_by_id = {item.id: item for item in lineage.triggers.triggers}
+    source_names = _source_name_context(lineage)
+    selected_candidate_ids = set(
+        effective_mention_candidate_ids(
+            lineage.mentions.boundary_decisions,
+            lineage.mentions.boundary_adjudications,
+        )
+    )
+    typed_candidates = {
+        candidate.id: _typed_candidate(lineage, candidate.id, source_names)
+        for candidate in lineage.mentions.candidates
+    }
     for source_event in preview.source_grounded_events:
         trigger = trigger_by_id[source_event.trigger_id]
         entity_changes = _build_source_named_entity_changes(
             lineage=lineage,
             source_segment_ids={source_event.source_segment_id},
             provenance_activity_id=provenance_id,
+            source_names=source_names,
+            selected_candidate_ids=selected_candidate_ids,
+            typed_candidates=typed_candidates,
         )
         for entity_change in entity_changes:
             planned_by_id[entity_change.id] = entity_change
@@ -797,13 +820,10 @@ def _build_source_named_entity_changes(
     lineage: _Lineage,
     source_segment_ids: set[str],
     provenance_activity_id: str,
+    source_names: _SourceNameContext,
+    selected_candidate_ids: set[str],
+    typed_candidates: dict[str, _TypedTarget | None],
 ) -> tuple[PlannedProposedChange, ...]:
-    selected_candidate_ids = set(
-        effective_mention_candidate_ids(
-            lineage.mentions.boundary_decisions,
-            lineage.mentions.boundary_adjudications,
-        )
-    )
     typed_by_id: dict[str, _TypedTarget] = {}
     for candidate in lineage.mentions.candidates:
         if (
@@ -811,12 +831,14 @@ def _build_source_named_entity_changes(
             or candidate.id not in selected_candidate_ids
         ):
             continue
-        typed = _typed_candidate(lineage, candidate.id)
+        typed = typed_candidates[candidate.id]
         if typed is not None:
             typed_by_id[typed.record_id] = typed
     changes: list[PlannedProposedChange] = []
     for typed in sorted(typed_by_id.values(), key=lambda item: item.record_id):
-        candidate_id = _canonical_candidate_id(lineage, typed.record_id)
+        candidate_id = _canonical_candidate_id(
+            lineage, typed.record_id, typed_candidates=typed_candidates
+        )
         changes.append(
             _planned_change(
                 provenance_activity_id=provenance_activity_id,
@@ -826,7 +848,9 @@ def _build_source_named_entity_changes(
                     "record_type": typed.record_type,
                     "stable_label": typed.record_id,
                     "record": typed.record_json,
-                    "evidence": _candidate_evidence_json(lineage, candidate_id),
+                    "evidence": _candidate_evidence_json(
+                        lineage, candidate_id, source_names=source_names
+                    ),
                     "hybrid_lineage": _typed_candidate_lineage_json(
                         lineage,
                         candidate_id,
@@ -840,60 +864,47 @@ def _build_source_named_entity_changes(
 def _typed_candidate(
     lineage: _Lineage,
     candidate_id: str,
+    source_names: _SourceNameContext,
 ) -> _TypedTarget | None:
-    candidates = {item.id: item for item in lineage.mentions.candidates}
-    candidate = candidates.get(candidate_id)
+    candidate = source_names.candidates_by_id.get(candidate_id)
     if candidate is None:
         raise ValueError("HP-7 semantic target references an unknown MentionCandidate.")
-    interpretations = [
-        item for item in lineage.mentions.interpretations if item.candidate_id == candidate.id
-    ]
-    if len(interpretations) != 1:
+    interpreted = source_names.mentions_by_candidate_id.get(candidate.id)
+    if interpreted is None:
         return None
-    interpretation = interpretations[0]
-    if interpretation.referentiality is not Referentiality.SPECIFIC_ENTITY:
+    if interpreted.referentiality is not Referentiality.SPECIFIC_ENTITY:
         return None
-    segment = _candidate_source_segment(lineage, candidate)
-    interpreted_mentions = tuple(
-        InterpretedSourceMention(
-            candidate_id=item.id,
-            source_segment_id=item.source_segment_id,
-            start=item.start,
-            end=item.end,
-            text=item.text,
-            referentiality=other.referentiality,
-            contextual_kind=other.contextual_kind,
-            discourse_role=other.discourse_role,
-        )
-        for item in lineage.mentions.candidates
-        for other in lineage.mentions.interpretations
-        if item.source_segment_id == candidate.source_segment_id and other.candidate_id == item.id
-    )
+    support = source_names.support_by_segment_id.get(candidate.source_segment_id)
+    if support is None:
+        raise ValueError("HP-7 candidate support SourceSegment is missing.")
+    source_text = support.exact_text
+    if hashlib.sha256(source_text.encode()).hexdigest() != candidate.source_text_sha256:
+        raise ValueError("HP-7 candidate support SourceSegment digest changed.")
     source_name = evaluate_source_name_admission(
-        source_text=segment.exact_text,
-        candidate=next(item for item in interpreted_mentions if item.candidate_id == candidate.id),
-        mentions=interpreted_mentions,
+        source_text=source_text,
+        candidate=interpreted,
+        mentions=source_names.mentions_by_segment_id[candidate.source_segment_id],
     )
     if not source_name.admitted:
         return None
     name, identity = _resolved_name(lineage.references, candidate)
-    if interpretation.contextual_kind is ContextualKind.PERSON:
+    if interpreted.contextual_kind is ContextualKind.PERSON:
         record_id = _id("act", lineage.preview.representation_id, identity)
         record = Actor(id=record_id, name=name).model_dump(
             mode="json", exclude={"created_at", "updated_at"}
         )
         return _TypedTarget("Actor", record_id, cast(dict[str, JsonValue], record))
-    is_organization = interpretation.contextual_kind in {
+    is_organization = interpreted.contextual_kind in {
         ContextualKind.ORGANIZATION,
         ContextualKind.GOVERNMENT,
     } or (
-        interpretation.contextual_kind is ContextualKind.GEOPOLITICAL_ENTITY
-        and interpretation.discourse_role in {DiscourseRole.ACTOR, DiscourseRole.PARTICIPANT}
+        interpreted.contextual_kind is ContextualKind.GEOPOLITICAL_ENTITY
+        and interpreted.discourse_role in {DiscourseRole.ACTOR, DiscourseRole.PARTICIPANT}
     )
     if not is_organization:
         return None
     record_id = _id("org", lineage.preview.representation_id, identity)
-    organization_type = interpretation.contextual_kind.value
+    organization_type = interpreted.contextual_kind.value
     record = Organization(
         id=record_id,
         name=name,
@@ -902,10 +913,15 @@ def _typed_candidate(
     return _TypedTarget("Organization", record_id, cast(dict[str, JsonValue], record))
 
 
-def _canonical_candidate_id(lineage: _Lineage, record_id: str) -> str:
+def _canonical_candidate_id(
+    lineage: _Lineage,
+    record_id: str,
+    *,
+    typed_candidates: dict[str, _TypedTarget | None],
+) -> str:
     matches: list[tuple[bool, int, str]] = []
     for ordinal, candidate in enumerate(lineage.mentions.candidates):
-        typed = _typed_candidate(lineage, candidate.id)
+        typed = typed_candidates[candidate.id]
         if typed is None or typed.record_id != record_id:
             continue
         resolved_name, _ = _resolved_name(lineage.references, candidate)
@@ -918,6 +934,8 @@ def _canonical_candidate_id(lineage: _Lineage, record_id: str) -> str:
 def _candidate_evidence_json(
     lineage: _Lineage,
     candidate_id: str,
+    *,
+    source_names: _SourceNameContext | None = None,
 ) -> dict[str, JsonValue]:
     candidate = next(
         (item for item in lineage.mentions.candidates if item.id == candidate_id),
@@ -937,9 +955,28 @@ def _candidate_evidence_json(
     )
     if view is None:
         raise ValueError("HP-7 candidate evidence TextView is missing.")
-    segment = _candidate_source_segment(lineage, candidate)
-    start = node.start_char + segment.start_char + candidate.start
-    end = node.start_char + segment.start_char + candidate.end
+    if source_names is None:
+        segment = _candidate_source_segment(lineage, candidate)
+        segment_start = node.start_char + segment.start_char
+        segment_text = segment.exact_text
+    else:
+        support = source_names.support_by_segment_id.get(candidate.source_segment_id)
+        if support is None:
+            raise ValueError("HP-7 candidate support SourceSegment is missing.")
+        if (
+            support.source_id != lineage.source_id
+            or support.document_id != lineage.document_id
+            or support.representation_id != lineage.preview.representation_id
+            or support.text_view_id != view.id
+            or support.node_ids != (node.id,)
+        ):
+            raise ValueError("HP-7 candidate support SourceSegment scope changed.")
+        segment_start = support.start_char
+        segment_text = support.exact_text
+    if segment_text[candidate.start : candidate.end] != candidate.text:
+        raise ValueError("HP-7 candidate evidence does not match its SourceSegment.")
+    start = segment_start + candidate.start
+    end = segment_start + candidate.end
     if view.text[start:end] != candidate.text:
         raise ValueError("HP-7 candidate evidence does not replay exact source characters.")
     return {
@@ -960,6 +997,13 @@ def _candidate_evidence_json(
 
 
 def _candidate_source_segment(lineage: _Lineage, candidate: MentionCandidate) -> SourceSegment:
+    segment = _candidate_source_segments(lineage).get(candidate.source_segment_id)
+    if segment is None:
+        raise ValueError("HP-7 candidate evidence SourceSegment is missing.")
+    return segment
+
+
+def _candidate_source_segments(lineage: _Lineage) -> dict[str, SourceSegment]:
     node = next(
         (item for item in lineage.bundle.nodes if item.id == lineage.preview.paragraph_node_id),
         None,
@@ -973,18 +1017,57 @@ def _candidate_source_segment(lineage: _Lineage, candidate: MentionCandidate) ->
     if view is None:
         raise ValueError("HP-7 candidate evidence TextView is missing.")
     paragraph_text = view.text[node.start_char : node.end_char]
-    segment = next(
-        (
-            item
-            for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
-            if hybrid_source_segment_id(lineage.preview.representation_id, node.id, item)
-            == candidate.source_segment_id
-        ),
-        None,
+    return {
+        hybrid_source_segment_id(lineage.preview.representation_id, node.id, item): item
+        for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
+    }
+
+
+def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
+    candidates_by_id = {item.id: item for item in lineage.mentions.candidates}
+    interpretations_by_candidate_id: dict[str, list[MentionInterpretation]] = {}
+    for interpretation in lineage.mentions.interpretations:
+        interpretations_by_candidate_id.setdefault(interpretation.candidate_id, []).append(
+            interpretation
+        )
+    mentions_by_candidate_id: dict[str, InterpretedSourceMention] = {}
+    mentions_by_segment_id: dict[str, list[InterpretedSourceMention]] = {}
+    for candidate in lineage.mentions.candidates:
+        interpretations = interpretations_by_candidate_id.get(candidate.id, [])
+        if len(interpretations) != 1:
+            continue
+        interpretation = interpretations[0]
+        interpreted = InterpretedSourceMention(
+            candidate_id=candidate.id,
+            source_segment_id=candidate.source_segment_id,
+            start=candidate.start,
+            end=candidate.end,
+            text=candidate.text,
+            referentiality=interpretation.referentiality,
+            contextual_kind=interpretation.contextual_kind,
+            discourse_role=interpretation.discourse_role,
+        )
+        mentions_by_candidate_id[candidate.id] = interpreted
+        mentions_by_segment_id.setdefault(candidate.source_segment_id, []).append(interpreted)
+    support_by_segment_id: dict[str, EvidenceTarget] = {}
+    for source_event in lineage.preview.source_grounded_events:
+        support = lineage.evidence_by_id[source_event.mention.support_evidence_target_id]
+        if (
+            hashlib.sha256(support.exact_text.encode()).hexdigest()
+            != source_event.source_text_sha256
+        ):
+            raise ValueError("HP-7 source Event support digest changed.")
+        existing = support_by_segment_id.setdefault(source_event.source_segment_id, support)
+        if existing != support:
+            raise ValueError("HP-7 source segment has conflicting support evidence.")
+    return _SourceNameContext(
+        candidates_by_id=candidates_by_id,
+        support_by_segment_id=support_by_segment_id,
+        mentions_by_candidate_id=mentions_by_candidate_id,
+        mentions_by_segment_id={
+            segment_id: tuple(mentions) for segment_id, mentions in mentions_by_segment_id.items()
+        },
     )
-    if segment is None:
-        raise ValueError("HP-7 candidate evidence SourceSegment is missing.")
-    return segment
 
 
 def _resolved_name(
