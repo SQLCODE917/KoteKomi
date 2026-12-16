@@ -541,3 +541,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - Follow [Preserve explicit transfers during Event selection](2026-12-15-transfer-similarity.md).
 - Run `uv run pytest packages/application/tests/test_hybrid_event_semantics_preview.py packages/application/tests/test_recipient_roles.py packages/pipelines/tests/test_recipient_review.py`.
 - Check both word orders, a genuine comparison, a missing recipient, a selected noun and a malformed answer. Verify both original judgments and the final reason. Compare reviewed proposals with the same captured inputs on both revisions.
+
+## 34. Transitive verbs and similarity
+
+- Follow [Resolve conflicting judgments on transitive verbs](2026-12-15-standing-similarity.md).
+- Run `uv run pytest packages/application/tests/test_hybrid_event_semantics_preview.py packages/pipelines/tests/test_recipient_review.py packages/pipelines/tests/test_event_trigger_stage_local.py`.
+- Compare the same conflicting judgments for an ordinary object, an explicit pairing, passive voice, a standing comparison, a linked noun and a failed answer. Check the retained verb, trace reason and original judgments.
+- Reopen saved proposals and distinguish missing triggers, holds and complete statements. Keep the unfamiliar cases separate.
