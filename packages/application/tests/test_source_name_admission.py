@@ -58,6 +58,27 @@ def test_holds_appositive_job_title_but_keeps_the_preceding_person_name() -> Non
     assert title_result.reason is SourceNameAdmissionReason.APPOSITIVE_ROLE
 
 
+def test_holds_a_combined_person_and_title_span_but_keeps_the_nested_name() -> None:
+    source = "said Jamie Gade, Social Determinants of Health Coordinator."
+    name = _mention(source, "Jamie Gade", candidate_id="mnc_name")
+    combined = _mention(
+        source,
+        "Jamie Gade, Social Determinants of Health Coordinator",
+        candidate_id="mnc_combined",
+    )
+
+    name_result = evaluate_source_name_admission(
+        source_text=source, candidate=name, mentions=(name, combined)
+    )
+    combined_result = evaluate_source_name_admission(
+        source_text=source, candidate=combined, mentions=(name, combined)
+    )
+
+    assert name_result.admitted is True
+    assert combined_result.admitted is False
+    assert combined_result.reason is SourceNameAdmissionReason.COMPOSITE_PERSON_SPAN
+
+
 def test_keeps_two_comma_separated_people_when_both_are_participants() -> None:
     source = "Jamie Gade, Morgan Lee joined the meeting."
     first = _mention(source, "Jamie Gade", candidate_id="mnc_first")
