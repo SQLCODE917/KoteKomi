@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '12c456b50b7db997ae2008a3c07464489cf12c34' &&
+      github.event.before == '73f05ec1a62869662cf00fe296751254ee1cca5c' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -40,6 +40,7 @@ jobs:
       - name: Check the release route and budget offline
         run: |
           .venv/bin/python -m pytest -q packages/application/tests/test_hybrid_mention_preview.py \
+            packages/application/tests/test_source_name_admission.py \
             packages/pipelines/tests/test_release_experiment.py \
             packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document
@@ -51,7 +52,7 @@ jobs:
       - name: Check source-name admission on the public release with GPT-5.4 mini
         env:
           HF_HUB_OFFLINE: "1"
-          # Carry forward the full bound from #49 and #50.
-          PRIOR_COST_UNITS: "33348150"
+          # Include #49, #50 and the first #51 measurement (run 49852372849).
+          PRIOR_COST_UNITS: "45916275"
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: .venv/bin/python -I scripts/evaluate_release.py

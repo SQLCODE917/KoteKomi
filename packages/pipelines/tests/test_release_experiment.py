@@ -60,7 +60,7 @@ def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forwar
 
     assert "branches: [feature/ledger-47-name-boundaries]" in workflow
     assert "paths: [.github/workflows/ledger-experiment.yml]" in workflow
-    assert "github.event.before == '12c456b50b7db997ae2008a3c07464489cf12c34'" in workflow
+    assert "github.event.before == '73f05ec1a62869662cf00fe296751254ee1cca5c'" in workflow
     assert "github.run_attempt == 1" in workflow
-    assert 'PRIOR_COST_UNITS: "33348150"' in workflow
+    assert 'PRIOR_COST_UNITS: "45916275"' in workflow
     assert "feature/ledger-47-mention-contract" not in workflow
