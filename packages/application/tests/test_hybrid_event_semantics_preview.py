@@ -370,20 +370,22 @@ class _MentionProposer:
         self.mentions = mentions
 
     def propose(self, proposal_input: MentionProposalInput) -> MentionProposalBatch:
-        segment = proposal_input.source_segments[0]
         proposals: list[MentionProposal] = []
-        for text, kind in self.mentions:
-            start = segment.exact_text.index(text)
-            proposals.append(
-                MentionProposal(
-                    segment.label,
-                    text,
-                    start,
-                    start + len(text),
-                    (kind,),
-                    0.95,
+        for segment in proposal_input.source_segments:
+            for text, kind in self.mentions:
+                if text not in segment.exact_text:
+                    continue
+                start = segment.exact_text.index(text)
+                proposals.append(
+                    MentionProposal(
+                        segment.label,
+                        text,
+                        start,
+                        start + len(text),
+                        (kind,),
+                        0.95,
+                    )
                 )
-            )
         return MentionProposalBatch(
             proposer_id="fixture-gliner",
             model_id="fixture-gliner",
@@ -455,7 +457,9 @@ class _Runtime:
         rendered = task.rendered_input
         if b"task: propose_mentions" in rendered:
             output = b"".join(
-                f"mention: s1 | {kind} | {text}\n".encode() for text, kind in self.mentions
+                f"mention: s1 | {kind} | {text}\n".encode()
+                for text, kind in self.mentions
+                if text.encode() in rendered
             )
         elif b"task: interpret_mention" in rendered:
             candidate_text = next(
@@ -1689,6 +1693,34 @@ def test_identity_proposals_hold_an_appositive_title_and_keep_the_person_name() 
         if item.proposed_json.get("record_type") == "Actor"
     ]
     assert [item["name"] for item in actors] == ["Jamie Gade"]
+
+
+def test_identity_proposal_cache_does_not_require_event_support_for_every_mention() -> None:
+    text = "Events\nJamie Gade said the plan works. Pat Lee attended."
+    mentions = (("Jamie Gade", "person"), ("Pat Lee", "person"))
+    runtime = _Runtime(
+        mentions=mentions,
+        trigger_output=b"event: o8 | statement\n",
+        semantic_output=(
+            b"frame: unresolved\nreason: No governed frame represents this statement.\n"
+        ),
+    )
+
+    ledger, archive, hp4 = _run_to_triggers(
+        text,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"said": UniversalPartOfSpeech.VERB}),
+    )
+    hp6 = _run_semantics(ledger, archive, hp4, runtime)
+    plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+
+    actor_names = [
+        cast(JsonObject, item.proposed_json["record"])["name"]
+        for item in plan.proposed_changes
+        if item.proposed_json.get("record_type") == "Actor"
+    ]
+    assert "Pat Lee" not in actor_names
 
 
 def test_unavailable_linguistic_resource_stops_trigger_work_before_qwen() -> None:
