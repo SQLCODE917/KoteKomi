@@ -50,6 +50,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_honorific
@@ -1034,6 +1035,11 @@ def build_decontextualized_proposition(
         start=head.start, end=head.end, text=source_text[head.start : head.end]
     )
     dependents = direct_dependents(head, tokens)
+    quoted = quoted_reporting_arguments(
+        source_text=source_text,
+        reporting_head=head,
+        tokens=tokens,
+    )
 
     object_dependents = tuple(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
@@ -1165,23 +1171,33 @@ def build_decontextualized_proposition(
             )
 
     object_role: DecontextualizedRole | None = None
-    try:
-        clause = derive_clause_content(
-            source_text=source_text,
-            tokens=tokens,
-            trigger_span=(trigger_head_start, trigger_head_end),
+    clause = None
+    pair = None
+    phrase = None
+    if quoted is not None:
+        object_role = DecontextualizedRole(
+            role=DecontextualizationRoleKind.OBJECT,
+            exact_fragment=quoted.quotation,
+            object_value=quoted.quotation.text,
         )
-    except ObjectComplementUnsupported:
-        return _held(
-            event_id,
-            source_text_sha256,
-            DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
-        )
-    pair = arguments.partners
-    phrase = pair.phrase if pair is not None else clause.phrase if clause else None
-    if bound is not None:
-        phrase = bound.object_range
-    if phrase is not None:
+    else:
+        try:
+            clause = derive_clause_content(
+                source_text=source_text,
+                tokens=tokens,
+                trigger_span=(trigger_head_start, trigger_head_end),
+            )
+        except ObjectComplementUnsupported:
+            return _held(
+                event_id,
+                source_text_sha256,
+                DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
+            )
+        pair = arguments.partners
+        phrase = pair.phrase if pair is not None else clause.phrase if clause else None
+        if bound is not None:
+            phrase = bound.object_range
+    if object_role is None and phrase is not None:
         # A resolved name inside a phrase cannot stand for its full content.
         object_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.OBJECT,
@@ -1190,7 +1206,7 @@ def build_decontextualized_proposition(
             partners=pair.names if pair is not None else None,
             action_verb=clause.action_verb if clause else None,
         )
-    elif is_copular:
+    elif object_role is None and is_copular:
         copula = copula_dependents[0]
         relation_label = copula.text.casefold()
         relation_range = SourceRange(
@@ -1203,7 +1219,7 @@ def build_decontextualized_proposition(
             ),
             object_value=source_text[head.start : head.end],
         )
-    elif object_dependents:
+    elif object_role is None and object_dependents:
         object_token = object_dependents[0]
         if _has_coordination(object_token, tokens):
             return _held(

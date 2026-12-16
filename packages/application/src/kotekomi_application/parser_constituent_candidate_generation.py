@@ -26,6 +26,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
@@ -326,6 +327,14 @@ def build_constituent_candidate_inventory(
         recipient = recipient_arguments(head, tokens, children_by_head(tokens), source_text)
         if recipient:
             spans.add((recipient.object_range.start, recipient.object_range.end))
+        quoted = quoted_reporting_arguments(
+            source_text=source_text,
+            reporting_head=head,
+            tokens=tokens,
+        )
+        if quoted is not None:
+            spans.add((quoted.speaker.start, quoted.speaker.end))
+            spans.add((quoted.quotation.start, quoted.quotation.end))
 
     constituents: list[ParserConstituent] = []
     for start, end in sorted(spans):
