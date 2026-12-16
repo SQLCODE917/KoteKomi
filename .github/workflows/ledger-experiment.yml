@@ -3,7 +3,7 @@ name: Ledger experiment
 # One authorized transition. Updates to the results, PR CI and reruns cannot launch it.
 on:
   push:
-    branches: [feature/ledger-47-release-baseline]
+    branches: [feature/ledger-47-mention-contract]
     paths: [.github/workflows/ledger-experiment.yml]
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '76daf676e0973c05d12e4cdd224bfb35a0d8dcc3' &&
+      github.event.before == '50b69725087bc0c072c0398c354fb510237b3f82' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -39,7 +39,8 @@ jobs:
           uv sync --frozen
       - name: Check the release route and budget offline
         run: |
-          .venv/bin/python -m pytest -q packages/pipelines/tests/test_release_experiment.py \
+          .venv/bin/python -m pytest -q packages/application/tests/test_hybrid_mention_preview.py \
+            packages/pipelines/tests/test_release_experiment.py \
             packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document
       - name: Install and verify pinned specialists
@@ -47,10 +48,10 @@ jobs:
           printf '[model_resources]\nroot = "%s"\n' "$RELEASE_MODELS" > "$RUNNER_TEMP/release.toml"
           .venv/bin/kotekomi --config "$RUNNER_TEMP/release.toml" model resources install \
             --resource gliner --resource stanza
-      - name: Evaluate the public release once with GPT-5.4 mini
+      - name: Compare two mention prompts on the public release with GPT-5.4 mini
         env:
           HF_HUB_OFFLINE: "1"
-          # Run 49812045098 stopped in preflight. No key access or generation.
-          PRIOR_COST_UNITS: "0"
+          # Carry forward the full bound from #49 (49812980153).
+          PRIOR_COST_UNITS: "10270050"
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: .venv/bin/python -I scripts/evaluate_release.py

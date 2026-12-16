@@ -825,6 +825,37 @@ def test_same_segment_interpretation_failure_is_recorded_once_and_reused() -> No
     assert result.preview.interpretations == ()
 
 
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        (b"candidate: c2", "interpretation_candidate_label_unknown"),
+        (b"support: s99", "interpretation_support_label_unknown"),
+        (b"contextual_kind: invented", "interpretation_output_unavailable"),
+    ],
+)
+def test_unknown_interpretation_labels_remain_held(field: bytes, reason: str) -> None:
+    class BadLabelRuntime(FixtureModelRuntime):
+        def run_model_task(self, task: ModelTaskRequest) -> ModelTaskResponse:
+            response = super().run_model_task(task)
+            if task.task_type != "hybrid_mention_interpretation":
+                return response
+            key = field.partition(b":")[0] + b":"
+            return ModelTaskResponse(
+                b"\n".join(
+                    field if line.startswith(key) else line
+                    for line in response.raw_output.splitlines()
+                ),
+                response.execution_receipt,
+            )
+
+    result = _run(FixtureLedger(), FixtureArchive(), FixtureProposer(), BadLabelRuntime())
+    assert result.preview.interpretations == ()
+    failures = [
+        t.diagnostics for t in result.preview.traces if t.stage_id == "mention_interpretation"
+    ]
+    assert failures == [(reason,)]
+
+
 def test_invalid_interpretation_preserves_candidate_and_publishes_partial_preview() -> None:
     ledger = FixtureLedger()
 

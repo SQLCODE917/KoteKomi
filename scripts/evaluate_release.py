@@ -1,4 +1,4 @@
-"""Run the fixed public #49 comparison. Never read operator state or accept reviews."""
+"""Compare mention instructions on the public release in disposable state."""
 
 # pyright: reportPrivateUsage=false
 
@@ -21,6 +21,7 @@ from kotekomi_adapters import (
 from kotekomi_adapters.openai_budget import ONE_DOLLAR, OpenAIExperimentBudget
 from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL, OpenAIModelRuntime
 from kotekomi_adapters.sqlite_knowledge_graph_retrieval import SQLiteKnowledgeGraphRetrievalAdapter
+from kotekomi_application import hybrid_mention_preview
 from kotekomi_application import knowledge_graph_retrieval as graph
 from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkerEvidence,
@@ -30,7 +31,13 @@ from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkingInput,
     HybridEntityGroundingPreview,
 )
-from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
+from kotekomi_application.hybrid_mention_interpretation import (
+    ContextualKind,
+    DiscourseRole,
+    HybridExtractionPreview,
+    MentionCandidate,
+    Referentiality,
+)
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_pipelines import cli, model_runtime
 from kotekomi_pipelines.cli import _RetrievalValidationTokenizer
@@ -49,6 +56,34 @@ PDF = Path(
 )
 DIGEST = "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
 NAMES = ("Johnson County Public Health", "Danielle Pettit-Majewski", "Jamie Gade", "HealthyJoCo")
+
+
+_original_input = hybrid_mention_preview._interpretation_task_input
+
+
+def constrained_input(
+    candidate: MentionCandidate,
+    source_segment_label: str,
+    ontology_card_bytes: bytes,
+    card_digest: str,
+) -> bytes:
+    original = _original_input(candidate, source_segment_label, ontology_card_bytes, card_digest)
+    return original + answer_instructions(source_segment_label)
+
+
+def answer_instructions(source_segment_label: str) -> bytes:
+    return (
+        "\n\nReturn exactly five plain text lines in this order. "
+        "Copy the first and last lines literally. Replace each bracketed list with "
+        "one listed value, without brackets, pipes, quotes or explanation. "
+        "Use unclear for an uncertain judgment. A label, date, or list of distinct names "
+        "alone does not establish a single specific entity.\n"
+        "candidate: c1\n"
+        f"referentiality: [{'|'.join(Referentiality)}]\n"
+        f"contextual_kind: [{'|'.join(ContextualKind)}]\n"
+        f"discourse_role: [{'|'.join(DiscourseRole)}]\n"
+        f"support: {source_segment_label}\n"
+    ).encode()
 
 
 class NoLinks:
@@ -93,11 +128,30 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
     if result.ingestion_code or not run or result.composition_error:
         raise RuntimeError("Ingestion or composition failed.")
     paragraphs = load_paragraph_inputs(ledger, archive, ingestion_run_id=run)
+    with sqlite_ledger_transaction(ledger) as repository:
+        runs = {r.id: r for r in repository.list_model_runs()}
     for paragraph in paragraphs:
         mentions = paragraph.stage_outputs.get("hp1_mentions")
         if not isinstance(mentions, HybridExtractionPreview):
             raise RuntimeError("Missing mention evidence.")
         labels = {c.id: c.text for c in mentions.candidates}
+        for trace in mentions.traces:
+            if trace.stage_id != "mention_interpretation":
+                continue
+            execution = next(runs[key] for key in trace.execution_record_ids if key in runs)
+            name = trace.input["candidate_text"]
+            emit(
+                mention=name,
+                node=paragraph.paragraph_node_id,
+                segment=trace.input["candidate_source_label"],
+                run=execution.id,
+                parse=execution.status.value,
+                error=execution.error_message,
+                mapping=trace.diagnostics,
+                outcome=trace.output,
+            )
+            if name in ("Jamie Gade", "HealthyJoCo"):
+                emit(public_input=trace.input["model_visible_input"], run=execution.id)
         grounding = paragraph.stage_outputs.get("hp3_grounding")
         standing = paragraph.stage_outputs.get("hp10_standing_facts")
         emit(
@@ -149,8 +203,8 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
             )
             emit(proposals=changes, assertions=len(repository.list_assertions()))
             for change in repository.list_proposed_changes():
-                if change.proposed_json["record_type"] == "Assertion":
-                    emit(assertion_proposal=change.proposed_json["record"])
+                if change.proposed_json["record_type"] != "Event":
+                    emit(proposal=change.proposed_json)
             for name in NAMES:
                 answer = graph.query_knowledge_graph(
                     graph.QueryKnowledgeGraphCommand(seed_text=name),
@@ -216,8 +270,19 @@ def main() -> None:
     prior = int(os.environ["PRIOR_COST_UNITS"])
     budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
     try:
+        models = Path(os.environ["RELEASE_MODELS"]).resolve()
+        # Reproduce the #49 task bytes first. Both arms use the same live provider
+        # and budget, with separate disposable Ledgers and no scripted answers.
         with TemporaryDirectory() as temp:
-            evaluate(Path(temp), Path(os.environ["RELEASE_MODELS"]).resolve(), budget)
+            emit(arm="original")
+            evaluate(Path(temp), models, budget)
+        emit(control_calls=budget.completed, control_units=budget.committed)
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(hybrid_mention_preview, "_interpretation_task_input", constrained_input),
+        ):
+            emit(arm="constrained")
+            evaluate(Path(temp), models, budget)
     finally:
         emit(
             model=OPENAI_MODEL,

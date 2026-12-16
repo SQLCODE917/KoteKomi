@@ -4,8 +4,13 @@ import hashlib
 
 import pytest
 from kotekomi_application.hybrid_entity_grounding import EntityLinkingInput, EntityLinkMention
+from kotekomi_application.hybrid_mention_interpretation import (
+    ContextualKind,
+    DiscourseRole,
+    Referentiality,
+)
 
-from scripts.evaluate_release import NoLinks, main
+from scripts.evaluate_release import NoLinks, answer_instructions, main
 
 
 def test_no_match_preserves_both_occurrences() -> None:
@@ -36,3 +41,14 @@ def test_exhausted_or_negative_prior_cost_stops_before_extraction(
         monkeypatch.setenv("PRIOR_COST_UNITS", value)
         with pytest.raises(ValueError, match="positive budget"):
             main()
+
+
+def test_experiment_offers_only_parser_choices_and_the_current_support() -> None:
+    for label in ("s1", "s12"):
+        assert answer_instructions(label).decode().splitlines()[-5:] == [
+            "candidate: c1",
+            f"referentiality: [{'|'.join(Referentiality)}]",
+            f"contextual_kind: [{'|'.join(ContextualKind)}]",
+            f"discourse_role: [{'|'.join(DiscourseRole)}]",
+            f"support: {label}",
+        ]
