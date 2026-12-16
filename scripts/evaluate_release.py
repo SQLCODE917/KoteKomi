@@ -23,12 +23,15 @@ from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL, OpenAIModelRunt
 from kotekomi_adapters.sqlite_knowledge_graph_retrieval import SQLiteKnowledgeGraphRetrievalAdapter
 from kotekomi_application import knowledge_graph_retrieval as graph
 from kotekomi_application.hybrid_entity_grounding import (
+    EntityLinkerEvidence,
     EntityLinkerIdentity,
     EntityLinkingBatch,
     EntityLinkingExecution,
     EntityLinkingInput,
+    HybridEntityGroundingPreview,
 )
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
+from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_pipelines import cli, model_runtime
 from kotekomi_pipelines.cli import _RetrievalValidationTokenizer
 from kotekomi_pipelines.event_review_workflow import build_event_review_packet
@@ -62,7 +65,21 @@ class NoLinks:
 
     def link(self, request: EntityLinkingInput) -> EntityLinkingExecution:
         batch = EntityLinkingBatch(
-            identity=self.identity, load_elapsed_ms=0, inference_elapsed_ms=0, evidences=()
+            identity=self.identity,
+            load_elapsed_ms=0,
+            inference_elapsed_ms=0,
+            evidences=tuple(
+                EntityLinkerEvidence(
+                    candidate_id=item.candidate_id,
+                    returned_text=item.text,
+                    start=item.start,
+                    end=item.end,
+                    coarse_mention_type=None,
+                    candidates=(),
+                    linked_entity_classes=None,
+                )
+                for item in request.mentions
+            ),
         )
         return EntityLinkingExecution(batch=batch, raw_output=batch.model_dump_json().encode())
 
@@ -81,7 +98,18 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
         if not isinstance(mentions, HybridExtractionPreview):
             raise RuntimeError("Missing mention evidence.")
         labels = {c.id: c.text for c in mentions.candidates}
+        grounding = paragraph.stage_outputs.get("hp3_grounding")
+        standing = paragraph.stage_outputs.get("hp10_standing_facts")
         emit(
+            grounding=[
+                (labels.get(i.candidate_id), i.status.value, i.reason.value)
+                for i in grounding.eligibility
+            ]
+            if isinstance(grounding, HybridEntityGroundingPreview)
+            else None,
+            standing=[(d.disposition.value, d.reason_codes) for d in standing.decisions]
+            if isinstance(standing, StandingFactPlan)
+            else None,
             kinds=[
                 (labels[i.candidate_id], i.contextual_kind.value, i.referentiality.value)
                 for i in mentions.interpretations
@@ -120,6 +148,9 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
                 str(x.proposed_json["record_type"]) for x in repository.list_proposed_changes()
             )
             emit(proposals=changes, assertions=len(repository.list_assertions()))
+            for change in repository.list_proposed_changes():
+                if change.proposed_json["record_type"] == "Assertion":
+                    emit(assertion_proposal=change.proposed_json["record"])
             for name in NAMES:
                 answer = graph.query_knowledge_graph(
                     graph.QueryKnowledgeGraphCommand(seed_text=name),
@@ -182,7 +213,8 @@ def evaluate(root: Path, models: Path, budget: OpenAIExperimentBudget) -> None:
 def main() -> None:
     if not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit("Missing repository key.")
-    budget = OpenAIExperimentBudget()
+    prior = int(os.environ["PRIOR_COST_UNITS"])
+    budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
     try:
         with TemporaryDirectory() as temp:
             evaluate(Path(temp), Path(os.environ["RELEASE_MODELS"]).resolve(), budget)
@@ -197,6 +229,7 @@ def main() -> None:
             failure=budget.failure,
             outstanding=budget.reserved / ONE_DOLLAR,
             usd_bound=budget.committed / ONE_DOLLAR,
+            total_usd_bound=(prior + budget.committed) / ONE_DOLLAR,
         )
 
 

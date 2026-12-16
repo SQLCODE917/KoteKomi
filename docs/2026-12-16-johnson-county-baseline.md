@@ -183,7 +183,8 @@ Settle from provider usage at the [standard rates](https://developers.openai.com
 of $0.75 and $4.50 per million input and output tokens, counting cached inputs at full
 price. An interrupted generation keeps its reservation. Stop on a provider error or if
 the next reservation would exceed $1. The limit covers this experiment including retries.
-A new process has no knowledge of earlier charges. Never restart with a fresh allowance.
+Set PRIOR_COST_UNITS to all earlier reservations and settled costs in hundredths of a microdollar.
+A new process deducts this amount before admission. Never restart with a fresh allowance.
 Check the Actions log first. If prior spend cannot be bounded, hold the run.
 
 For later #47 experiments, verify rates and prior runs before selecting a new authorized

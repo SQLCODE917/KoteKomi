@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '4c6f6cd80f759686404282ae56901d3409d794e4' &&
+      github.event.before == '76daf676e0973c05d12e4cdd224bfb35a0d8dcc3' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -39,7 +39,8 @@ jobs:
           uv sync --frozen
       - name: Check the release route and budget offline
         run: |
-          .venv/bin/python -m pytest -q packages/pipelines/tests/test_openai_extraction.py \
+          .venv/bin/python -m pytest -q packages/pipelines/tests/test_release_experiment.py \
+            packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document
       - name: Install and verify pinned specialists
         run: |
@@ -49,5 +50,7 @@ jobs:
       - name: Evaluate the public release once with GPT-5.4 mini
         env:
           HF_HUB_OFFLINE: "1"
+          # Run 49812045098 stopped in preflight. No key access or generation.
+          PRIOR_COST_UNITS: "0"
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: .venv/bin/python -I scripts/evaluate_release.py
