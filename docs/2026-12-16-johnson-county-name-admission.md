@@ -5,7 +5,9 @@ This comparison preserves the operator's earlier readings and decisions.
 The new production boundary holds interpreted identity spans when they are embedded in a web or email address, when a bare person title follows a person appositively, or when a proposed person span contains a shorter exact person followed by a comma suffix.
 It changes no review or accepted record.
 
-## UAT result: target not met in the live run
+The tables below describe the initial run only. See [PR #51](https://github.com/SQLCODE917/KoteKomi/pull/51) for the latest whole-page comparison and UAT decision, and [#47](https://github.com/SQLCODE917/KoteKomi/issues/47) for cumulative costs.
+
+## Initial measurement at c0f1026
 
 The [bounded run](https://github.com/SQLCODE917/KoteKomi/actions/runs/49852372849/job/153614852103) exercised revision `c0f1026` before the combined-span check was added.
 It preserved HealthyJoCo as the selectable subject for “invites” and kept the lowercase URL and email fragments out of Organization proposals.
@@ -15,8 +17,16 @@ The live package target of one Jamie Gade was therefore missed.
 
 The combined proposal exposed a boundary shape absent from the first tests: the model supplied the whole name-and-title span as a person rather than a separate title span.
 The follow-up patch deterministically holds that exact logged shape when the shorter exact person is also present.
-Focused tests replay both forms, but the final patch has no second live whole-Document measurement.
-Do not treat the tests as UAT proof or adopt this change on their own.
+Replaying the same four logged interpretations from paragraph 0014, segment s1, against both versions changed one name decision.
+Both kept the short name. Only the corrected version held the longer span as `composite_person_span`.
+This isolates the decision even when fresh model outputs differ.
+
+The missing plan choice arose earlier.
+In [#50's constrained arm](https://github.com/SQLCODE917/KoteKomi/actions/runs/49826458378/job/153522659733), paragraph 0012 had an eligible `HealthyJoCo's CHIP`.
+The initial #51 review packet still had that grammatical subject, but grounding offered the two parts separately and rejected a longer span containing Johnson County.
+[Review](../packages/pipelines/src/kotekomi_pipelines/event_review_workflow.py) checks exact subject ranges against [eligible occurrences](../packages/application/src/kotekomi_application/identity_occurrence_acceptance.py).
+The [identity proposal check](../packages/application/src/kotekomi_application/hybrid_proposed_changes.py) does not generate those occurrences.
+A different choice on a fresh run alone cannot establish that this check caused the difference.
 
 ## Source versus Ledger
 
@@ -51,7 +61,7 @@ Expected participant access with matching statement evidence remains 0/8 for Joh
 All four graph queries report a missing seed.
 Conditional access is inapplicable because there is no accepted statement.
 
-## Run and cost evidence
+## Initial run and cost evidence
 
 GPT-5.4 mini (`gpt-5.4-mini-2026-03-17`) completed 244 calls with 146,719 input and 3,476 output tokens.
 Every call reconciled to a saved outcome; there were zero incomplete calls, no provider failure and zero outstanding reservation.
@@ -75,7 +85,11 @@ Earlier human readings remain unchanged; a human has not supplied UAT, adoption 
 Focused tests cover exact names, separate appositive roles, the live combined name-and-title shape, two comma-separated participants, standalone HealthyJoCo, URL/email/domain fragments and write-boundary source validation.
 The proposal integration test keeps one exact Jamie Gade when a separate title is present.
 Ruff and focused Pyright pass.
-The local fast gate cannot complete in the current workspace because the locked CUDA wheel set exhausts local storage; GitHub PR CI is the full verification receipt.
+After restoring the locked dependencies, the local fast gate passed 239 tests.
 
-This slice remains incomplete until a separately authorized whole-Document run demonstrates one Jamie Gade while preserving the `invites` and `provides` choices, malformed-answer holds and the address exclusions.
+The [first correction run](https://github.com/SQLCODE917/KoteKomi/actions/runs/49882766937/job/153722546374) stopped on HTTP 503 after 172 completed calls (104,017 input and 2,277 output tokens).
+The runner retained $0.021504 for the interrupted request. The attempt adds at most $0.10976325, bringing the cumulative bound to $0.568926.
+Exclude this incomplete attempt from quality scoring and deduct its full bound before retrying.
+
+Adoption requires a completed whole-Document run demonstrating one Jamie Gade while preserving the `invites` and `provides` choices, malformed-answer holds and the address exclusions.
 The next intelligence loss after that boundary is the missing speaker and quotation for `said`; identity proposals alone cannot recover items 13–16.
