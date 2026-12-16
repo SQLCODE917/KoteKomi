@@ -7,6 +7,8 @@ The file matches SHA-256 `510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57
 This development case already appears in operator journey tests.
 The agent knew their selected clause.
 The comparison leaves prior human readings unchanged and awaits operator UAT.
+Use the [GPT-5.4 mini results](#gpt-54-mini-results) for the current baseline.
+The original table records the local run. The same routes and fixed expectations govern both runs.
 
 ## Page 1 in reading order
 
@@ -153,7 +155,7 @@ Compare the saved paragraph stages, proposals and exact evidence before and afte
 Query each name with `kotekomi retrieval query-graph` and check the same current Assertion and evidence.
 Keep any changed runtime separate.
 
-## Next comparison
+## Hypothesis after the local run
 
 Trace the failed interpretation of HealthyJoCo in 0015 and Jamie Gade in 0014.
 Both names appear as exact candidates.
@@ -191,3 +193,74 @@ For later #47 experiments, verify rates and prior runs before selecting a new au
 branch and exact previous commit in the workflow. Keep the pinned model and a single
 budget for the entire experiment. Use only approved public inputs. Report any unavailable
 runtime instead of substituting another model. Keep simulated answers out of live scores.
+
+## GPT-5.4 mini results
+
+The [first job](https://github.com/SQLCODE917/KoteKomi/actions/runs/49812045098)
+stopped during offline checks with the key step skipped. A regression test reproduced
+loss of repeated names in the empty linker. The corrected control returns one record
+per exact occurrence, with no external candidates. The local run had no interpreted
+names eligible for this path.
+
+The [completed job](https://github.com/SQLCODE917/KoteKomi/actions/runs/49812980153/job/153474667221)
+ran revision `6e55357d92a1d5c2a342b6ce6837eb28370b1a23`.
+All 223 generations reconciled to saved task outcomes. The provider reported
+121,568 input tokens and 2,561 output tokens. The standard-rate upper estimate
+was $0.1027005, including no outstanding reservation. The job used the public
+release and the specialist controls above. No reviews or approvals were supplied.
+
+| Measure | Prior Qwen 0.5B | GPT-5.4 mini |
+|---|---:|---:|
+| Original units touched, including the partial release block | 11/15 | 11/15 |
+| Paragraphs completed without gaps | 0/15 | 3/15 |
+| Mention candidates | 39 | 50 |
+| Interpretation calls passing the output parser | 0/33 | 7/44 |
+| Interpretations present in saved paragraphs | 0 | 4 |
+| Event proposals | 41 | 40 |
+| Events with a selectable subject | 0 | 0 |
+| Assertion proposals or accepted Assertions | 0 | 0 |
+| Complete expected intelligence items | 0/25 | 0/25 |
+| Informative units yielding a complete item | 0/14 | 0/14 |
+| Expected participant and statement pairs reached with evidence | 0/22 | 0/22 |
+
+The denominators for model calls depend on the candidates. Only the document population
+is fixed. The three complete paragraphs are the contact name, phone number and end marker.
+The 40 Events have distinct head positions. Compared with the local table, only “have”
+in 0013 disappears. The other judgments carry over, leaving four incomplete Event
+mentions, six unsupported as separate happenings and 30 held for context. Review holds
+26 for missing inputs, 13 for time or place and one for the complement of “discover”.
+The Ledger has one pending Organization. It has no partial, unsupported or duplicate
+Assertions. All four name queries report a missing seed. With no accepted Assertions,
+these queries cannot test the quality of graph traversal.
+
+### What survived and where it stopped
+
+| Evidence | Saved outcome |
+|---|---|
+| 03 · Director | Danielle Pettit-Majewski survives as a person. The director relation is held for source order and overlap with the mention. |
+| 04 · Release date | The model treats March 18, 2025 as an Event. The date alone does not name one. |
+| 05 and 09 · Contact and quotation | Jamie Gade survives as a person only in the contact block. The quoted attribution has a name candidate but no interpretation. “said” lacks speaker and quotation. |
+| 07–08 · Announcement and priorities | “share” lacks both arguments. “reflect” retains a fragment of the vision. No complete announcement or set of priorities survives. |
+| 10 · Invitation | The packet contains HealthyJoCo and all community members. HealthyJoCo is unavailable to select and the invited activities are separate. |
+| 11 · Leadership | Both organizations appear as candidates. Neither has a saved interpretation here. “led” lacks both arguments. |
+| 13–14 · Footer | “Facebook and Instagram” is classified as one organization. The two channels need distinct treatment. |
+
+Items outside these changes retain the routing and evidence limitations in the page
+inventory. No complete item was recovered. Two person classifications are supported.
+The date and combined channels illustrate why four saved classifications do not count
+as four successful items.
+
+### Next bounded check
+
+All 40 mention candidates in paragraphs 0012–0016 lack saved interpretations.
+Across the page, grounding reports 44 missing interpretations, two unselected boundaries
+and four eligible occurrences. At the call level 37 outputs were invalid. The other
+seven passed parsing. The preview checks candidate and support labels again before
+saving an interpretation. The run retained aggregate counts and paragraph outcomes,
+without the per-answer diagnostics needed to attribute individual losses.
+
+Trace the two Gade occurrences and the HealthyJoCo invitation first. Preserve the exact
+public task inputs, output validation reasons and mapping results in a controlled replay.
+Compare a constrained answer contract with the existing one. Keep unknown labels held.
+Check the whole release again and require useful, supported review choices without
+additional false identities. Keep statement coverage and participant access separate.
