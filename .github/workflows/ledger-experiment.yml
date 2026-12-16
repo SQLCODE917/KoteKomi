@@ -3,7 +3,7 @@ name: Ledger experiment
 # One authorized transition. Updates to the results, PR CI and reruns cannot launch it.
 on:
   push:
-    branches: [feature/ledger-47-quoted-reporting]
+    branches: [feature/ledger-47-cross-sentence-quotation]
     paths: [.github/workflows/ledger-experiment.yml]
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '70e89d3b9576dc0ceade004b127f19da5417de20' &&
+      github.event.before == '3a63483d357498813402e2404bce87b9cb7ec7b7' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -42,6 +42,7 @@ jobs:
           .venv/bin/python -m pytest -q packages/application/tests/test_hybrid_mention_preview.py \
             packages/application/tests/test_source_name_admission.py \
             packages/application/tests/test_quoted_reporting.py \
+            packages/application/tests/test_continued_quoted_statement.py \
             packages/pipelines/tests/test_release_experiment.py \
             packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document
@@ -50,10 +51,10 @@ jobs:
           printf '[model_resources]\nroot = "%s"\n' "$RELEASE_MODELS" > "$RUNNER_TEMP/release.toml"
           .venv/bin/kotekomi --config "$RUNNER_TEMP/release.toml" model resources install \
             --resource gliner --resource stanza
-      - name: Check quoted reporting arguments on the public release with GPT-5.4 mini
+      - name: Check the later quoted build-upon statement on the public release with GPT-5.4 mini
         env:
           HF_HUB_OFFLINE: "1"
-          # Include #49, #50 and all three #51 attempts, including the HTTP 503 reservation.
-          PRIOR_COST_UNITS: "69099750"
+          # Include #49 through #52, including all incomplete-call reservations.
+          PRIOR_COST_UNITS: "80857725"
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: .venv/bin/python -I scripts/evaluate_release.py
