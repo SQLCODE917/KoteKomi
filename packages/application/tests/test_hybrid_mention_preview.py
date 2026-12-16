@@ -23,6 +23,11 @@ from kotekomi_application import (
     effective_mention_candidate_ids,
     run_hybrid_mention_preview,
 )
+from kotekomi_application.hybrid_mention_interpretation import (
+    ContextualKind,
+    DiscourseRole,
+    Referentiality,
+)
 from kotekomi_application.hybrid_mention_preview import (
     HybridMentionArchive,
     HybridMentionLedger,
@@ -795,6 +800,15 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> 
     ]
     assert len(result.preview.candidates) == 3
     assert len(interpretation_requests) == 3
+    for request in interpretation_requests:
+        label = request.rendered_input.split(b"candidate_source: ")[1].splitlines()[0].decode()
+        assert request.rendered_input.decode().endswith(
+            "candidate: c1\n"
+            f"referentiality: [{'|'.join(Referentiality)}]\n"
+            f"contextual_kind: [{'|'.join(ContextualKind)}]\n"
+            f"discourse_role: [{'|'.join(DiscourseRole)}]\n"
+            f"support: {label}\n"
+        )
     assert all(trace.stage_id != "mention_interpretation_reuse" for trace in result.preview.traces)
 
 
@@ -823,6 +837,37 @@ def test_same_segment_interpretation_failure_is_recorded_once_and_reused() -> No
     assert {trace.status.value for trace in interpretation_traces} == {"failed"}
     assert len({trace.execution_record_ids for trace in interpretation_traces}) == 1
     assert result.preview.interpretations == ()
+
+
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        (b"candidate: c2", "interpretation_candidate_label_unknown"),
+        (b"support: s99", "interpretation_support_label_unknown"),
+        (b"contextual_kind: invented", "interpretation_output_unavailable"),
+    ],
+)
+def test_unknown_interpretation_labels_remain_held(field: bytes, reason: str) -> None:
+    class BadLabelRuntime(FixtureModelRuntime):
+        def run_model_task(self, task: ModelTaskRequest) -> ModelTaskResponse:
+            response = super().run_model_task(task)
+            if task.task_type != "hybrid_mention_interpretation":
+                return response
+            key = field.partition(b":")[0] + b":"
+            return ModelTaskResponse(
+                b"\n".join(
+                    field if line.startswith(key) else line
+                    for line in response.raw_output.splitlines()
+                ),
+                response.execution_receipt,
+            )
+
+    result = _run(FixtureLedger(), FixtureArchive(), FixtureProposer(), BadLabelRuntime())
+    assert result.preview.interpretations == ()
+    failures = [
+        t.diagnostics for t in result.preview.traces if t.stage_id == "mention_interpretation"
+    ]
+    assert failures == [(reason,)]
 
 
 def test_invalid_interpretation_preserves_candidate_and_publishes_partial_preview() -> None:

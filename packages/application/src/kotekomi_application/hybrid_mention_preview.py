@@ -49,6 +49,8 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     HYBRID_MENTION_PROPOSAL_SCHEMA_ID,
     PROPOSER_CONTEXTUAL_KINDS,
+    ContextualKind,
+    DiscourseRole,
     HybridExtractionPreview,
     HybridModelOutputArchive,
     HybridPreviewStatus,
@@ -58,6 +60,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
     MentionObservation,
     PreviewStore,
+    Referentiality,
     build_hybrid_extraction_preview,
     canonical_hybrid_extraction_preview_bytes,
     canonical_mention_proposal_input_bytes,
@@ -1471,7 +1474,23 @@ def _interpretation_task_input(
         + f"ontology_card_sha256: {card_digest}\n".encode()
         + b"ontology_guideline_card:\n"
         + ontology_card_bytes
+        + _answer_instructions(source_segment_label)
     )
+
+
+def _answer_instructions(source_segment_label: str) -> bytes:
+    return (
+        "\n\nReturn exactly five plain text lines in this order. "
+        "Copy the first and last lines literally. Replace each bracketed list with "
+        "one listed value, without brackets, pipes, quotes or explanation. "
+        "Use unclear for an uncertain judgment. A label, date, or list of distinct names "
+        "alone does not establish a single specific entity.\n"
+        "candidate: c1\n"
+        f"referentiality: [{'|'.join(Referentiality)}]\n"
+        f"contextual_kind: [{'|'.join(ContextualKind)}]\n"
+        f"discourse_role: [{'|'.join(DiscourseRole)}]\n"
+        f"support: {source_segment_label}\n"
+    ).encode()
 
 
 def _proposal_trace(
