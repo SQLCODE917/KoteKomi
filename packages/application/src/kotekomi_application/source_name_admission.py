@@ -22,6 +22,7 @@ class SourceNameAdmissionReason(StrEnum):
 
     EXACT_NAME = "exact_name"
     APPOSITIVE_ROLE = "appositive_role"
+    COMPOSITE_PERSON_SPAN = "composite_person_span"
     ADDRESS_FRAGMENT = "address_fragment"
 
 
@@ -72,6 +73,8 @@ def evaluate_source_name_admission(
         raise ValueError("Source-name context contains an invalid mention range.")
     if _embedded_in_address(source_text, candidate.start, candidate.end):
         return SourceNameAdmission(False, SourceNameAdmissionReason.ADDRESS_FRAGMENT)
+    if _contains_person_name_with_comma_suffix(source_text, candidate, mentions):
+        return SourceNameAdmission(False, SourceNameAdmissionReason.COMPOSITE_PERSON_SPAN)
     if _is_appositive_person_role(source_text, candidate, mentions):
         return SourceNameAdmission(False, SourceNameAdmissionReason.APPOSITIVE_ROLE)
     return SourceNameAdmission(True, SourceNameAdmissionReason.EXACT_NAME)
@@ -110,3 +113,25 @@ def _is_appositive_person_role(
         if _APPOSITIVE_SEPARATOR.fullmatch(source_text[preceding.end : candidate.start]):
             return True
     return False
+
+
+def _contains_person_name_with_comma_suffix(
+    source_text: str,
+    candidate: InterpretedSourceMention,
+    mentions: tuple[InterpretedSourceMention, ...],
+) -> bool:
+    if (
+        candidate.referentiality is not Referentiality.SPECIFIC_ENTITY
+        or candidate.contextual_kind is not ContextualKind.PERSON
+    ):
+        return False
+    return any(
+        item.candidate_id != candidate.candidate_id
+        and item.source_segment_id == candidate.source_segment_id
+        and item.start == candidate.start
+        and item.end < candidate.end
+        and item.referentiality is Referentiality.SPECIFIC_ENTITY
+        and item.contextual_kind is ContextualKind.PERSON
+        and _APPOSITIVE_SEPARATOR.match(source_text[item.end : candidate.end]) is not None
+        for item in mentions
+    )
