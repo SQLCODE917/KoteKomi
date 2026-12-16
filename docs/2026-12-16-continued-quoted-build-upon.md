@@ -1,6 +1,6 @@
 # Preserve a Later Quoted Statement
 
-- Status: In implementation
+- Status: Blocked before live UAT evidence
 - Tracker: [Whole-Document intelligence coverage](https://github.com/SQLCODE917/KoteKomi/issues/47)
 - Prior slice: [Quoted speaker and statement](2026-12-16-quoted-reporting-arguments.md)
 
@@ -85,3 +85,13 @@ This slice does not complete the plan-strengths statement in item 14.
 This slice does not resolve `Public health` or the collaboration statement in item 16.
 
 It does not generalize every verb with a prepositional complement.
+
+## Bounded Experiment Outcome
+
+The one authorized GitHub Actions run was attempt 1 of run 49924571932.
+
+Its offline preflight stopped on a stale route assertion before extraction began. The assertion still expected the prior experiment branch, transition SHA, and prior-cost value. The branch now fixes that guard, but the paid workflow is not rerun: retries or CI-driven reruns are outside the authorization.
+
+The configured model was `gpt-5.4-mini-2026-03-17`, but it was not invoked. There were zero completed API calls, zero incomplete API calls, no new usage, and no new cost. The tracked cumulative upper-bound cost remains $0.80857725 of $1, with $0.19142275 remaining. No fallback or fixed specialist substitute ran; offline test doubles remain test-only.
+
+Live Source-versus-Ledger UAT evidence for item 15 is therefore unavailable. The Source requires the complete subject, complete `upon` object, and the adjacent Jamie Gade attribution. Local source-exact tests support those boundaries when the reviewed subject-value and identity inputs are supplied, but tests do not establish a live Ledger result. Human UAT, adoption, and merge remain outstanding.
