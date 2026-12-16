@@ -1,0 +1,142 @@
+"""Exact speaker and quotation ranges for one quoted reporting Event."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict
+
+from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import children_by_head
+from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
+
+_SUBJECT_RELATIONS = frozenset({"nsubj", "nsubj:pass"})
+_NAME_RELATIONS = frozenset({"flat", "compound"})
+_QUOTE_PAIRS = {
+    "'": "'",
+    '"': '"',
+    "\u2018": "\u2019",
+    "\u201c": "\u201d",
+}
+
+
+class QuotedReportingArguments(BaseModel):
+    """One reporting predicate's exact speaker and quoted content."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    speaker: SourceRange
+    quotation: SourceRange
+    speaker_head_token_id: str
+    quotation_head_token_id: str
+
+
+def quoted_reporting_arguments(
+    *,
+    source_text: str,
+    reporting_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> QuotedReportingArguments | None:
+    """Return exact arguments for one dependency-backed direct quotation.
+
+    The narrow route requires one reporting predicate, one grammatical subject,
+    one ``ccomp`` content head, and matching quotation marks around that content.
+    Appositive material beside the subject remains outside the speaker name.
+    """
+    if reporting_head.lemma.casefold() not in REPORTING_PREDICATE_LEMMAS:
+        return None
+    by_id = {token.token_id: token for token in tokens}
+    if by_id.get(reporting_head.token_id) != reporting_head:
+        raise ValueError("Quoted reporting head is absent from the linguistic evidence.")
+    for token in tokens:
+        if (
+            not 0 <= token.start < token.end <= len(source_text)
+            or source_text[token.start : token.end] != token.text
+        ):
+            raise ValueError("Quoted reporting token disagrees with the source text.")
+
+    children = children_by_head(tokens)
+    dependents = children.get(reporting_head.token_id, ())
+    speakers = tuple(
+        token
+        for token in dependents
+        if token.dependency_relation in _SUBJECT_RELATIONS
+        and token.sentence_id == reporting_head.sentence_id
+    )
+    quotations = tuple(
+        token
+        for token in dependents
+        if token.dependency_relation == "ccomp" and token.sentence_id == reporting_head.sentence_id
+    )
+    if len(speakers) != 1 or len(quotations) != 1:
+        return None
+
+    speaker_head = speakers[0]
+    speaker_ids = _name_token_ids(speaker_head, children)
+    speaker = _range(source_text, speaker_ids, by_id)
+
+    quotation_head = quotations[0]
+    quotation_ids = _subtree_token_ids(quotation_head, children)
+    quotation_tokens = tuple(
+        sorted((by_id[token_id] for token_id in quotation_ids), key=lambda token: token.start)
+    )
+    if (
+        len(quotation_tokens) < 3
+        or _QUOTE_PAIRS.get(quotation_tokens[0].text) != quotation_tokens[-1].text
+    ):
+        return None
+    quotation = _range(source_text, quotation_ids, by_id)
+    if speaker.start < quotation.end and quotation.start < speaker.end:
+        return None
+    return QuotedReportingArguments(
+        speaker=speaker,
+        quotation=quotation,
+        speaker_head_token_id=speaker_head.token_id,
+        quotation_head_token_id=quotation_head.token_id,
+    )
+
+
+def _name_token_ids(
+    head: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> frozenset[str]:
+    included = {head.token_id}
+    pending = [head]
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent.token_id, ()):
+            if (
+                child.token_id in included
+                or child.sentence_id != head.sentence_id
+                or child.dependency_relation not in _NAME_RELATIONS
+                or child.part_of_speech != "PROPN"
+            ):
+                continue
+            included.add(child.token_id)
+            pending.append(child)
+    return frozenset(included)
+
+
+def _subtree_token_ids(
+    root: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> frozenset[str]:
+    included: set[str] = set()
+    pending = [root]
+    while pending:
+        token = pending.pop()
+        if token.token_id in included or token.sentence_id != root.sentence_id:
+            continue
+        included.add(token.token_id)
+        pending.extend(children.get(token.token_id, ()))
+    return frozenset(included)
+
+
+def _range(
+    source_text: str,
+    token_ids: frozenset[str],
+    by_id: dict[str, EventEntityLinguisticToken],
+) -> SourceRange:
+    ordered = sorted((by_id[token_id] for token_id in token_ids), key=lambda token: token.start)
+    start = ordered[0].start
+    end = ordered[-1].end
+    return SourceRange(start=start, end=end, text=source_text[start:end])

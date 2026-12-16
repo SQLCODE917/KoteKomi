@@ -28,6 +28,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
+from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import is_honorific, name_after_honorific
@@ -485,6 +486,54 @@ def select_source_grounded_constituents(
     dependents = direct_dependents(head, tokens)
     children = children_by_head(tokens)
     tokens_by_id = {token.token_id: token for token in tokens}
+    quoted = quoted_reporting_arguments(
+        source_text=source_text,
+        reporting_head=head,
+        tokens=tokens,
+    )
+
+    if quoted is not None:
+        try:
+            quoted_roles = (
+                _exact_role(
+                    DecontextualizationRoleKind.SUBJECT,
+                    tokens_by_id[quoted.speaker_head_token_id],
+                    quoted.speaker,
+                    inventory,
+                ),
+                _exact_role(
+                    DecontextualizationRoleKind.OBJECT,
+                    tokens_by_id[quoted.quotation_head_token_id],
+                    quoted.quotation,
+                    inventory,
+                ),
+            )
+        except SourceGroundedSelectionError as error:
+            return SourceGroundedSelectionResult(
+                event_id=event_id,
+                status=SourceGroundedSelectionStatus.BOUNDARY_GAP,
+                boundary_gap=error.gap,
+            )
+        answer_targets = {
+            conjunct.selected_label
+            for role_selection in quoted_roles
+            for conjunct in role_selection.conjuncts
+        }
+        indexes = tuple(
+            ordinal
+            for ordinal, item in enumerate(inventory.constituents, 1)
+            if _label_for(inventory, item) in answer_targets
+        )
+        return SourceGroundedSelectionResult(
+            event_id=event_id,
+            status=SourceGroundedSelectionStatus.SELECTED,
+            answer=ConstituentSelectionAnswer(
+                event_id=event_id,
+                status=ConstituentSelectionStatus.SELECTED,
+                selected_label_indexes=indexes,
+            ),
+            realized_roles=quoted_roles,
+        )
 
     subject_heads = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
