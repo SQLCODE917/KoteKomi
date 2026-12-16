@@ -130,14 +130,46 @@ An autonomy instruction does not authorize bypassing those gates or approving me
 Escalate a concrete unavailable capability, an unapproved semantic extension, or a decision outside accepted scope.
 Present the evidence and the smallest concrete decision needed.
 
+## Whole-Document assessment
+
+Start with a complete Source selected before inspecting extraction quality.
+Record its identity and version. Inventory every page and content unit in reading order.
+Include headings, tables, captions, lists, footnotes, repeated text and unreadable regions.
+Reconcile the inventory with the original Source before using extracted text as a denominator.
+Record failed, skipped, held, duplicate and non-informative units with reasons and count them explicitly.
+A failed parse or an unprocessed page remains a gap even when every extracted paragraph succeeds.
+
+| Measure per Document | Count |
+|---|---|
+| Analysis coverage | Units actually examined by the Pipeline divided by all source units. Aim for 100%. |
+| Intelligence yield | Units supporting at least one correct, useful item divided by all units. Also show the fraction for informative units. Aim for most content. |
+| Completeness | Distinct complete supported items recovered divided by all expected items in the independent reading. |
+| Fidelity | Count unsupported, incomplete, duplicate and uncertain outputs separately. Check roles, scope, dates, polarity and modality. |
+| Graph access | Expected participant and statement pairs reachable with matching evidence divided by all expected pairs. Also report retrieval conditional on acceptance. |
+
+Keep raw counts alongside ratios. Mark unknown denominators unmeasured and empty denominators inapplicable.
+Count each unit once for yield. One unit may support multiple items and one item may span several units.
+Keep meaningful standing relations in scope even when a clause describes no Event.
+Report proposed, accepted and retrievable results separately. Distinguish automated extraction from assisted review.
+Never fill gaps by inventing a claim. Compare versions on the same inventory and retain failures.
+Use the first loss for each missed item to prioritize the next improvement across stages.
+Report review effort separately when measured.
+
+For UAT show the complete Source alongside supported items, connected participants, exact evidence, omissions and uncertain readings.
+Expose unexpected additions and duplicates. Describe any substitutions in the run.
+Ask for a judgment on the resulting intelligence. Prepare lower-level diagnostics independently.
+A mechanism test or selected replay cannot establish whole-Document performance.
+
 ## Assessment Integrity
 
-The operator supplies or approves each extraction oracle, the expected meaning grounded in complete Source context.
-The agent encodes those decisions, replays cases and reports mismatches against the frozen expectations.
-For a missing or disputed meaning, present the Source context and the smallest unresolved question.
-Preserve blinding by withholding candidate outputs and condition labels until the protocol permits disclosure.
-Keep unresolved cases visible and separate from human judgments.
-An agent-authored test can demonstrate a mechanism. Only the operator can approve its meaning as a reference.
+The agent reads the complete Source independently of the local model's answers.
+Record expected meanings, evidence spans, uncertainty and permissible alternatives before examining predictions.
+Use these agent assessments to develop, compare, fix and verify without per-clause human decisions.
+Label the assessor, capture order and prior exposure. Mark retrospective comparisons as such.
+Preserve existing operator decisions and any explicit blind protocol. Record disputes without rewriting history.
+Defer ambiguous cases and continue independent work. Escalate product decisions when necessary.
+The operator judges the Source and resulting intelligence together at UAT, decides adoption and merges.
+Development assessments never grant authority to accept production ProposedChanges.
 Fix in-scope statements, admissible omissions, denominators, and targets before the comparison they govern.
 Retain missed Events, unsupported statements, and unfinished attempts in the declared population.
 Account for unsuccessful effort and waiting under the approved protocol.
