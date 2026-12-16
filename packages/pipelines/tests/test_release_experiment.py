@@ -58,9 +58,9 @@ def test_experiment_offers_only_parser_choices_and_the_current_support() -> None
 def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forward() -> None:
     workflow = Path(".github/workflows/ledger-experiment.yml").read_text(encoding="utf-8")
 
-    assert "branches: [feature/ledger-47-quoted-reporting]" in workflow
+    assert "branches: [feature/ledger-47-cross-sentence-quotation]" in workflow
     assert "paths: [.github/workflows/ledger-experiment.yml]" in workflow
-    assert "github.event.before == '70e89d3b9576dc0ceade004b127f19da5417de20'" in workflow
+    assert "github.event.before == '3a63483d357498813402e2404bce87b9cb7ec7b7'" in workflow
     assert "github.run_attempt == 1" in workflow
     assert 'PRIOR_COST_UNITS: "69099750"' in workflow
-    assert "feature/ledger-47-mention-contract" not in workflow
+    assert "feature/ledger-47-quoted-reporting" not in workflow
