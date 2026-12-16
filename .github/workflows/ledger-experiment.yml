@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '3a63483d357498813402e2404bce87b9cb7ec7b7' &&
+      github.event.before == '18324c495996da00145c2d8f3a43d9f3eef6c9f7' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
