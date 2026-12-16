@@ -8,7 +8,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL
+from kotekomi_adapters.openai_budget import OpenAIExperimentBudget
+from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL, OpenAIModelRuntime
 from kotekomi_application import (
     ExecutionSetting,
     ModelRuntimeDeadlineExceeded,
@@ -190,4 +191,57 @@ def test_no_retry_or_unsafe_provider_diagnostics(
     if failure == "rate":
         assert str(raised.value) == "OpenAI returned HTTP 429 during generation (unknown)."
     assert "test-only" not in str(raised.value)
+    assert len(requests) == 2
+
+
+def test_shared_experiment_budget_blocks_second_request_before_generation(
+    requests: list[httpx.Request],
+) -> None:
+    config = smoke_config()
+    # Reserve the whole configured input window even when the count endpoint differs.
+    maximum = config.context_tokens * 75 + config.max_output_tokens * 450
+    budget = OpenAIExperimentBudget(limit=maximum)
+    runtime = OpenAIModelRuntime(
+        endpoint=config.endpoint,
+        model=config.model,
+        timeout_seconds=config.timeout_seconds,
+        context_tokens=config.context_tokens,
+        max_output_tokens=config.max_output_tokens,
+        budget=budget,
+    )
+    task = synthetic_task(runtime, config)
+    runtime.run_model_task(task)
+    assert budget.committed == 101 * 75 + 450
+    with pytest.raises(ModelRuntimeResponseError, match="stopped"):
+        runtime.run_model_task(task)
+    assert budget.stopped and budget.completed == 1 and not budget.reserved
+    assert len(requests) == 2
+
+
+def test_incomplete_generation_retains_reservation_and_stops_even_on_new_input(
+    requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = smoke_config()
+    budget = OpenAIExperimentBudget()
+    runtime = OpenAIModelRuntime(
+        endpoint=config.endpoint,
+        model=config.model,
+        timeout_seconds=config.timeout_seconds,
+        context_tokens=config.context_tokens,
+        max_output_tokens=config.max_output_tokens,
+        budget=budget,
+    )
+    task = synthetic_task(runtime, config)
+
+    async def incomplete(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "incomplete"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", incomplete)
+    with pytest.raises(ModelRuntimeResponseError, match="Invalid"):
+        runtime.run_model_task(task)
+    assert budget.stopped and budget.completed == 0
+    assert budget.committed == config.context_tokens * 75 + config.max_output_tokens * 450
+    with pytest.raises(ModelRuntimeResponseError, match="stopped"):
+        runtime.count_tokens(b"different")
     assert len(requests) == 2

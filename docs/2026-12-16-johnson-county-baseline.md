@@ -163,3 +163,30 @@ Keep malformed answers held and compare the resulting review packets against thi
 This precedes changing graph traversal because no Assertion reached it.
 Retain the title, layout, quotation scope and spurious Event cases for reassessment.
 A change to mention handling alone cannot establish recovery of the full statements.
+
+## Bounded OpenAI comparison
+
+Use the same release, fixed reading, Docling, pinned GLiNER and Stanza and four specialist
+controls described above. Change the LLM to the OpenAI profile with GPT-5.4 mini
+(`gpt-5.4-mini-2026-03-17`). Use a disposable Ledger and no review decisions. Check whether
+interpretation failures persist and whether the original 25 items become usable. Compare
+every paragraph, pending changes and name query before choosing the next intervention.
+
+The [experiment workflow](../.github/workflows/ledger-experiment.yml) checks routing and
+installs specialists without a key. Only the final step receives the repository secret.
+The [runner](../scripts/evaluate_release.py) verifies the public PDF digest and the two
+real installations, then binds the four substitutes for this comparison only.
+Operator defaults and review requirements stay unchanged.
+
+Reserve the configured input window and maximum answer before each serial generation.
+Settle from provider usage at the [standard rates](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+of $0.75 and $4.50 per million input and output tokens, counting cached inputs at full
+price. An interrupted generation keeps its reservation. Stop on a provider error or if
+the next reservation would exceed $1. The limit covers this experiment including retries.
+A new process has no knowledge of earlier charges. Never restart with a fresh allowance.
+Check the Actions log first. If prior spend cannot be bounded, hold the run.
+
+For later #47 experiments, verify rates and prior runs before selecting a new authorized
+branch and exact previous commit in the workflow. Keep the pinned model and a single
+budget for the entire experiment. Use only approved public inputs. Report any unavailable
+runtime instead of substituting another model. Keep simulated answers out of live scores.
