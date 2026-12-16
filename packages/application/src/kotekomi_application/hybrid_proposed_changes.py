@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
+    SourceSegment,
     paragraph_source_segments,
 )
 from kotekomi_application.event_participants import matches_reviewed_event
@@ -72,6 +73,10 @@ from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
     load_event_mention_evidence,
     validate_source_grounded_event,
+)
+from kotekomi_application.source_name_admission import (
+    InterpretedSourceMention,
+    evaluate_source_name_admission,
 )
 
 HYBRID_PROPOSAL_POLICY_ID = "hybrid_proposed_change_v2"
@@ -848,6 +853,29 @@ def _typed_candidate(
     interpretation = interpretations[0]
     if interpretation.referentiality is not Referentiality.SPECIFIC_ENTITY:
         return None
+    segment = _candidate_source_segment(lineage, candidate)
+    interpreted_mentions = tuple(
+        InterpretedSourceMention(
+            candidate_id=item.id,
+            source_segment_id=item.source_segment_id,
+            start=item.start,
+            end=item.end,
+            text=item.text,
+            referentiality=other.referentiality,
+            contextual_kind=other.contextual_kind,
+            discourse_role=other.discourse_role,
+        )
+        for item in lineage.mentions.candidates
+        for other in lineage.mentions.interpretations
+        if item.source_segment_id == candidate.source_segment_id and other.candidate_id == item.id
+    )
+    source_name = evaluate_source_name_admission(
+        source_text=segment.exact_text,
+        candidate=next(item for item in interpreted_mentions if item.candidate_id == candidate.id),
+        mentions=interpreted_mentions,
+    )
+    if not source_name.admitted:
+        return None
     name, identity = _resolved_name(lineage.references, candidate)
     if interpretation.contextual_kind is ContextualKind.PERSON:
         record_id = _id("act", lineage.preview.representation_id, identity)
@@ -909,19 +937,7 @@ def _candidate_evidence_json(
     )
     if view is None:
         raise ValueError("HP-7 candidate evidence TextView is missing.")
-    paragraph_text = view.text[node.start_char : node.end_char]
-    segments = paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
-    segment = next(
-        (
-            item
-            for item in segments
-            if hybrid_source_segment_id(lineage.preview.representation_id, node.id, item)
-            == candidate.source_segment_id
-        ),
-        None,
-    )
-    if segment is None:
-        raise ValueError("HP-7 candidate evidence SourceSegment is missing.")
+    segment = _candidate_source_segment(lineage, candidate)
     start = node.start_char + segment.start_char + candidate.start
     end = node.start_char + segment.start_char + candidate.end
     if view.text[start:end] != candidate.text:
@@ -941,6 +957,34 @@ def _candidate_evidence_json(
             "node_ids": [node.id],
         },
     }
+
+
+def _candidate_source_segment(lineage: _Lineage, candidate: MentionCandidate) -> SourceSegment:
+    node = next(
+        (item for item in lineage.bundle.nodes if item.id == lineage.preview.paragraph_node_id),
+        None,
+    )
+    if node is None or node.node_type != "paragraph":
+        raise ValueError("HP-7 candidate evidence paragraph is missing or invalid.")
+    view = next(
+        (item for item in lineage.bundle.text_views if item.id == node.text_view_id),
+        None,
+    )
+    if view is None:
+        raise ValueError("HP-7 candidate evidence TextView is missing.")
+    paragraph_text = view.text[node.start_char : node.end_char]
+    segment = next(
+        (
+            item
+            for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
+            if hybrid_source_segment_id(lineage.preview.representation_id, node.id, item)
+            == candidate.source_segment_id
+        ),
+        None,
+    )
+    if segment is None:
+        raise ValueError("HP-7 candidate evidence SourceSegment is missing.")
+    return segment
 
 
 def _resolved_name(

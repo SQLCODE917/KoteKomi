@@ -405,6 +405,7 @@ class _Runtime:
         event_head_outputs: dict[str, bytes] | None = None,
         route_outputs: dict[tuple[str, str], bytes] | None = None,
         frame_fit_output: bytes = b"fit: yes\nreason: The selected frame fits this event.\n",
+        mention_interpretations: dict[str, tuple[str, str, str]] | None = None,
     ) -> None:
         self.mentions = mentions
         self.trigger_output = trigger_output
@@ -412,6 +413,7 @@ class _Runtime:
         self.event_head_outputs = event_head_outputs
         self.route_outputs = route_outputs or {}
         self.frame_fit_output = frame_fit_output
+        self.mention_interpretations = mention_interpretations or {}
         self.requests: list[ModelTaskRequest] = []
         self._identity = ModelIdentitySnapshot(
             "qwen2.5-fixture",
@@ -462,12 +464,19 @@ class _Runtime:
                 if line.startswith("candidate_text: ")
             )
             kind = dict(self.mentions)[candidate_text]
-            contextual_kind = "person" if kind == "person" else "organization"
+            referentiality, contextual_kind, discourse_role = self.mention_interpretations.get(
+                candidate_text,
+                (
+                    "specific_entity",
+                    "person" if kind == "person" else "organization",
+                    "actor",
+                ),
+            )
             output = (
                 "candidate: c1\n"
-                "referentiality: specific_entity\n"
+                f"referentiality: {referentiality}\n"
                 f"contextual_kind: {contextual_kind}\n"
-                "discourse_role: actor\n"
+                f"discourse_role: {discourse_role}\n"
                 "support: s1\n"
             ).encode()
         elif task.task_type.startswith("event_"):
@@ -1642,6 +1651,44 @@ def test_zero_candidate_segment_completes_without_a_trigger_model_execution() ->
         item for item in hp4.preview.traces if item.stage_id == "event_trigger_reconciliation"
     )
     assert reconciliation.output["dispositions"] == []
+
+
+def test_identity_proposals_hold_an_appositive_title_and_keep_the_person_name() -> None:
+    text = "Events\nJamie Gade, Social Determinants of Health Coordinator said the plan works."
+    mentions = (
+        ("Jamie Gade", "person"),
+        ("Social Determinants of Health Coordinator", "person"),
+    )
+    runtime = _Runtime(
+        mentions=mentions,
+        trigger_output=b"event: o8 | statement\n",
+        semantic_output=(
+            b"frame: unresolved\nreason: No governed frame represents this statement.\n"
+        ),
+        mention_interpretations={
+            "Social Determinants of Health Coordinator": (
+                "specific_entity",
+                "person",
+                "modifier",
+            )
+        },
+    )
+
+    ledger, archive, hp4 = _run_to_triggers(
+        text,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"said": UniversalPartOfSpeech.VERB}),
+    )
+    hp6 = _run_semantics(ledger, archive, hp4, runtime)
+    plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+
+    actors = [
+        cast(JsonObject, item.proposed_json["record"])
+        for item in plan.proposed_changes
+        if item.proposed_json.get("record_type") == "Actor"
+    ]
+    assert [item["name"] for item in actors] == ["Jamie Gade"]
 
 
 def test_unavailable_linguistic_resource_stops_trigger_work_before_qwen() -> None:

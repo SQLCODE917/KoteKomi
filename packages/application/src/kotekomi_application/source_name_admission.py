@@ -1,0 +1,112 @@
+"""Deterministic admission of source spans as proposed identity names."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+
+from kotekomi_application.hybrid_mention_interpretation import (
+    ContextualKind,
+    DiscourseRole,
+    Referentiality,
+)
+
+_ADDRESS_TOKEN = re.compile(r"[\w.@:/?&=%+#-]", re.UNICODE)
+_DOMAIN = re.compile(r"(?:[\w-]+\.)+[A-Za-z]{2,}(?:\b|/)")
+_APPOSITIVE_SEPARATOR = re.compile(r"\s*,\s*")
+
+
+class SourceNameAdmissionReason(StrEnum):
+    """Why one interpreted mention can or cannot name a proposed identity."""
+
+    EXACT_NAME = "exact_name"
+    APPOSITIVE_ROLE = "appositive_role"
+    ADDRESS_FRAGMENT = "address_fragment"
+
+
+@dataclass(frozen=True)
+class InterpretedSourceMention:
+    """The interpretation fields consumed by source-name admission."""
+
+    candidate_id: str
+    source_segment_id: str
+    start: int
+    end: int
+    text: str
+    referentiality: Referentiality
+    contextual_kind: ContextualKind
+    discourse_role: DiscourseRole
+
+
+@dataclass(frozen=True)
+class SourceNameAdmission:
+    """One deterministic decision before an Actor or Organization proposal."""
+
+    admitted: bool
+    reason: SourceNameAdmissionReason
+
+
+def evaluate_source_name_admission(
+    *,
+    source_text: str,
+    candidate: InterpretedSourceMention,
+    mentions: tuple[InterpretedSourceMention, ...],
+) -> SourceNameAdmission:
+    """Hold address fragments and bare person titles before identity proposal."""
+    if (
+        candidate.end <= candidate.start
+        or candidate.end > len(source_text)
+        or source_text[candidate.start : candidate.end] != candidate.text
+    ):
+        raise ValueError("Source-name candidate does not match authoritative characters.")
+    if any(
+        item.source_segment_id == candidate.source_segment_id
+        and (
+            item.end <= item.start
+            or item.end > len(source_text)
+            or source_text[item.start : item.end] != item.text
+        )
+        for item in mentions
+    ):
+        raise ValueError("Source-name context contains an invalid mention range.")
+    if _embedded_in_address(source_text, candidate.start, candidate.end):
+        return SourceNameAdmission(False, SourceNameAdmissionReason.ADDRESS_FRAGMENT)
+    if _is_appositive_person_role(source_text, candidate, mentions):
+        return SourceNameAdmission(False, SourceNameAdmissionReason.APPOSITIVE_ROLE)
+    return SourceNameAdmission(True, SourceNameAdmissionReason.EXACT_NAME)
+
+
+def _embedded_in_address(source_text: str, start: int, end: int) -> bool:
+    token_start = start
+    while token_start > 0 and _ADDRESS_TOKEN.fullmatch(source_text[token_start - 1]):
+        token_start -= 1
+    token_end = end
+    while token_end < len(source_text) and _ADDRESS_TOKEN.fullmatch(source_text[token_end]):
+        token_end += 1
+    envelope = source_text[token_start:token_end].rstrip(".,;:!?")
+    return "@" in envelope or "://" in envelope or _DOMAIN.fullmatch(envelope) is not None
+
+
+def _is_appositive_person_role(
+    source_text: str,
+    candidate: InterpretedSourceMention,
+    mentions: tuple[InterpretedSourceMention, ...],
+) -> bool:
+    if (
+        candidate.contextual_kind is not ContextualKind.PERSON
+        or candidate.discourse_role is not DiscourseRole.MODIFIER
+    ):
+        return False
+    for preceding in mentions:
+        if (
+            preceding.candidate_id == candidate.candidate_id
+            or preceding.source_segment_id != candidate.source_segment_id
+            or preceding.end > candidate.start
+            or preceding.referentiality is not Referentiality.SPECIFIC_ENTITY
+            or preceding.contextual_kind is not ContextualKind.PERSON
+        ):
+            continue
+        if _APPOSITIVE_SEPARATOR.fullmatch(source_text[preceding.end : candidate.start]):
+            return True
+    return False

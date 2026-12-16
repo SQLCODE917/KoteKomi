@@ -1,4 +1,4 @@
-"""Compare mention instructions on the public release in disposable state."""
+"""Evaluate source-name admission on the public release in disposable state."""
 
 # pyright: reportPrivateUsage=false
 
@@ -271,17 +271,13 @@ def main() -> None:
     budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
     try:
         models = Path(os.environ["RELEASE_MODELS"]).resolve()
-        # Reproduce the #49 task bytes first. Both arms use the same live provider
-        # and budget, with separate disposable Ledgers and no scripted answers.
-        with TemporaryDirectory() as temp:
-            emit(arm="original")
-            evaluate(Path(temp), models, budget)
-        emit(control_calls=budget.completed, control_units=budget.committed)
+        # Keep the accepted #50 parser instructions and exercise the production
+        # source-name admission boundary in one disposable Ledger.
         with (
             TemporaryDirectory() as temp,
             patch.object(hybrid_mention_preview, "_interpretation_task_input", constrained_input),
         ):
-            emit(arm="constrained")
+            emit(arm="source_name_admission")
             evaluate(Path(temp), models, budget)
     finally:
         emit(

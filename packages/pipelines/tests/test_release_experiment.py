@@ -1,6 +1,7 @@
 """Offline release controls must preserve each mention without inventing links."""
 
 import hashlib
+from pathlib import Path
 
 import pytest
 from kotekomi_application.hybrid_entity_grounding import EntityLinkingInput, EntityLinkMention
@@ -52,3 +53,14 @@ def test_experiment_offers_only_parser_choices_and_the_current_support() -> None
             f"discourse_role: [{'|'.join(DiscourseRole)}]",
             f"support: {label}",
         ]
+
+
+def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forward() -> None:
+    workflow = Path(".github/workflows/ledger-experiment.yml").read_text(encoding="utf-8")
+
+    assert "branches: [feature/ledger-47-name-boundaries]" in workflow
+    assert "paths: [.github/workflows/ledger-experiment.yml]" in workflow
+    assert "github.event.before == '12c456b50b7db997ae2008a3c07464489cf12c34'" in workflow
+    assert "github.run_attempt == 1" in workflow
+    assert 'PRIOR_COST_UNITS: "33348150"' in workflow
+    assert "feature/ledger-47-mention-contract" not in workflow
