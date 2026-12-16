@@ -12,7 +12,8 @@ Preserve explicit human assessments, live-run restrictions and approval gates.
 | Focused tests, static checks, captured-input replay and isolated reproductions | The agent runs them, inspects results and fixes failures within scope. |
 | Full PR suite | GitHub Actions runs it. The agent [verifies the current PR](implement-tdd-workflow.md#long-checks-and-ci). |
 | Live inference or fresh ingestion | The agent runs it within the authorized inputs, destination, runtime and spending limits. |
-| New or disputed meanings, user acceptance testing (UAT) and adoption | The operator decides. The agent prepares the evidence and records the decision. |
+| Source interpretation and comparison | The agent assesses the Source independently, preserves uncertainty and reports omissions and unsupported claims. |
+| Whole-Document UAT, disputed product semantics and adoption | The operator decides. The agent prepares evidence and records the decision. |
 
 Prefer captured inputs and disposable state for development.
 Keep private inputs within approved environments and credentials out of logs and PRs.

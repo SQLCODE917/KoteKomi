@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from kotekomi_application.knowledge_graph_retrieval import (
+    KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
     KnowledgeGraphLedger,
     KnowledgeGraphProjectionPort,
     KnowledgeGraphSeedMatch,
@@ -179,6 +180,9 @@ def test_ambiguous_seed_records_candidates_and_typed_failure() -> None:
     assert result.failure.value == "knowledge_graph_seed_ambiguous"
     assert len(result.seed_candidates) == 2
     assert len(projection.saved_records) == 1
+    # Pre-participant index with identical Ledger contents still needs replacement.
+    assert projection.published == 1
+    assert projection.manifest.projection_policy_id == KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
 
 
 def test_stale_graph_manifest_rebuilds_before_seed_resolution() -> None:
@@ -192,7 +196,7 @@ def test_stale_graph_manifest_rebuilds_before_seed_resolution() -> None:
         ),
         source_snapshot_digest="f" * 64,
         unit_policy_id="knowledge_graph_current_unit_v1",
-        projection_policy_id="knowledge_graph_current_projection_v1",
+        projection_policy_id=KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
         query_policy_compatibility="knowledge_graph_current_traversal_v1",
         adapter_identity="test",
         adapter_configuration_digest="a" * 64,

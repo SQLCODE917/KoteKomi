@@ -36,6 +36,7 @@ from kotekomi_domain import (
     RetrievalChannelObservation,
 )
 
+from kotekomi_application.assertion_participants import assertion_participants
 from kotekomi_application.context_planning import (
     ContextManifestInput,
     ContextModelProfile,
@@ -49,9 +50,9 @@ from kotekomi_application.document_retrieval import normalize_exact_text
 from kotekomi_application.ports import AcceptedCanonicalRecord
 
 KNOWLEDGE_GRAPH_UNIT_POLICY_ID = "knowledge_graph_current_unit_v1"
-KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v1"
+KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v2"
 KNOWLEDGE_GRAPH_QUERY_POLICY_ID = "knowledge_graph_current_traversal_v1"
-KNOWLEDGE_GRAPH_BUILDER_VERSION = "dr6_knowledge_graph_projection_v1"
+KNOWLEDGE_GRAPH_BUILDER_VERSION = "dr6_knowledge_graph_projection_v2"
 KNOWLEDGE_GRAPH_CONTEXT_PLANNER_POLICY_ID = "knowledge_graph_retrieval_selection_v1"
 
 
@@ -209,20 +210,9 @@ def query_knowledge_graph(
 ) -> QueryKnowledgeGraphResult:
     try:
         _validate_query(command)
-        _ensure_knowledge_graph_projection(ledger_repository, projection)
+        units, manifest = _ensure_knowledge_graph_projection(ledger_repository, projection)
+        snapshot = manifest.source_snapshot_digest
         normalized_seed = normalize_exact_text(command.seed_text)
-        units, _, _, snapshot = build_knowledge_graph_retrieval_state(ledger_repository)
-        manifest = projection.get_complete_manifest()
-        if manifest is None:
-            raise KnowledgeGraphRetrievalError(
-                KnowledgeGraphRetrievalFailureCode.INDEX_NOT_FOUND,
-                "No complete Knowledge-Graph retrieval projection exists.",
-            )
-        if manifest.source_snapshot_digest != snapshot:
-            raise KnowledgeGraphRetrievalError(
-                KnowledgeGraphRetrievalFailureCode.INDEX_STALE,
-                "Knowledge-Graph retrieval projection does not match current Ledger state.",
-            )
         try:
             seed_candidates, seed_id = _resolve_seed(
                 command.seed_text, normalized_seed, manifest, projection
@@ -302,21 +292,34 @@ def query_knowledge_graph(
 def _ensure_knowledge_graph_projection(
     ledger_repository: KnowledgeGraphLedger,
     projection: KnowledgeGraphProjectionPort,
-) -> None:
-    _, _, _, snapshot = build_knowledge_graph_retrieval_state(ledger_repository)
+) -> tuple[tuple[KnowledgeGraphRetrievalUnit, ...], KnowledgeGraphRetrievalIndexManifest]:
+    units, nodes, edges, snapshot = build_knowledge_graph_retrieval_state(ledger_repository)
     manifest = projection.get_complete_manifest()
-    if manifest is not None and manifest.source_snapshot_digest == snapshot:
-        return
-    result = build_knowledge_graph_projection(
-        BuildKnowledgeGraphProjectionCommand(),
-        ledger_repository=ledger_repository,
-        projection=projection,
-    )
-    if result.status != "complete":
-        raise KnowledgeGraphRetrievalError(
-            result.failure or KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT,
-            "Knowledge-Graph projection readiness failed.",
+    if manifest is None or not _is_current(manifest, snapshot):
+        projection.publish(
+            KnowledgeGraphProjectionBuildInput(
+                _manifest(snapshot, units, nodes, edges), units, nodes, edges
+            )
         )
+        manifest = projection.get_complete_manifest()
+    if manifest is None:
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.INDEX_NOT_FOUND,
+            "No complete Knowledge-Graph retrieval projection exists.",
+        )
+    if not _is_current(manifest, snapshot):
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.INDEX_STALE,
+            "Knowledge-Graph retrieval projection does not match current Ledger state.",
+        )
+    return units, manifest
+
+
+def _is_current(manifest: KnowledgeGraphRetrievalIndexManifest, snapshot: str) -> bool:
+    return (
+        manifest.source_snapshot_digest == snapshot
+        and manifest.projection_policy_id == KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
+    )
 
 
 def build_knowledge_graph_retrieval_state(
@@ -352,7 +355,8 @@ def build_knowledge_graph_retrieval_state(
     nodes = _nodes(node_records, knowledge_records)
     node_ids = {item.node_id for item in nodes}
     units = tuple(_unit(record, snapshot, index) for index, record in enumerate(knowledge_records))
-    edges = _edges(knowledge_records, node_ids)
+    events = {item.id: item for item in node_records if isinstance(item, Event)}
+    edges = _edges(knowledge_records, node_ids, events)
     return units, nodes, edges, snapshot
 
 
@@ -428,15 +432,24 @@ def _unit(
 
 
 def _edges(
-    records: tuple[Assertion | Relationship | Outcome, ...], node_ids: set[str]
+    records: tuple[Assertion | Relationship | Outcome, ...],
+    node_ids: set[str],
+    events: dict[str, Event],
 ) -> tuple[KnowledgeGraphEdge, ...]:
     edges: list[KnowledgeGraphEdge] = []
     for record in records:
         assertion_ids = (record.id,) if isinstance(record, Assertion) else record.assertion_ids
         destinations: list[tuple[str, str]] = []
         if isinstance(record, Assertion):
-            if record.subject_entity_id is not None:
-                destinations.append((record.subject_entity_id, "assertion_subject"))
+            try:
+                roles = assertion_participants(record, events)
+            except ValueError as exc:
+                raise KnowledgeGraphRetrievalError(
+                    KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(exc)
+                ) from exc
+            destinations.extend((item, "assertion_subject") for item in roles.subject_ids)
+            if roles.recipient_id is not None:
+                destinations.append((roles.recipient_id, "assertion_recipient"))
             if record.object_entity_id is not None:
                 destinations.append((record.object_entity_id, "assertion_object"))
         elif isinstance(record, Relationship):
@@ -701,6 +714,7 @@ def _manifest(
     content = _digest(
         {
             "snapshot": snapshot,
+            "projection_policy": KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
             "units": tuple(item.unit_fingerprint for item in units),
             "nodes": tuple(item.model_dump(mode="json") for item in nodes),
             "edges": tuple(item.model_dump(mode="json") for item in edges),

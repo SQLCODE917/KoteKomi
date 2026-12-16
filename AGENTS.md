@@ -12,7 +12,9 @@ Prefer explicit data contracts over inferred behavior.
 
 ## Product Progress
 
-Optimize for a working intelligence Pipeline: source-faithful, complete Assertions that an operator can inspect and review.
+Evaluate the whole Document against [whole-Document assessment](docs/agent/pipeline-improvement.md#whole-document-assessment).
+Resume work from [the ordered intelligence ledger backlog](https://github.com/SQLCODE917/KoteKomi/issues/47).
+Record the evidence, remaining gaps and next action there when a slice closes.
 Engineering checks establish implementation correctness; they do not alone establish usable intelligence.
 Choose work by its expected contribution to the complete operator workflow, across Pipeline stages.
 Prefer a bounded production correction over further diagnosis once enough evidence exists to implement it safely.
@@ -45,8 +47,9 @@ Run routine checks without further permission, including long checks and CI foll
 Follow [Long-Running Operations](docs/agent/long-running-operations.md) for execution, deadlines, recovery and access limits.
 Use [PR verification](docs/agent/implement-tdd-workflow.md#long-checks-and-ci) for the full-suite result.
 
-The human operator supplies or approves extraction oracles (expected meanings), performs user acceptance testing (UAT) and decides adoption.
-The agent prepares the cases and compares results against approved expectations.
+The agent independently reads Sources, records expected intelligence and checks the local model's work.
+The operator reviews whole Documents against the resulting Ledger in user acceptance testing (UAT) and decides adoption.
+Keep agent assessments separate from operator judgments and accepted Ledger state.
 Preserve explicit review gates, scope limits and the operator's merge decision.
 
 Product operations still retain their declared Ledger and Archive evidence.
@@ -149,6 +152,15 @@ Recovery must be visible as rejection, quarantine, a validation error, or a revi
 Do not convert invalid model output into accepted state.
 
 ## Code Quality Rules
+
+Treat locality of change as a product priority.
+Keep each business decision with one owner and make its inputs, precedence and reasons for holding work visible.
+When a change crosses modules, check for repeated decisions and reuse a typed interpretation where semantics agree.
+Preserve independent checks at trust boundaries.
+Characterize behavior before splitting long functions and verify preserved results after each change.
+Keep tests beside their feature's tests. Use small local inputs and avoid importing unrelated test modules.
+Exercise multiple components together when their interaction is the behavior under test.
+Track repeated analysis and affected modules when evaluating cleanup. Claim token savings only from measurements.
 
 Application Layer use cases own domain decisions, status transitions, and transaction intent.
 
