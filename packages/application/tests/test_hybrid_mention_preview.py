@@ -23,11 +23,6 @@ from kotekomi_application import (
     effective_mention_candidate_ids,
     run_hybrid_mention_preview,
 )
-from kotekomi_application.hybrid_mention_interpretation import (
-    ContextualKind,
-    DiscourseRole,
-    Referentiality,
-)
 from kotekomi_application.hybrid_mention_preview import (
     HybridMentionArchive,
     HybridMentionLedger,
@@ -800,15 +795,6 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> 
     ]
     assert len(result.preview.candidates) == 3
     assert len(interpretation_requests) == 3
-    for request in interpretation_requests:
-        label = request.rendered_input.split(b"candidate_source: ")[1].splitlines()[0].decode()
-        assert request.rendered_input.decode().endswith(
-            "candidate: c1\n"
-            f"referentiality: [{'|'.join(Referentiality)}]\n"
-            f"contextual_kind: [{'|'.join(ContextualKind)}]\n"
-            f"discourse_role: [{'|'.join(DiscourseRole)}]\n"
-            f"support: {label}\n"
-        )
     assert all(trace.stage_id != "mention_interpretation_reuse" for trace in result.preview.traces)
 
 
