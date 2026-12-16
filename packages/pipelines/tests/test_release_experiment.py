@@ -62,5 +62,5 @@ def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forwar
     assert "paths: [.github/workflows/ledger-experiment.yml]" in workflow
     assert "github.event.before == '3a63483d357498813402e2404bce87b9cb7ec7b7'" in workflow
     assert "github.run_attempt == 1" in workflow
-    assert 'PRIOR_COST_UNITS: "69099750"' in workflow
+    assert 'PRIOR_COST_UNITS: "80857725"' in workflow
     assert "feature/ledger-47-quoted-reporting" not in workflow
