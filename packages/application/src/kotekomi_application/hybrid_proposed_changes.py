@@ -277,6 +277,7 @@ class _TypedTarget:
 @dataclass(frozen=True)
 class _SourceNameContext:
     candidates_by_id: dict[str, MentionCandidate]
+    source_segments_by_id: dict[str, SourceSegment]
     support_by_segment_id: dict[str, EvidenceTarget]
     mentions_by_candidate_id: dict[str, InterpretedSourceMention]
     mentions_by_segment_id: dict[str, tuple[InterpretedSourceMention, ...]]
@@ -874,10 +875,10 @@ def _typed_candidate(
         return None
     if interpreted.referentiality is not Referentiality.SPECIFIC_ENTITY:
         return None
-    support = source_names.support_by_segment_id.get(candidate.source_segment_id)
-    if support is None:
+    segment = source_names.source_segments_by_id.get(candidate.source_segment_id)
+    if segment is None:
         raise ValueError("HP-7 candidate support SourceSegment is missing.")
-    source_text = support.exact_text
+    source_text = segment.exact_text
     if hashlib.sha256(source_text.encode()).hexdigest() != candidate.source_text_sha256:
         raise ValueError("HP-7 candidate support SourceSegment digest changed.")
     source_name = evaluate_source_name_admission(
@@ -1025,6 +1026,7 @@ def _candidate_source_segments(lineage: _Lineage) -> dict[str, SourceSegment]:
 
 def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
     candidates_by_id = {item.id: item for item in lineage.mentions.candidates}
+    source_segments_by_id = _candidate_source_segments(lineage)
     interpretations_by_candidate_id: dict[str, list[MentionInterpretation]] = {}
     for interpretation in lineage.mentions.interpretations:
         interpretations_by_candidate_id.setdefault(interpretation.candidate_id, []).append(
@@ -1062,6 +1064,7 @@ def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
             raise ValueError("HP-7 source segment has conflicting support evidence.")
     return _SourceNameContext(
         candidates_by_id=candidates_by_id,
+        source_segments_by_id=source_segments_by_id,
         support_by_segment_id=support_by_segment_id,
         mentions_by_candidate_id=mentions_by_candidate_id,
         mentions_by_segment_id={
