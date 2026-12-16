@@ -3,7 +3,7 @@ name: Ledger experiment
 # One authorized transition. Updates to the results, PR CI and reruns cannot launch it.
 on:
   push:
-    branches: [feature/ledger-47-mention-contract]
+    branches: [feature/ledger-47-name-boundaries]
     paths: [.github/workflows/ledger-experiment.yml]
 
 permissions:
@@ -13,7 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.event.before == '50b69725087bc0c072c0398c354fb510237b3f82' &&
+      github.event.before == '54df8f6860830149182a7d7176845231acf69089' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -40,6 +40,7 @@ jobs:
       - name: Check the release route and budget offline
         run: |
           .venv/bin/python -m pytest -q packages/application/tests/test_hybrid_mention_preview.py \
+            packages/application/tests/test_source_name_admission.py \
             packages/pipelines/tests/test_release_experiment.py \
             packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document
@@ -48,10 +49,10 @@ jobs:
           printf '[model_resources]\nroot = "%s"\n' "$RELEASE_MODELS" > "$RUNNER_TEMP/release.toml"
           .venv/bin/kotekomi --config "$RUNNER_TEMP/release.toml" model resources install \
             --resource gliner --resource stanza
-      - name: Compare two mention prompts on the public release with GPT-5.4 mini
+      - name: Check source-name admission on the public release with GPT-5.4 mini
         env:
           HF_HUB_OFFLINE: "1"
-          # Carry forward the full bound from #49 (49812980153).
-          PRIOR_COST_UNITS: "10270050"
+          # Include #49, #50 and both #51 runs, including the HTTP 503 reservation.
+          PRIOR_COST_UNITS: "56892600"
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: .venv/bin/python -I scripts/evaluate_release.py
