@@ -81,6 +81,11 @@ stage revalidates source digests, selected ranges, accepted identities, review
 bindings, and write authorization; those checks are not alternate semantic
 owners.
 
+Consumers validate the stored relation, role heads, exact source ranges, and
+continued-attribution ranges against the pinned tokens and Source text. A
+direct-quotation interpretation does not suppress a separately supported time
+qualifier on the reporting Event.
+
 ## Places That Can Disagree
 
 Before this slice, exact quotation roles have three independent decision sites
@@ -103,6 +108,9 @@ The captured-source regression must first reproduce the current hold, then
 prove the exact subject, copular relation, complete complement, and Jamie Gade
 attribution. A consumer test must build the inventory, disable the grammar
 owner, and prove selection and composition use the stored decision.
+
+The focused regressions must reject altered stored evidence and preserve an
+independent time qualifier without repeating the exact-role decision.
 
 The direct-quotation and `build upon` regressions, focused Application and
 Pipeline suites, fast verification, and pull-request CI must pass.
