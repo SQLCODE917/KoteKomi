@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 
 import pytest
-
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationAttributionKind,
     DecontextualizationEntityRef,
