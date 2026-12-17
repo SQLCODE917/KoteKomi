@@ -20,6 +20,7 @@ from kotekomi_application import (
     hybrid_source_segment_id,
     paragraph_source_segments,
 )
+from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ingestion_inspection import (
     MentionAnnotation,
     Span,
@@ -287,6 +288,21 @@ def test_real_source_grounded_proposal_plan_binds_to_recorded_trigger() -> None:
     plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
     node = next(item for item in ledger.bundle.nodes if item.id == plan.paragraph_node_id)
     paragraph = ledger.bundle.text_views[0].text[node.start_char : node.end_char]
+    inputs = ingestion_event_inputs(
+        source_text=paragraph,
+        representation_id=ledger.bundle.representation.id,
+        paragraph_node_id=node.id,
+        node_start_char=node.start_char,
+        stage_outputs={
+            "hp4_event_triggers": hp4.preview,
+            "hp6_event_semantics": hp6.preview,
+        },
+        bundle=ledger.bundle,
+    )
+    assert len(inputs) == 1
+    assert inputs[0].trigger.text == "abandoned"
+    assert inputs[0].trigger_head.text == "abandoned"
+    assert inputs[0].text_view_id == node.text_view_id
     profile = build_profile(
         text=paragraph,
         representation_id=ledger.bundle.representation.id,

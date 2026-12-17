@@ -15,10 +15,10 @@ from typing import Literal
 
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import EventCompositionRecord, EventCompositionStatus
-from kotekomi_application.ingestion_inspection import build_profile
+from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from pydantic import ValidationError
 
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 
 type EventEvidence = tuple[int, str]
 type CompositionStatus = Literal["composed", "held", "missing", "invalid"]
@@ -66,7 +66,7 @@ def inspect_composition_outcomes(
     input: InspectCompositionOutcomesInput,
 ) -> InspectCompositionOutcomesResult:
     """Report current saved outcomes for the selected run's realized Events."""
-    paragraphs = load_paragraph_inputs(
+    paragraphs = load_ingestion_run_inputs(
         input.ledger_path, input.archive_path, ingestion_run_id=input.ingestion_run_id
     )
     evidence_by_event = realized_event_evidence(
@@ -75,14 +75,14 @@ def inspect_composition_outcomes(
             hashlib.sha256(paragraph.text.encode()).hexdigest(),
             tuple(
                 event.event_id
-                for event in build_profile(
-                    text=paragraph.text,
+                for event in ingestion_event_inputs(
+                    source_text=paragraph.text,
                     representation_id=paragraph.representation_id,
                     paragraph_node_id=paragraph.paragraph_node_id,
                     node_start_char=paragraph.node_start_char,
                     stage_outputs=paragraph.stage_outputs,
                     bundle=paragraph.bundle,
-                ).events
+                )
             ),
         )
         for paragraph in paragraphs

@@ -502,6 +502,20 @@ Run `uv run pytest packages/pipelines/tests/test_quoted_subject_review.py` with 
 Check that the packet retains the `harnessing` trigger and offers `be`.
 Require composed JSON without a hold and use the returned Assertion ID to check the pending ProposedChange.
 Verify the full statement, speaker evidence and empty accepted Assertion list for both quotations.
+Verify the collaboration quotation preserves `Public health is excited to step into these
+areas to collaborate with new and existing partners to improve health across Johnson County`,
+consumes the inventory-owned exact-role decision for the `step` Event, retains the adjacent
+Jamie Gade attribution, rejects an altered adjective, and does not duplicate the whole statement
+on the nested `collaborate` Event with
+`uv run pytest packages/application/tests/test_quoted_collaboration_statement.py
+packages/pipelines/tests/test_quoted_subject_review.py`.
+Verify the R20 consumers share one HP-6 Event to HP-4 trigger and paragraph-coordinate binding,
+preserve the explicit IngestionRun, Archive, source-segment, TextView, and trigger evidence, and
+keep replay's latest-run choice outside that owner with
+`uv run pytest packages/pipelines/tests/test_replay_reader.py
+packages/pipelines/tests/test_ingestion_composition_inspection.py
+packages/pipelines/tests/test_ingestion_composition_transition.py
+packages/pipelines/tests/test_r20_ingestion_transition.py`.
 
 The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
 specific push, never a pull request, routine CI rerun or merge. Check that an unrelated

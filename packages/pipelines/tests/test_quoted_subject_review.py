@@ -46,6 +46,7 @@ from packages.adapters.tests.test_pdf_production_path import (
     _representation_bundle,
 )
 from packages.application.tests import test_continued_quoted_statement as build
+from packages.application.tests import test_quoted_collaboration_statement as collaboration
 from packages.application.tests import test_quoted_plan_description as plan
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
@@ -159,6 +160,19 @@ class QuotationPdfParser(FixturePdfParser):
                 plan.OBJECT,
             ),
             id="plan-description",
+        ),
+        pytest.param(
+            Quotation(
+                collaboration.SOURCE,
+                collaboration._tokens(),  # pyright: ignore[reportPrivateUsage]
+                "step",
+                collaboration.SUBJECT,
+                "is",
+                "be",
+                "be",
+                collaboration.OBJECT,
+            ),
+            id="collaboration-statement",
         ),
     ],
 )

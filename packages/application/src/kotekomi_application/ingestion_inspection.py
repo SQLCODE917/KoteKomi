@@ -41,6 +41,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
 )
 from kotekomi_application.hybrid_proposed_changes import HybridProposalPlan, PlannedProposedChange
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.ingestion_event_inputs import (
+    IngestionEventInput,
+    ingestion_event_inputs,
+)
 
 STAGE_ORDER: tuple[str, ...] = tuple(item.value for item in HYBRID_STAGE_ORDER)
 
@@ -460,25 +464,17 @@ def _triggers(
     return tuple(triggers)
 
 
-def _events(
-    preview: HybridEventSemanticsPreview, triggers: tuple[TriggerAnnotation, ...]
-) -> tuple[EventAnnotation, ...]:
-    trigger_by_id = {trigger.trigger_id: trigger for trigger in triggers}
-    events: list[EventAnnotation] = []
-    for event in preview.source_grounded_events:
-        trigger = trigger_by_id.get(event.trigger_id)
-        if trigger is None:
-            raise ValueError("Event references a missing source trigger.")
-        events.append(
-            EventAnnotation(
-                event_id=event.id,
-                trigger_span=trigger.span,
-                trigger_label=trigger.label,
-                head_text=event.head_text,
-                expression_text=event.expression_text,
-            )
+def _events(inputs: tuple[IngestionEventInput, ...]) -> tuple[EventAnnotation, ...]:
+    return tuple(
+        EventAnnotation(
+            event_id=item.event_id,
+            trigger_span=Span(item.trigger.start, item.trigger.end, item.trigger.text),
+            trigger_label=item.trigger_label,
+            head_text=item.trigger_head.text,
+            expression_text=item.trigger.text,
         )
-    return tuple(events)
+        for item in inputs
+    )
 
 
 def _standing_facts(
@@ -614,7 +610,16 @@ def build_profile(
     )
     groundings = _groundings(grounding_preview, by_id) if grounding_preview else ()
     triggers = _triggers(triggers_preview, by_id) if triggers_preview else ()
-    events = _events(semantics_preview, triggers) if semantics_preview else ()
+    events = _events(
+        ingestion_event_inputs(
+            source_text=text,
+            representation_id=representation_id,
+            paragraph_node_id=paragraph_node_id,
+            node_start_char=node_start_char,
+            stage_outputs=stage_outputs,
+            bundle=bundle,
+        )
+    )
     standing_facts = _standing_facts(standing_facts_plan, by_id) if standing_facts_plan else ()
     proposals = _proposals(proposal_plan, events) if proposal_plan else ()
 
