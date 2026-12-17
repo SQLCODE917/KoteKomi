@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 30595)
-Total output lines: 525
-
 Warning: truncated output (original token count: 36178)
 Total output lines: 565
 
@@ -139,7 +136,15 @@ An index download failure stops the job before installation or verification.
 - verify CEA-1.21 exact unequal-range interval classification, blind rendering without evaluation authority, strict complete reviewer-response validation, all four terminal outcomes, eighteen Head-Aligned unequal-range cases, 16/1/1/0 interval partitioning, exact data-in/data-out comparison, zero Qwen executions, and zero canonical writes with `uv run pytest packages/application/tests/test_competitive_attachment_unequal_range_blind_review.py packages/pipelines/tests/test_competitive_attachment_unequal_range_blind_review.py`; no CEA-1.21 outcome activates production
 - verify CEA-1.22 exact derivation of the five CEA-1.21 exclusions, four nested-content positives and one sibling-spillover negative, source-exact Candidate/target/Contained Event rendering without evaluation labels or canonical identifiers, two bounded Qwen repetitions, exact complete model data-in/data-out, stable model identity, all four terminal outcomes, zero ProposedChanges, and zero accepted writes with `uv run pytest packages/application/tests/test_competitive_attachment_nested_event_ownership.py packages/application/tests/test_competitive_attachment_edge_filter.py packages/pipelines/tests/test_competitive_attachment_nested_event_ownership.py`; prepare with `uv run python scripts/run_competitive_attachment_nested_event_ownership.py prepare --config "$KOTEKOMI_CONFIG" --blind-root "$KOTEKOMI_CEA121_ROOT" --run-root "$KOTEKOMI_CEA122_ROOT"`, inspect `preflight-review.md`, then run `run`; no CEA-1.22 outcome establishes cross-document transfer or activates production
 - verify CEA-1.23 frozen CEA-1.22 prompt bytes, twenty unique SourceSegments from two other Documents, exact Candidate and Event ranges, answer-free catalog preparation, complete blind semantic labels before Qwen execution, one bounded model execution per case, occurrence and class metrics, Document slices, explicit unclear and runtime-failure counts, exact data-in/data-out review, zero ProposedChanges, and zero accepted writes with `uv run pytest packages/application/tests/test_competitive_attachment_nested_event_transfer.py packages/application/tests/test_competitive_attachment_nested_event_ownership.py packages/pipelines/tests/test_competitive_attachment_nested_event_transfer.py packages/pipelines/tests/test_competitive_attachment_nested_event_ownership.py`; no CEA-1.23 outcome activates production
-- verify CEA-1.24 exact CEA-1.23 case, label, and Semantic Prompt reuse; complete unsplit SourceSegment context; a full Qwen2.5 Exact Source Context Comparator; separate context and model transition series; byte-identical Comparator/Challenger input before terminal `/no_think`; loaded Qwen3-14B model key, instance, GGUF quantization, size, and context evidence; explicit Q6 primary and reason-bound Q5 fallback; byte-exact Qwen3 output calibration evidence; the two-token Comparator and sixteen-token Challenger output transport allowances; strict one-toke…595 tokens truncated…reement with `uv run pytest packages/pipelines/tests/test_replay_cancellation.py packages/pipelines/tests/test_replay_tui.py packages/domain/tests/test_ingestion_runs.py packages/domain/tests/test_schema_generation.py`
+- verify CEA-1.24 exact CEA-1.23 case, label, and Semantic Prompt reuse; complete unsplit SourceSegment context; a full Qwen2.5 Exact Source Context Comparator; separate context and model transition series; byte-identical Comparator/Challenger input before terminal `/no_think`; loaded Qwen3-14B model key, instance, GGUF quantization, size, and context evidence; explicit Q6 primary and reason-bound Q5 fallback; byte-exact Qwen3 output calibration evidence; the two-token Comparator and sixteen-token Challenger output transport allowances; strict one-token answers; exact runtime-failure reporting; all four outcomes; zero ProposedChang…6178 tokens truncated…suppression without retry with `uv run pytest -p no:cacheprovider packages/devtools/tests/test_review_wake.py`; verify the declared dependency and lock consistency with `uv lock --check` and `uv run python -c 'import websockets; assert websockets.__version__ == "16.1"'`
+- for changed `packages/devtools` commands, run their focused unit and public CLI contract tests; verification-plan changes exercise selection and unknown-path regressions, and dispatch changes exercise delimiter/failure regressions
+
+## 7. Documentation checks
+- verify replay source identity, explicit/semantic aliases, overlapping layers, Event-trigger proposal anchors, Textual worker lifecycle, resize/scroll behavior, immediate quit, shared CLI routing, injected output streams, latest/explicit IngestionRun selection across multiple coverage reports, and clean errors without older-run fallback with `uv run pytest packages/pipelines/tests/test_replay_reader.py packages/pipelines/tests/test_replay_tui.py packages/pipelines/tests/test_replay_live_cli.py`
+- verify reused ingestion emits stored phase results without model calls, and archived replay reconstructs all proposal annotations, with `uv run pytest packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document`
+- verify compact clipboard summaries preserve effective decisions, source identity, selected record handles, enabled layers, frozen operation state, and clipboard errors without UI geometry with `uv run pytest packages/pipelines/tests/test_replay_snapshot.py packages/pipelines/tests/test_replay_tui.py packages/pipelines/tests/test_replay_live_cli.py`
+- verify fake-Port inspection, adjudicated mention selection, scoped receipt reads, explicit live artifact lookup, missing/tampered evidence rejection, the Trump Jr. handoff under 6 KiB, and dependency direction with `uv run pytest packages/application/tests/test_ingestion_inspection.py packages/application/tests/test_inspection_import_boundaries.py packages/adapters/tests/test_inspection_source.py`
+- verify prompt replay cancellation, spawned ingestion completion, process-group interruption, worker reaping, SQLite rollback, preserved Archive evidence, typed user-interruption state, and JSON Schema agreement with `uv run pytest packages/pipelines/tests/test_replay_cancellation.py packages/pipelines/tests/test_replay_tui.py packages/domain/tests/test_ingestion_runs.py packages/domain/tests/test_schema_generation.py`
 - verify glossary terms match Domain Core names
 - verify command examples run
 - verify cross-references resolve
@@ -504,17 +509,3 @@ Jamie Gade attribution, rejects an altered adjective, and does not duplicate the
 on the nested `collaborate` Event with
 `uv run pytest packages/application/tests/test_quoted_collaboration_statement.py
 packages/pipelines/tests/test_quoted_subject_review.py`.
-Verify the R20 consumers share one HP-6 Event to HP-4 trigger and paragraph-coordinate binding,
-preserve the explicit IngestionRun, Archive, source-segment, TextView, and trigger evidence, and
-keep replay's latest-run choice outside that owner with
-`uv run pytest packages/pipelines/tests/test_replay_reader.py
-packages/pipelines/tests/test_ingestion_composition_inspection.py
-packages/pipelines/tests/test_ingestion_composition_transition.py
-packages/pipelines/tests/test_r20_ingestion_transition.py`.
-
-The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
-specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
-push and a second run attempt cannot generate calls. Compare the release digest, model,
-usage, unaccounted reservations, saved paragraph coverage and reopened review packets.
-A failed check or incomplete run stays unscored. A disputed item stays open for operator
-review against the original page. Only the operator accepts UAT and merges.
