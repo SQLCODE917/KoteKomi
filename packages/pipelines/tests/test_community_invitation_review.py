@@ -81,7 +81,7 @@ def test_reviewed_invitation_keeps_the_audience_and_participation_actions_togeth
     assert review.subject_identity_id is not None
     assert result.assertion is not None
     assert result.assertion.subject_entity_id == review.subject_identity_id
-    assert result.assertion.subject_value == case.subject
+    assert result.assertion.subject_value is None
     assert result.assertion.predicate == case.predicate
     assert result.assertion.object_value == case.complement
     assert result.assertion.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
@@ -95,7 +95,8 @@ def test_reviewed_invitation_keeps_the_audience_and_participation_actions_togeth
         assert len(proposals) == 1
         proposed = proposals[0].proposed_json["record"]
         assert isinstance(proposed, dict)
-        assert proposed["subject_value"] == case.subject
+        assert proposed["subject_entity_id"] == review.subject_identity_id
+        assert proposed["subject_value"] is None
         assert proposed["relation_label"] == case.predicate
         assert proposed["object_value"] == case.complement
         assert proposed["attribution_basis"] == "direct_document"
