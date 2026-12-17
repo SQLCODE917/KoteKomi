@@ -75,6 +75,7 @@ Create a shared helper when real callers need it, not to anticipate hypothetical
 | implementing a TDD | `docs/agent/implement-tdd-workflow.md`, `docs/agent/testing.md` |
 | capability work, Pipeline changes, experiments, or Agile packages | `docs/agent/pipeline-improvement.md` |
 | diagnosing PDF authoritative text | `docs/agent/pdf-authoritative-text-fidelity.md`, `docs/agent/adapters.md`, `docs/agent/testing.md` |
+| supervised Cloud work or recovery | [Cloud workflow](docs/agent/cloud-workflow.md) |
 | long work, CI verification, or post-run inspection | `docs/agent/long-running-operations.md` |
 
 ## Authority Order
