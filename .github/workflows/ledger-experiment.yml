@@ -13,6 +13,7 @@ jobs:
   release:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
+      github.event.before == 'b2b981cb89988d36406c18c7c8fab158bf279004' &&
       github.ref == 'refs/heads/experiment/ledger-47-pr53-fresh-pdf' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-24.04
@@ -97,3 +98,35 @@ jobs:
           printf '[model_resources]\nroot = "%s"\n' "$RELEASE_MODELS" > "$RUNNER_TEMP/release.toml"
           .venv/bin/kotekomi --config "$RUNNER_TEMP/release.toml" model resources install \
             --resource gliner --resource stanza
+      - name: Verify the single transition and record the closed historical experiment
+        id: gate
+        env:
+          EXPECTED_PARENT: "b2b981cb89988d36406c18c7c8fab158bf279004"
+          PRIOR_COST_UNITS: "92842500"
+        shell: bash
+        run: |
+          set -euo pipefail
+          .venv/bin/python -I scripts/check_release_push.py
+          test "$PRIOR_COST_UNITS" = 92842500
+          printf '{"historical_units":%s,"included_interruption_units":2150400,"units_per_usd":100000000,"verification_allowance_units":500000000,"attempt_cap_units":19000000,"sha":"%s"}\n' \
+            "$PRIOR_COST_UNITS" "$GITHUB_SHA" | tee "$RUNNER_TEMP/release.jsonl"
+          echo "authorized=true" >> "$GITHUB_OUTPUT"
+      - name: Measure the public PDF once against the separate fresh verification allowance
+        if: success() && steps.gate.outputs.authorized == 'true' && github.run_attempt == 1
+        env:
+          HF_HUB_OFFLINE: "1"
+          # First attempt in this verification tranche. The runner caps it at $0.19.
+          PRIOR_COST_UNITS: "0"
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$PRIOR_COST_UNITS" = 0
+          .venv/bin/python -I scripts/evaluate_release.py | tee -a "$RUNNER_TEMP/release.jsonl"
+      - name: Preserve the public comparison and both budget records
+        if: always() && steps.gate.outputs.authorized == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: public-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release.jsonl
+          if-no-files-found: error
