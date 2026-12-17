@@ -50,6 +50,7 @@ from kotekomi_pipelines.hybrid_document_ingestion import (
 )
 from kotekomi_pipelines.ingestion_workflow import IngestionWorkflowResult, run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+from pydantic_core import to_jsonable_python
 
 PDF = Path(
     "packages/adapters/tests/fixtures/pdf/2025-community-health-improvement-plan-press-release.pdf"
@@ -175,11 +176,20 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
             interpretations=len(mentions.interpretations),
             boundaries=len(mentions.boundary_adjudications),
         )
+    emit(
+        baseline_units=15,
+        baseline_items=25,
+        observed_paragraphs=len(paragraphs),
+        event_candidates=len(result.composition_records),
+        ingestion_run_id=run,
+    )
     for record in result.composition_records:
         packet = build_event_review_packet(
             ledger_path=ledger, archive_path=archive, ingestion_run_id=run, event_id=record.event_id
         )
         emit(
+            review_packet=to_jsonable_python(packet),
+            composition=record.model_dump(mode="json"),
             node=packet.paragraph_node_id,
             trigger=packet.source_text[packet.trigger_start : packet.trigger_end],
             start=packet.trigger_start,
@@ -201,7 +211,11 @@ def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) ->
             changes = Counter(
                 str(x.proposed_json["record_type"]) for x in repository.list_proposed_changes()
             )
-            emit(proposals=changes, assertions=len(repository.list_assertions()))
+            emit(
+                proposals=changes,
+                assertions=len(repository.list_assertions()),
+                ledger_assertions=[a.model_dump(mode="json") for a in repository.list_assertions()],
+            )
             for change in repository.list_proposed_changes():
                 if change.proposed_json["record_type"] != "Event":
                     emit(proposal=change.proposed_json)
@@ -279,7 +293,20 @@ def main() -> None:
             TemporaryDirectory() as temp,
             patch.object(hybrid_mention_preview, "_interpretation_task_input", constrained_input),
         ):
-            emit(arm="quoted_reporting_arguments")
+            emit(
+                arm="quoted_reporting_arguments",
+                sha=os.environ.get("GITHUB_SHA"),
+                run_id=os.environ.get("GITHUB_RUN_ID"),
+                prior_units=prior,
+                limit_units=budget.limit,
+                controls=[
+                    "empty linker",
+                    "fixture coreference",
+                    "fixture NLI",
+                    "fixture nominalization",
+                    "constrained mention instructions",
+                ],
+            )
             evaluate(Path(temp), models, budget)
     finally:
         emit(

@@ -39,6 +39,7 @@ from kotekomi_domain import (
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import record_review_decision
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
+from pydantic_core import to_jsonable_python
 
 from packages.adapters.tests.test_pdf_production_path import (
     FixturePdfParser,
@@ -148,6 +149,11 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
 
     quote = packet.continued_quote
     assert quote is not None
+    raw = json.loads(json.dumps(to_jsonable_python(packet)))
+    for role in ("speaker", "carrier", "continuation"):
+        span = raw["continued_quote"][role]
+        assert raw["source_text"][span["start"] : span["end"]] == span["text"]
+    assert raw["quoted_reporter_occurrence_ids"] == []
     assert quote.speaker.text == "Jamie Gade"
     assert packet.subject_text == SUBJECT
     assert packet.object_text == OBJECT
