@@ -58,7 +58,6 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
 from kotekomi_application.nominal_predicate import supporting_verb_spans
-from kotekomi_application.quoted_reporting import continued_quotation_attribution
 from kotekomi_application.quoted_subject_review import (
     QuotedSubjectDecision,
     quoted_reporter_options,
@@ -250,10 +249,10 @@ def _build_event_review_packet(
     subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
-    prepositional = None
     try:
         arguments = derive_trigger_arguments(
             review_recipient=not context.covered_by_nominal,
+            exact_arguments=inventory.exact_arguments,
             event_id=event_id,
             source_text=paragraph.text,
             tokens=artifact.tokens,
@@ -264,7 +263,6 @@ def _build_event_review_packet(
             recipient = arguments.bound
         time_qualifier = arguments.time
         partners = arguments.partners
-        prepositional = arguments.prepositional
     except TriggerTimeUnsupported:
         partners = None
         time_qualifier = None
@@ -285,7 +283,7 @@ def _build_event_review_packet(
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
             object_range = (phrase.start, phrase.end)
-        elif object_range is not None and recipient is None and prepositional is None:
+        elif object_range is not None and recipient is None and inventory.exact_arguments is None:
             # Recognized prepositional content already includes its complete subtree.
             object_completion = derive_object_content_completion(
                 event_id=event_id,
@@ -397,10 +395,8 @@ def _build_event_review_packet(
         )
     )
     continued_quote = (
-        continued_quotation_attribution(
-            source_text=paragraph.text, event_head=head, tokens=artifact.tokens
-        )
-        if head is not None and prepositional is not None and preview_hold is None
+        inventory.exact_arguments.continued_attribution
+        if inventory.exact_arguments is not None and preview_hold is None
         else None
     )
     outcome = _outcome_for(ledger_path, event_id)
@@ -458,7 +454,11 @@ def _build_event_review_packet(
         source_text=paragraph.text,
         trigger_start=event.trigger_span.start,
         trigger_end=event.trigger_span.end,
-        relation_label=event.trigger_label,
+        relation_label=(
+            inventory.exact_arguments.relation_label
+            if inventory.exact_arguments is not None
+            else event.trigger_label
+        ),
         subject_start=None if subject_range is None else subject_range[0],
         subject_end=None if subject_range is None else subject_range[1],
         subject_text=subject_text,
@@ -615,7 +615,7 @@ def recompose_reviewed_event(
             assertion_inputs=assertion_inputs_from_review(
                 review,
                 relation_label=context.action_verb.lemma.casefold()
-                if context.action_verb
+                if context.action_verb and context.inventory.exact_arguments is None
                 else packet.relation_label,
                 constructed_at=now,
             ),

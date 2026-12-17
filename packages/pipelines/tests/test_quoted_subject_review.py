@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from io import StringIO
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from kotekomi_application import (
     UniversalPartOfSpeech,
     edit_proposed_change,
 )
+from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
 from kotekomi_domain import (
     Actor,
@@ -44,12 +45,8 @@ from packages.adapters.tests.test_pdf_production_path import (
     FixturePdfParser,
     _representation_bundle,
 )
-from packages.application.tests.test_continued_quoted_statement import (
-    OBJECT,
-    SOURCE,
-    SUBJECT,
-    _tokens,
-)
+from packages.application.tests import test_continued_quoted_statement as build
+from packages.application.tests import test_quoted_plan_description as plan
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     ChosenAnalyzer,
@@ -58,16 +55,31 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
 from packages.pipelines.tests.test_operator_journey import NOW, Journey
 
 
+@dataclass(frozen=True)
+class Quotation:
+    source: str
+    tokens: tuple[EventEntityLinguisticToken, ...]
+    trigger: str
+    subject: str
+    relation_text: str
+    relation_label: str
+    predicate: str
+    complement: str
+
+
 class QuotationAnalyzer(ChosenAnalyzer):
     """Fixed dependencies for the same source used by the Application regression."""
 
+    def __init__(self, case: Quotation) -> None:
+        self.case = case
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        offset = SOURCE.find(request.source_text)
+        offset = self.case.source.find(request.source_text)
         if offset < 0:
             return super().analyze(request)
         tokens = tuple(
             token
-            for token in _tokens()
+            for token in self.case.tokens
             if offset <= token.start < token.end <= offset + len(request.source_text)
         )
         if not tokens:
@@ -103,6 +115,10 @@ class QuotationAnalyzer(ChosenAnalyzer):
 class QuotationPdfParser(FixturePdfParser):
     """Supply the captured paragraph at the PDF adapter port."""
 
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self.source = source
+
     def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
         return replace(
             super().parse(parse_input),
@@ -110,27 +126,63 @@ class QuotationPdfParser(FixturePdfParser):
                 parse_input,
                 analyzability=RepresentationAnalyzability.ACCEPTABLE,
                 document_id=parse_input.document.id,
-                text=SOURCE,
+                text=self.source,
             ),
         )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            Quotation(
+                build.SOURCE,
+                build._tokens(),
+                "build",
+                build.SUBJECT,
+                "build",
+                "build",
+                "build_upon",
+                build.OBJECT,
+            ),
+            id="build-upon",
+        ),
+        pytest.param(
+            Quotation(
+                plan.SOURCE,
+                plan._tokens(),
+                "harnessing",
+                plan.SUBJECT,
+                "is",
+                "be",
+                "be",
+                plan.OBJECT,
+            ),
+            id="plan-description",
+        ),
+    ],
+)
 def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    case: Quotation,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    install_ingestion_fixtures(monkeypatch, analyzer=QuotationAnalyzer(), event_verb="build")
+    install_ingestion_fixtures(
+        monkeypatch, analyzer=QuotationAnalyzer(case), event_verb=case.trigger
+    )
     journey = Journey(tmp_path)
     journey.prepare()
 
     def parser(_config: DoclingPdfParserConfig) -> QuotationPdfParser:
-        return QuotationPdfParser()
+        return QuotationPdfParser(case.source)
 
     monkeypatch.setattr(cli, "DoclingPdfParser", parser)
     stderr = StringIO()
     ingest = run_ingestion_workflow(
         config_path=journey.config,
         source_file_path=PDF_FIXTURE,
-        analyzer=QuotationAnalyzer(),
+        analyzer=QuotationAnalyzer(case),
         source_url="https://example.test/quotation",
         stdout=StringIO(),
         stderr=stderr,
@@ -141,18 +193,22 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     for record in ingest.composition_records:
         journey.event_id = record.event_id
         packet = journey.packet()
-        if packet.relation_label == "build":
+        if packet.source_text[packet.trigger_start : packet.trigger_end] == case.trigger:
             break
     else:
-        pytest.fail(f"The fixture did not generate a build Event: {stderr.getvalue()}")
+        pytest.fail(f"The fixture did not generate a {case.trigger} Event: {stderr.getvalue()}")
 
     quote = packet.continued_quote
     assert quote is not None
     assert quote.speaker.text == "Jamie Gade"
-    assert packet.subject_text == SUBJECT
-    assert packet.object_text == OBJECT
+    assert packet.subject_text == case.subject
+    assert packet.object_text == case.complement
     assert packet.time_qualifier_text is None
     assert packet.subject_start is not None
+    # Start with a fixture-only accepted occurrence at the captured name.
+    speaker_start = case.source.index("Jamie Gade")
+    assert quote.speaker.start == speaker_start
+    assert quote.speaker.end == speaker_start + len("Jamie Gade")
     speaker_target = EvidenceTarget(
         id="etg_quoted_speaker",
         source_id=packet.source_id,
@@ -167,10 +223,10 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         node_ids=(packet.paragraph_node_id,),
     )
     decision = QuotedSubjectDecision(
-        text=SUBJECT,
+        text=case.subject,
         start=packet.subject_start,
         reporter_occurrence_id="ioc_jamie_gade",
-        predicate="build_upon",
+        predicate=case.predicate,
         source_authority=SourceAuthority.SECONDARY,
         reviewer="operator",
     )
@@ -207,25 +263,26 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
                 provenance_activity_id="prv_reviewed_speaker",
             )
         )
+    base = ["--config", str(journey.config), "review"]
+    event = ["--run", journey.run_id, "--event", journey.event_id]
+    assert cli.main(base + ["event-packet"] + event) == 0
+    offered = json.loads(capsys.readouterr().out)
+    assert offered["trigger"]["text"] == case.trigger
+    assert offered["quoted_reporter_occurrence_ids"] == [decision.reporter_occurrence_id]
     assert (
         cli.main(
-            [
-                "--config",
-                str(journey.config),
-                "review",
-                "decide",
-                "--run",
-                journey.run_id,
-                "--event",
-                journey.event_id,
+            base
+            + ["decide"]
+            + event
+            + [
                 "--candidate-text",
-                SUBJECT,
+                offered["subject"]["text"],
                 "--candidate-start",
-                str(packet.subject_start),
+                str(offered["subject"]["start"]),
                 "--reporter-occurrence",
                 decision.reporter_occurrence_id,
                 "--predicate",
-                "build_upon",
+                case.predicate,
                 "--assertion-type",
                 "reported_observation",
                 "--source-authority",
@@ -239,8 +296,54 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         == 0
     )
     cli_review = json.loads(capsys.readouterr().out)
-    review = decide()
-    assert cli_review["id"] == review.id
+    assert cli.main(base + ["recompose"] + event) == 0
+    composed = json.loads(capsys.readouterr().out)
+    assert composed["status"] == "composed", composed
+    assert composed["hold_reason"] is None
+    assert composed["assertion_id"]
+    assert composed["assertion_status"] == "proposed"
+    assert composed["predicate"] == case.predicate
+    assert offered["relation_label"] == case.relation_label
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        assert repository.list_assertions() == ()
+        (proposal,) = (
+            change
+            for change in repository.list_proposed_changes()
+            if change.proposed_json.get("stable_label") == composed["assertion_id"]
+        )
+        assert proposal.review_status.value == "pending"
+        assert proposal.proposed_json["record_type"] == "Assertion"
+        record = proposal.proposed_json["record"]
+        assert isinstance(record, dict)
+        assert record["id"] == composed["assertion_id"]
+        assert record["subject_value"] == case.subject
+        assert record["relation_label"] == case.predicate
+        assert record["object_value"] == case.complement
+        assert record["attributed_to_id"] == "act_jamie_gade"
+        assert record["attribution_basis"] == "quoted_statement"
+        review = repository.get_event_construction_review(cli_review["id"])
+        assert review is not None and review.quoted_reporter is not None
+        assert review.quoted_reporter.occurrence_id == decision.reporter_occurrence_id
+        assert (
+            repository.get_evidence_target(review.quoted_reporter.evidence_target_id)
+            == speaker_target
+        )
+        assert record["evidence_target_ids"] == [review.statement_evidence_target_id]
+        target = repository.get_evidence_target(review.statement_evidence_target_id)
+        assert target is not None
+        statement = f"{case.subject} {case.relation_text} {case.complement}"
+        assert target.exact_text == statement
+        assert target.start_char == packet.node_start_char + case.source.index(statement)
+        assert target.end_char == target.start_char + len(statement)
+        assert target.text_view_id == packet.text_view_id
+        assert target.text_view_digest == packet.text_view_digest
+        assert target.source_id == packet.source_id
+        assert target.document_id == packet.document_id
+        assert target.representation_id == packet.representation_id
+        activity = repository.get_provenance_activity(review.provenance_activity_id)
+        assert activity is not None
+        assert activity.input_ids == (decision.reporter_occurrence_id, speaker_target.id)
+        assert review.id in activity.output_ids
     with pytest.raises(EventConstructionReviewError, match="exact offered quoted subject"):
         decide(replace(decision, start=decision.start + 1))
     with pytest.raises(EventConstructionReviewError, match="accepted occurrence"):
@@ -248,12 +351,12 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     assert decide() == review
     assert journey.packet().existing_review_id == review.id
     assert review.subject_identity_id is None
-    assert review.quoted_subject_value == SUBJECT
+    assert review.quoted_subject_value == case.subject
     result = journey.recompose()
     assert result.status is EventCompositionStatus.COMPOSED, result.hold_reason
     assert result.assertion is not None
-    assert result.assertion.subject_value == SUBJECT
-    assert result.assertion.object_value == OBJECT
+    assert result.assertion.subject_value == case.subject
+    assert result.assertion.object_value == case.complement
     assert result.assertion.attributed_to_id == "act_jamie_gade"
     assert result.assertion.attribution_basis is AttributionBasis.QUOTED_STATEMENT
     assert result.assertion.qualifiers["quoted_value_review_id"] == review.id
@@ -271,7 +374,7 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
             proposal.id,
             "operator",
             NOW,
-            canonical_predicate="build_upon",
+            canonical_predicate=case.predicate,
             accepted_record_json=edited,
         )
         with pytest.raises(ValueError, match="differs from its review"):
