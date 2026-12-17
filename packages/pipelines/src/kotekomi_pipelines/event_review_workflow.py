@@ -454,7 +454,11 @@ def _build_event_review_packet(
         source_text=paragraph.text,
         trigger_start=event.trigger_span.start,
         trigger_end=event.trigger_span.end,
-        relation_label=event.trigger_label,
+        relation_label=(
+            inventory.exact_arguments.relation_label
+            if inventory.exact_arguments is not None
+            else event.trigger_label
+        ),
         subject_start=None if subject_range is None else subject_range[0],
         subject_end=None if subject_range is None else subject_range[1],
         subject_text=subject_text,
@@ -611,7 +615,7 @@ def recompose_reviewed_event(
             assertion_inputs=assertion_inputs_from_review(
                 review,
                 relation_label=context.action_verb.lemma.casefold()
-                if context.action_verb
+                if context.action_verb and context.inventory.exact_arguments is None
                 else packet.relation_label,
                 constructed_at=now,
             ),

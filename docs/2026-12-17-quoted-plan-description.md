@@ -86,6 +86,12 @@ continued-attribution ranges against the pinned tokens and Source text. A
 direct-quotation interpretation does not suppress a separately supported time
 qualifier on the reporting Event.
 
+The operator regression in `test_quoted_subject_review.py` exposed a hold after successful quoted subject review.
+The packet supplied `harness` while Assertion construction looked up `be` and returned `unmapped_predicate`.
+For exact arguments, the packet now exposes the stored relation label and recomposition uses that label for reviewed inputs.
+The Event keeps its original trigger span.
+Other packets retain their trigger label and recomposition still uses the nominal action lemma when present.
+
 ## Places That Can Disagree
 
 Before this slice, exact quotation roles have three independent decision sites
