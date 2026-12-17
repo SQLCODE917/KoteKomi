@@ -38,6 +38,7 @@ jobs:
         run: |
           .venv/bin/python - <<'PY'
           import json
+          from dataclasses import asdict
           from pathlib import Path
           from kotekomi_adapters.model_resources import (
               stanza_expected_resource_identity,
@@ -55,5 +56,5 @@ jobs:
               model_directory=stanza_model_path(root),
               resource_identity=stanza_expected_resource_identity(),
           ).analyze(LinguisticAnalysisInput(source_text=source))
-          print(json.dumps([token.model_dump(mode="json") for token in analysis.tokens], indent=2))
+          print(json.dumps([asdict(token) for token in analysis.tokens], indent=2))
           PY
