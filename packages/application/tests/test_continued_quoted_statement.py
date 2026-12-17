@@ -21,6 +21,7 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 
 SOURCE = (
     "'Our community is full of passionate people, strong organizations, and innovative "
@@ -62,6 +63,25 @@ def test_later_quote_offers_complete_build_upon_arguments() -> None:
         for role in selection.realized_roles
         for conjunct in role.conjuncts
     ] == [SUBJECT, OBJECT]
+
+
+def test_later_quote_review_treats_the_selected_object_as_content_not_time() -> None:
+    # The packet preview uses this rule after source-grounded selection.
+    tokens = _tokens()
+    head = next(token for token in tokens if token.lemma == "build")
+    arguments = derive_trigger_arguments(
+        review_recipient=True,
+        event_id=EVENT_ID,
+        source_text=SOURCE,
+        tokens=tokens,
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+
+    assert arguments.time is None
+    assert arguments.prepositional is not None
+    assert arguments.prepositional.subject.text == SUBJECT
+    assert arguments.prepositional.object.text == OBJECT
 
 
 def test_later_quote_composes_with_targeted_jamie_gade_attribution() -> None:

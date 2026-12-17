@@ -50,7 +50,6 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
-from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
 from kotekomi_application.quoted_reporting import (
     continued_quotation_attribution,
     quoted_reporting_arguments,
@@ -72,7 +71,6 @@ from kotekomi_application.trigger_scope_split import (
     REPORTING_PREDICATE_LEMMAS,
 )
 from kotekomi_application.trigger_time_qualifier import (
-    TriggerArguments,
     TriggerTimeQualifier,
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -1045,11 +1043,6 @@ def build_decontextualized_proposition(
         reporting_head=head,
         tokens=tokens,
     )
-    prepositional = prepositional_predicate_arguments(
-        source_text=source_text,
-        predicate_head=head,
-        tokens=tokens,
-    )
 
     object_dependents = tuple(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
@@ -1057,22 +1050,20 @@ def build_decontextualized_proposition(
     copula_dependents = tuple(token for token in dependents if token.dependency_relation == "cop")
     is_copular = bool(copula_dependents) and not object_dependents
 
-    if prepositional is None:
-        try:
-            arguments = derive_trigger_arguments(
-                review_recipient=reviewed_recipient_id is not None,
-                event_id=event_id,
-                source_text=source_text,
-                tokens=tokens,
-                trigger_head_start=trigger_head_start,
-                trigger_head_end=trigger_head_end,
-            )
-        except TriggerTimeUnsupported:
-            return _held(
-                event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
-            )
-    else:
-        arguments = TriggerArguments()
+    try:
+        arguments = derive_trigger_arguments(
+            review_recipient=reviewed_recipient_id is not None,
+            event_id=event_id,
+            source_text=source_text,
+            tokens=tokens,
+            trigger_head_start=trigger_head_start,
+            trigger_head_end=trigger_head_end,
+        )
+    except TriggerTimeUnsupported:
+        return _held(
+            event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
+        )
+    prepositional = arguments.prepositional
 
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
