@@ -12,6 +12,7 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.exact_argument_interpretation import (
     ExactArgumentInterpretation,
     ExactArgumentRule,
+    validate_exact_argument_interpretation,
 )
 from kotekomi_application.nominal_predicate import NominalPredicate, derive_bound_arguments
 from kotekomi_application.prepositional_predicate import (
@@ -187,6 +188,11 @@ def derive_trigger_arguments(
     if exact_arguments is not None:
         if exact_arguments.predicate_head_token_id != head.token_id:
             raise ValueError("Stored exact arguments belong to another predicate head.")
+        validate_exact_argument_interpretation(
+            interpretation=exact_arguments,
+            source_text=source_text,
+            tokens=tokens,
+        )
         if exact_arguments.rule is ExactArgumentRule.PREPOSITIONAL_PREDICATE:
             return TriggerArguments(
                 prepositional=PrepositionalPredicateArguments(
@@ -196,13 +202,13 @@ def derive_trigger_arguments(
                     object_head_token_id=exact_arguments.object_head_token_id,
                 )
             )
-        return TriggerArguments()
-    prepositional = prepositional_predicate_arguments(
-        source_text=source_text, predicate_head=head, tokens=tokens
-    )
-    if prepositional is not None:
-        # This recognized predicate consumes its sole oblique as the object.
-        return TriggerArguments(prepositional=prepositional)
+    else:
+        prepositional = prepositional_predicate_arguments(
+            source_text=source_text, predicate_head=head, tokens=tokens
+        )
+        if prepositional is not None:
+            # This recognized predicate consumes its sole oblique as the object.
+            return TriggerArguments(prepositional=prepositional)
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
     bound = derive_bound_arguments(
