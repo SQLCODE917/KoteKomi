@@ -52,7 +52,6 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.quoted_reporting import (
     continued_quotation_attribution,
-    quoted_reporting_arguments,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
@@ -1033,16 +1032,18 @@ def build_decontextualized_proposition(
             DecontextualizationHoldReason.TRIGGER_HEAD_UNRESOLVED,
         )
 
-    relation_label = head.lemma.casefold()
-    relation_range = SourceRange(
-        start=head.start, end=head.end, text=source_text[head.start : head.end]
+    exact_arguments = inventory.exact_arguments
+    if exact_arguments is not None and exact_arguments.predicate_head_token_id != head.token_id:
+        raise ValueError("Stored exact arguments belong to another predicate head.")
+    relation_label = (
+        head.lemma.casefold() if exact_arguments is None else exact_arguments.relation_label
+    )
+    relation_range = (
+        SourceRange(start=head.start, end=head.end, text=source_text[head.start : head.end])
+        if exact_arguments is None
+        else exact_arguments.relation_range
     )
     dependents = direct_dependents(head, tokens)
-    quoted = quoted_reporting_arguments(
-        source_text=source_text,
-        reporting_head=head,
-        tokens=tokens,
-    )
 
     object_dependents = tuple(
         token for token in dependents if token.dependency_relation in _OBJECT_DEPENDENCY_RELATIONS
@@ -1053,6 +1054,7 @@ def build_decontextualized_proposition(
     try:
         arguments = derive_trigger_arguments(
             review_recipient=reviewed_recipient_id is not None,
+            exact_arguments=exact_arguments,
             event_id=event_id,
             source_text=source_text,
             tokens=tokens,
@@ -1068,7 +1070,13 @@ def build_decontextualized_proposition(
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
     )
-    if prepositional is not None:
+    if exact_arguments is not None:
+        subject_dependents = (
+            next(
+                token for token in tokens if token.token_id == exact_arguments.subject_head_token_id
+            ),
+        )
+    elif prepositional is not None:
         subject_dependents = (
             next(
                 token for token in tokens if token.token_id == prepositional.subject_head_token_id
@@ -1184,17 +1192,11 @@ def build_decontextualized_proposition(
     clause = None
     pair = None
     phrase = None
-    if quoted is not None:
+    if exact_arguments is not None:
         object_role = DecontextualizedRole(
             role=DecontextualizationRoleKind.OBJECT,
-            exact_fragment=quoted.quotation,
-            object_value=quoted.quotation.text,
-        )
-    elif prepositional is not None:
-        object_role = DecontextualizedRole(
-            role=DecontextualizationRoleKind.OBJECT,
-            exact_fragment=prepositional.object,
-            object_value=prepositional.object.text,
+            exact_fragment=exact_arguments.object,
+            object_value=exact_arguments.object.text,
         )
     else:
         try:
@@ -1306,7 +1308,7 @@ def build_decontextualized_proposition(
     # governs as an open clausal complement. Representing that object alone would
     # drop the permitted action and its limit, so hold instead. An indirect
     # object alone keeps its existing composition behavior.
-    direct_object_selected = (
+    direct_object_selected = exact_arguments is None and (
         bool(object_dependents) and object_dependents[0].dependency_relation == "obj"
     )
     if (
@@ -1341,10 +1343,14 @@ def build_decontextualized_proposition(
 
     carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
     if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
-        continued = continued_quotation_attribution(
-            source_text=source_text,
-            event_head=head,
-            tokens=tokens,
+        continued = (
+            exact_arguments.continued_attribution
+            if exact_arguments is not None
+            else continued_quotation_attribution(
+                source_text=source_text,
+                event_head=head,
+                tokens=tokens,
+            )
         )
         if continued is not None:
             carrier = continued.carrier

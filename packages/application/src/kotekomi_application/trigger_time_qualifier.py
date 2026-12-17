@@ -9,6 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.coordinated_partners import PartnerPair, derive_partner_pair
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.exact_argument_interpretation import (
+    ExactArgumentInterpretation,
+    ExactArgumentRule,
+)
 from kotekomi_application.nominal_predicate import NominalPredicate, derive_bound_arguments
 from kotekomi_application.prepositional_predicate import (
     PrepositionalPredicateArguments,
@@ -162,6 +166,7 @@ def derive_trigger_time_qualifier(
 def derive_trigger_arguments(
     *,
     review_recipient: bool = False,
+    exact_arguments: ExactArgumentInterpretation | None = None,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -179,6 +184,19 @@ def derive_trigger_arguments(
     head = trigger_head_token(trigger_head_start, trigger_head_end, tokens)
     if head is None:
         raise TriggerTimeUnsupported("The trigger head is not one token.")
+    if exact_arguments is not None:
+        if exact_arguments.predicate_head_token_id != head.token_id:
+            raise ValueError("Stored exact arguments belong to another predicate head.")
+        if exact_arguments.rule is ExactArgumentRule.PREPOSITIONAL_PREDICATE:
+            return TriggerArguments(
+                prepositional=PrepositionalPredicateArguments(
+                    subject=exact_arguments.subject,
+                    object=exact_arguments.object,
+                    subject_head_token_id=exact_arguments.subject_head_token_id,
+                    object_head_token_id=exact_arguments.object_head_token_id,
+                )
+            )
+        return TriggerArguments()
     prepositional = prepositional_predicate_arguments(
         source_text=source_text, predicate_head=head, tokens=tokens
     )

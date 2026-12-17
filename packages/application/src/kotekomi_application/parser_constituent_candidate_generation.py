@@ -26,8 +26,10 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
-from kotekomi_application.quoted_reporting import quoted_reporting_arguments
+from kotekomi_application.exact_argument_interpretation import (
+    ExactArgumentInterpretation,
+    interpret_exact_arguments,
+)
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
@@ -76,6 +78,7 @@ class ConstituentCandidateInventory(BaseModel):
     event_id: _EventId
     source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
     constituents: tuple[ParserConstituent, ...]
+    exact_arguments: ExactArgumentInterpretation | None = None
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -90,6 +93,14 @@ class ConstituentCandidateInventory(BaseModel):
             raise ValueError("Inventory constituents must use source order.")
         if len({(item.start, item.end) for item in spans}) != len(spans):
             raise ValueError("Inventory constituents must be distinct by exact span.")
+        if self.exact_arguments is not None:
+            available = {(item.start, item.end) for item in spans}
+            expected = {
+                (role.start, role.end)
+                for role in (self.exact_arguments.subject, self.exact_arguments.object)
+            }
+            if not expected <= available:
+                raise ValueError("Inventory omits an exact interpreted role.")
         return self
 
 
@@ -324,26 +335,20 @@ def build_constituent_candidate_inventory(
 
     # A recipient attached to a noun belongs outside the transferred item.
     head = trigger_head_token(event_expression_start, event_expression_end, tokens)
+    exact_arguments = None
     if head is not None:
         recipient = recipient_arguments(head, tokens, children_by_head(tokens), source_text)
         if recipient:
             spans.add((recipient.object_range.start, recipient.object_range.end))
-        quoted = quoted_reporting_arguments(
-            source_text=source_text,
-            reporting_head=head,
-            tokens=tokens,
-        )
-        if quoted is not None:
-            spans.add((quoted.speaker.start, quoted.speaker.end))
-            spans.add((quoted.quotation.start, quoted.quotation.end))
-        prepositional = prepositional_predicate_arguments(
+        exact_arguments = interpret_exact_arguments(
             source_text=source_text,
             predicate_head=head,
             tokens=tokens,
         )
-        if prepositional is not None:
-            spans.add((prepositional.subject.start, prepositional.subject.end))
-            spans.add((prepositional.object.start, prepositional.object.end))
+        if exact_arguments is not None:
+            spans.update(
+                (role.start, role.end) for role in (exact_arguments.subject, exact_arguments.object)
+            )
 
     constituents: list[ParserConstituent] = []
     for start, end in sorted(spans):
@@ -366,6 +371,7 @@ def build_constituent_candidate_inventory(
         event_id=event_id,
         source_text_sha256=source_text_sha256,
         constituents=tuple(constituents),
+        exact_arguments=exact_arguments,
     )
 
 

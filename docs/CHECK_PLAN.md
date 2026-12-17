@@ -493,6 +493,11 @@ Verify the adjacent later quotation preserves the complete `build upon` subject 
 inherits only one immediately preceding direct-quotation carrier, and blocks intervening
 narration with
 `uv run pytest packages/application/tests/test_continued_quoted_statement.py packages/application/tests/test_quoted_reporting.py`.
+Verify the quoted plan description consumes one inventory-owned exact-role decision,
+preserves `This plan is about ... lasting change`, uses the copula rather than assigning
+the nested actions to the plan, retains the adjacent Jamie Gade attribution, and rejects a
+plain-subject near miss with
+`uv run pytest packages/application/tests/test_quoted_plan_description.py packages/application/tests/test_continued_quoted_statement.py packages/application/tests/test_quoted_reporting.py`.
 The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
 specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
 push and a second run attempt cannot generate calls. Compare the release digest, model,

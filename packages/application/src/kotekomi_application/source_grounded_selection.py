@@ -28,8 +28,6 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
-from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
-from kotekomi_application.quoted_reporting import quoted_reporting_arguments
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import is_honorific, name_after_honorific
@@ -487,27 +485,30 @@ def select_source_grounded_constituents(
     dependents = direct_dependents(head, tokens)
     children = children_by_head(tokens)
     tokens_by_id = {token.token_id: token for token in tokens}
-    quoted = quoted_reporting_arguments(
-        source_text=source_text,
-        reporting_head=head,
-        tokens=tokens,
-    )
-
-    if quoted is not None:
+    exact = inventory.exact_arguments
+    if exact is not None:
+        if exact.predicate_head_token_id != head.token_id:
+            raise ValueError("Stored exact arguments belong to another predicate head.")
         try:
-            quoted_roles = (
+            exact_roles = tuple(
                 _exact_role(
-                    DecontextualizationRoleKind.SUBJECT,
-                    tokens_by_id[quoted.speaker_head_token_id],
-                    quoted.speaker,
+                    role,
+                    tokens_by_id[head_id],
+                    boundary,
                     inventory,
-                ),
-                _exact_role(
-                    DecontextualizationRoleKind.OBJECT,
-                    tokens_by_id[quoted.quotation_head_token_id],
-                    quoted.quotation,
-                    inventory,
-                ),
+                )
+                for role, head_id, boundary in (
+                    (
+                        DecontextualizationRoleKind.SUBJECT,
+                        exact.subject_head_token_id,
+                        exact.subject,
+                    ),
+                    (
+                        DecontextualizationRoleKind.OBJECT,
+                        exact.object_head_token_id,
+                        exact.object,
+                    ),
+                )
             )
         except SourceGroundedSelectionError as error:
             return SourceGroundedSelectionResult(
@@ -517,7 +518,7 @@ def select_source_grounded_constituents(
             )
         answer_targets = {
             conjunct.selected_label
-            for role_selection in quoted_roles
+            for role_selection in exact_roles
             for conjunct in role_selection.conjuncts
         }
         indexes = tuple(
@@ -533,55 +534,7 @@ def select_source_grounded_constituents(
                 status=ConstituentSelectionStatus.SELECTED,
                 selected_label_indexes=indexes,
             ),
-            realized_roles=quoted_roles,
-        )
-
-    prepositional = prepositional_predicate_arguments(
-        source_text=source_text,
-        predicate_head=head,
-        tokens=tokens,
-    )
-    if prepositional is not None:
-        try:
-            prepositional_roles = (
-                _exact_role(
-                    DecontextualizationRoleKind.SUBJECT,
-                    tokens_by_id[prepositional.subject_head_token_id],
-                    prepositional.subject,
-                    inventory,
-                ),
-                _exact_role(
-                    DecontextualizationRoleKind.OBJECT,
-                    tokens_by_id[prepositional.object_head_token_id],
-                    prepositional.object,
-                    inventory,
-                ),
-            )
-        except SourceGroundedSelectionError as error:
-            return SourceGroundedSelectionResult(
-                event_id=event_id,
-                status=SourceGroundedSelectionStatus.BOUNDARY_GAP,
-                boundary_gap=error.gap,
-            )
-        answer_targets = {
-            conjunct.selected_label
-            for role_selection in prepositional_roles
-            for conjunct in role_selection.conjuncts
-        }
-        indexes = tuple(
-            ordinal
-            for ordinal, item in enumerate(inventory.constituents, 1)
-            if _label_for(inventory, item) in answer_targets
-        )
-        return SourceGroundedSelectionResult(
-            event_id=event_id,
-            status=SourceGroundedSelectionStatus.SELECTED,
-            answer=ConstituentSelectionAnswer(
-                event_id=event_id,
-                status=ConstituentSelectionStatus.SELECTED,
-                selected_label_indexes=indexes,
-            ),
-            realized_roles=prepositional_roles,
+            realized_roles=exact_roles,
         )
 
     subject_heads = tuple(
