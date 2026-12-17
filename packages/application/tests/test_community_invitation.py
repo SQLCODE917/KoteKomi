@@ -88,7 +88,7 @@ def test_invitation_preserves_audience_content_and_scope() -> None:
             predicate_by_label={"invite": "invited"},
             identity_by_entity={"org_healthyjoco": "org_healthyjoco"},
             assertion_type=AssertionType.REPORTED_OBSERVATION,
-            source_authority=SourceAuthority.PRIMARY,
+            source_authority=SourceAuthority.SECONDARY,
             attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
             source_id="src_community_invitation",
             evidence_target_id="etg_community_invitation",
