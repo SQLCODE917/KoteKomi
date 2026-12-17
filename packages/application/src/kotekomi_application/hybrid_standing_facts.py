@@ -1393,7 +1393,9 @@ def build_standing_fact_draft(
         )
     else:
         object_mapping = StandingFactObjectMapping.EXACT_SELECTOR
-    subject_text = subject.text if subject is not None else subject_span.text if subject_span else None
+    subject_text = (
+        subject.text if subject is not None else subject_span.text if subject_span else None
+    )
     subject_start = (
         subject.start if subject is not None else subject_span.start if subject_span else None
     )
@@ -1460,6 +1462,7 @@ def build_standing_fact_draft(
         extraction_task_id=extraction_task_id,
         model_run_id=model_run_id,
     )
+
 
 def resolve_standing_fact_relation(
     source_text: str,
@@ -1863,6 +1866,7 @@ def _standing_fact_changes(
         },
     )
     return additions
+
 
 def _entity_change(
     candidate: _EligibleMention,

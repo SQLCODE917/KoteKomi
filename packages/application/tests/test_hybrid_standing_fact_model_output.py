@@ -29,9 +29,7 @@ def test_parses_entity_and_literal_standing_facts() -> None:
 
 
 def test_parses_source_occurrence_subject() -> None:
-    parsed = parse_standing_fact_output(
-        b"fact: o1-o3 | o4-o6 | literal | o7-o9\n"
-    )
+    parsed = parse_standing_fact_output(b"fact: o1-o3 | o4-o6 | literal | o7-o9\n")
 
     assert parsed == StandingFactProposalBatch(
         proposals=(
