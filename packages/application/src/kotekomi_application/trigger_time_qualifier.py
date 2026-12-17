@@ -252,6 +252,7 @@ def derive_trigger_arguments(
         for child in dependents
         if child.sentence_id == head.sentence_id
         and (partners is None or child.token_id != partners.head_id)
+        and not _inside_exact_object(child, children, exact_arguments)
         and (
             child.dependency_relation == _TRIGGER_ADJUNCT_RELATION
             or (clauses and child.dependency_relation == "obl:unmarked")
@@ -263,6 +264,21 @@ def derive_trigger_arguments(
         raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
     time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
     return TriggerArguments(time=time, partners=partners)
+
+
+def _inside_exact_object(
+    token: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+    exact_arguments: ExactArgumentInterpretation | None,
+) -> bool:
+    """Recognize an oblique already carried by the stored exact object."""
+    if exact_arguments is None:
+        return False
+    return all(
+        exact_arguments.object.start <= item.start
+        and item.end <= exact_arguments.object.end
+        for item in dependency_subtree(token, children)
+    )
 
 
 def _time_from_oblique(

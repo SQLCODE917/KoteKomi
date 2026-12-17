@@ -20,6 +20,7 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 
 SOURCE = (
     "'Earlier remarks,' said Jamie Gade. "
@@ -61,6 +62,16 @@ def test_collaboration_quote_preserves_complete_meaning_and_speaker() -> None:
         for conjunct in role.conjuncts
     ] == [SUBJECT, OBJECT]
     assert selection.answer is not None
+
+    arguments = derive_trigger_arguments(
+        exact_arguments=inventory.exact_arguments,
+        event_id=EVENT_ID,
+        source_text=SOURCE,
+        tokens=tokens,
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    assert arguments.time is None
 
     subject_start = SOURCE.index(SUBJECT)
     speaker_start = SOURCE.index("Jamie Gade")
