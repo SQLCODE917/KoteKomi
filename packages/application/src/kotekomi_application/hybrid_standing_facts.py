@@ -43,6 +43,7 @@ from kotekomi_application.context_planning import (
     ContextModelProfile,
     ContextTokenizer,
     RetrievalSelectionAnalysisUnitInput,
+    SourceCopyView,
     SourceSegment,
     build_context_manifest,
     create_analysis_unit_from_retrieval_selection,
@@ -186,7 +187,10 @@ class StandingFactDraft(BaseModel):
 
     id: Annotated[str, Field(pattern=r"^sfd_[a-f0-9]{24}$")]
     source_segment_id: Annotated[str, Field(min_length=1)]
-    subject_label: Annotated[str, Field(min_length=1)]
+    subject_label: Annotated[
+        str,
+        Field(pattern=r"^(?:c[1-9][0-9]*|o[1-9][0-9]*(?:-o[1-9][0-9]*)?)$"),
+    ]
     subject_candidate_id: str | None = None
     subject_text: Annotated[str, Field(min_length=1)] | None = None
     subject_start: Annotated[int, Field(ge=0)] | None = None
@@ -212,12 +216,22 @@ class StandingFactDraft(BaseModel):
         if self.relation_end - self.relation_start != len(self.relation_label):
             raise ValueError("StandingFactDraft relation range does not match its text.")
         subject_values = (self.subject_text, self.subject_start, self.subject_end)
-        if self.subject_candidate_id is None:
+        if self.subject_label.startswith("o"):
+            if self.subject_candidate_id is not None or any(
+                value is None for value in subject_values
+            ):
+                raise ValueError("A literal Standing Fact subject requires its exact source span.")
+        elif self.subject_candidate_id is None:
             if any(value is not None for value in subject_values):
                 raise ValueError("An unresolved Standing Fact subject cannot have a source span.")
         elif self.subject_text is None or self.subject_start is None or self.subject_end is None:
             raise ValueError("A resolved Standing Fact subject requires its exact source span.")
-        elif self.subject_end - self.subject_start != len(self.subject_text):
+        if (
+            self.subject_text is not None
+            and self.subject_start is not None
+            and self.subject_end is not None
+            and self.subject_end - self.subject_start != len(self.subject_text)
+        ):
             raise ValueError("StandingFactDraft subject range does not match its text.")
         if self.object_kind is StandingFactObjectKind.LITERAL and self.object_candidate_id:
             raise ValueError("A literal Standing Fact cannot name an object candidate.")
@@ -589,6 +603,11 @@ def run_hybrid_standing_fact_plan(
     """Propose paragraph-local standing facts without writing accepted state."""
     context = _load_context(command.parent_plan_id, ledger, archive)
     candidates_by_segment = _eligible_candidates(context)
+    source_value_subject_segments = frozenset(
+        context.segment_ids[segment.label]
+        for segment in context.segments
+        if admits_standing_fact_source_value_subject(segment.exact_text)
+    )
     registry: TaskSchemaRegistry = _StandingFactSchemaRegistry()
     schema = registry.resolve(HYBRID_STANDING_FACT_SCHEMA_ID)
     manifest = (
@@ -602,7 +621,7 @@ def run_hybrid_standing_fact_plan(
             prompt_id=HYBRID_STANDING_FACT_PROMPT_ID,
             task_type="hybrid_standing_fact_proposal",
         )
-        if candidates_by_segment
+        if candidates_by_segment or source_value_subject_segments
         else None
     )
     qualification_schema = registry.resolve(HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID)
@@ -610,7 +629,7 @@ def run_hybrid_standing_fact_plan(
     for segment in context.segments:
         segment_id = context.segment_ids[segment.label]
         candidates = candidates_by_segment.get(segment_id, ())
-        if not candidates:
+        if not candidates and segment_id not in source_value_subject_segments:
             continue
         assert manifest is not None
         occurrences = source_occurrences(derive_source_copy_view(segment.exact_text))
@@ -1244,6 +1263,19 @@ def _execution_spec(
     )
 
 
+def admits_standing_fact_source_value_subject(source_text: str) -> bool:
+    """Admit a bounded copular-availability shape without an entity subject candidate."""
+    occurrences = source_occurrences(derive_source_copy_view(source_text))
+    words = tuple(item.text.casefold() for item in occurrences)
+    return any(
+        index > 0
+        and index + 3 < len(words)
+        and words[index] in {"is", "are", "was", "were"}
+        and words[index + 1 : index + 3] == ("available", "at")
+        for index in range(len(words) - 2)
+    )
+
+
 def _task_input(
     segment: SourceSegment,
     candidates: tuple[_EligibleMention, ...],
@@ -1284,9 +1316,7 @@ def standing_fact_candidate_occurrence_selector(
     occurrences: tuple[SourceOccurrence, ...],
 ) -> str:
     """Locate one exact MentionCandidate in the model-visible occurrence catalog."""
-    source_copy = derive_source_copy_view(source_text)
-    if occurrences != source_occurrences(source_copy):
-        raise ValueError("source_occurrence_catalog_drift")
+    source_copy, _, _ = _validated_source_occurrence_catalog(source_text, occurrences)
     overlapping = tuple(
         item
         for item in occurrences
@@ -1330,6 +1360,15 @@ def build_standing_fact_draft(
 ) -> StandingFactDraft:
     """Map one fallible local-label proposal to exact authoritative source spans."""
     subject = candidates_by_label.get(proposal.subject_label)
+    subject_span = (
+        _resolve_standing_fact_source_span(
+            source_text,
+            occurrences,
+            proposal.subject_label,
+        )
+        if subject is None and proposal.subject_label.startswith("o")
+        else None
+    )
     object_candidate = (
         candidates_by_label.get(proposal.object_selector)
         if proposal.object_kind is StandingFactObjectKind.ENTITY
@@ -1354,6 +1393,13 @@ def build_standing_fact_draft(
         )
     else:
         object_mapping = StandingFactObjectMapping.EXACT_SELECTOR
+    subject_text = (
+        subject.text if subject is not None else subject_span.text if subject_span else None
+    )
+    subject_start = (
+        subject.start if subject is not None else subject_span.start if subject_span else None
+    )
+    subject_end = subject.end if subject is not None else subject_span.end if subject_span else None
     object_text = (
         object_span.text
         if object_span is not None
@@ -1361,13 +1407,27 @@ def build_standing_fact_draft(
         if object_candidate is not None
         else proposal.object_selector
     )
+    object_start = (
+        object_span.start
+        if object_span is not None
+        else object_candidate.start
+        if object_candidate is not None
+        else None
+    )
+    object_end = (
+        object_span.end
+        if object_span is not None
+        else object_candidate.end
+        if object_candidate is not None
+        else None
+    )
     identity_parts = (
         source_segment_id,
         proposal.subject_label,
         subject.id if subject else "",
-        subject.text if subject else "",
-        str(subject.start) if subject else "",
-        str(subject.end) if subject else "",
+        subject_text or "",
+        str(subject_start) if subject_start is not None else "",
+        str(subject_end) if subject_end is not None else "",
         relation.text,
         str(relation.start),
         str(relation.end),
@@ -1375,20 +1435,8 @@ def build_standing_fact_draft(
         proposal.object_selector,
         object_mapping.value,
         object_text,
-        (
-            str(object_span.start)
-            if object_span is not None
-            else str(object_candidate.start)
-            if object_candidate is not None
-            else ""
-        ),
-        (
-            str(object_span.end)
-            if object_span is not None
-            else str(object_candidate.end)
-            if object_candidate is not None
-            else ""
-        ),
+        str(object_start) if object_start is not None else "",
+        str(object_end) if object_end is not None else "",
         object_candidate.id if object_candidate else "",
         extraction_task_id,
         model_run_id,
@@ -1398,9 +1446,9 @@ def build_standing_fact_draft(
         source_segment_id=source_segment_id,
         subject_label=proposal.subject_label,
         subject_candidate_id=subject.id if subject else None,
-        subject_text=subject.text if subject else None,
-        subject_start=subject.start if subject else None,
-        subject_end=subject.end if subject else None,
+        subject_text=subject_text,
+        subject_start=subject_start,
+        subject_end=subject_end,
         relation_label=relation.text,
         relation_start=relation.start,
         relation_end=relation.end,
@@ -1408,20 +1456,8 @@ def build_standing_fact_draft(
         object_selector=proposal.object_selector,
         object_mapping=object_mapping,
         object_text=object_text,
-        object_start=(
-            object_span.start
-            if object_span is not None
-            else object_candidate.start
-            if object_candidate is not None
-            else None
-        ),
-        object_end=(
-            object_span.end
-            if object_span is not None
-            else object_candidate.end
-            if object_candidate is not None
-            else None
-        ),
+        object_start=object_start,
+        object_end=object_end,
         object_candidate_id=object_candidate.id if object_candidate else None,
         extraction_task_id=extraction_task_id,
         model_run_id=model_run_id,
@@ -1437,24 +1473,36 @@ def resolve_standing_fact_relation(
     return _resolve_standing_fact_source_span(source_text, occurrences, relation_selector)
 
 
-def _resolve_standing_fact_source_span(
+def _validated_source_occurrence_catalog(
     source_text: str,
     occurrences: tuple[SourceOccurrence, ...],
-    selector: str,
-) -> StandingFactRelationSpan:
+) -> tuple[SourceCopyView, dict[str, SourceOccurrence], dict[str, int]]:
+    """Validate one model-visible occurrence catalog for every Standing Fact selector."""
     source_copy = derive_source_copy_view(source_text)
     if occurrences != source_occurrences(source_copy):
         raise ValueError("source_occurrence_catalog_drift")
     occurrence_by_id = {item.occurrence_id: item for item in occurrences}
     if len(occurrence_by_id) != len(occurrences):
         raise ValueError("duplicate_source_occurrence")
+    occurrence_order = {item.occurrence_id: ordinal for ordinal, item in enumerate(occurrences)}
+    return source_copy, occurrence_by_id, occurrence_order
+
+
+def _resolve_standing_fact_source_span(
+    source_text: str,
+    occurrences: tuple[SourceOccurrence, ...],
+    selector: str,
+) -> StandingFactRelationSpan:
+    source_copy, occurrence_by_id, occurrence_order = _validated_source_occurrence_catalog(
+        source_text,
+        occurrences,
+    )
     start_id, separator, end_id = selector.partition("-")
     end_id = end_id if separator else start_id
     start_occurrence = occurrence_by_id.get(start_id)
     end_occurrence = occurrence_by_id.get(end_id)
     if start_occurrence is None or end_occurrence is None:
         raise ValueError("unknown_source_occurrence")
-    occurrence_order = {item.occurrence_id: ordinal for ordinal, item in enumerate(occurrences)}
     if occurrence_order[start_id] > occurrence_order[end_id]:
         raise ValueError("reversed_source_occurrence_range")
     start, end = source_copy.authoritative_range(
@@ -1601,7 +1649,7 @@ def standing_fact_source_hold_reasons(
 ) -> tuple[StandingFactHoldReason, ...]:
     """Apply only source and identity checks before independent semantic qualification."""
     reasons: set[StandingFactHoldReason] = set()
-    if draft.subject_candidate_id is None:
+    if draft.subject_label.startswith("c") and draft.subject_candidate_id is None:
         reasons.add(StandingFactHoldReason.UNKNOWN_SUBJECT)
     elif not _source_span_matches(
         source_text,
@@ -1699,6 +1747,55 @@ def _rewrapped_parent_changes(
     return changes
 
 
+def build_standing_fact_assertion(
+    *,
+    draft: StandingFactDraft,
+    representation_id: str,
+    subject_entity_id: str | None,
+    object_entity_id: str | None,
+    source_id: str,
+    evidence_target_id: str,
+) -> ProposedAssertion:
+    """Build one source-report Assertion from a source-valid Standing Fact decision."""
+    literal_subject = draft.subject_label.startswith("o")
+    if literal_subject:
+        if subject_entity_id is not None or draft.subject_text is None:
+            raise ValueError("A literal Standing Fact subject cannot resolve to an entity.")
+    elif subject_entity_id is None:
+        raise ValueError("An entity Standing Fact subject requires a resolved entity.")
+    if draft.object_kind is StandingFactObjectKind.ENTITY:
+        if object_entity_id is None:
+            raise ValueError("An entity Standing Fact object requires a resolved entity.")
+        object_value = None
+    else:
+        if object_entity_id is not None:
+            raise ValueError("A literal Standing Fact object cannot resolve to an entity.")
+        object_value = draft.object_text
+    subject_key = subject_entity_id or draft.subject_text
+    assert subject_key is not None
+    return ProposedAssertion(
+        id=_id(
+            "ast",
+            representation_id,
+            subject_key,
+            draft.relation_label,
+            object_entity_id or draft.object_text,
+            evidence_target_id,
+        ),
+        assertion_type=AssertionType.SOURCE_CLAIM,
+        epistemic_scope=EpistemicScope.SOURCE_REPORT,
+        subject_entity_id=subject_entity_id,
+        subject_value=draft.subject_text if literal_subject else None,
+        relation_label=draft.relation_label,
+        object_entity_id=object_entity_id,
+        object_value=object_value,
+        source_authority=SourceAuthority.UNKNOWN,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+        source_ids=(source_id,),
+        evidence_target_ids=(evidence_target_id,),
+    )
+
+
 def _standing_fact_changes(
     *,
     draft: StandingFactDraft,
@@ -1708,39 +1805,33 @@ def _standing_fact_changes(
     provenance_activity_id: str,
     existing_record_ids: set[str],
 ) -> dict[str, PlannedProposedChange]:
-    assert draft.subject_candidate_id is not None
-    subject = candidates_by_id[draft.subject_candidate_id]
-    subject_id = _entity_id(context.bundle.representation.id, subject)
+    subject = (
+        candidates_by_id[draft.subject_candidate_id]
+        if draft.subject_candidate_id is not None
+        else None
+    )
+    subject_id = (
+        _entity_id(context.bundle.representation.id, subject) if subject is not None else None
+    )
     object_id: str | None = None
     object_candidate: _EligibleMention | None = None
     if draft.object_candidate_id is not None:
         object_candidate = candidates_by_id[draft.object_candidate_id]
         object_id = _entity_id(context.bundle.representation.id, object_candidate)
     target, attempt = evidence
-    assertion = ProposedAssertion(
-        id=_id(
-            "ast",
-            context.bundle.representation.id,
-            subject_id,
-            draft.relation_label,
-            object_id or draft.object_text,
-            target.id,
-        ),
-        assertion_type=AssertionType.SOURCE_CLAIM,
-        epistemic_scope=EpistemicScope.SOURCE_REPORT,
+    assertion = build_standing_fact_assertion(
+        draft=draft,
+        representation_id=context.bundle.representation.id,
         subject_entity_id=subject_id,
-        relation_label=draft.relation_label,
         object_entity_id=object_id,
-        object_value=(
-            None if draft.object_kind is StandingFactObjectKind.ENTITY else draft.object_text
-        ),
-        source_authority=SourceAuthority.UNKNOWN,
-        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
-        source_ids=(context.source.id,),
-        evidence_target_ids=(target.id,),
+        source_id=context.source.id,
+        evidence_target_id=target.id,
     )
     additions: dict[str, PlannedProposedChange] = {}
-    for candidate in (subject, *((object_candidate,) if object_candidate is not None else ())):
+    entity_candidates = tuple(
+        candidate for candidate in (subject, object_candidate) if candidate is not None
+    )
+    for candidate in entity_candidates:
         record_id = _entity_id(context.bundle.representation.id, candidate)
         if record_id in existing_record_ids or record_id in additions:
             continue

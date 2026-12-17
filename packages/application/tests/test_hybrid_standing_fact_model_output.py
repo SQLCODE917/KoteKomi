@@ -28,6 +28,21 @@ def test_parses_entity_and_literal_standing_facts() -> None:
     )
 
 
+def test_parses_source_occurrence_subject() -> None:
+    parsed = parse_standing_fact_output(b"fact: o1-o3 | o4-o6 | literal | o7-o9\n")
+
+    assert parsed == StandingFactProposalBatch(
+        proposals=(
+            StandingFactProposal(
+                "o1-o3",
+                "o4-o6",
+                StandingFactObjectKind.LITERAL,
+                "o7-o9",
+            ),
+        )
+    )
+
+
 def test_retains_bad_line_without_erasing_valid_fact() -> None:
     parsed = parse_standing_fact_output(
         b"fact: unknown | o2-o3 | entity | c2\nfact: c1 | o2-o3 | entity | c2\n"
@@ -41,7 +56,7 @@ def test_retains_bad_line_without_erasing_valid_fact() -> None:
         (
             1,
             "fact: unknown | o2-o3 | entity | c2",
-            "subject must use one local candidate label",
+            "subject must use one candidate or source-occurrence range",
         )
     ]
 

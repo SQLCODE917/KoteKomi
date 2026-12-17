@@ -526,6 +526,11 @@ Check that real review leaves accepted Assertions empty and creates one pending 
 proposal. Exercise hybrid closure through the ordinary ingestion regressions and confirm the
 typed plan preserves coverage state, planned items, replay consistency and origin selection
 before ledger effects.
+Verify the plan-availability Standing Fact accepts `The full plan` as one exact non-entity
+subject value, preserves `is available at` and `www.healthyjoco.com`, keeps the complete
+Source sentence as evidence, and creates no Actor or Organization for the plan with
+`uv run pytest packages/application/tests/test_hybrid_standing_fact_model_output.py
+packages/application/tests/test_hybrid_standing_fact_routing.py`.
 
 The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
 specific push, never a pull request, routine CI rerun or merge. Check that an unrelated

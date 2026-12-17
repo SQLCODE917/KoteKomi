@@ -75,7 +75,7 @@ HP-10 will add one paragraph-local standing-fact route to the production ingesti
 - HSF-CAN-05: An agentive geopolitical mention has discourse role `actor` or `participant`.
 - HSF-CAN-06: HP-2 applies one resolved explicit alias before candidate display.
 - HSF-CAN-07: HP-10 excludes unresolved, generic, anaphoric, and ambiguous candidates.
-- HSF-CAN-08: HP-10 skips a SourceSegment with no Eligible Mention without a model call.
+- HSF-CAN-08: HP-10 skips a SourceSegment with no Eligible Mention unless the exact words contain a complete subject before `is|are|was|were available at` and a locator after it; the bounded exception admits source-value subjects without creating an entity.
 
 ### Model task
 
@@ -83,7 +83,7 @@ HP-10 will add one paragraph-local standing-fact route to the production ingesti
 - HSF-MOD-02: The task input contains the exact SourceSegment, a local candidate catalog, and an ordered SourceOccurrence catalog.
 - HSF-MOD-03: The task input contains no Ledger ID, source offset, or storage path.
 - HSF-MOD-04: The model returns zero or more Standing Fact Drafts in one literal line contract.
-- HSF-MOD-05: Each draft names one candidate subject and selects its relation from supplied SourceOccurrences.
+- HSF-MOD-05: Each draft selects either one candidate subject or one complete non-entity subject value from supplied SourceOccurrences, then selects its relation from supplied SourceOccurrences.
 - HSF-MOD-06: An entity-object draft names one different Eligible Mention.
 - HSF-MOD-07: A literal-object draft selects one contiguous supplied SourceOccurrence range.
 - HSF-MOD-08: The model returns an explicit abstention when it finds no Standing Fact.
@@ -93,7 +93,7 @@ HP-10 will add one paragraph-local standing-fact route to the production ingesti
 
 ### Deterministic mapping
 
-- HSF-MAP-01: The Application Layer resolves task labels to Eligible Mention identities.
+- HSF-MAP-01: The Application Layer resolves candidate task labels to Eligible Mention identities and SourceOccurrence selectors to exact non-entity subject values.
 - HSF-MAP-02: The Application Layer rejects an unknown or ineligible candidate label.
 - HSF-MAP-03: The Application Layer rejects an entity self-relationship.
 - HSF-MAP-04: The Application Layer rejects a literal absent from the SourceSegment.
@@ -113,7 +113,7 @@ HP-10 will add one paragraph-local standing-fact route to the production ingesti
 - HSF-EVD-02: Every subject and entity object retains its exact mention selector.
 - HSF-EVD-03: Each Assertion EvidenceTarget selects the complete supporting SourceSegment.
 - HSF-EVD-04: KoteKomi constructs every entity record and ProposedAssertion body.
-- HSF-EVD-05: A person mention creates a pending Actor body.
+- HSF-EVD-05: A person subject mention creates a pending Actor body; an exact non-entity subject creates an Assertion subject value without an entity proposal.
 - HSF-EVD-06: An organization or government mention creates a pending Organization body.
 - HSF-EVD-07: An agentive geopolitical mention creates a pending Organization body.
 - HSF-EVD-08: An entity object uses `object_entity_id`.
@@ -225,6 +225,7 @@ The existing review commands continue to require `--canonical-predicate` for Ass
 ## Behavior & Domain Rules
 
 A Standing Fact describes a state, relationship, classification, or literal attribute.
+Its subject can be a reviewed Actor or Organization candidate or one exact non-entity source value.
 
 A bounded happening remains the responsibility of the existing Event route.
 
