@@ -25,6 +25,9 @@ _ABOUT_CONTENT_RELATIONS = frozenset(
 _EXCITED_CONTENT_RELATIONS = frozenset(
     {"advcl", "amod", "case", "cc", "compound", "conj", "det", "mark", "obj", "obl", "xcomp"}
 )
+_INVITATION_CONTENT_RELATIONS = frozenset(
+    {"acl", "advcl", "amod", "cc", "compound", "conj", "det", "iobj", "mark", "obj", "xcomp"}
+)
 _TERMINAL_PUNCTUATION = frozenset({".", "!", "?"})
 
 
@@ -35,6 +38,7 @@ class ExactArgumentRule(StrEnum):
     PREPOSITIONAL_PREDICATE = "prepositional_predicate"
     COPULAR_ABOUT_GERUND = "copular_about_gerund"
     COPULAR_EXCITED_XCOMP = "copular_excited_xcomp"
+    COMMUNITY_INVITATION = "community_invitation"
 
 
 class ExactArgumentInterpretation(BaseModel):
@@ -79,6 +83,19 @@ def interpret_exact_arguments(
             subject_head_token_id=quoted.speaker_head_token_id,
             object_range=quoted.quotation,
             object_head_token_id=quoted.quotation_head_token_id,
+        )
+
+    invitation = _community_invitation(source_text, predicate_head, tokens)
+    if invitation is not None:
+        subject, subject_head, object_range, object_head = invitation
+        return _interpretation(
+            rule=ExactArgumentRule.COMMUNITY_INVITATION,
+            predicate_head=predicate_head,
+            source_text=source_text,
+            subject=subject,
+            subject_head_token_id=subject_head.token_id,
+            object_range=object_range,
+            object_head_token_id=object_head.token_id,
         )
 
     prepositional = prepositional_predicate_arguments(
@@ -140,6 +157,94 @@ def interpret_exact_arguments(
             tokens=tokens,
         ),
     )
+
+
+def _community_invitation(
+    source_text: str,
+    predicate_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> (
+    tuple[
+        SourceRange,
+        EventEntityLinguisticToken,
+        SourceRange,
+        EventEntityLinguisticToken,
+    ]
+    | None
+):
+    if (
+        predicate_head.part_of_speech != "VERB"
+        or predicate_head.lemma.casefold() != "invite"
+        or predicate_head.dependency_relation != "root"
+    ):
+        return None
+    children = children_by_head(tokens)
+    dependents = tuple(
+        token
+        for token in children.get(predicate_head.token_id, ())
+        if token.sentence_id == predicate_head.sentence_id
+    )
+    subjects = tuple(token for token in dependents if token.dependency_relation == "nsubj")
+    audiences = tuple(token for token in dependents if token.dependency_relation == "iobj")
+    complements = tuple(token for token in dependents if token.dependency_relation == "xcomp")
+    if len(subjects) != 1 or len(audiences) != 1 or len(complements) != 1:
+        return None
+    subject_head = subjects[0]
+    audience_head = audiences[0]
+    complement_head = complements[0]
+    markers = tuple(
+        token
+        for token in children.get(complement_head.token_id, ())
+        if token.dependency_relation == "mark" and token.lemma.casefold() == "to"
+    )
+    if len(markers) != 1:
+        return None
+    marker = markers[0]
+    if not (
+        subject_head.end
+        < predicate_head.start
+        < audience_head.end
+        < marker.start
+        < complement_head.end
+    ):
+        return None
+
+    subject_tokens = _subtree(subject_head, children)
+    if any(
+        token != subject_head and token.dependency_relation not in _SUBJECT_CONTENT_RELATIONS
+        for token in subject_tokens
+    ):
+        return None
+    subject = _range(source_text, subject_tokens)
+
+    content = tuple(
+        sorted(
+            {
+                token.token_id: token
+                for token in (
+                    *_subtree(audience_head, children),
+                    *_subtree(complement_head, children),
+                )
+                if token.part_of_speech != "PUNCT"
+            }.values(),
+            key=lambda token: token.start,
+        )
+    )
+    if audience_head not in content or complement_head not in content or marker not in content:
+        return None
+    if any(token.dependency_relation not in _INVITATION_CONTENT_RELATIONS for token in content):
+        return None
+    object_range = _range(source_text, content)
+    covered = {
+        token.token_id
+        for token in tokens
+        if token.sentence_id == predicate_head.sentence_id
+        and object_range.start <= token.start
+        and token.end <= object_range.end
+    }
+    if covered != {token.token_id for token in content}:
+        return None
+    return subject, subject_head, object_range, audience_head
 
 
 def _copular_excited_xcomp(

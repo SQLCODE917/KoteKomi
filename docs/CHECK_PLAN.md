@@ -516,6 +516,16 @@ keep replay's latest-run choice outside that owner with
 packages/pipelines/tests/test_ingestion_composition_inspection.py
 packages/pipelines/tests/test_ingestion_composition_transition.py
 packages/pipelines/tests/test_r20_ingestion_transition.py`.
+Verify the community invitation preserves `HealthyJoCo` as subject and the complete
+`all community members to explore ... Johnson County` audience and action phrase as object,
+rejects a changed governing lemma, and does not duplicate the complete statement on nested
+activities with
+`uv run pytest packages/application/tests/test_community_invitation.py
+packages/pipelines/tests/test_community_invitation_review.py`.
+Check that real review leaves accepted Assertions empty and creates one pending direct-document
+proposal. Exercise hybrid closure through the ordinary ingestion regressions and confirm the
+typed plan preserves coverage state, planned items, replay consistency and origin selection
+before ledger effects.
 
 The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
 specific push, never a pull request, routine CI rerun or merge. Check that an unrelated

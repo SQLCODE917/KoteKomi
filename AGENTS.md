@@ -72,10 +72,12 @@ Create a shared helper when real callers need it, not to anticipate hypothetical
 | changing Briefing output | `docs/agent/domain.md`, `docs/agent/pipelines.md`, `docs/agent/output-format.md`, `docs/agent/testing.md` |
 | changing exporters | `docs/agent/adapters.md`, `docs/agent/domain.md`, `docs/agent/testing.md` |
 | changing tests | `docs/agent/testing.md` |
+| changing exact Event arguments | [Exact argument interpretation](docs/agent/exact-argument-interpretation.md), `docs/agent/testing.md` |
 | implementing a TDD | `docs/agent/implement-tdd-workflow.md`, `docs/agent/testing.md` |
 | capability work, Pipeline changes, experiments, or Agile packages | `docs/agent/pipeline-improvement.md` |
 | diagnosing PDF authoritative text | `docs/agent/pdf-authoritative-text-fidelity.md`, `docs/agent/adapters.md`, `docs/agent/testing.md` |
 | long work, CI verification, or post-run inspection | `docs/agent/long-running-operations.md` |
+| Cloud worker assignment, recovery, or publication | [Cloud workflow](docs/agent/cloud-workflow.md) |
 
 ## Authority Order
 
