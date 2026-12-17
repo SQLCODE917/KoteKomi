@@ -1,7 +1,10 @@
 import hashlib
 import json
+import shutil
 import sqlite3
-from dataclasses import replace
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, replace
+from io import StringIO
 from pathlib import Path
 from typing import cast
 
@@ -46,6 +49,7 @@ FIXTURE_PATH = (
     / "anthropic_model_release_review.md"
 )
 SOURCE_URL = "https://example.test/articles/anthropic-review"
+PDF_SOURCE_URL = "https://example.test/articles/hybrid-replay"
 PDF_FIXTURE_PATH = (
     Path(__file__).resolve().parents[2]
     / "adapters"
@@ -71,6 +75,39 @@ representation_policy_version = "deposited-source-v1"
         encoding="utf-8",
     )
     return config_path
+
+
+@dataclass(frozen=True)
+class SavedPdfCheckpoint:
+    root: Path
+    result: int
+    stdout: str
+    stderr: str
+
+
+@pytest.fixture(scope="module")
+def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
+    root = tmp_path_factory.mktemp("saved-pdf-checkpoint")
+    config_path = _config(root)
+    stdout = StringIO()
+    stderr = StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        result = main(
+            [
+                "--config",
+                str(config_path),
+                "ingest",
+                str(PDF_FIXTURE_PATH),
+                "--url",
+                PDF_SOURCE_URL,
+            ]
+        )
+    return SavedPdfCheckpoint(root, result, stdout.getvalue(), stderr.getvalue())
+
+
+def _copy_saved_pdf_checkpoint(saved: SavedPdfCheckpoint, tmp_path: Path) -> Path:
+    shutil.copytree(saved.root / "state", tmp_path / "state")
+    return _config(tmp_path)
 
 
 def test_user_ingest_auto_initializes_storage_and_records_history(
@@ -258,27 +295,14 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
     assert set(range(1, 16)) - touched - skipped == {2}
 
 
-def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+def test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
 ) -> None:
-    config_path = _config(tmp_path)
-    command = [
-        "--config",
-        str(config_path),
-        "ingest",
-        str(PDF_FIXTURE_PATH),
-        "--url",
-        "https://example.test/articles/hybrid-replay",
-    ]
+    assert saved_pdf_checkpoint.result == 0
+    assert saved_pdf_checkpoint.stderr == ""
+    assert "paragraphs complete; 0 gaps; 0 reused" in saved_pdf_checkpoint.stdout
 
-    assert main(command) == 0
-    first_output = capsys.readouterr()
-    assert first_output.err == ""
-    assert "paragraphs complete; 0 gaps; 0 reused" in first_output.out
-
-    archive_root = tmp_path / "state" / "archive"
+    archive_root = saved_pdf_checkpoint.root / "state" / "archive"
     coverage_paths = tuple((archive_root / "extraction" / "document-coverage").glob("*.json"))
     receipt_paths = tuple((archive_root / "extraction" / "paragraph-receipts").glob("*.json"))
     assert len(coverage_paths) == 1
@@ -312,24 +336,45 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         "stanza_english_v1": stanza_expected_resource_identity(),
     }
 
-    ledger_path = tmp_path / "state" / "kotekomi.db"
+    ledger_path = saved_pdf_checkpoint.root / "state" / "kotekomi.db"
     with sqlite_ledger_transaction(ledger_path) as repository:
-        first_task_ids = tuple(item.id for item in repository.list_extraction_tasks())
-        first_model_run_ids = tuple(item.id for item in repository.list_model_runs())
-        first_ingestion = repository.list_ingestion_runs()[0]
-        assert first_ingestion.analysis_run_id is not None
-        first_analysis = repository.get_analysis_run(first_ingestion.analysis_run_id)
-        planned_items = repository.list_planned_items_for_analysis_run(
-            first_ingestion.analysis_run_id
-        )
+        model_run_ids = tuple(item.id for item in repository.list_model_runs())
+        ingestion = repository.list_ingestion_runs()[0]
+        assert ingestion.analysis_run_id is not None
+        analysis = repository.get_analysis_run(ingestion.analysis_run_id)
+        planned_items = repository.list_planned_items_for_analysis_run(ingestion.analysis_run_id)
         item_attempts = repository.list_analysis_item_attempts_for_items(
             tuple(item.id for item in planned_items)
         )
-    assert first_analysis is not None
-    assert first_analysis.state is AnalysisRunState.COMPLETE
+    assert analysis is not None
+    assert analysis.state is AnalysisRunState.COMPLETE
     assert {item.model_run_id for item in item_attempts if item.model_run_id is not None} == set(
-        first_model_run_ids
+        model_run_ids
     )
+
+
+def test_saved_pdf_checkpoint_accounts_for_every_release_region(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+) -> None:
+    paragraphs = load_paragraph_inputs(
+        saved_pdf_checkpoint.root / "state" / "kotekomi.db",
+        saved_pdf_checkpoint.root / "state" / "archive",
+    )
+    _check_release_coverage(paragraphs)
+
+
+def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = saved_pdf_checkpoint.root / "kotekomi.toml"
+    archive_root = saved_pdf_checkpoint.root / "state" / "archive"
+    coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
+    report = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
+    ledger_path = saved_pdf_checkpoint.root / "state" / "kotekomi.db"
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        ingestion = repository.list_ingestion_runs()[0]
+        model_run_ids = tuple(item.id for item in repository.list_model_runs())
 
     assert (
         main(
@@ -338,7 +383,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
                 str(config_path),
                 "ingestions",
                 "show",
-                first_ingestion.id,
+                ingestion.id,
                 "--format",
                 "json",
             ]
@@ -346,10 +391,10 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         == 0
     )
     summary = json.loads(capsys.readouterr().out)
-    assert summary["ingestion_run_id"] == first_ingestion.id
+    assert summary["ingestion_run_id"] == ingestion.id
     assert summary["analysis_state"] == "complete"
     assert summary["required_paragraph_count"] == report.required_paragraph_count
-    assert summary["model_run_count"] == len(first_model_run_ids)
+    assert summary["model_run_count"] == len(model_run_ids)
     assert "source_text" not in summary
 
     assert (
@@ -359,7 +404,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
                 str(config_path),
                 "ingestions",
                 "artifacts",
-                first_ingestion.id,
+                ingestion.id,
                 "--format",
                 "jsonl",
             ]
@@ -378,9 +423,9 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
                 "model",
                 "runs",
                 "--ingestion-run",
-                first_ingestion.id,
+                ingestion.id,
                 "--limit",
-                str(len(first_model_run_ids)),
+                str(len(model_run_ids)),
                 "--format",
                 "json",
             ]
@@ -388,7 +433,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         == 0
     )
     model_history = json.loads(capsys.readouterr().out)
-    assert len(model_history["model_runs"]) == len(first_model_run_ids)
+    assert len(model_history["model_runs"]) == len(model_run_ids)
 
     assert (
         main(
@@ -398,7 +443,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
                 "extraction",
                 "traces",
                 "--ingestion-run",
-                first_ingestion.id,
+                ingestion.id,
                 "--format",
                 "jsonl",
             ]
@@ -409,9 +454,43 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     assert traces
     assert all(item["authority"] == "derived_diagnostic" for item in traces)
 
+
+def test_saved_pdf_checkpoint_replays_every_hybrid_stage(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+) -> None:
+    ledger_path = saved_pdf_checkpoint.root / "state" / "kotekomi.db"
+    archive_root = saved_pdf_checkpoint.root / "state" / "archive"
+    snapshots: list[ParagraphSnapshot] = []
+    presenter = create_inspection_session(ledger_path, on_snapshot=snapshots.append)
+    paragraphs = load_paragraph_inputs(ledger_path, archive_root)
+    presenter.replay_stored(paragraphs, None)
+
+    assert not presenter.presentation_failed
+    final_profiles = {snapshot.ordinal: snapshot.profile for snapshot in snapshots}
+    assert len(final_profiles) == len(paragraphs)
+    assert all(
+        profile.present_stages == frozenset(stage.value for stage in HYBRID_STAGE_ORDER)
+        for profile in final_profiles.values()
+    )
+
+
+def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    archive_root = tmp_path / "state" / "archive"
+    coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
+    report = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        first_task_ids = tuple(item.id for item in repository.list_extraction_tasks())
+        first_model_run_ids = tuple(item.id for item in repository.list_model_runs())
+
     def adapter_must_not_start(*args: object, **kwargs: object) -> None:
         del args, kwargs
-        raise AssertionError("A fully reused HP-8 document started an Adapter.")
+        raise AssertionError("A fully reused document started an optional extraction Adapter.")
 
     monkeypatch.setattr(
         "kotekomi_pipelines.hybrid_document_ingestion.GlinerMentionProposer",
@@ -422,15 +501,22 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         adapter_must_not_start,
     )
     stage_events: list[HybridParagraphStageProgress] = []
+    stdout = StringIO()
+    stderr = StringIO()
     assert (
         ingest_user_file(
             config_path=config_path,
             source_file_path=PDF_FIXTURE_PATH,
-            source_url="https://example.test/articles/hybrid-replay",
+            source_url=PDF_SOURCE_URL,
             stage_progress=stage_events.append,
+            stdout=stdout,
+            stderr=stderr,
         )
         == 0
     )
+    assert stderr.getvalue() == ""
+    assert stdout.getvalue().count("(reused)") == report.required_paragraph_count
+    assert f"{report.required_paragraph_count} reused" in stdout.getvalue()
     assert any(event.stage_output is not None for event in stage_events)
     for ordinal in range(report.required_paragraph_count):
         phases = tuple(
@@ -439,22 +525,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
             if event.ordinal == ordinal and event.stage_id is not None
         )
         assert phases == HYBRID_STAGE_ORDER
-    snapshots: list[ParagraphSnapshot] = []
-    presenter = create_inspection_session(ledger_path, on_snapshot=snapshots.append)
-    paragraphs = load_paragraph_inputs(ledger_path, archive_root)
-    _check_release_coverage(paragraphs)
-    presenter.replay_stored(paragraphs, None)
-    assert not presenter.presentation_failed
-    final_profiles = {snapshot.ordinal: snapshot.profile for snapshot in snapshots}
-    assert len(final_profiles) == report.required_paragraph_count
-    assert all(
-        profile.present_stages == frozenset(stage.value for stage in HYBRID_STAGE_ORDER)
-        for profile in final_profiles.values()
-    )
-    replay_output = capsys.readouterr()
-    assert replay_output.err == ""
-    assert replay_output.out.count("(reused)") == report.required_paragraph_count
-    assert f"{report.required_paragraph_count} reused" in replay_output.out
+
     with sqlite_ledger_transaction(ledger_path) as repository:
         assert tuple(item.id for item in repository.list_extraction_tasks()) == first_task_ids
         assert tuple(item.id for item in repository.list_model_runs()) == first_model_run_ids
@@ -469,23 +540,24 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         IngestionChangeSetOrigin.EXECUTED,
         IngestionChangeSetOrigin.REUSED,
     }
+    assert len(runs) == 2
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
 
 
 def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
     command = [
         "--config",
         str(config_path),
         "ingest",
         str(PDF_FIXTURE_PATH),
         "--url",
-        "https://example.test/articles/hybrid-corruption",
+        PDF_SOURCE_URL,
     ]
-    assert main(command) == 0
-    capsys.readouterr()
     receipt_path = next(
         (tmp_path / "state" / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
     )
