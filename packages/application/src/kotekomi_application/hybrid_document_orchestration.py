@@ -395,6 +395,13 @@ class HybridDocumentClosureResult:
     document_proposal_plan: ReconciledDocumentProposalPlan
 
 
+@dataclass(frozen=True)
+class _HybridDocumentClosurePlan:
+    analysis_run: AnalysisRun
+    planned_items: tuple[PlannedAnalysisItem, ...]
+    analysis_origin: IngestionChangeSetOrigin
+
+
 def plan_hybrid_document(
     input: HybridPolicyManifestInput,
     ledger: HybridDocumentLedger,
@@ -709,27 +716,6 @@ def close_hybrid_document_ingestion(
     if ingestion_run is None:
         raise ValueError("HP-8 closure references a missing IngestionRun.")
     frozen = load_frozen_analysis_plan(manifest.frozen_analysis_plan_id, ledger)
-    run_id = _content_id(
-        "arn",
-        {
-            "coverage_report_id": report.id,
-        },
-    )
-    state = (
-        AnalysisRunState.COMPLETE_WITH_GAPS
-        if report.status is HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
-        else AnalysisRunState.COMPLETE
-    )
-    analysis_run = AnalysisRun(
-        id=run_id,
-        document_id=input.document_id,
-        representation_id=input.representation_id,
-        frozen_analysis_plan_id=frozen.id,
-        coverage_policy_id=HYBRID_DOCUMENT_POLICY_ID,
-        state=state,
-        started_at=ingestion_run.started_at,
-        completed_at=input.closed_at,
-    )
     receipts = tuple(
         load_reusable_hybrid_paragraph_receipt(
             manifest=manifest,
@@ -742,53 +728,30 @@ def close_hybrid_document_ingestion(
     if any(item is None for item in receipts):
         raise ValueError("HP-8 closure lost one validated Paragraph Receipt.")
     typed_receipts = cast(tuple[HybridParagraphReceipt, ...], receipts)
-    planned_items = tuple(
-        PlannedAnalysisItem(
-            id=_content_id(
-                "pai",
-                {
-                    "analysis_run_id": run_id,
-                    "analysis_unit_id": work.analysis_unit_id,
-                },
-            ),
-            analysis_run_id=run_id,
-            analysis_unit_id=work.analysis_unit_id,
-            task_type=HYBRID_DOCUMENT_TASK_TYPE,
-            required=True,
-            dependencies=(),
-            expected_manifest_id=receipt.context_manifest_id,
-            input_fingerprint=work.input_fingerprint,
-        )
-        for work, receipt in zip(manifest.work_items, typed_receipts, strict=True)
-    )
+    run_id = _content_id("arn", {"coverage_report_id": report.id})
     existing_run = ledger.get_analysis_run(run_id)
-    analysis_origin = input.analysis_origin
-    if report.required_paragraph_count == 0:
-        analysis_origin = (
-            IngestionChangeSetOrigin.REUSED
-            if existing_run is not None
-            else IngestionChangeSetOrigin.EXECUTED
-        )
+    existing_items = (
+        tuple(ledger.list_planned_items_for_analysis_run(run_id))
+        if existing_run is not None
+        else ()
+    )
+    closure = _build_hybrid_document_closure_plan(
+        input=input,
+        report=report,
+        manifest=manifest,
+        ingestion_run=ingestion_run,
+        frozen_analysis_plan_id=frozen.id,
+        receipts=typed_receipts,
+        existing_run=existing_run,
+        existing_items=existing_items,
+    )
     if existing_run is None:
         ledger.commit_analysis_run_scope(
-            analysis_run=analysis_run,
-            planned_items=planned_items,
+            analysis_run=closure.analysis_run,
+            planned_items=closure.planned_items,
         )
-    else:
-        expected_run = analysis_run.model_copy(
-            update={
-                "started_at": existing_run.started_at,
-                "completed_at": existing_run.completed_at,
-            }
-        )
-        existing_items = ledger.list_planned_items_for_analysis_run(run_id)
-        if existing_run != expected_run or tuple(
-            sorted(existing_items, key=lambda item: item.id)
-        ) != tuple(sorted(planned_items, key=lambda item: item.id)):
-            raise ValueError("Existing HP-8 AnalysisRun conflicts with document coverage.")
-        analysis_run = existing_run
     _record_hybrid_analysis_attempts(
-        planned_items=planned_items,
+        planned_items=closure.planned_items,
         receipts=typed_receipts,
         ledger=ledger,
         archive=archive,
@@ -820,9 +783,9 @@ def close_hybrid_document_ingestion(
     )
     change_set = _ingestion_change_set(
         input,
-        analysis_run,
+        closure.analysis_run,
         report,
-        analysis_origin,
+        closure.analysis_origin,
         document_proposal_plan,
     )
     ledger.save_ingestion_change_set(change_set)
@@ -834,7 +797,7 @@ def close_hybrid_document_ingestion(
             document_id=input.document_id,
             representation_id=input.representation_id,
             provenance_activity_id=input.capture_provenance_activity_id,
-            analysis_run_id=analysis_run.id,
+            analysis_run_id=closure.analysis_run.id,
             ingestion_change_set_id=change_set.id,
         ),
         cast(IngestionRunRepository, ledger),
@@ -842,12 +805,81 @@ def close_hybrid_document_ingestion(
     )
     return HybridDocumentClosureResult(
         captured,
-        analysis_run,
+        closure.analysis_run,
         change_set,
         report,
         reconciliation_preview,
         document_proposal_plan,
     )
+
+
+def _build_hybrid_document_closure_plan(
+    *,
+    input: HybridDocumentClosureInput,
+    report: HybridDocumentCoverageReport,
+    manifest: HybridPipelinePolicyManifest,
+    ingestion_run: IngestionRun,
+    frozen_analysis_plan_id: str,
+    receipts: tuple[HybridParagraphReceipt, ...],
+    existing_run: AnalysisRun | None,
+    existing_items: tuple[PlannedAnalysisItem, ...],
+) -> _HybridDocumentClosurePlan:
+    """Resolve deterministic closure state before applying ledger effects."""
+    run_id = _content_id("arn", {"coverage_report_id": report.id})
+    state = (
+        AnalysisRunState.COMPLETE_WITH_GAPS
+        if report.status is HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
+        else AnalysisRunState.COMPLETE
+    )
+    expected_run = AnalysisRun(
+        id=run_id,
+        document_id=input.document_id,
+        representation_id=input.representation_id,
+        frozen_analysis_plan_id=frozen_analysis_plan_id,
+        coverage_policy_id=HYBRID_DOCUMENT_POLICY_ID,
+        state=state,
+        started_at=ingestion_run.started_at,
+        completed_at=input.closed_at,
+    )
+    planned_items = tuple(
+        PlannedAnalysisItem(
+            id=_content_id(
+                "pai",
+                {
+                    "analysis_run_id": run_id,
+                    "analysis_unit_id": work.analysis_unit_id,
+                },
+            ),
+            analysis_run_id=run_id,
+            analysis_unit_id=work.analysis_unit_id,
+            task_type=HYBRID_DOCUMENT_TASK_TYPE,
+            required=True,
+            dependencies=(),
+            expected_manifest_id=receipt.context_manifest_id,
+            input_fingerprint=work.input_fingerprint,
+        )
+        for work, receipt in zip(manifest.work_items, receipts, strict=True)
+    )
+    if existing_run is not None:
+        expected_run = expected_run.model_copy(
+            update={
+                "started_at": existing_run.started_at,
+                "completed_at": existing_run.completed_at,
+            }
+        )
+        if existing_run != expected_run or tuple(
+            sorted(existing_items, key=lambda item: item.id)
+        ) != tuple(sorted(planned_items, key=lambda item: item.id)):
+            raise ValueError("Existing HP-8 AnalysisRun conflicts with document coverage.")
+        expected_run = existing_run
+    analysis_origin = input.analysis_origin
+    if report.required_paragraph_count == 0:
+        analysis_origin = (
+            IngestionChangeSetOrigin.REUSED
+            if existing_run is not None
+            else IngestionChangeSetOrigin.EXECUTED
+        )
+    return _HybridDocumentClosurePlan(expected_run, planned_items, analysis_origin)
 
 
 def load_hybrid_pipeline_policy_manifest(
