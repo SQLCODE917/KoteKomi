@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationAttributionKind,
     DecontextualizationEntityRef,
     DecontextualizationExclusion,
+    DecontextualizationHoldReason,
     DecontextualizationStatus,
     build_decontextualized_proposition,
 )
@@ -84,7 +87,29 @@ def test_later_quote_review_treats_the_selected_object_as_content_not_time() -> 
     assert arguments.prepositional.object.text == OBJECT
 
 
-def test_later_quote_composes_with_targeted_jamie_gade_attribution() -> None:
+@pytest.mark.parametrize(
+    ("reviewed_subject", "accepted_speaker", "expected_hold"),
+    [
+        pytest.param(
+            False,
+            True,
+            DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
+            id="speaker-alone-does-not-authorize-subject",
+        ),
+        pytest.param(
+            True,
+            False,
+            DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
+            id="subject-alone-does-not-authorize-speaker",
+        ),
+        pytest.param(True, True, None, id="both-reviewed-inputs-preserve-attribution"),
+    ],
+)
+def test_later_quote_requires_reviewed_subject_value_and_speaker(
+    reviewed_subject: bool,
+    accepted_speaker: bool,
+    expected_hold: DecontextualizationHoldReason | None,
+) -> None:
     tokens = _tokens()
     head = next(token for token in tokens if token.lemma == "build")
     inventory = build_constituent_candidate_inventory(
@@ -106,6 +131,29 @@ def test_later_quote_composes_with_targeted_jamie_gade_attribution() -> None:
     subject_start = SOURCE.index(SUBJECT)
     speaker_start = SOURCE.index("Jamie Gade")
 
+    speaker = DecontextualizationEntityRef(
+        entity_id="act_jamie_gade",
+        entity_kind="actor",
+        canonical_name="Jamie Gade",
+        accepted_source_occurrences=(
+            SourceRange(
+                start=speaker_start,
+                end=speaker_start + len("Jamie Gade"),
+                text="Jamie Gade",
+            ),
+        ),
+    )
+    subject_authorization = DecontextualizationExclusion(
+        exclusion_id="exc_quoted_build_subject",
+        contextual_kind="non_entity_value",
+        source_range=SourceRange(
+            start=subject_start,
+            end=subject_start + len(SUBJECT),
+            text=SUBJECT,
+        ),
+        rationale="The quoted subject is a source value, not an Actor or Organization.",
+    )
+
     proposition = build_decontextualized_proposition(
         event_id=EVENT_ID,
         source_text=SOURCE,
@@ -115,33 +163,15 @@ def test_later_quote_composes_with_targeted_jamie_gade_attribution() -> None:
         trigger_head_start=head.start,
         trigger_head_end=head.end,
         tokens=tokens,
-        entities=(
-            DecontextualizationEntityRef(
-                entity_id="act_jamie_gade",
-                entity_kind="actor",
-                canonical_name="Jamie Gade",
-                accepted_source_occurrences=(
-                    SourceRange(
-                        start=speaker_start,
-                        end=speaker_start + len("Jamie Gade"),
-                        text="Jamie Gade",
-                    ),
-                ),
-            ),
-        ),
-        subject_value_authorizations=(
-            DecontextualizationExclusion(
-                exclusion_id="exc_quoted_build_subject",
-                contextual_kind="non_entity_value",
-                source_range=SourceRange(
-                    start=subject_start,
-                    end=subject_start + len(SUBJECT),
-                    text=SUBJECT,
-                ),
-                rationale="The quoted subject is a source value, not an Actor or Organization.",
-            ),
-        ),
+        entities=(speaker,) if accepted_speaker else (),
+        subject_value_authorizations=(subject_authorization,) if reviewed_subject else (),
     )
+
+    if expected_hold is not None:
+        assert proposition.status is DecontextualizationStatus.HELD
+        assert proposition.hold_reason is expected_hold
+        assert proposition.attribution is None
+        return
 
     assert proposition.status is DecontextualizationStatus.PROPOSITION
     assert proposition.subject is not None
