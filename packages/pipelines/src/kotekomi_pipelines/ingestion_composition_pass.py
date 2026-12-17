@@ -21,11 +21,12 @@ from kotekomi_application import (
     LinguisticAnalysisInput,
     LinguisticAnalyzer,
 )
-from kotekomi_application.ingestion_inspection import ParagraphInput, build_profile
+from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
+from kotekomi_application.ingestion_inspection import ParagraphInput
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_paragraph_events
+from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 from kotekomi_pipelines.ingestion_token_artifact import LocalTokenArtifactWriter
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 
 def analyzer_identity(analysis: LinguisticAnalysis) -> str:
@@ -69,25 +70,27 @@ def compose_ingested_run(
     without a realized Event yields no record. A paragraph with an Event yields a
     composed record or a typed hold; none is skipped.
     """
-    paragraphs = load_paragraph_inputs(ledger_path, archive_path, ingestion_run_id=ingestion_run_id)
+    paragraphs = load_ingestion_run_inputs(
+        ledger_path, archive_path, ingestion_run_id=ingestion_run_id
+    )
     store = CompositionOutcomeStore(ledger_path.parent / "composition-outcomes")
     token_root = ledger_path.parent / "token-artifacts"
     records: list[EventCompositionRecord] = []
     with sqlite_ledger_transaction(ledger_path) as repository:
         for paragraph in paragraphs:
-            profile = build_profile(
-                text=paragraph.text,
+            event_inputs = ingestion_event_inputs(
+                source_text=paragraph.text,
                 representation_id=paragraph.representation_id,
                 paragraph_node_id=paragraph.paragraph_node_id,
                 node_start_char=paragraph.node_start_char,
                 stage_outputs=paragraph.stage_outputs,
                 bundle=paragraph.bundle,
             )
-            if not profile.events:
+            if not event_inputs:
                 continue
             events = tuple(
                 (event.event_id, event.trigger_span.start, event.trigger_span.end)
-                for event in profile.events
+                for event in event_inputs
             )
             try:
                 analysis = analyzer.analyze(LinguisticAnalysisInput(paragraph.text))
@@ -105,7 +108,7 @@ def compose_ingested_run(
             # An invalid deterministic binding is a defect, not a recoverable hold.
             artifact = IngestionTokenArtifact(
                 representation_id=paragraph.representation_id,
-                text_view_id=profile.text_view_id or "",
+                text_view_id=event_inputs[0].text_view_id or "",
                 paragraph_node_id=paragraph.paragraph_node_id,
                 node_start_char=paragraph.node_start_char,
                 node_end_char=paragraph.node_start_char + len(paragraph.text),

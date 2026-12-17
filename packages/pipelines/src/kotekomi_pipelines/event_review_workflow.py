@@ -50,12 +50,11 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
-from kotekomi_application.ingestion_inspection import (
-    EventAnnotation,
-    ParagraphAnnotationProfile,
-    ParagraphInput,
-    build_profile,
+from kotekomi_application.ingestion_event_inputs import (
+    IngestionEventInput,
+    ingestion_event_inputs,
 )
+from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.quoted_subject_review import (
@@ -77,11 +76,11 @@ from kotekomi_domain import (
 )
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_event
+from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 from kotekomi_pipelines.ingestion_token_artifact import (
     IngestionTokenArtifact,
     load_ingestion_token_artifact,
 )
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 _REQUIRED_DECISIONS = (
     "identity",
@@ -97,7 +96,7 @@ class _EventReviewContext:
     """Validated ingestion inputs owned by one review command."""
 
     paragraph: ParagraphInput
-    event: EventAnnotation
+    event: IngestionEventInput
     artifact: IngestionTokenArtifact
     inventory: ConstituentCandidateInventory
     view: TextView
@@ -127,20 +126,24 @@ def role_boundary_ranges(selection: SourceGroundedSelectionResult) -> dict[str, 
 
 def _paragraph_event(
     paragraphs: Sequence[ParagraphInput], event_id: str
-) -> tuple[ParagraphInput | None, ParagraphAnnotationProfile | None, EventAnnotation | None]:
+) -> tuple[
+    ParagraphInput | None,
+    tuple[IngestionEventInput, ...],
+    IngestionEventInput | None,
+]:
     for paragraph in paragraphs:
-        profile = build_profile(
-            text=paragraph.text,
+        events = ingestion_event_inputs(
+            source_text=paragraph.text,
             representation_id=paragraph.representation_id,
             paragraph_node_id=paragraph.paragraph_node_id,
             node_start_char=paragraph.node_start_char,
             stage_outputs=paragraph.stage_outputs,
             bundle=paragraph.bundle,
         )
-        event = next((item for item in profile.events if item.event_id == event_id), None)
+        event = next((item for item in events if item.event_id == event_id), None)
         if event is not None:
-            return paragraph, profile, event
-    return None, None, None
+            return paragraph, events, event
+    return None, (), None
 
 
 def build_event_review_packet(
@@ -171,15 +174,15 @@ def _load_event_review_context(
 ) -> _EventReviewContext:
     """Load each ingestion input once through its existing boundary validators."""
     try:
-        paragraphs = load_paragraph_inputs(
+        paragraphs = load_ingestion_run_inputs(
             ledger_path, archive_path, ingestion_run_id=ingestion_run_id
         )
     except (OSError, ValueError, sqlite3.Error) as error:
         raise EventConstructionReviewError(
             f"Ingestion run {ingestion_run_id} is not replayable: {error}"
         ) from error
-    paragraph, profile, event = _paragraph_event(paragraphs, event_id)
-    if paragraph is None or profile is None or event is None:
+    paragraph, events, event = _paragraph_event(paragraphs, event_id)
+    if paragraph is None or event is None:
         raise EventConstructionReviewError(
             f"Event {event_id} does not belong to ingestion run {ingestion_run_id}."
         )
@@ -190,10 +193,11 @@ def _load_event_review_context(
         ledger_path.parent / "token-artifacts" / f"{paragraph.paragraph_node_id}.json",
         paragraph_text=paragraph.text,
     )
-    node = next(node for node in bundle.nodes if node.id == paragraph.paragraph_node_id)
-    view = next(view for view in bundle.text_views if view.id == node.text_view_id)
+    if event.text_view_id is None:
+        raise EventConstructionReviewError("The selected Event has no bound TextView.")
+    view = next(view for view in bundle.text_views if view.id == event.text_view_id)
     event_spans = frozenset(
-        (item.trigger_span.start, item.trigger_span.end) for item in profile.events
+        (item.trigger_span.start, item.trigger_span.end) for item in events
     )
     trigger = (event.trigger_span.start, event.trigger_span.end)
     action_verb = nominal_action_verb(paragraph.text, trigger, artifact.tokens, event_spans)

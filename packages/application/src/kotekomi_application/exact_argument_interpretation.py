@@ -22,6 +22,9 @@ _SUBJECT_CONTENT_RELATIONS = frozenset(
 _ABOUT_CONTENT_RELATIONS = frozenset(
     {"advcl", "advmod", "amod", "cc", "conj", "det", "mark", "obj", "punct"}
 )
+_EXCITED_CONTENT_RELATIONS = frozenset(
+    {"advcl", "amod", "case", "cc", "compound", "conj", "det", "mark", "obj", "obl", "xcomp"}
+)
 _TERMINAL_PUNCTUATION = frozenset({".", "!", "?"})
 
 
@@ -31,6 +34,7 @@ class ExactArgumentRule(StrEnum):
     QUOTED_REPORTING = "quoted_reporting"
     PREPOSITIONAL_PREDICATE = "prepositional_predicate"
     COPULAR_ABOUT_GERUND = "copular_about_gerund"
+    COPULAR_EXCITED_XCOMP = "copular_excited_xcomp"
 
 
 class ExactArgumentInterpretation(BaseModel):
@@ -98,6 +102,25 @@ def interpret_exact_arguments(
             ),
         )
 
+    copular = _copular_excited_xcomp(source_text, predicate_head, tokens)
+    if copular is not None:
+        subject, subject_head, relation, object_range, object_head = copular
+        return _interpretation(
+            rule=ExactArgumentRule.COPULAR_EXCITED_XCOMP,
+            predicate_head=predicate_head,
+            source_text=source_text,
+            relation=relation,
+            subject=subject,
+            subject_head_token_id=subject_head.token_id,
+            object_range=object_range,
+            object_head_token_id=object_head.token_id,
+            continued=continued_quotation_attribution(
+                source_text=source_text,
+                event_head=predicate_head,
+                tokens=tokens,
+            ),
+        )
+
     copular = _copular_about_gerund(source_text, predicate_head, tokens)
     if copular is None:
         return None
@@ -117,6 +140,97 @@ def interpret_exact_arguments(
             tokens=tokens,
         ),
     )
+
+
+def _copular_excited_xcomp(
+    source_text: str,
+    predicate_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> (
+    tuple[
+        SourceRange,
+        EventEntityLinguisticToken,
+        EventEntityLinguisticToken,
+        SourceRange,
+        EventEntityLinguisticToken,
+    ]
+    | None
+):
+    if predicate_head.part_of_speech != "VERB" or predicate_head.dependency_relation != "xcomp":
+        return None
+    by_id = {token.token_id: token for token in tokens}
+    adjective = by_id.get(predicate_head.head_token_id or "")
+    if (
+        adjective is None
+        or adjective.part_of_speech != "ADJ"
+        or adjective.lemma.casefold() != "excited"
+        or adjective.dependency_relation != "root"
+        or adjective.sentence_id != predicate_head.sentence_id
+    ):
+        return None
+    children = children_by_head(tokens)
+    dependents = tuple(
+        token
+        for token in children.get(adjective.token_id, ())
+        if token.sentence_id == adjective.sentence_id
+    )
+    subjects = tuple(token for token in dependents if token.dependency_relation == "nsubj")
+    copulas = tuple(
+        token
+        for token in dependents
+        if token.dependency_relation == "cop" and token.lemma.casefold() == "be"
+    )
+    complements = tuple(token for token in dependents if token.dependency_relation == "xcomp")
+    markers = tuple(
+        token
+        for token in children.get(predicate_head.token_id, ())
+        if token.dependency_relation == "mark" and token.lemma.casefold() == "to"
+    )
+    if (
+        len(subjects) != 1
+        or len(copulas) != 1
+        or complements != (predicate_head,)
+        or len(markers) != 1
+    ):
+        return None
+    subject_head = subjects[0]
+    relation = copulas[0]
+    marker = markers[0]
+    if not subject_head.end < relation.start < adjective.start < marker.start < predicate_head.end:
+        return None
+
+    subject_tokens = _subtree(subject_head, children)
+    if any(
+        token != subject_head and token.dependency_relation not in _SUBJECT_CONTENT_RELATIONS
+        for token in subject_tokens
+    ):
+        return None
+    subject = _range(source_text, subject_tokens)
+
+    excluded = {token.token_id for token in subject_tokens} | {relation.token_id}
+    content = tuple(
+        token
+        for token in _subtree(adjective, children)
+        if token.token_id not in excluded and token.part_of_speech != "PUNCT"
+    )
+    if adjective not in content or predicate_head not in content or marker not in content:
+        return None
+    if any(
+        token != adjective and token.dependency_relation not in _EXCITED_CONTENT_RELATIONS
+        for token in content
+    ):
+        return None
+    object_range = _range(source_text, content)
+    covered = {
+        token.token_id
+        for token in tokens
+        if token.sentence_id == adjective.sentence_id
+        and object_range.start <= token.start
+        and token.end <= object_range.end
+    }
+    if covered != {token.token_id for token in content}:
+        return None
+    return subject, subject_head, relation, object_range, adjective
 
 
 def validate_exact_argument_interpretation(
