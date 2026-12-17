@@ -19,6 +19,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     canonical_hybrid_document_coverage_report_bytes,
     canonical_hybrid_paragraph_receipt_bytes,
 )
+from kotekomi_application.hybrid_mention_interpretation import hybrid_extraction_preview_from_bytes
 from kotekomi_application.ingestion_debug_summary import SnapshotOperation, build_debug_summary
 from kotekomi_application.ingestion_inspection import (
     ArtifactHandle,
@@ -26,6 +27,7 @@ from kotekomi_application.ingestion_inspection import (
     InspectionContext,
     ParagraphInput,
     ParagraphSnapshot,
+    Segment,
     build_profile,
 )
 from kotekomi_application.ingestion_inspection_reader import (
@@ -156,6 +158,60 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
     )
     assert captured.records["hp1_mentions"][1].related_ids
     assert captured.records["hp1_mentions"][1].trace_ids
+
+
+def test_stored_replay_retains_both_occurrences_in_repeated_segments() -> None:
+    text = "Acme  grew.   Acme  grew.   Sales rose."
+    ledger = FixtureLedger(paragraph_text=text)
+    archive = FixtureArchive()
+    preview = _run(
+        ledger,
+        archive,
+        FixtureProposer(empty=True),
+        FixtureModelRuntime(proposal_output=b"mention: s1 | o1 | o1\nmention: s2 | o1 | o1\n"),
+    ).preview
+    bundle = ledger.bundle
+    node = next(node for node in bundle.nodes if node.id == preview.paragraph_node_id)
+    profile = build_profile(
+        text=text,
+        representation_id=preview.representation_id,
+        paragraph_node_id=node.id,
+        node_start_char=node.start_char,
+        stage_outputs={"hp1_mentions": preview},
+        bundle=bundle,
+    )
+    assert profile.node_start_char == 13
+    assert profile.text_view_id == node.text_view_id
+    assert profile.segments == (
+        Segment("seg_6dcf3062bb95f5a6f3c79613", 0, 14, "Acme  grew.   "),
+        Segment("seg_b958a88f36c60a1c6782abd7", 14, 28, "Acme  grew.   "),
+        Segment("seg_0739636012878a6e98e4ced0", 28, 39, "Sales rose."),
+    )
+    assert sorted(
+        (mention.span.start, mention.span.end, mention.span.text)
+        for mention in profile.mentions
+        if mention.selected
+    ) == [(0, 4, "Acme"), (14, 18, "Acme")]
+
+    stored_preview = hybrid_extraction_preview_from_bytes(
+        archive.read_hybrid_extraction_preview(preview.id)
+    )
+    paragraph = ParagraphInput(
+        0,
+        text,
+        preview.representation_id,
+        node.id,
+        node.start_char,
+        "complete",
+        (),
+        {"hp1_mentions": stored_preview},
+        bundle,
+    )
+    snapshots: list[ParagraphSnapshot] = []
+    InspectionSession(ledger, on_snapshot=snapshots.append).replay_stored((paragraph,), None)
+    assert snapshots[-1].status == "complete"
+    assert snapshots[-1].error is None
+    assert snapshots[-1].profile == profile
 
 
 class ScopedArchive(_PlanningArchive):

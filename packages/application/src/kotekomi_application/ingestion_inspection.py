@@ -271,13 +271,6 @@ def build_segments(text: str, representation_id: str, node_id: str) -> tuple[Seg
     return tuple(_to_segment(representation_id, node_id, seg) for seg in _source_segments(text))
 
 
-def _segment_by_id(text: str, representation_id: str, node_id: str) -> dict[str, SourceSegment]:
-    return {
-        hybrid_source_segment_id(representation_id, node_id, seg): seg
-        for seg in _source_segments(text)
-    }
-
-
 def paragraph_segments(
     text: str, representation_id: str, node_id: str
 ) -> tuple[SourceSegment, ...]:
@@ -571,7 +564,11 @@ def build_profile(
     bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphAnnotationProfile:
     """Derive one paragraph's annotation profile from persisted stage output."""
-    by_id = _segment_by_id(text, representation_id, paragraph_node_id)
+    source_segments = _source_segments(text)
+    by_id = {
+        hybrid_source_segment_id(representation_id, paragraph_node_id, segment): segment
+        for segment in source_segments
+    }
     if set(stage_outputs) - set(STAGE_ORDER):
         raise ValueError("unknown replay stage.")
     if bundle is not None and bundle.representation.id != representation_id:
@@ -656,7 +653,10 @@ def build_profile(
         )
         if bundle is not None
         else None,
-        segments=build_segments(text, representation_id, paragraph_node_id),
+        segments=tuple(
+            _to_segment(representation_id, paragraph_node_id, segment)
+            for segment in source_segments
+        ),
         mentions=mentions,
         references=references,
         groundings=groundings,
