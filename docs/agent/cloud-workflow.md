@@ -1,7 +1,7 @@
 # Cloud workflow
 
 Ferro supervises one Cloud worker at a time.
-Ferro assigns the branch, confirms the budget and checks the handoff.
+Ferro assigns the branch and confirms the budget.
 The worker owns all writes on that branch.
 Git establishes what survived a restart.
 Continuous integration (CI) verifies a specific revision.
@@ -39,8 +39,12 @@ Keep this short plan with the work, as in the [recovery trial](cloud-recovery-tr
    Keep competing writes blocked.
 4. Check the branch and remote base again after local verification.
    Make one atomic commit per slice and push normally to the assigned branch only.
-   Confirm the remote SHA and report it with checks and the next action.
+   Confirm the remote SHA and record it with the checks and next action.
    A local commit alone leaves the checkpoint pending.
+
+At a handoff, Ferro tells the operator who acts next and what will trigger the next update.
+Say explicitly when the operator need not act.
+Keep routine progress in the task or Activity rather than sending duplicate status messages.
 
 ## Publication and acceptance
 
@@ -59,3 +63,17 @@ Missing or stale CI leaves verification open.
 Give the operator a reproducible user acceptance test (UAT).
 For disputed extraction, show the original passage and observed result.
 The operator decides meaning, UAT acceptance and merge.
+
+## Closeout
+
+Use the existing handoff to compare one consequential decision with the evidence available at the time.
+If the task taught nothing reusable, close it without changing guidance.
+Treat a justified departure from the suggested sequence as evidence, not a failure.
+Preserve authorization, provenance and release gates.
+
+Fix the underlying tool, code or fixture when that addresses the cause.
+Keep a one-off lesson with the task.
+Update shared guidance only for a likely recurrence or a serious failure worth preventing.
+Replace the smallest existing instruction that needs to change.
+Name the situation, the better default, when to depart from it and a check that could disprove the improvement.
+Do not require a separate retrospective form or approval step.
