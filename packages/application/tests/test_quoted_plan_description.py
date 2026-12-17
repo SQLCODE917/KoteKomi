@@ -21,6 +21,7 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 
 SOURCE = (
     "'Our community is full of passionate people, strong organizations, and innovative "
@@ -148,6 +149,97 @@ def test_plain_subject_does_not_enter_the_outer_subject_rule() -> None:
     )
 
     assert inventory.exact_arguments is None
+
+
+def test_selection_rejects_tampered_stored_relation_evidence() -> None:
+    tokens = _tokens()
+    head = next(token for token in tokens if token.lemma == "harness")
+    inventory = build_constituent_candidate_inventory(
+        source_text=SOURCE,
+        event_id=EVENT_ID,
+        tokens=tokens,
+        event_expression_start=head.start,
+        event_expression_end=head.end,
+    )
+    assert inventory.exact_arguments is not None
+    tampered = inventory.model_copy(
+        update={
+            "exact_arguments": inventory.exact_arguments.model_copy(
+                update={
+                    "relation_range": inventory.exact_arguments.relation_range.model_copy(
+                        update={"text": "zz"}
+                    )
+                }
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="disagree with the source text"):
+        select_source_grounded_constituents(
+            event_id=EVENT_ID,
+            source_text=SOURCE,
+            inventory=tampered,
+            trigger_head_start=head.start,
+            trigger_head_end=head.end,
+            tokens=tokens,
+        )
+
+
+def test_stored_exact_roles_do_not_suppress_an_independent_time_qualifier() -> None:
+    source = "'We won,' Alice said in March."
+    specs = (
+        ("'", "'", "PUNCT", "punct", 3),
+        ("We", "we", "PRON", "nsubj", 3),
+        ("won", "win", "VERB", "ccomp", 7),
+        (",", ",", "PUNCT", "punct", 3),
+        ("'", "'", "PUNCT", "punct", 3),
+        ("Alice", "Alice", "PROPN", "nsubj", 7),
+        ("said", "say", "VERB", "root", None),
+        ("in", "in", "ADP", "case", 9),
+        ("March", "March", "PROPN", "obl", 7),
+        (".", ".", "PUNCT", "punct", 7),
+    )
+    cursor = 0
+    tokens: list[EventEntityLinguisticToken] = []
+    for ordinal, (text, lemma, part, relation, head_ordinal) in enumerate(specs, 1):
+        start = source.index(text, cursor)
+        end = start + len(text)
+        cursor = end
+        tokens.append(
+            EventEntityLinguisticToken(
+                token_id=f"t{ordinal}",
+                sentence_id="s1",
+                text=text,
+                start=start,
+                end=end,
+                lemma=lemma,
+                part_of_speech=part,
+                dependency_relation=relation,
+                head_token_id=None if head_ordinal is None else f"t{head_ordinal}",
+            )
+        )
+    frozen_tokens = tuple(tokens)
+    head = frozen_tokens[6]
+    inventory = build_constituent_candidate_inventory(
+        source_text=source,
+        event_id="sge_timed_quote",
+        tokens=frozen_tokens,
+        event_expression_start=head.start,
+        event_expression_end=head.end,
+    )
+    assert inventory.exact_arguments is not None
+
+    arguments = derive_trigger_arguments(
+        exact_arguments=inventory.exact_arguments,
+        event_id="sge_timed_quote",
+        source_text=source,
+        tokens=frozen_tokens,
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+
+    assert arguments.time is not None
+    assert arguments.time.exact_range.text == "in March"
 
 
 def _tokens() -> tuple[EventEntityLinguisticToken, ...]:
