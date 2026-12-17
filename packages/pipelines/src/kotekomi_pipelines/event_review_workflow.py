@@ -495,7 +495,7 @@ def _build_event_review_packet(
 
 
 def _statement_start(
-    event: EventAnnotation,
+    event: IngestionEventInput,
     subject_range: tuple[int, int] | None,
     object_range: tuple[int, int] | None,
     time_range: tuple[int, int] | None = None,
@@ -511,7 +511,7 @@ def _statement_start(
 
 
 def _statement_end(
-    event: EventAnnotation,
+    event: IngestionEventInput,
     subject_range: tuple[int, int] | None,
     object_range: tuple[int, int] | None,
     time_range: tuple[int, int] | None = None,
