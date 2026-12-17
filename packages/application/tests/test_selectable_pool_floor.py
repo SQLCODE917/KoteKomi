@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 
 import pytest
@@ -22,55 +21,15 @@ from kotekomi_application import (
     derive_selectable_constituents,
     detect_boundary_gaps,
     parse_constituent_selection_answer,
-    parser_constituent_id,
     render_event_frame_selection_task,
 )
 from pydantic import ValidationError
 
-EVENT = "AHE-001"
-
-
-def _digest(source: str) -> str:
-    return hashlib.sha256(source.encode()).hexdigest()
-
-
-def _token(
-    token_id: str,
-    text: str,
-    start: int,
-    end: int,
-    head: str | None,
-    deprel: str,
-    pos: str,
-    sentence_id: str = "s1",
-) -> EventEntityLinguisticToken:
-    return EventEntityLinguisticToken(
-        token_id=token_id,
-        sentence_id=sentence_id,
-        text=text,
-        start=start,
-        end=end,
-        lemma=text.casefold(),
-        part_of_speech=pos,
-        dependency_relation=deprel,
-        head_token_id=head,
-    )
-
-
-def _constituent(
-    source: str, token_ids: tuple[str, ...], start: int, end: int
-) -> ParserConstituent:
-    return ParserConstituent(
-        constituent_id=parser_constituent_id(_digest(source), start, end),
-        event_id=EVENT,
-        source_text_sha256=_digest(source),
-        constituent_range=SourceRange(start=start, end=end, text=source[start:end]),
-        token_ids=token_ids,
-    )
-
-
-def _trigger(source: str, start: int, end: int) -> SourceRange:
-    return SourceRange(start=start, end=end, text=source[start:end])
+from packages.application.tests.parser_constituent_inputs import EVENT
+from packages.application.tests.parser_constituent_inputs import constituent as _constituent
+from packages.application.tests.parser_constituent_inputs import digest as _digest
+from packages.application.tests.parser_constituent_inputs import token as _token
+from packages.application.tests.parser_constituent_inputs import trigger as _trigger
 
 
 def _seven_parts() -> tuple[
