@@ -509,3 +509,17 @@ Jamie Gade attribution, rejects an altered adjective, and does not duplicate the
 on the nested `collaborate` Event with
 `uv run pytest packages/application/tests/test_quoted_collaboration_statement.py
 packages/pipelines/tests/test_quoted_subject_review.py`.
+Verify the R20 consumers share one HP-6 Event to HP-4 trigger and paragraph-coordinate binding,
+preserve the explicit IngestionRun, Archive, source-segment, TextView, and trigger evidence, and
+keep replay's latest-run choice outside that owner with
+`uv run pytest packages/pipelines/tests/test_replay_reader.py
+packages/pipelines/tests/test_ingestion_composition_inspection.py
+packages/pipelines/tests/test_ingestion_composition_transition.py
+packages/pipelines/tests/test_r20_ingestion_transition.py`.
+
+The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
+specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
+push and a second run attempt cannot generate calls. Compare the release digest, model,
+usage, unaccounted reservations, saved paragraph coverage and reopened review packets.
+A failed check or incomplete run stays unscored. A disputed item stays open for operator
+review against the original page. Only the operator accepts UAT and merges.
