@@ -232,9 +232,7 @@ def _community_invitation(
     )
     if audience_head not in content or complement_head not in content or marker not in content:
         return None
-    if any(
-        token.dependency_relation not in _INVITATION_CONTENT_RELATIONS for token in content
-    ):
+    if any(token.dependency_relation not in _INVITATION_CONTENT_RELATIONS for token in content):
         return None
     object_range = _range(source_text, content)
     covered = {
