@@ -67,10 +67,9 @@ def test_review_recipient(
         return fixtures.named_mentions(names, proposal_input)
 
     monkeypatch.setattr(operator, "PDF_FIXTURE", pdf)
-    monkeypatch.setattr(fixtures, "VERB", "gave")
     monkeypatch.setattr(fixtures.ChosenAnalyzer, "analyze", analyze)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", mentions)
-    fixtures.install_ingestion_fixtures(monkeypatch, subjects=names)
+    fixtures.install_ingestion_fixtures(monkeypatch, subjects=names, event_verb="gave")
     j = operator.Journey(tmp_path)
     j.prepare()
     result = j.ingest()

@@ -167,13 +167,17 @@ class ChosenEntityLinker:
 
 
 def install_ingestion_fixtures(
-    monkeypatch: pytest.MonkeyPatch, *, subjects: tuple[str, ...] = (SUBJECT,)
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    subjects: tuple[str, ...] = (SUBJECT,),
+    analyzer: ChosenAnalyzer | None = None,
+    event_verb: str = VERB,
 ) -> None:
     """Install deterministic analyzer, linker, and model responses."""
     from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    analyzer = ChosenAnalyzer()
+    analyzer = analyzer or ChosenAnalyzer()
     monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
     monkeypatch.setattr(
         _RuntimeResources, "linker", property(lambda self: ChosenEntityLinker(subjects))
@@ -185,7 +189,7 @@ def install_ingestion_fixtures(
         schema = task.execution_spec.schema_id
         rendered = task.rendered_input
         chosen: bytes | None = None
-        if schema == "event_verb_role_text_v1" and VERB.encode() in rendered:
+        if schema == "event_verb_role_text_v1" and event_verb.encode() in rendered:
             chosen = b"E"
         elif schema == "event_binary_semantic_text_v1" and b"standing similarity" in rendered:
             chosen = b"N"

@@ -1429,14 +1429,17 @@ def build_parser() -> argparse.ArgumentParser:
     decide_parser.add_argument("--event", dest="event_id", required=True)
     decide_parser.add_argument("--candidate-text", required=True)
     decide_parser.add_argument(
+        "--reporter-occurrence",
+        help="Review a quoted subject value using an already accepted speaker occurrence ID.",
+    )
+    decide_parser.add_argument(
         "--candidate-start",
         type=int,
         help="Zero-based paragraph start from the packet, required for repeated candidate text.",
     )
-    decide_parser.add_argument("--identity-kind", choices=("actor", "organization"), required=True)
+    decide_parser.add_argument("--identity-kind", choices=("actor", "organization"))
     decide_parser.add_argument(
         "--identity",
-        required=True,
         help="new:<name> to propose a new identity, or existing:<id> to link one.",
     )
     decide_parser.add_argument(
@@ -1471,7 +1474,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     decide_parser.add_argument(
         "--attribution-basis",
-        choices=("direct_document",),
+        choices=("direct_document", "quoted_statement"),
         required=True,
     )
     decide_parser.add_argument("--reviewer", required=True)
@@ -4918,6 +4921,14 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             if packet.recipient_candidate
             else {}
         ),
+        **(
+            {
+                "continued_quote": packet.continued_quote.model_dump(mode="json"),
+                "quoted_reporter_occurrence_ids": list(packet.quoted_reporter_occurrence_ids),
+            }
+            if packet.continued_quote is not None
+            else {}
+        ),
         "subject_members": [
             {**member.phrase.model_dump(mode="json"), "name_start": member.name_start}
             for member in packet.subject_members
@@ -4982,6 +4993,7 @@ def _review_decide(args: argparse.Namespace) -> int:
     from datetime import UTC, datetime
 
     from kotekomi_application import EventConstructionDecisionInput
+    from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
     from kotekomi_domain import (
         AssertionType,
         AttributionBasis,
@@ -5011,6 +5023,42 @@ def _review_decide(args: argparse.Namespace) -> int:
         EventConstructionReviewError,
         ParticipantDecision,
     )
+
+    if args.reporter_occurrence is not None:
+        if (
+            args.candidate_start is None
+            or args.identity is not None
+            or args.identity_kind is not None
+            or args.also_subject
+            or args.recipient
+            or args.attribution_basis != "quoted_statement"
+        ):
+            raise EventConstructionReviewError(
+                "Quoted subject review requires its exact start and text, an accepted reporter, "
+                "and quoted_statement attribution, without a subject identity."
+            )
+        quoted = record_review_decision(
+            ledger_path=config.ledger_path,
+            archive_path=config.archive_path,
+            ingestion_run_id=args.ingestion_run_id,
+            event_id=args.event_id,
+            decision=QuotedSubjectDecision(
+                text=args.candidate_text,
+                start=args.candidate_start,
+                reporter_occurrence_id=args.reporter_occurrence,
+                predicate=args.predicate,
+                source_authority=SourceAuthority(args.source_authority),
+                reviewer=args.reviewer,
+            ),
+            now=datetime.now(UTC),
+        )
+        print(quoted.model_dump_json(indent=2))
+        return 0
+
+    if not args.identity or not args.identity_kind or args.attribution_basis != "direct_document":
+        raise EventConstructionReviewError(
+            "Identity review requires --identity-kind, --identity and direct_document attribution."
+        )
 
     def choice(text: str, start: int | None, identity_kind: str, spec: str) -> ParticipantDecision:
         candidate = packet.select_candidate(text, start)

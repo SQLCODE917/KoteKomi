@@ -269,6 +269,8 @@ def main() -> None:
         raise SystemExit("Missing repository key.")
     prior = int(os.environ["PRIOR_COST_UNITS"])
     budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
+    # This one-shot run is separately approved for no more than $0.19.
+    budget.limit = min(budget.limit, 19_000_000)
     try:
         models = Path(os.environ["RELEASE_MODELS"]).resolve()
         # Keep the accepted #50 parser instructions and exercise the production

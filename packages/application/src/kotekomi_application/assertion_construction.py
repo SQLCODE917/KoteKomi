@@ -93,6 +93,7 @@ class AssertionConstructionInputs:
     reviewed_subject_ids: tuple[str, ...] = ()
     predicate_review: EventConstructionReview | None = None
     recipient_review: EventConstructionReview | None = None
+    quoted_value_review: EventConstructionReview | None = None
 
 
 def construct_inspectable_assertion(
@@ -210,6 +211,24 @@ def construct_inspectable_assertion(
         attributed_to_id = resolved_reporter
 
     qualifiers: dict[str, JsonValue] = {}
+    quoted_review = inputs.quoted_value_review
+    if quoted_review is not None:
+        if (
+            quoted_review.quoted_reporter is None
+            or attributed_to_id != quoted_review.quoted_reporter.identity_id
+            or not subject_value
+            or subject_value != quoted_review.quoted_subject_value
+            or quoted_review.event_id != proposition.event_id
+            or quoted_review.source_text_sha256 != proposition.source_text_sha256
+            or quoted_review.statement_evidence_target_id != inputs.evidence_target_id
+        ):
+            return AssertionConstructionOutcome(
+                event_id=proposition.event_id,
+                status=AssertionConstructionStatus.BLOCKED,
+                block_reason=AssertionBlockReason.UNRESOLVED_REPORTER,
+            )
+        qualifiers["quoted_value_review_id"] = quoted_review.id
+
     recipient_review = inputs.recipient_review
     if proposition.recipient or recipient_review:
         if (

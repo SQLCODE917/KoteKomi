@@ -22,6 +22,7 @@ from kotekomi_application import (
     ReferenceResolution,
     compose_event_from_resolution,
 )
+from kotekomi_application.decontextualization_composition import DecontextualizationExclusion
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
@@ -52,6 +53,7 @@ def compose_ingested_event(
     pending_identity_ids: tuple[str, ...] = (),
     object_completion: ObjectContentCompletion | None = None,
     covered_by_nominal: bool = False,
+    subject_value_authorization: DecontextualizationExclusion | None = None,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -83,6 +85,14 @@ def compose_ingested_event(
                 )
                 for identity_id in pending_identity_ids
             ),
+        )
+    if subject_value_authorization is not None:
+        resolution = resolution.model_copy(
+            update={
+                "references": resolution.references.model_copy(
+                    update={"subject_value_authorizations": (subject_value_authorization,)}
+                )
+            }
         )
     return compose_event_from_resolution(
         event_id=event_id,

@@ -89,10 +89,9 @@ def _ingest(
     monkeypatch.setattr(
         operator, "PDF_FIXTURE", Path(__file__).parent / "fixtures/source_files" / filename
     )
-    monkeypatch.setattr(fixtures, "VERB", verb)
     monkeypatch.setattr(fixtures.ChosenAnalyzer, "analyze", _analysis)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", mentions)
-    fixtures.install_ingestion_fixtures(monkeypatch, subjects=names)
+    fixtures.install_ingestion_fixtures(monkeypatch, subjects=names, event_verb=verb)
     j = operator.Journey(tmp_path)
     j.prepare()
     result = j.ingest()

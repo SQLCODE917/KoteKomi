@@ -43,6 +43,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.multiword_predicates import reviewed_action_span
+from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 
@@ -115,6 +116,8 @@ class EventReviewPacket:
     predicate_candidate: SourceRange | None = None
     reviewed_predicate_phrase: str | None = None
     recipient_candidate: RecipientArguments | None = None
+    continued_quote: ContinuedQuotationAttribution | None = None
+    quoted_reporter_occurrence_ids: tuple[str, ...] = ()
 
     @property
     def suggested_predicate(self) -> str | None:
@@ -373,11 +376,44 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
 class EventConstructionReviewLedger(IdentityOccurrenceAcceptanceLedger, Protocol):
     """The Ledger capabilities the reviewed-decision use case requires."""
 
+    def get_identity_occurrence(self, record_id: str) -> IdentityOccurrence | None: ...
+
     def save_event_construction_review(self, record: EventConstructionReview) -> None: ...
 
     def get_event_construction_review_for_event(
         self, event_id: str
     ) -> EventConstructionReview | None: ...
+
+
+def ensure_packet_evidence(
+    packet: EventReviewPacket, start: int, end: int, repository: EventConstructionReviewLedger
+) -> EvidenceTarget:
+    """Persist one source span with the same binding as the review packet."""
+    text = packet.source_text[start:end]
+    _check_span(packet, start, end, text)
+    start += packet.node_start_char
+    end += packet.node_start_char
+    digest = hashlib.sha256(
+        f"{packet.source_id}:{packet.document_id}:{packet.text_view_id}:{start}:{end}:{text}".encode()
+    ).hexdigest()
+    target = EvidenceTarget(
+        id="etg_" + digest[:24],
+        source_id=packet.source_id,
+        document_id=packet.document_id,
+        representation_id=packet.representation_id,
+        text_view_id=packet.text_view_id,
+        text_view_digest=packet.text_view_digest,
+        start_char=start,
+        end_char=end,
+        exact_text=text,
+        normalization_policy="utf8_identity_v1",
+        node_ids=(packet.paragraph_node_id,),
+    )
+    try:
+        ensure_evidence_target(target, repository)
+    except ValueError as error:
+        raise EventConstructionReviewError(str(error)) from error
+    return target
 
 
 def record_event_construction_decision(
@@ -487,30 +523,9 @@ def record_event_construction_decision(
     if len({o.identity_id for o in occurrences}) != len(occurrences):
         raise EventConstructionReviewError("Event participants must have distinct identities.")
     occurrence = occurrences[0]
-    statement_start = packet.node_start_char + packet.statement_start
-    statement_end = packet.node_start_char + packet.statement_end
-    statement_text = packet.source_text[packet.statement_start : packet.statement_end]
-    statement_digest = hashlib.sha256(
-        f"{packet.source_id}:{packet.document_id}:{packet.text_view_id}:"
-        f"{statement_start}:{statement_end}:{statement_text}".encode()
-    ).hexdigest()
-    statement_target = EvidenceTarget(
-        id="etg_" + statement_digest[:24],
-        source_id=packet.source_id,
-        document_id=packet.document_id,
-        representation_id=packet.representation_id,
-        text_view_id=packet.text_view_id,
-        text_view_digest=packet.text_view_digest,
-        start_char=statement_start,
-        end_char=statement_end,
-        exact_text=statement_text,
-        normalization_policy="utf8_identity_v1",
-        node_ids=(packet.paragraph_node_id,),
+    statement_target = ensure_packet_evidence(
+        packet, packet.statement_start, packet.statement_end, repository
     )
-    try:
-        ensure_evidence_target(statement_target, repository)
-    except ValueError as error:
-        raise EventConstructionReviewError(str(error)) from error
 
     review_id = "ecr_" + digest[:24]
     provenance_id = (
@@ -586,7 +601,14 @@ def assertion_inputs_from_review(
         predicate_by_label={relation_label: review.predicate},
         recipient_review=review if review.recipient else None,
         predicate_review=review if review.predicate_phrase is not None else None,
-        identity_by_entity={s.identity_id: s.identity_id for s in review.subjects},
+        identity_by_entity={
+            item.identity_id: item.identity_id
+            for item in (
+                *review.subjects,
+                *((review.quoted_reporter,) if review.quoted_reporter else ()),
+            )
+        },
+        quoted_value_review=review if review.quoted_subject_value is not None else None,
         reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
         if review.additional_subjects
         else (),

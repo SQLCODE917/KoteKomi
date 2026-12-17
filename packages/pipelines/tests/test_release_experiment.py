@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from kotekomi_adapters.openai_budget import OpenAIExperimentBudget
 from kotekomi_application.hybrid_entity_grounding import EntityLinkingInput, EntityLinkMention
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
@@ -58,9 +59,21 @@ def test_experiment_offers_only_parser_choices_and_the_current_support() -> None
 def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forward() -> None:
     workflow = Path(".github/workflows/ledger-experiment.yml").read_text(encoding="utf-8")
 
-    assert "branches: [feature/ledger-47-quoted-reporting]" in workflow
+    assert "branches: [feature/ledger-47-cross-sentence-quotation]" in workflow
     assert "paths: [.github/workflows/ledger-experiment.yml]" in workflow
-    assert "github.event.before == '70e89d3b9576dc0ceade004b127f19da5417de20'" in workflow
+    assert "github.event.before == '18324c495996da00145c2d8f3a43d9f3eef6c9f7'" in workflow
     assert "github.run_attempt == 1" in workflow
-    assert 'PRIOR_COST_UNITS: "69099750"' in workflow
-    assert "feature/ledger-47-mention-contract" not in workflow
+    assert 'PRIOR_COST_UNITS: "80857725"' in workflow
+    assert "feature/ledger-47-quoted-reporting" not in workflow
+
+
+def test_approved_one_shot_caps_the_remaining_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    monkeypatch.setenv("PRIOR_COST_UNITS", "80857725")
+    monkeypatch.setenv("RELEASE_MODELS", ".")
+
+    def check_budget(_root: Path, _models: Path, budget: OpenAIExperimentBudget) -> None:
+        assert budget.limit == 19_000_000
+
+    monkeypatch.setattr("scripts.evaluate_release.evaluate", check_budget)
+    main()

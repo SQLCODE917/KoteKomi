@@ -50,7 +50,10 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentSelectionStatus,
     ParserConstituent,
 )
-from kotekomi_application.quoted_reporting import quoted_reporting_arguments
+from kotekomi_application.quoted_reporting import (
+    continued_quotation_attribution,
+    quoted_reporting_arguments,
+)
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_honorific
@@ -1060,10 +1063,17 @@ def build_decontextualized_proposition(
         return _held(
             event_id, source_text_sha256, DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
         )
+    prepositional = arguments.prepositional
 
     subject_dependents = tuple(
         token for token in dependents if token.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS
     )
+    if prepositional is not None:
+        subject_dependents = (
+            next(
+                token for token in tokens if token.token_id == prepositional.subject_head_token_id
+            ),
+        )
     bound = arguments.bound
     if bound is not None:
         # Recheck the frozen answer before resolving any identity. A wider
@@ -1179,6 +1189,12 @@ def build_decontextualized_proposition(
             role=DecontextualizationRoleKind.OBJECT,
             exact_fragment=quoted.quotation,
             object_value=quoted.quotation.text,
+        )
+    elif prepositional is not None:
+        object_role = DecontextualizedRole(
+            role=DecontextualizationRoleKind.OBJECT,
+            exact_fragment=prepositional.object,
+            object_value=prepositional.object.text,
         )
     else:
         try:
@@ -1324,6 +1340,15 @@ def build_decontextualized_proposition(
     modality = _modality(dependents)
 
     carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
+    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
+        continued = continued_quotation_attribution(
+            source_text=source_text,
+            event_head=head,
+            tokens=tokens,
+        )
+        if continued is not None:
+            carrier = continued.carrier
+            carrier_status = _ReportingCarrierStatus.COMPLETE
     if carrier_status is _ReportingCarrierStatus.PREDICATE_AMBIGUOUS:
         return _held(
             event_id,

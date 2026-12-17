@@ -212,6 +212,7 @@ def test_decision_accepts_prerequisites_and_is_idempotent(journey: Journey) -> N
     assert review.reviewer == "operator"
     assert review.predicate == "shared"
     assert review.identity_occurrence_id
+    assert review.subject_identity_id is not None
     assert review.subject_identity_id.startswith("org_")
 
     again = journey.decide(packet)
