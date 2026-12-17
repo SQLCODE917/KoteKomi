@@ -119,6 +119,59 @@ def interpret_exact_arguments(
     )
 
 
+def validate_exact_argument_interpretation(
+    *,
+    interpretation: ExactArgumentInterpretation,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> None:
+    """Check stored source evidence without repeating its grammatical decision."""
+    _validate_tokens(source_text, tokens)
+    by_id = {token.token_id: token for token in tokens}
+    try:
+        predicate_head = by_id[interpretation.predicate_head_token_id]
+        subject_head = by_id[interpretation.subject_head_token_id]
+        object_head = by_id[interpretation.object_head_token_id]
+    except KeyError as error:
+        raise ValueError("Stored exact arguments reference absent linguistic evidence.") from error
+
+    for role in (
+        interpretation.relation_range,
+        interpretation.subject,
+        interpretation.object,
+    ):
+        _validate_source_range(source_text, role)
+    _require_token_inside(subject_head, interpretation.subject, "subject")
+    _require_token_inside(object_head, interpretation.object, "object")
+
+    relation_tokens = tuple(
+        token
+        for token in tokens
+        if token.start == interpretation.relation_range.start
+        and token.end == interpretation.relation_range.end
+    )
+    if (
+        len(relation_tokens) != 1
+        or relation_tokens[0].lemma.casefold() != interpretation.relation_label
+        or relation_tokens[0].sentence_id != predicate_head.sentence_id
+    ):
+        raise ValueError("Stored exact relation disagrees with its linguistic evidence.")
+
+    continued = interpretation.continued_attribution
+    if continued is None:
+        return
+    for evidence in (continued.speaker, continued.carrier, continued.continuation):
+        _validate_source_range(source_text, evidence)
+    if not (
+        continued.carrier.start <= continued.speaker.start
+        and continued.speaker.end <= continued.carrier.end
+        and continued.carrier.end <= continued.continuation.start
+        and continued.continuation.start <= predicate_head.start
+        and predicate_head.end <= continued.continuation.end
+    ):
+        raise ValueError("Stored continued attribution has inconsistent source evidence.")
+
+
 def _interpretation(
     *,
     rule: ExactArgumentRule,
@@ -244,6 +297,21 @@ def _range(source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]) -> 
     start = tokens[0].start
     end = tokens[-1].end
     return SourceRange(start=start, end=end, text=source_text[start:end])
+
+
+def _validate_source_range(source_text: str, source_range: SourceRange) -> None:
+    if (
+        not 0 <= source_range.start < source_range.end <= len(source_text)
+        or source_text[source_range.start : source_range.end] != source_range.text
+    ):
+        raise ValueError("Stored exact arguments disagree with the source text.")
+
+
+def _require_token_inside(
+    token: EventEntityLinguisticToken, source_range: SourceRange, role: str
+) -> None:
+    if not source_range.start <= token.start < token.end <= source_range.end:
+        raise ValueError(f"Stored exact {role} head is outside its source evidence.")
 
 
 def _validate_tokens(source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]) -> None:
