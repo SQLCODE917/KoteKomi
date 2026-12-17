@@ -22,6 +22,11 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
     StandingFactObjectKind,
     StandingFactProposal,
 )
+from kotekomi_application.hybrid_standing_facts import (
+    admits_standing_fact_source_value_subject,
+    build_standing_fact_assertion,
+)
+from kotekomi_domain import AttributionBasis
 
 
 def test_event_bearing_source_does_not_preempt_an_independent_standing_fact() -> None:
@@ -137,6 +142,59 @@ def test_amodei_07_model_choices_map_to_exact_source_components() -> None:
     assert draft.object_text == "Amodei's views toward Trump"
     assert (draft.object_start, draft.object_end) == (34, 61)
     assert draft.object_mapping is StandingFactObjectMapping.EXACT_SELECTOR
+
+
+def test_plan_availability_maps_a_source_value_subject_to_a_pending_assertion() -> None:
+    source = "The full plan is available at www.healthyjoco.com."
+    assert admits_standing_fact_source_value_subject(source)
+    assert not admits_standing_fact_source_value_subject(
+        "The full plan became available at www.healthyjoco.com."
+    )
+    occurrences = source_occurrences(derive_source_copy_view(source))
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_plan_availability",
+        source_text=source,
+        occurrences=occurrences,
+        candidates_by_label={},
+        proposal=StandingFactProposal(
+            "o1-o3",
+            "o4-o6",
+            StandingFactObjectKind.LITERAL,
+            "o7-o9",
+        ),
+        extraction_task_id="ext_plan_availability",
+        model_run_id="mrn_plan_availability",
+    )
+
+    assert draft.subject_candidate_id is None
+    assert draft.subject_text == "The full plan"
+    assert draft.relation_label == "is available at"
+    assert draft.object_text == "www.healthyjoco.com"
+    assert standing_fact_source_hold_reasons(draft, source) == ()
+    assert (
+        build_standing_fact_proposition(
+            draft,
+            source,
+            "etg_" + "a" * 24,
+        ).text
+        == source
+    )
+
+    assertion = build_standing_fact_assertion(
+        draft=draft,
+        representation_id="rep_plan_availability",
+        subject_entity_id=None,
+        object_entity_id=None,
+        source_id="src_" + "b" * 24,
+        evidence_target_id="etg_" + "a" * 24,
+    )
+
+    assert assertion.subject_entity_id is None
+    assert assertion.subject_value == "The full plan"
+    assert assertion.relation_label == "is available at"
+    assert assertion.object_entity_id is None
+    assert assertion.object_value == "www.healthyjoco.com"
+    assert assertion.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
 
 
 def test_literal_object_anchor_is_completed_from_the_relation_boundary() -> None:
