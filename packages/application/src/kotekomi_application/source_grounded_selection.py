@@ -21,6 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.exact_argument_interpretation import (
+    validate_exact_argument_interpretation,
+)
 from kotekomi_application.nominal_predicate import derive_bound_arguments
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
@@ -489,6 +492,11 @@ def select_source_grounded_constituents(
     if exact is not None:
         if exact.predicate_head_token_id != head.token_id:
             raise ValueError("Stored exact arguments belong to another predicate head.")
+        validate_exact_argument_interpretation(
+            interpretation=exact,
+            source_text=source_text,
+            tokens=tokens,
+        )
         try:
             exact_roles = tuple(
                 _exact_role(
