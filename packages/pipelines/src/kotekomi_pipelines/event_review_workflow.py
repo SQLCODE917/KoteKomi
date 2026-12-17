@@ -126,11 +126,7 @@ def role_boundary_ranges(selection: SourceGroundedSelectionResult) -> dict[str, 
 
 def _paragraph_event(
     paragraphs: Sequence[ParagraphInput], event_id: str
-) -> tuple[
-    ParagraphInput | None,
-    tuple[IngestionEventInput, ...],
-    IngestionEventInput | None,
-]:
+) -> tuple[ParagraphInput | None, tuple[IngestionEventInput, ...], IngestionEventInput | None]:
     for paragraph in paragraphs:
         events = ingestion_event_inputs(
             source_text=paragraph.text,
@@ -196,9 +192,7 @@ def _load_event_review_context(
     if event.text_view_id is None:
         raise EventConstructionReviewError("The selected Event has no bound TextView.")
     view = next(view for view in bundle.text_views if view.id == event.text_view_id)
-    event_spans = frozenset(
-        (item.trigger_span.start, item.trigger_span.end) for item in events
-    )
+    event_spans = frozenset((item.trigger_span.start, item.trigger_span.end) for item in events)
     trigger = (event.trigger_span.start, event.trigger_span.end)
     action_verb = nominal_action_verb(paragraph.text, trigger, artifact.tokens, event_spans)
     head = action_verb or event.trigger_span
