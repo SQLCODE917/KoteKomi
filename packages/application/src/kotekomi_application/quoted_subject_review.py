@@ -1,0 +1,228 @@
+"""A human-approved quoted subject value and its already accepted speaker occurrence."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+
+from kotekomi_domain import (
+    AssertionType,
+    AttributionBasis,
+    EventConstructionReview,
+    EvidenceTarget,
+    ProvenanceActivity,
+    SourceAuthority,
+)
+from kotekomi_domain.models import ReviewedEventParticipant
+
+from kotekomi_application.decontextualization_composition import DecontextualizationExclusion
+from kotekomi_application.event_construction_review import (
+    EventConstructionReviewConflict,
+    EventConstructionReviewError,
+    EventConstructionReviewLedger,
+    EventReviewPacket,
+    ensure_packet_evidence,
+    validate_packet_bindings,
+)
+from kotekomi_application.source_ranges import SourceRange
+
+
+@dataclass(frozen=True)
+class QuotedSubjectDecision:
+    text: str
+    start: int
+    reporter_occurrence_id: str
+    predicate: str
+    source_authority: SourceAuthority
+    reviewer: str
+
+
+def _subject(packet: EventReviewPacket, text: str, start: int) -> SourceRange:
+    end = start + len(text)
+    if (
+        packet.continued_quote is None
+        or packet.subject_text != text
+        or (packet.subject_start, packet.subject_end) != (start, end)
+        or not text.strip()
+        or packet.unsupported_coordination
+        or packet.subject_members
+        or packet.recipient_candidate is not None
+        or not packet.object_text
+        or not packet.continued_quote.continuation.start
+        < start
+        < end
+        <= packet.continued_quote.continuation.end
+    ):
+        raise EventConstructionReviewError("Choose the exact offered quoted subject value.")
+    return SourceRange(start=start, end=end, text=text)
+
+
+def _matches(packet: EventReviewPacket, target: EvidenceTarget | None, span: SourceRange) -> bool:
+    return target is not None and (
+        target.source_id,
+        target.document_id,
+        target.representation_id,
+        target.text_view_id,
+        target.text_view_digest,
+        target.start_char,
+        target.end_char,
+        target.exact_text,
+    ) == (
+        packet.source_id,
+        packet.document_id,
+        packet.representation_id,
+        packet.text_view_id,
+        packet.text_view_digest,
+        packet.node_start_char + span.start,
+        packet.node_start_char + span.end,
+        span.text,
+    )
+
+
+def quoted_reporter_options(
+    packet: EventReviewPacket, evidence_by_occurrence: Mapping[str, EvidenceTarget | None]
+) -> tuple[str, ...]:
+    quote = packet.continued_quote
+    if quote is None:
+        return ()
+    return tuple(
+        occurrence_id
+        for occurrence_id, target in evidence_by_occurrence.items()
+        if _matches(packet, target, quote.speaker)
+    )
+
+
+def _reporter(
+    packet: EventReviewPacket, occurrence_id: str, repository: EventConstructionReviewLedger
+) -> ReviewedEventParticipant:
+    quote = packet.continued_quote
+    occurrence = repository.get_identity_occurrence(occurrence_id)
+    if (
+        quote is None
+        or occurrence is None
+        or not _matches(
+            packet, repository.get_evidence_target(occurrence.evidence_target_id), quote.speaker
+        )
+    ):
+        raise EventConstructionReviewError(
+            "Choose an accepted occurrence of the exact quoted speaker."
+        )
+    return ReviewedEventParticipant(
+        identity_id=occurrence.identity_id,
+        occurrence_id=occurrence.id,
+        evidence_target_id=occurrence.evidence_target_id,
+    )
+
+
+def record_quoted_subject_decision(
+    packet: EventReviewPacket,
+    decision: QuotedSubjectDecision,
+    repository: EventConstructionReviewLedger,
+    *,
+    now: datetime,
+) -> EventConstructionReview:
+    validate_packet_bindings(packet)
+    if not decision.predicate.strip() or not decision.reviewer.strip():
+        raise EventConstructionReviewError("A quoted review requires a predicate and a reviewer.")
+    span = _subject(packet, decision.text, decision.start)
+    reporter = _reporter(packet, decision.reporter_occurrence_id, repository)
+    digest = hashlib.sha256(
+        json.dumps(
+            [
+                "quoted_subject_v1",
+                packet.ingestion_run_id,
+                packet.event_id,
+                packet.text_view_id,
+                packet.source_text_sha256,
+                span.model_dump(mode="json"),
+                reporter.model_dump(mode="json"),
+                decision.predicate,
+                decision.source_authority.value,
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    existing = repository.get_event_construction_review_for_event(packet.event_id)
+    if existing is not None:
+        if existing.decision_sha256 == digest:
+            return existing
+        raise EventConstructionReviewConflict("An approved review records a different decision.")
+    subject = ensure_packet_evidence(packet, span.start, span.end, repository)
+    statement = ensure_packet_evidence(
+        packet, packet.statement_start, packet.statement_end, repository
+    )
+    review = EventConstructionReview(
+        id="ecr_" + digest[:24],
+        event_id=packet.event_id,
+        ingestion_run_id=packet.ingestion_run_id,
+        paragraph_node_id=packet.paragraph_node_id,
+        representation_id=packet.representation_id,
+        text_view_id=packet.text_view_id,
+        source_text_sha256=packet.source_text_sha256,
+        source_id=packet.source_id,
+        document_id=packet.document_id,
+        evidence_target_id=subject.id,
+        statement_evidence_target_id=statement.id,
+        quoted_subject_value=span.text,
+        quoted_reporter=reporter,
+        predicate=decision.predicate,
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=decision.source_authority,
+        attribution_basis=AttributionBasis.QUOTED_STATEMENT,
+        reviewer=decision.reviewer,
+        decision_sha256=digest,
+        provenance_activity_id="prv_" + digest[:24],
+        created_at=now,
+        updated_at=now,
+    )
+    repository.save_provenance_activity(
+        ProvenanceActivity(
+            id=review.provenance_activity_id,
+            activity_type="review_quoted_subject",
+            agent=decision.reviewer,
+            input_ids=(reporter.occurrence_id, reporter.evidence_target_id),
+            output_ids=(review.id, subject.id, statement.id),
+            occurred_at=now,
+        )
+    )
+    repository.save_event_construction_review(review)
+    return review
+
+
+def replay_quoted_subject(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    repository: EventConstructionReviewLedger,
+) -> DecontextualizationExclusion | None:
+    if review.quoted_subject_value is None:
+        return None
+    if (
+        review.quoted_reporter is None
+        or packet.subject_start is None
+        or (review.ingestion_run_id, review.event_id, review.paragraph_node_id, review.text_view_id)
+        != (packet.ingestion_run_id, packet.event_id, packet.paragraph_node_id, packet.text_view_id)
+    ):
+        raise EventConstructionReviewError(
+            "The quoted review belongs to different source evidence."
+        )
+    subject = _subject(packet, review.quoted_subject_value, packet.subject_start)
+    if not _matches(packet, repository.get_evidence_target(review.evidence_target_id), subject):
+        raise EventConstructionReviewError(
+            "The reviewed subject no longer matches its source evidence."
+        )
+    if (
+        _reporter(packet, review.quoted_reporter.occurrence_id, repository)
+        != review.quoted_reporter
+    ):
+        raise EventConstructionReviewError(
+            "The reviewed speaker no longer matches its accepted evidence."
+        )
+    return DecontextualizationExclusion(
+        exclusion_id=review.id,
+        contextual_kind="non_entity_value",
+        source_range=subject,
+        rationale="Operator approved this exact quoted subject as a non-entity value.",
+    )

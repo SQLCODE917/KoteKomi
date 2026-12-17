@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -58,6 +58,13 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
 from kotekomi_application.nominal_predicate import supporting_verb_spans
+from kotekomi_application.quoted_reporting import continued_quotation_attribution
+from kotekomi_application.quoted_subject_review import (
+    QuotedSubjectDecision,
+    quoted_reporter_options,
+    record_quoted_subject_decision,
+    replay_quoted_subject,
+)
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
@@ -243,6 +250,7 @@ def _build_event_review_packet(
     subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
+    prepositional = None
     try:
         arguments = derive_trigger_arguments(
             review_recipient=not context.covered_by_nominal,
@@ -256,6 +264,7 @@ def _build_event_review_packet(
             recipient = arguments.bound
         time_qualifier = arguments.time
         partners = arguments.partners
+        prepositional = arguments.prepositional
     except TriggerTimeUnsupported:
         partners = None
         time_qualifier = None
@@ -276,7 +285,8 @@ def _build_event_review_packet(
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
             object_range = (phrase.start, phrase.end)
-        elif object_range is not None and recipient is None:
+        elif object_range is not None and recipient is None and prepositional is None:
+            # Recognized prepositional content already includes its complete subtree.
             object_completion = derive_object_content_completion(
                 event_id=event_id,
                 source_text=paragraph.text,
@@ -386,11 +396,25 @@ def _build_event_review_packet(
             key=lambda item: (not item.subject_role, item.start),
         )
     )
+    continued_quote = (
+        continued_quotation_attribution(
+            source_text=paragraph.text, event_head=head, tokens=artifact.tokens
+        )
+        if head is not None and prepositional is not None and preview_hold is None
+        else None
+    )
     outcome = _outcome_for(ledger_path, event_id)
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
-        accepted = tuple(
-            occurrence.identity_id for occurrence in repository.list_identity_occurrences()
+        occurrences = repository.list_identity_occurrences()
+        accepted = tuple(occurrence.identity_id for occurrence in occurrences)
+        reporter_evidence = (
+            {
+                occurrence.id: repository.get_evidence_target(occurrence.evidence_target_id)
+                for occurrence in occurrences
+            }
+            if continued_quote is not None
+            else {}
         )
         document = repository.get_document(bundle.representation.document_id)
         if document is None:
@@ -417,6 +441,7 @@ def _build_event_review_packet(
         ):
             hold_reason = "recipient_identity_unavailable"
     packet = EventReviewPacket(
+        continued_quote=continued_quote,
         recipient_candidate=recipient,
         predicate_candidate=candidate_phrase,
         reviewed_predicate_phrase=review.predicate_phrase if review else None,
@@ -463,6 +488,11 @@ def _build_event_review_packet(
         evidence_target_id=None if review is None else review.evidence_target_id,
     )
     validate_packet_bindings(packet)
+    if packet.continued_quote is not None:
+        return replace(
+            packet,
+            quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
+        )
     return packet
 
 
@@ -512,7 +542,7 @@ def record_review_decision(
     archive_path: Path,
     ingestion_run_id: str,
     event_id: str,
-    decision: EventConstructionDecisionInput,
+    decision: EventConstructionDecisionInput | QuotedSubjectDecision,
     now: datetime,
 ) -> EventConstructionReview:
     """Record one reviewed decision and commit its accepted prerequisites."""
@@ -523,6 +553,8 @@ def record_review_decision(
         event_id=event_id,
     )
     with sqlite_ledger_transaction(ledger_path) as repository:
+        if isinstance(decision, QuotedSubjectDecision):
+            return record_quoted_subject_decision(packet, decision, repository, now=now)
         return record_event_construction_decision(packet, decision, repository, now=now)
 
 
@@ -592,6 +624,7 @@ def recompose_reviewed_event(
             node_start_char=paragraph.node_start_char,
             object_completion=packet.object_completion,
             covered_by_nominal=context.covered_by_nominal,
+            subject_value_authorization=replay_quoted_subject(packet, review, repository),
         )
         if record.assertion is not None:
             target = repository.get_evidence_target(review.statement_evidence_target_id)

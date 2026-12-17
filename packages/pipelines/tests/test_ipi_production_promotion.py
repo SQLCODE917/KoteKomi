@@ -379,6 +379,7 @@ def test_captured_input_packet_to_replay(
                 assert by_id[verb[0]].assertion is None
                 assert by_id[noun[0]].assertion == assertion
         if predicate in {"agreement", "participated", "partnered", "announced"}:
+            assert review.subject_identity_id is not None
             organization = ledger.get_organization(review.subject_identity_id)
             assert organization is not None and organization.name == "Anthropic"
         proposals = [

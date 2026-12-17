@@ -95,3 +95,19 @@ Its offline preflight stopped on a stale route assertion before extraction began
 The configured model was `gpt-5.4-mini-2026-03-17`, but it was not invoked. There were zero completed API calls, zero incomplete API calls, no new usage, and no new cost. The tracked cumulative upper-bound cost remains $0.80857725 of $1, with $0.19142275 remaining. No fallback or fixed specialist substitute ran; offline test doubles remain test-only.
 
 Live Source-versus-Ledger UAT evidence for item 15 is therefore unavailable. The Source requires the complete subject, complete `upon` object, and the adjacent Jamie Gade attribution. Local source-exact tests support those boundaries when the reviewed subject-value and identity inputs are supplied, but tests do not establish a live Ledger result. Human UAT, adoption, and merge remain outstanding.
+
+## Reviewing the quoted value
+
+The event review packet exposes the exact continued quotation, speaker span, and
+eligible accepted speaker occurrence IDs. In `review decide`, supply the
+packet's subject text and paragraph start with `--candidate-text` and
+`--candidate-start`, select the approved speaker with `--reporter-occurrence`,
+and use `--attribution-basis quoted_statement`. This route does not take
+`--identity` or create an Actor or Organization for the subject value.
+
+Recomposition checks both evidence bindings against the current packet and
+proposes an attributed Assertion. It does not accept that Assertion. The
+offline operator regression starts from fixture parser output and uses the real
+review command, ledger, and recomposition; it does not constitute a live PDF
+replay. See the [evidence record on #47](https://github.com/SQLCODE917/KoteKomi/issues/47#issuecomment-7787619746)
+for current verification.

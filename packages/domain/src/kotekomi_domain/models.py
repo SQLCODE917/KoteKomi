@@ -1905,9 +1905,19 @@ class EventConstructionReview(DomainModel):
     document_id: DocumentId
     evidence_target_id: EvidenceTargetId
     statement_evidence_target_id: EvidenceTargetId
-    identity_occurrence_id: IdentityOccurrenceId
-    subject_identity_id: ActorId | OrganizationId
-    subject_identity_kind: IdentityOccurrenceKind
+    identity_occurrence_id: IdentityOccurrenceId | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    subject_identity_id: ActorId | OrganizationId | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    subject_identity_kind: IdentityOccurrenceKind | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    quoted_subject_value: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
+    quoted_reporter: ReviewedEventParticipant | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     additional_subjects: tuple[ReviewedEventParticipant, ...] = ()
     recipient: ReviewedRecipient | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_phrase: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -1924,6 +1934,8 @@ class EventConstructionReview(DomainModel):
 
     @property
     def subjects(self) -> tuple[ReviewedEventParticipant, ...]:
+        if self.subject_identity_id is None or self.identity_occurrence_id is None:
+            return ()
         return (
             ReviewedEventParticipant(
                 identity_id=self.subject_identity_id,
@@ -1947,6 +1959,33 @@ class EventConstructionReview(DomainModel):
 
     @model_validator(mode="after")
     def validate_review(self) -> Self:
+        identity = (
+            self.subject_identity_id,
+            self.identity_occurrence_id,
+            self.subject_identity_kind,
+        )
+        if self.review_status is not ReviewStatus.APPROVED:
+            raise ValueError("An event construction review must record an approved decision.")
+        if self.quoted_subject_value is not None:
+            if (
+                any(item is not None for item in identity)
+                or self.additional_subjects
+                or self.recipient
+                or self.predicate_phrase
+                or self.quoted_reporter is None
+                or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or self.attribution_basis is not AttributionBasis.QUOTED_STATEMENT
+            ):
+                raise ValueError(
+                    "A quoted value requires its own evidence and an accepted reporter."
+                )
+            return self
+        if (
+            self.quoted_reporter is not None
+            or self.subject_identity_kind is None
+            or (self.subject_identity_id is None or self.identity_occurrence_id is None)
+        ):
+            raise ValueError("An identity subject requires its kind and accepted occurrence.")
         if self.recipient and (
             self.additional_subjects
             or self.predicate_phrase
@@ -1971,8 +2010,6 @@ class EventConstructionReview(DomainModel):
                 raise ValueError(
                     "Event participants require distinct identities, occurrences and evidence."
                 )
-        if self.review_status is not ReviewStatus.APPROVED:
-            raise ValueError("An event construction review must record an approved decision.")
         if self.subject_identity_kind is IdentityOccurrenceKind.ACTOR and not (
             self.subject_identity_id.startswith("act_")
         ):

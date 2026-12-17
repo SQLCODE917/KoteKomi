@@ -446,10 +446,10 @@ def _representation_bundle(
     *,
     analyzability: RepresentationAnalyzability,
     document_id: str,
+    text: str = "PDF production-path text",
 ) -> DocumentRepresentationBundle:
     representation_id = deterministic_representation_id(parse_input.processing_task_fingerprint_id)
     representation_key = representation_id.removeprefix("rep_")
-    text = "PDF production-path text"
     text_view = TextView(
         id=f"tvw_{representation_key}_logical",
         representation_id=representation_id,
