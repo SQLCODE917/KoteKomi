@@ -275,8 +275,7 @@ def _inside_exact_object(
     if exact_arguments is None:
         return False
     return all(
-        exact_arguments.object.start <= item.start
-        and item.end <= exact_arguments.object.end
+        exact_arguments.object.start <= item.start and item.end <= exact_arguments.object.end
         for item in dependency_subtree(token, children)
     )
 
