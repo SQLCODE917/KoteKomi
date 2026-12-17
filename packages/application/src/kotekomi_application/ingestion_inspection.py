@@ -253,25 +253,23 @@ def _source_segments(text: str) -> tuple[SourceSegment, ...]:
     return paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
 
 
-def _to_segment(representation_id: str, node_id: str, segment: SourceSegment) -> Segment:
-    return Segment(
-        segment_id=hybrid_source_segment_id(representation_id, node_id, segment),
-        start=segment.start_char,
-        end=segment.end_char,
-        text=segment.exact_text,
+def _display_segments(
+    sources: tuple[SourceSegment, ...], representation_id: str, node_id: str
+) -> tuple[Segment, ...]:
+    return tuple(
+        Segment(
+            segment_id=hybrid_source_segment_id(representation_id, node_id, source),
+            start=source.start_char,
+            end=source.end_char,
+            text=source.exact_text,
+        )
+        for source in sources
     )
 
 
 def build_segments(text: str, representation_id: str, node_id: str) -> tuple[Segment, ...]:
     """Rebuild the authoritative SourceSegments with their HP-1 identities."""
-    return tuple(_to_segment(representation_id, node_id, seg) for seg in _source_segments(text))
-
-
-def _segment_by_id(text: str, representation_id: str, node_id: str) -> dict[str, SourceSegment]:
-    return {
-        hybrid_source_segment_id(representation_id, node_id, seg): seg
-        for seg in _source_segments(text)
-    }
+    return _display_segments(_source_segments(text), representation_id, node_id)
 
 
 def paragraph_segments(
@@ -575,7 +573,9 @@ def build_profile(
     bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphAnnotationProfile:
     """Derive one paragraph's annotation profile from persisted stage output."""
-    by_id = _segment_by_id(text, representation_id, paragraph_node_id)
+    sources = _source_segments(text)
+    segments = _display_segments(sources, representation_id, paragraph_node_id)
+    by_id = {segment.segment_id: source for segment, source in zip(segments, sources, strict=True)}
     if set(stage_outputs) - set(STAGE_ORDER):
         raise ValueError("unknown replay stage.")
     if bundle is not None and bundle.representation.id != representation_id:
@@ -651,7 +651,7 @@ def build_profile(
         )
         if bundle is not None
         else None,
-        segments=build_segments(text, representation_id, paragraph_node_id),
+        segments=segments,
         mentions=mentions,
         references=references,
         groundings=groundings,

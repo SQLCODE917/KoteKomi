@@ -158,6 +158,55 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
     assert captured.records["hp1_mentions"][1].trace_ids
 
 
+def test_stored_replay_preserves_repeated_segments_and_mention_positions() -> None:
+    text = "Acme  grew.   Acme  grew.   Sales rose."
+    ledger = FixtureLedger(paragraph_text=text)
+    preview = _run(
+        ledger,
+        FixtureArchive(),
+        FixtureProposer(empty=True),
+        FixtureModelRuntime(proposal_output=b"mention: s1 | o1 | o1\nmention: s2 | o1 | o1\n"),
+    ).preview
+    node = next(n for n in ledger.bundle.nodes if n.id == preview.paragraph_node_id)
+    paragraph = ParagraphInput(
+        ordinal=0,
+        text=text,
+        representation_id=preview.representation_id,
+        paragraph_node_id=node.id,
+        node_start_char=node.start_char,
+        status="complete",
+        gap_reasons=(),
+        stage_outputs={"hp1_mentions": preview},
+        bundle=ledger.bundle,
+    )
+    direct = build_profile(
+        text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    assert direct.text == text
+    assert direct.node_start_char == 13
+    assert tuple((s.text, s.start, s.end, s.segment_id) for s in direct.segments) == (
+        ("Acme  grew.   ", 0, 14, "seg_6dcf3062bb95f5a6f3c79613"),
+        ("Acme  grew.   ", 14, 28, "seg_b958a88f36c60a1c6782abd7"),
+        ("Sales rose.", 28, 39, "seg_0739636012878a6e98e4ced0"),
+    )
+    assert sorted(
+        (m.span.text, m.span.start, m.span.end) for m in direct.mentions if m.selected
+    ) == [
+        ("Acme", 0, 4),
+        ("Acme", 14, 18),
+    ]
+
+    snapshots: list[ParagraphSnapshot] = []
+    InspectionSession(ledger, on_snapshot=snapshots.append).replay_stored((paragraph,), None)
+    assert snapshots[-1].status == "complete"
+    assert snapshots[-1].profile == direct
+
+
 class ScopedArchive(_PlanningArchive):
     def __init__(self) -> None:
         super().__init__()
