@@ -49,6 +49,34 @@ Supply the exact command, expected paths, success criteria and a bounded status 
 Request only the missing result or access, then resume verification yourself.
 Keep secrets and private Source text out of the handoff.
 
+### Supervised Cloud work
+
+The supervisor assigns one writer, a branch, a starting commit, a deadline and spending limits.
+The worker checks for a clean tree and compares the branch and full commit SHA with the assignment and remote.
+Reconcile unexpected commits before writing.
+The [Cloud trial](https://github.com/SQLCODE917/KoteKomi/blob/160735011ba3a1dd07ffc2e1828969a15d5520e9/docs/agent/cloud-recovery-trial.md) tested an independent restart from a pushed checkpoint.
+Recovery after a crash remains unproven.
+
+Commit each tested change separately.
+Recheck the branch and remote tip before pushing normally to the assigned branch.
+A failed required check blocks publication and merge.
+Diagnose it offline and publish only a tested, authorized correction for rechecking.
+
+After the final push, confirm the remote SHA matches the tested commit and the tree is clean.
+Finish all write operations and release ownership in the handoff.
+Record the full SHA, local results, hosted continuous integration (CI) link and status, UTC release time and next action.
+If no run appears, report that gap and the branch link.
+The supervisor owns hosted checks through completion and verifies the [current PR before merge](implement-tdd-workflow.md#long-checks-and-ci).
+
+The supervisor checks the original task by ID before assigning another writer.
+Require terminal status and confirm that no worker operation remains pending.
+Silence or an uncertain push keeps ownership blocked.
+Once confirmed, the next writer can start disjoint work while hosted CI runs.
+
+Use the handoff to explain one consequential decision against the evidence available then.
+Keep one-off lessons there.
+Change shared guidance only for recurring problems or serious risks, and state how to check the change.
+
 ## Durable Evidence
 
 Use an existing lifecycle record as the correlation key.
