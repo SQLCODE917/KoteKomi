@@ -47,32 +47,21 @@ from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
 )
-from kotekomi_application.hybrid_entity_grounding import (
-    canonical_hybrid_entity_grounding_preview_bytes,
-    hybrid_entity_grounding_preview_from_bytes,
-)
-from kotekomi_application.hybrid_event_semantics import (
-    canonical_hybrid_event_semantics_preview_bytes,
-    hybrid_event_semantics_preview_from_bytes,
-)
-from kotekomi_application.hybrid_event_triggers import (
-    canonical_hybrid_event_trigger_preview_bytes,
-    hybrid_event_trigger_preview_from_bytes,
-)
+from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
+from kotekomi_application.hybrid_event_semantics import hybrid_event_semantics_preview_from_bytes
+from kotekomi_application.hybrid_event_triggers import hybrid_event_trigger_preview_from_bytes
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
-    canonical_hybrid_proposal_plan_bytes,
     hybrid_proposal_plan_from_bytes,
     load_hybrid_proposal_plan,
 )
 from kotekomi_application.hybrid_standing_facts import (
     HybridStandingFactLedger,
     StandingFactPlan,
-    canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
     standing_fact_plan_from_bytes,
 )
@@ -1095,24 +1084,20 @@ def read_hybrid_stage_output(
         canonical = canonical_hybrid_reference_preview_bytes(parsed)
     elif stage_id is HybridStageId.HP3_GROUNDING:
         raw = archive.read_hybrid_entity_grounding_preview(output_id)
-        parsed = hybrid_entity_grounding_preview_from_bytes(raw)
-        canonical = canonical_hybrid_entity_grounding_preview_bytes(parsed)
+        return raw, hybrid_entity_grounding_preview_from_bytes(raw)
     elif stage_id is HybridStageId.HP4_EVENT_TRIGGERS:
         raw = archive.read_hybrid_event_trigger_preview(output_id)
-        parsed = hybrid_event_trigger_preview_from_bytes(raw)
-        canonical = canonical_hybrid_event_trigger_preview_bytes(parsed)
+        return raw, hybrid_event_trigger_preview_from_bytes(raw)
     elif stage_id is HybridStageId.HP6_EVENT_SEMANTICS:
         raw = archive.read_hybrid_event_semantics_preview(output_id)
-        parsed = hybrid_event_semantics_preview_from_bytes(raw)
-        canonical = canonical_hybrid_event_semantics_preview_bytes(parsed)
+        return raw, hybrid_event_semantics_preview_from_bytes(raw)
     elif stage_id is HybridStageId.HP7_PROPOSAL_PLAN:
         raw = archive.read_hybrid_proposal_plan(output_id)
-        parsed = hybrid_proposal_plan_from_bytes(raw)
-        canonical = canonical_hybrid_proposal_plan_bytes(parsed)
+        return raw, hybrid_proposal_plan_from_bytes(raw)
     else:
         raw = archive.read_standing_fact_plan(output_id)
-        parsed = standing_fact_plan_from_bytes(raw)
-        canonical = canonical_standing_fact_plan_bytes(parsed)
+        return raw, standing_fact_plan_from_bytes(raw)
+    # The HP-1 and HP-2 decoders validate the model without checking its encoding.
     if canonical != raw:
         raise ValueError("Hybrid stage output does not use canonical encoding.")
     return raw, parsed
