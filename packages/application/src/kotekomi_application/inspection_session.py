@@ -82,10 +82,20 @@ class InspectionSession:
         if event.stage_id is not None and event.stage_output is not None:
             outputs[event.stage_id.value] = event.stage_output
             output_id = getattr(event.stage_output, "id", None)
-            if self._artifact_port is not None and isinstance(output_id, str):
-                self._artifacts = tuple(
-                    a for a in self._artifacts if a.stage != event.stage_id.value
-                ) + (self._artifact_port.describe_stage(event.stage_id, output_id),)
+            self._artifacts = tuple(a for a in self._artifacts if a.stage != event.stage_id.value)
+            if (
+                self._artifact_port is not None
+                and isinstance(output_id, str)
+                and event.stage_output_sha256 is not None
+            ):
+                node_id = getattr(event.stage_output, "paragraph_node_id", event.paragraph_node_id)
+                if node_id != event.paragraph_node_id:
+                    raise ValueError("Inspection artifact belongs to another paragraph.")
+                self._artifacts += (
+                    self._artifact_port.describe_stage(
+                        event.stage_id, output_id, event.stage_output_sha256
+                    ),
+                )
         self._publish(meta, outputs, event.ordinal, event.total)
 
     def on_paragraph_progress(self, event: HybridParagraphProgress) -> None:

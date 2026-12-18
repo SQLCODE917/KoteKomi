@@ -330,6 +330,7 @@ def annotated_rows(
     selected_key: str | None = None,
     *,
     color: bool = True,
+    evidence_stages: Collection[str] = (),
 ) -> tuple[AnnotatedRow, ...]:
     visible = [item for item in profile_annotations(profile) if item.stage in visible_stages]
     selected = next((item for item in visible if item.key == selected_key), None)
@@ -341,6 +342,22 @@ def annotated_rows(
                 extent = _source_style_range(line, span)
                 if extent is not None:
                     source.stylize("underline", *extent)
+        links = [
+            (extent, item.key)
+            for item in visible
+            if item.stage in evidence_stages
+            and (extent := _source_style_range(line, item.span)) is not None
+        ]
+        # Keep overlapping evidence individually selectable through its annotation labels.
+        for (start, end), key in links:
+            if not any(
+                other != key and start < right and left < end for (left, right), other in links
+            ):
+                source.stylize(
+                    Style(meta={"annotation": key, "paragraph": profile.paragraph_node_id}),
+                    start,
+                    end,
+                )
         if selected is not None:
             for span in (selected.span, *selected.related_spans):
                 extent = _source_style_range(line, span)
@@ -369,7 +386,7 @@ def annotated_rows(
                 Style(
                     color=STAGE_COLORS[item.stage] if color else None,
                     bold=item.key == selected_key,
-                    meta={"annotation": item.key},
+                    meta={"annotation": item.key, "paragraph": profile.paragraph_node_id},
                 )
             )
             result.append(AnnotatedRow(label, item.span.start, item.span.end, item.key))

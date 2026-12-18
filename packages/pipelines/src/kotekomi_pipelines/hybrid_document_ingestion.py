@@ -626,15 +626,17 @@ def run_hybrid_document_ingestion(
                     paragraph_node_id=work.paragraph_node_id,
                 )
                 if stage_progress is not None:
-                    for stage_id, output in validated.stage_outputs.items():
+                    for stage in receipt.stages:
+                        if stage.output_id is None:
+                            continue
                         _emit_stage_progress(
                             stage_progress,
                             ordinal=work.ordinal,
                             total=total,
                             representation_id=plan.manifest.representation_id,
                             paragraph_node_id=work.paragraph_node_id,
-                            stage_id=stage_id,
-                            stage_output=output,
+                            stage=stage,
+                            stage_output=validated.stage_outputs[stage.stage_id],
                         )
             _emit_stage_progress(
                 stage_progress,
@@ -690,7 +692,7 @@ def _emit_stage_progress(
     total: int,
     representation_id: str,
     paragraph_node_id: str,
-    stage_id: HybridStageId | None = None,
+    stage: HybridParagraphStageRecord | None = None,
     stage_output: object | None = None,
     finished: bool = False,
 ) -> None:
@@ -702,9 +704,10 @@ def _emit_stage_progress(
             total=total,
             representation_id=representation_id,
             paragraph_node_id=paragraph_node_id,
-            stage_id=stage_id,
+            stage_id=stage.stage_id if stage is not None else None,
             stage_output=stage_output,
             finished=finished,
+            stage_output_sha256=stage.output_sha256 if stage is not None else None,
         )
     )
 
@@ -760,7 +763,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP1_MENTIONS,
+        stage=stages[-1],
         stage_output=hp1.preview,
     )
     if hp1.preview.terminal_status is HybridPreviewStatus.BLOCKED:
@@ -791,7 +794,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP2_REFERENCES,
+        stage=stages[-1],
         stage_output=hp2.preview,
     )
 
@@ -809,7 +812,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP3_GROUNDING,
+        stage=stages[-1],
         stage_output=hp3.preview,
     )
 
@@ -846,7 +849,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP4_EVENT_TRIGGERS,
+        stage=stages[-1],
         stage_output=hp4.preview,
     )
 
@@ -878,7 +881,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP6_EVENT_SEMANTICS,
+        stage=stages[-1],
         stage_output=hp6.preview,
     )
 
@@ -901,7 +904,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP7_PROPOSAL_PLAN,
+        stage=stages[-1],
         stage_output=hp7,
     )
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
@@ -946,7 +949,7 @@ def _run_paragraph(
         total=total,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
-        stage_id=HybridStageId.HP10_STANDING_FACTS,
+        stage=stages[-1],
         stage_output=hp10.plan,
     )
     return build_hybrid_paragraph_receipt(

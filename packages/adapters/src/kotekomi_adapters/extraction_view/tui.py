@@ -99,14 +99,16 @@ class SourcePane(Static):
     can_focus = True
 
     class AnnotationSelected(Message):
-        def __init__(self, key: str) -> None:
+        def __init__(self, key: str, paragraph_node_id: str) -> None:
             super().__init__()
             self.key = key
+            self.paragraph_node_id = paragraph_node_id
 
     def on_click(self, event: events.Click) -> None:
         key = event.style.meta.get("annotation")
-        if isinstance(key, str):
-            self.post_message(self.AnnotationSelected(key))
+        paragraph = event.style.meta.get("paragraph")
+        if isinstance(key, str) and isinstance(paragraph, str):
+            self.post_message(self.AnnotationSelected(key, paragraph))
 
 
 class PhasePane(Static):
@@ -424,7 +426,24 @@ class ReplayApp(App[int]):
         elif anchor is None and self._rendered_ordinal == self.current and self._rendered_rows:
             anchor = self._rendered_rows[min(int(pane.scroll_y), len(self._rendered_rows) - 1)]
         width = max(2, source.content_size.width)
-        rows = annotated_rows(snapshot.profile, self.visible_stages, width, key, color=self._color)
+        statuses = phase_statuses(snapshot.profile, snapshot.status, self.finished)
+        context = snapshot.context
+        artifacts = {
+            handle.stage: handle
+            for handle in snapshot.profile.artifacts
+            if context is not None
+            and snapshot.profile.text_view_id is not None
+            and snapshot.error is None
+            and statuses.get(handle.stage) == "complete"
+        }
+        rows = annotated_rows(
+            snapshot.profile,
+            self.visible_stages,
+            width,
+            key,
+            color=self._color,
+            evidence_stages=artifacts.keys(),
+        )
         self._rendered_rows, self._rendered_ordinal = rows, self.current
         content = Text(no_wrap=True)
         for index, row in enumerate(rows):
@@ -437,14 +456,14 @@ class ReplayApp(App[int]):
             if not self._scroll_restore_scheduled:
                 self._scroll_restore_scheduled = True
                 self.call_after_refresh(self._restore_scroll)
-        statuses = phase_statuses(snapshot.profile, snapshot.status, self.finished)
         statuses[COMPOSITION_LAYER] = (
             "received"
             if snapshot.profile.composition
             else ("not run" if self.finished else "pending")
         )
         inspector = (
-            "Select a source-attached label; n / p cycles annotations.\n\nPhase results:\n"
+            "Select a Source span or annotation label. Use n / p to cycle annotations."
+            "\n\nPhase results:\n"
             + "\n".join(f"{STAGE_LABELS[stage]}: {statuses[stage]}" for stage in INSPECTION_LAYERS)
         )
         if selected is not None:
@@ -456,6 +475,19 @@ class ReplayApp(App[int]):
                 f"Range: {selected.span.start}:{selected.span.end}\n"
                 f"{result_label}: {statuses[selected.stage]}\n\n{selected.details}"
             )
+            artifact = artifacts.get(selected.stage)
+            if artifact is not None and context is not None:
+                start = snapshot.profile.node_start_char + selected.span.start
+                end = snapshot.profile.node_start_char + selected.span.end
+                inspector += (
+                    f"\n\nArchive evidence · {artifact.output_id}\n"
+                    f"IngestionRun: {context.ingestion_run_id}\n"
+                    f"Representation: {snapshot.profile.representation_id}\n"
+                    f"Paragraph: {snapshot.profile.paragraph_node_id}\n"
+                    f"TextView: {snapshot.profile.text_view_id} · {start}:{end}\n"
+                    f"Artifact: {artifact.path}\n"
+                    f"SHA-256: {artifact.sha256}"
+                )
         self.query_one("#inspector", Static).update(Text(inspector))
         progress = Text(
             f"Paragraph {snapshot.ordinal + 1}/{snapshot.total} · {snapshot.status}"
@@ -494,7 +526,11 @@ class ReplayApp(App[int]):
         self.action_layer(event.index)
 
     def on_source_pane_annotation_selected(self, event: SourcePane.AnnotationSelected) -> None:
-        self._select_annotation(event.key)
+        if (
+            self.current is not None
+            and self.snapshots[self.current].profile.paragraph_node_id == event.paragraph_node_id
+        ):
+            self._select_annotation(event.key)
 
     def _select_annotation(self, key: str) -> None:
         if self.current is None:

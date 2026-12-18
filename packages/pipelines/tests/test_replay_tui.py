@@ -21,7 +21,9 @@ from kotekomi_adapters.extraction_view.tui import (
 from kotekomi_application.composition_inspection import COMPOSITION_LAYER
 from kotekomi_application.ingestion_debug_summary import DebugSummary
 from kotekomi_application.ingestion_inspection import (
+    ArtifactHandle,
     CompositionAnnotation,
+    InspectionContext,
     ParagraphAnnotationProfile,
     ParagraphSnapshot,
 )
@@ -141,6 +143,43 @@ def test_layers_selection_resize_and_completion_stay_inspectable() -> None:
             assert app.selected_keys[0] == "hp1_mentions:0"
             await pilot.press("q")
             assert app.return_value == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("stage_status", "error"),
+    [("blocked", None), ("complete", "Presentation error: archive evidence changed")],
+)
+def test_failed_stage_does_not_offer_an_inline_evidence_link(
+    stage_status: str, error: str | None
+) -> None:
+    profile = replace(
+        example_profile(),
+        stage_statuses=(("hp1_mentions", stage_status),),
+        artifacts=(ArtifactHandle("hp1_mentions", "hxp_fixture", "archive/fixture", "0" * 64),),
+    )
+
+    def operation(
+        publish: Callable[[ParagraphSnapshot], None], out: MessageStream, err: MessageStream
+    ) -> int:
+        publish(
+            ParagraphSnapshot(
+                0, 1, profile, error=error, context=InspectionContext("igr_fixture", ".")
+            )
+        )
+        return 1
+
+    async def scenario() -> None:
+        app = ReplayApp(operation, mode="ingestion", cancel=lambda: None)
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            await pilot.press("2", "3", "4", "5", "6", "7", "8")
+            assert await pilot.click(SourcePane, offset=(2, 0))
+            assert app.selected_keys.get(0) is None
+            await pilot.press("n")
+            assert app.selected_keys[0] == "hp1_mentions:0"
+            assert "Archive evidence" not in content(app, "#inspector")
 
     asyncio.run(scenario())
 

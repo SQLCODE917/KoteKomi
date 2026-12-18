@@ -96,8 +96,11 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
             return ledger.get_document_representation_bundle(record_id)
 
     class Artifacts:
-        def describe_stage(self, stage: HybridStageId, output_id: str) -> ArtifactHandle:
+        def describe_stage(
+            self, stage: HybridStageId, output_id: str, expected_sha256: str
+        ) -> ArtifactHandle:
             raw = archive.read_hybrid_extraction_preview(output_id)
+            assert hashlib.sha256(raw).hexdigest() == expected_sha256
             return ArtifactHandle(
                 stage.value,
                 output_id,
@@ -118,7 +121,14 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
     assert snapshots[-1].profile.present_stages == frozenset()
     session.on_stage_progress(
         HybridParagraphStageProgress(
-            0, 1, bundle.representation.id, node.id, HybridStageId.HP1_MENTIONS, preview, False
+            0,
+            1,
+            bundle.representation.id,
+            node.id,
+            HybridStageId.HP1_MENTIONS,
+            preview,
+            False,
+            hashlib.sha256(archive.read_hybrid_extraction_preview(preview.id)).hexdigest(),
         )
     )
     profile = snapshots[-1].profile
@@ -137,6 +147,21 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
         bundle=bundle,
     )
     assert replace(profile, artifacts=()) == direct
+    count = len(snapshots)
+    with pytest.raises(ValueError, match="artifact belongs to another paragraph"):
+        session.on_stage_progress(
+            HybridParagraphStageProgress(
+                0,
+                1,
+                bundle.representation.id,
+                node.id,
+                HybridStageId.HP1_MENTIONS,
+                preview.model_copy(update={"paragraph_node_id": "node_other"}),
+                False,
+                snapshots[-1].profile.artifacts[0].sha256,
+            )
+        )
+    assert len(snapshots) == count
     replayed: list[ParagraphSnapshot] = []
     replay = InspectionSession(Source(), on_snapshot=replayed.append)
     replay.replay_stored(

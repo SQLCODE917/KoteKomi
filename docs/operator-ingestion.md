@@ -123,6 +123,11 @@ A proposed Assertion with a pending ProposedChange remains distinct from an acce
 Press `c` to copy the visible records, including composition IDs, linked spans, review handles, and the outcome file path and digest.
 Hidden composition records are excluded from the copied summary.
 
+Click an underlined Source span to inspect its completed stage's Archive evidence.
+When evidence overlaps, choose its source-attached annotation label or use **n** and **p**.
+The inspector shows the IngestionRun, exact TextView range, artifact identity, and digest as soon as the stage publishes its validated result.
+Document completion still waits for coverage and closure.
+
 ## 5. Review one Event and accept its prerequisites
 
 Ingestion produces grounding candidates, not accepted identities.

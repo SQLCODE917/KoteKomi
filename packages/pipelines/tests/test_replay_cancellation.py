@@ -31,6 +31,7 @@ from kotekomi_application.ingestion_execution import (
 )
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphStageProgress,
+    InspectionContext,
     ParagraphInput,
     ParagraphSnapshot,
 )
@@ -94,6 +95,17 @@ def snapshot_worker(request: IngestionProcessRequest, connection: Connection) ->
     send_event(connection, ParagraphEvent(snapshot=ParagraphSnapshot(0, 1, example_profile())))
     send_event(connection, TextEvent(text="fixture status", is_error=False))
     send_event(connection, FinishedEvent(code=7))
+    connection.close()
+
+
+def wrong_run_worker(request: IngestionProcessRequest, connection: Connection) -> None:
+    snapshot = ParagraphSnapshot(
+        0,
+        1,
+        example_profile(),
+        context=InspectionContext(request.ingestion_run_id + "_different", "."),
+    )
+    send_event(connection, ParagraphEvent(snapshot=snapshot))
     connection.close()
 
 
@@ -186,6 +198,17 @@ def test_spawned_ingestion_finishes_with_assigned_run_identity(
         assert not (expected.parent / "archive").exists()
 
 
+def test_worker_refuses_snapshot_from_another_run(fresh_process_root: Path) -> None:
+    process = controller(fresh_process_root)
+    process.worker = wrong_run_worker
+    snapshots: list[ParagraphSnapshot] = []
+    with pytest.raises(RuntimeError, match="snapshot belongs to another IngestionRun"):
+        process.run(snapshots.append, io.StringIO(), io.StringIO())
+    assert snapshots == []
+    assert process.process is None
+    assert not (fresh_process_root / "kotekomi.db").exists()
+
+
 def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_root: Path) -> None:
     root = fresh_process_root
     ledger_path = root / "kotekomi.db"
@@ -242,6 +265,7 @@ def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_
                 HybridStageId.HP1_MENTIONS,
                 paragraph.stage_outputs[handle.stage],
                 False,
+                stage_output_sha256=handle.sha256,
             )
         )
     assert missing.value.filename == str(authoritative)

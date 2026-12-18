@@ -49,8 +49,10 @@ def test_artifact_port_describes_validated_bytes(tmp_path: Path) -> None:
     digest = hashlib.sha256(payload).hexdigest()
     archive.put_hybrid_extraction_preview(preview, payload, digest)
     adapter: InspectionArtifactPort = source.InspectionArtifactLoader(archive)
-    handle = adapter.describe_stage(HybridStageId.HP1_MENTIONS, preview.id)
+    handle = adapter.describe_stage(HybridStageId.HP1_MENTIONS, preview.id, digest)
     assert handle.sha256 == digest and handle.output_id == preview.id
     assert (tmp_path / handle.path).read_bytes() == payload
+    with pytest.raises(ValueError, match="digest does not match the published stage output"):
+        adapter.describe_stage(HybridStageId.HP1_MENTIONS, preview.id, "0" * 64)
     with pytest.raises(FileNotFoundError):
-        adapter.describe_stage(HybridStageId.HP1_MENTIONS, "hxp_" + "a" * 24)
+        adapter.describe_stage(HybridStageId.HP1_MENTIONS, "hxp_" + "a" * 24, digest)

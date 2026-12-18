@@ -1,0 +1,227 @@
+"""Archived stage evidence is usable before a live IngestionRun closes."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import multiprocessing
+import os
+import subprocess
+from dataclasses import replace
+from functools import partial
+from multiprocessing.connection import Connection
+from multiprocessing.synchronize import Event as ProcessGate
+from pathlib import Path
+from threading import Event
+from time import monotonic_ns, time_ns
+
+import pytest
+from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
+from kotekomi_adapters.extraction_view.tui import (
+    OperationFinished,
+    ParagraphChanged,
+    ReplayApp,
+    SourcePane,
+)
+from kotekomi_application.ingestion_execution import (
+    IngestionProcessRequest,
+    ParagraphEvent,
+    ProcessEvent,
+)
+from kotekomi_application.mention_proposer import (
+    MentionProposal,
+    MentionProposalBatch,
+    MentionProposalInput,
+)
+from kotekomi_domain import IngestionRunStatus
+from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
+)
+from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
+from kotekomi_pipelines.replay_reader import ingestion_worker
+from kotekomi_pipelines.replay_reader.live import finalize_stopped_ingestion
+from rich.text import Text
+from textual.widgets import Static
+
+FIXTURES = Path(__file__).parent / "fixtures" / "source_files"
+MENTIONS = "hp1_mentions"
+
+
+def _pause_at_second_paragraph(
+    paused: ProcessGate,
+    resume: ProcessGate,
+    request: IngestionProcessRequest,
+    connection: Connection,
+) -> None:
+    fixture_propose = _FixtureMentionProposer.propose
+    first_evidence = Path(request.config_path).parent / "first-evidence-ns"
+
+    def publish(channel: Connection, event: ProcessEvent) -> None:
+        if isinstance(event, ParagraphEvent) and event.snapshot.ordinal == 0:
+            if event.snapshot.profile.artifacts and not first_evidence.exists():
+                first_evidence.write_text(str(monotonic_ns()))
+        send_event(channel, event)
+        if isinstance(event, ParagraphEvent):
+            snapshot = event.snapshot
+            if snapshot.ordinal == 1 and not snapshot.profile.present_stages:
+                paused.set()
+                if not resume.wait(45):
+                    raise TimeoutError("The terminal test did not release paragraph two.")
+
+    def propose_one_name(
+        proposer: _FixtureMentionProposer, request: MentionProposalInput
+    ) -> MentionProposalBatch:
+        batch = fixture_propose(proposer, request)
+        name = "Miss Pross"
+        return replace(
+            batch,
+            proposals=tuple(
+                MentionProposal(segment.label, name, 0, len(name), ("person",))
+                for segment in request.source_segments
+                if segment.exact_text.startswith(name)
+            ),
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_FixtureMentionProposer, "propose", propose_one_name)
+        patch.setattr(ingestion_worker, "send_event", publish)
+        ingestion_worker.run_ingestion_worker(request, connection)
+
+
+def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
+    tmp_path: Path,
+) -> None:
+    first = FIXTURES / "took-charge.pdf"
+    second = FIXTURES / "made-progress.pdf"
+    assert hashlib.sha256(first.read_bytes()).hexdigest() == (
+        "55e1953783e58e90f125968141146a9c445ccdcccc95831a3e657572c3578e25"
+    )
+    assert hashlib.sha256(second.read_bytes()).hexdigest() == (
+        "26699168712406876db9055e747f068af4507d5c8087917d2bb388021fec256d"
+    )
+    source = tmp_path / "two-paragraphs.pdf"
+    subprocess.run(
+        (
+            os.environ.get("KOTEKOMI_QPDF_EXECUTABLE", "qpdf"),
+            "--deterministic-id",
+            "--empty",
+            "--pages",
+            str(first),
+            "1",
+            str(second),
+            "1",
+            "--",
+            str(source),
+        ),
+        check=True,
+        timeout=15,
+    )
+    ledger = tmp_path / "kotekomi.db"
+    archive = tmp_path / "configured-archive"
+    config = tmp_path / "kotekomi.toml"
+    config.write_text(
+        'ledger_path = "kotekomi.db"\narchive_path = "configured-archive"\n'
+        'runtime_profile = "fixture"\n[processing]\n'
+        'representation_policy_version = "deposited-source-v1"\n'
+    )
+    spawn = multiprocessing.get_context("spawn")
+    paused, resume = spawn.Event(), spawn.Event()
+    second_visible, completed = Event(), Event()
+
+    class ObservedReplay(ReplayApp):
+        def on_paragraph_changed(self, event: ParagraphChanged) -> None:
+            super().on_paragraph_changed(event)
+            if event.snapshot.ordinal == 1:
+                second_visible.set()
+
+        def on_operation_finished(self, event: OperationFinished) -> None:
+            super().on_operation_finished(event)
+            completed.set()
+
+    def stopped(run_id: str, interrupted: bool) -> None:
+        finalize_stopped_ingestion(ledger, run_id, interrupted)
+
+    process = IngestionProcess(
+        config_path=str(config),
+        source_path=str(source),
+        source_url="https://example.test/two-paragraphs",
+        ledger_path=str(ledger),
+        paragraph_ordinal=None,
+        worker=partial(_pause_at_second_paragraph, paused, resume),
+        on_stopped=stopped,
+    )
+    run_id = process.request.ingestion_run_id
+    app = ObservedReplay(process.run, mode="ingestion", cancel=process.cancel)
+
+    def inspector() -> str:
+        value = app.query_one("#inspector", Static).content
+        assert isinstance(value, Text)
+        return value.plain
+
+    async def drive() -> None:
+        async with app.run_test(size=(160, 40)) as pilot:
+            try:
+                assert await asyncio.to_thread(paused.wait, 90)
+                assert await asyncio.to_thread(second_visible.wait, 10)
+                first = app.snapshots[0]
+                second = app.snapshots[1]
+                assert first.total == second.total == 2
+                assert not second.profile.present_stages and not app.finished
+                assert first.profile.text == "Miss Pross took charge."
+                assert second.profile.text == "Caleb and Miriam made progress."
+                assert first.context is not None and first.context.ingestion_run_id == run_id
+                artifact = next(a for a in first.profile.artifacts if a.stage == MENTIONS)
+                path = archive / artifact.path.removeprefix("archive/")
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == artifact.sha256
+                assert not tuple((archive / "extraction" / "document-coverage").glob("*.json"))
+                with sqlite_ledger_transaction(ledger, create=False) as repository:
+                    run = repository.get_ingestion_run(run_id)
+                    assert run is not None and run.status is IngestionRunStatus.RUNNING
+                    assert repository.list_assertions() == ()
+
+                assert any(
+                    r.stage == MENTIONS and r.spans[0].text == "Miss Pross"
+                    for r in first.profile.records
+                )
+                assert app.current == 1
+                app.on_source_pane_annotation_selected(
+                    SourcePane.AnnotationSelected("hp1_mentions:0", first.profile.paragraph_node_id)
+                )
+                assert app.selected_keys.get(1) is None
+                await pilot.press("left_square_bracket", "2", "3", "4", "5", "6", "7", "8")
+                assert await pilot.click("#source", offset=(2, 0))
+                early = inspector()
+                selected = app.selected_keys[0]
+                record = next(r for r in first.profile.records if r.key == selected)
+                span = record.spans[0]
+                assert record.stage == MENTIONS
+                assert first.profile.text[span.start : span.end] == span.text
+                assert f'\nSource: "{span.text}"\nRange: {span.start}:{span.end}\n' in early
+                assert f"Archive evidence · {artifact.output_id}" in early
+                assert f"IngestionRun: {run_id}" in early
+                start = first.profile.node_start_char + span.start
+                end = first.profile.node_start_char + span.end
+                assert f"TextView: {first.profile.text_view_id} · {start}:{end}" in early
+                assert f"SHA-256: {artifact.sha256}" in early
+                assert not resume.is_set() and not app.finished
+                verified_at = int((tmp_path / "first-evidence-ns").read_text())
+                (tmp_path / "evidence-timing.txt").write_text(
+                    f"verified_snapshot_to_click_ns={monotonic_ns() - verified_at}\n"
+                    f"artifact_mtime_to_click_ns={time_ns() - path.stat().st_mtime_ns}\n"
+                )
+            finally:
+                resume.set()
+            assert await asyncio.to_thread(completed.wait, 90)
+            assert app.operation_code == 0
+            assert app.current == 0 and app.selected_keys[0] == selected
+            assert inspector() == early
+            retained = load_ingestion_run_inputs(ledger, archive, ingestion_run_id=run_id)
+            assert len(retained) == 2
+            assert retained[0].text == first.profile.text and artifact in retained[0].artifacts
+            await pilot.press("q")
+
+    try:
+        asyncio.run(drive())
+    finally:
+        process.cancel()

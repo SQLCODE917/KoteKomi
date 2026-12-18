@@ -29,13 +29,20 @@ class InspectionArtifactLoader:
     def __init__(self, archive: LocalArchiveStore) -> None:
         self.archive = archive
 
-    def describe_stage(self, stage: HybridStageId, output_id: str) -> ArtifactHandle:
+    def describe_stage(
+        self, stage: HybridStageId, output_id: str, expected_sha256: str
+    ) -> ArtifactHandle:
         raw, parsed = read_hybrid_stage_output(stage, output_id, self.archive)
         if getattr(parsed, "id", None) != output_id:
             raise ValueError("Inspection artifact identity does not match its archived path.")
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != expected_sha256:
+            raise ValueError(
+                "Inspection artifact digest does not match the published stage output."
+            )
         return ArtifactHandle(
             stage.value,
             output_id,
             "archive/" + self.archive.ingestion_evidence_path(stage.value, output_id),
-            hashlib.sha256(raw).hexdigest(),
+            digest,
         )

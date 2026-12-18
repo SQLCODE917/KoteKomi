@@ -705,7 +705,8 @@ class HybridParagraphStageProgress:
 
     ``stage_id`` is ``None`` for the paragraph-started and paragraph-finished
     boundary events; otherwise it names the stage that just completed and
-    ``stage_output`` carries that stage's parsed preview or plan object.
+    ``stage_output`` carries that stage's parsed preview or plan object. The digest pins the
+    published Archive bytes.
     """
 
     ordinal: int
@@ -715,6 +716,7 @@ class HybridParagraphStageProgress:
     stage_id: HybridStageId | None
     stage_output: object | None
     finished: bool
+    stage_output_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -918,4 +920,6 @@ def inspection_records(
 
 
 class InspectionArtifactPort(Protocol):
-    def describe_stage(self, stage: HybridStageId, output_id: str) -> ArtifactHandle: ...
+    def describe_stage(
+        self, stage: HybridStageId, output_id: str, expected_sha256: str
+    ) -> ArtifactHandle: ...

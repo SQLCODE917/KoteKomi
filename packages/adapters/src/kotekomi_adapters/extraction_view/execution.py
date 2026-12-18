@@ -146,6 +146,14 @@ class IngestionProcess:
                     continue
                 event = _EVENT_ADAPTER.validate_json(receive.recv_bytes(_FRAME_LIMIT))
                 if isinstance(event, ParagraphEvent):
+                    snapshot_context = event.snapshot.context
+                    if (
+                        snapshot_context is not None
+                        and snapshot_context.ingestion_run_id != self.request.ingestion_run_id
+                    ):
+                        raise RuntimeError(
+                            "Ingestion worker snapshot belongs to another IngestionRun."
+                        )
                     publish(event.snapshot)
                 elif isinstance(event, TextEvent):
                     stream = err if event.is_error else out
