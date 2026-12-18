@@ -360,11 +360,16 @@ class ReplayApp(App[int]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "refresh_checkpoint":
-            return self._read_checkpoint is not None
+            return self._running_checkpoint and self._read_checkpoint is not None
         return super().check_action(action, parameters)
 
     def action_refresh_checkpoint(self) -> None:
-        if self._read_checkpoint is None or not self.finished or self._refreshing_checkpoint:
+        if (
+            not self._running_checkpoint
+            or self._read_checkpoint is None
+            or not self.finished
+            or self._refreshing_checkpoint
+        ):
             return
         self._refreshing_checkpoint = True
         self._refresh_status()
@@ -386,6 +391,7 @@ class ReplayApp(App[int]):
             self._checkpoint_error = ""
             snapshot, self._running_checkpoint = checkpoint
             self.on_paragraph_changed(ParagraphChanged(snapshot))
+            self.refresh_bindings()
         else:
             self._refresh_view()
         self._refresh_status()
