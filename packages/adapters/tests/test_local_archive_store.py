@@ -558,6 +558,23 @@ def test_put_reuse_and_restart_for_document_reconciliation_evidence(
     )
     plan_bytes = canonical_reconciled_document_proposal_plan_bytes(plan)
 
+    other_payload = {**preview_payload, "representation_id": "rep_other"}
+    other_preview = preview.model_copy(
+        update={"id": f"erp_{_json_digest(other_payload)[:24]}", "representation_id": "rep_other"}
+    )
+    for payload, error in (
+        (b" " + preview_bytes, "HP-9 Preview does not use canonical encoding"),
+        (
+            canonical_document_entity_reconciliation_preview_bytes(other_preview),
+            "HP-9 Preview payload is not its canonical DTO encoding",
+        ),
+    ):
+        with pytest.raises(ValueError, match=error):
+            store.put_document_entity_reconciliation_preview(
+                preview, payload, hashlib.sha256(payload).hexdigest()
+            )
+    assert not list((tmp_path / "extraction" / "entity-reconciliation-previews").glob("*.json"))
+
     created_preview = store.put_document_entity_reconciliation_preview(
         preview, preview_bytes, hashlib.sha256(preview_bytes).hexdigest()
     )

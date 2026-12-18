@@ -36,8 +36,6 @@ from kotekomi_application.candidate_wiki import (
 from kotekomi_application.document_entity_reconciliation import (
     DocumentEntityReconciliationPreview,
     ReconciledDocumentProposalPlan,
-    canonical_document_entity_reconciliation_preview_bytes,
-    canonical_reconciled_document_proposal_plan_bytes,
     document_entity_reconciliation_preview_from_bytes,
     reconciled_document_proposal_plan_from_bytes,
 )
@@ -46,9 +44,6 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphReceipt,
     HybridPipelinePolicyManifest,
     HybridStageId,
-    canonical_hybrid_document_coverage_report_bytes,
-    canonical_hybrid_paragraph_receipt_bytes,
-    canonical_hybrid_pipeline_policy_manifest_bytes,
     hybrid_document_coverage_report_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
@@ -492,7 +487,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_pipeline_policy_manifest_from_bytes(payload)
-        if parsed != manifest or canonical_hybrid_pipeline_policy_manifest_bytes(parsed) != payload:
+        if parsed != manifest:
             raise ValueError("Hybrid Pipeline Policy payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             HYBRID_DOCUMENT_POLICIES_DIR,
@@ -517,7 +512,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_paragraph_receipt_from_bytes(payload)
-        if parsed != receipt or canonical_hybrid_paragraph_receipt_bytes(parsed) != payload:
+        if parsed != receipt:
             raise ValueError("Paragraph Receipt payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             HYBRID_PARAGRAPH_RECEIPTS_DIR,
@@ -542,7 +537,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_document_coverage_report_from_bytes(payload)
-        if parsed != report or canonical_hybrid_document_coverage_report_bytes(parsed) != payload:
+        if parsed != report:
             raise ValueError("Hybrid coverage payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             HYBRID_DOCUMENT_COVERAGE_DIR,
@@ -567,10 +562,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = document_entity_reconciliation_preview_from_bytes(payload)
-        if (
-            parsed != preview
-            or canonical_document_entity_reconciliation_preview_bytes(parsed) != payload
-        ):
+        if parsed != preview:
             raise ValueError("HP-9 Preview payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR,
@@ -595,7 +587,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = reconciled_document_proposal_plan_from_bytes(payload)
-        if parsed != plan or canonical_reconciled_document_proposal_plan_bytes(parsed) != payload:
+        if parsed != plan:
             raise ValueError("HP-9 Document Plan payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR,
