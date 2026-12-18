@@ -23,7 +23,13 @@ from kotekomi_application import (
     EventConstructionReviewError,
     EventReviewPacket,
 )
-from kotekomi_domain import AssertionType, AttributionBasis, IdentityOccurrenceKind, SourceAuthority
+from kotekomi_domain import (
+    AssertionType,
+    AttributionBasis,
+    IdentityOccurrenceKind,
+    ProposedChange,
+    SourceAuthority,
+)
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import (
     build_event_review_packet,
@@ -120,6 +126,14 @@ class Journey:
             event_id=self.event_id,
             now=NOW,
         )
+
+    def assertion_proposals(self) -> list[ProposedChange]:
+        with sqlite_ledger_transaction(self.ledger) as repository:
+            return [
+                change
+                for change in repository.list_proposed_changes()
+                if change.proposed_json.get("record_type") == "Assertion"
+            ]
 
 
 def _ingest_journey(root: Path) -> Journey:
@@ -324,12 +338,7 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
     assert annotations[0].span is not None
     assert annotations[0].span.text == "HealthyJoCo"
 
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        proposals = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    proposals = journey.assertion_proposals()
     assert len(proposals) == 1
     assert proposals[0].review_status.value == "pending"
     assert proposals[0].proposed_json["stable_label"] == assertion.id
@@ -354,12 +363,7 @@ def test_recomposition_retry_keeps_one_proposal(journey: Journey) -> None:
 
     assert first.assertion is not None and second.assertion is not None
     assert first.assertion.id == second.assertion.id
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        proposals = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    proposals = journey.assertion_proposals()
     assert len(proposals) == 1
 
 
@@ -370,12 +374,7 @@ def test_recomposition_without_a_review_keeps_the_hold(journey: Journey) -> None
 
     stored = CompositionOutcomeStore(journey.state / "composition-outcomes").load(journey.event_id)
     assert stored.status is EventCompositionStatus.HELD
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        assertions = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    assertions = journey.assertion_proposals()
     assert assertions == []
 
 
@@ -523,12 +522,7 @@ def test_proposal_storage_failure_keeps_the_event_held(
 
     stored = CompositionOutcomeStore(journey.state / "composition-outcomes").load(journey.event_id)
     assert stored.status is EventCompositionStatus.HELD
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        proposals = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    proposals = journey.assertion_proposals()
     assert proposals == []
 
 
@@ -550,22 +544,12 @@ def test_outcome_write_failure_recovers_with_one_proposal(
     with pytest.raises(OSError, match="simulated outcome write failure"):
         journey.recompose()
 
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        first = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    first = journey.assertion_proposals()
     assert len(first) == 1
 
     record = journey.recompose()
     assert record.status is EventCompositionStatus.COMPOSED
-    with sqlite_ledger_transaction(journey.ledger) as repository:
-        second = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
+    second = journey.assertion_proposals()
     assert len(second) == 1
     assert second[0].id == first[0].id
 
