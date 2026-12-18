@@ -518,7 +518,9 @@ class _EligibleMention:
 class _SourceContext:
     parent_plan: HybridProposalPlan
     mentions: HybridExtractionPreview
+    mention_preview_sha256: str
     references: HybridReferencePreview
+    reference_preview_sha256: str
     bundle: DocumentRepresentationBundle
     document: Document
     source: Source
@@ -1010,11 +1012,9 @@ def load_standing_fact_plan(
     context = _load_context(parent, hp4, ledger, archive)
     if (
         context.mentions.id != plan.mention_preview_id
-        or hashlib.sha256(canonical_hybrid_extraction_preview_bytes(context.mentions)).hexdigest()
-        != plan.mention_preview_sha256
+        or context.mention_preview_sha256 != plan.mention_preview_sha256
         or context.references.id != plan.reference_preview_id
-        or hashlib.sha256(canonical_hybrid_reference_preview_bytes(context.references)).hexdigest()
-        != plan.reference_preview_sha256
+        or context.reference_preview_sha256 != plan.reference_preview_sha256
     ):
         raise ValueError("Standing Fact Plan mention or reference lineage is stale.")
     validate_planned_proposed_changes(plan.proposed_changes, ledger, error_label="HP-10")
@@ -1043,16 +1043,18 @@ def _load_context(
 ) -> _SourceContext:
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
     mentions = hybrid_extraction_preview_from_bytes(mention_payload)
+    mention_sha256 = hashlib.sha256(mention_payload).hexdigest()
     if (
         canonical_hybrid_extraction_preview_bytes(mentions) != mention_payload
-        or hashlib.sha256(mention_payload).hexdigest() != hp4.mention_preview_sha256
+        or mention_sha256 != hp4.mention_preview_sha256
     ):
         raise ValueError("HP-10 HP-1 lineage does not match its pinned bytes.")
     reference_payload = archive.read_hybrid_reference_preview(hp4.reference_preview_id)
     references = hybrid_reference_preview_from_bytes(reference_payload)
+    reference_sha256 = hashlib.sha256(reference_payload).hexdigest()
     if (
         canonical_hybrid_reference_preview_bytes(references) != reference_payload
-        or hashlib.sha256(reference_payload).hexdigest() != hp4.reference_preview_sha256
+        or reference_sha256 != hp4.reference_preview_sha256
     ):
         raise ValueError("HP-10 HP-2 lineage does not match its pinned bytes.")
     bundle = ledger.get_document_representation_bundle(parent.representation_id)
@@ -1085,16 +1087,20 @@ def _load_context(
             (trigger.start, trigger.end, trigger.id)
         )
     return _SourceContext(
-        parent,
-        mentions,
-        references,
-        bundle,
-        document,
-        source,
-        paragraph_text,
-        segments,
-        segment_ids,
-        {segment_id: tuple(sorted(values)) for segment_id, values in event_trigger_ranges.items()},
+        parent_plan=parent,
+        mentions=mentions,
+        mention_preview_sha256=mention_sha256,
+        references=references,
+        reference_preview_sha256=reference_sha256,
+        bundle=bundle,
+        document=document,
+        source=source,
+        paragraph_text=paragraph_text,
+        segments=segments,
+        segment_ids=segment_ids,
+        event_trigger_ranges={
+            segment_id: tuple(sorted(values)) for segment_id, values in event_trigger_ranges.items()
+        },
     )
 
 
@@ -2186,13 +2192,9 @@ def _build_plan(
                 canonical_hybrid_proposal_plan_bytes(context.parent_plan)
             ).hexdigest(),
             "mention_preview_id": context.mentions.id,
-            "mention_preview_sha256": hashlib.sha256(
-                canonical_hybrid_extraction_preview_bytes(context.mentions)
-            ).hexdigest(),
+            "mention_preview_sha256": context.mention_preview_sha256,
             "reference_preview_id": context.references.id,
-            "reference_preview_sha256": hashlib.sha256(
-                canonical_hybrid_reference_preview_bytes(context.references)
-            ).hexdigest(),
+            "reference_preview_sha256": context.reference_preview_sha256,
             "representation_id": context.bundle.representation.id,
             "paragraph_node_id": context.parent_plan.paragraph_node_id,
             "context_manifest_id": manifest.id if manifest else None,
