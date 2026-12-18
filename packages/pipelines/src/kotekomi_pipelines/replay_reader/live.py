@@ -29,7 +29,7 @@ from kotekomi_adapters.extraction_view.source import (
     InspectionArtifactLoader,
     InspectionSourceLoader,
 )
-from kotekomi_adapters.extraction_view.tui import ReplayApp
+from kotekomi_adapters.extraction_view.tui import ReplayApp, SavedParagraphView
 from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
 from kotekomi_application.composition_inspection import (
     CompositionSourceDigestMismatchError,
@@ -189,6 +189,26 @@ def finalize_stopped_ingestion(
         raise
 
 
+def _project_saved_paragraphs(
+    ledger_path: Path,
+    archive_path: Path,
+    paragraphs: Sequence[ParagraphInput],
+    *,
+    running_document_total: int | None = None,
+) -> tuple[ParagraphSnapshot, ...]:
+    snapshots: list[ParagraphSnapshot] = []
+    presenter = create_inspection_session(
+        ledger_path,
+        archive_path=archive_path,
+        on_snapshot=snapshots.append,
+        show_composition=running_document_total is None,
+    )
+    presenter.replay_stored(
+        paragraphs, None, document_total=running_document_total, emit_progress=False
+    )
+    return tuple(snapshots)
+
+
 def _refresh_bound_paragraph(
     ledger_path: Path, archive_path: Path, opened: ParagraphInput
 ) -> tuple[tuple[ParagraphSnapshot, ...], bool]:
@@ -204,7 +224,7 @@ def _refresh_bound_paragraph(
         paragraph_node_id=opened.paragraph_node_id,
     )
     if running is not None:
-        paragraph, total = running
+        paragraph, running_document_total = running
         paragraphs = (paragraph,)
     else:
         with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
@@ -217,7 +237,7 @@ def _refresh_bound_paragraph(
                 ledger_path, archive_path, ingestion_run_id=run_id, ledger=ledger
             )
         paragraph = next((p for p in paragraphs if p.ordinal == opened.ordinal), None)
-        total = len(paragraphs)
+        running_document_total = None
 
     if (
         paragraph is None
@@ -226,18 +246,16 @@ def _refresh_bound_paragraph(
     ):
         raise ValueError("The opened paragraph no longer matches this Run's saved evidence.")
 
-    snapshots: list[ParagraphSnapshot] = []
-    presenter = create_inspection_session(
+    snapshots = _project_saved_paragraphs(
         ledger_path,
-        archive_path=archive_path,
-        on_snapshot=snapshots.append,
-        show_composition=running is None,
+        archive_path,
+        paragraphs,
+        running_document_total=running_document_total,
     )
-    presenter.replay_stored(paragraphs, None, document_total=total, emit_progress=False)
     opened_snapshot = next(snapshot for snapshot in snapshots if snapshot.ordinal == opened.ordinal)
     if opened_snapshot.error is not None:
         raise ValueError(opened_snapshot.error)
-    return tuple(snapshots), running is not None
+    return snapshots, running is not None
 
 
 def replay_paragraphs(
@@ -249,6 +267,7 @@ def replay_paragraphs(
     ledger_path: Path,
     archive_path: Path | None = None,
     initial_witness: InspectionRecord | None = None,
+    saved_view: SavedParagraphView | None = None,
     running_document_total: int | None = None,
 ) -> int:
     stop = Event()
@@ -256,6 +275,8 @@ def replay_paragraphs(
     def operation(
         on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO | None = None
     ) -> int:
+        if saved_view is not None:
+            return int(any(snapshot.error is not None for snapshot in saved_view.snapshots))
         presenter = create_inspection_session(
             ledger_path,
             archive_path=archive_path,
@@ -287,6 +308,7 @@ def replay_paragraphs(
         mode="replay",
         cancel=stop.set,
         initial_witness=initial_witness,
+        saved_view=saved_view,
         running_checkpoint=running_document_total is not None,
         refresh_checkpoint=(
             partial(
@@ -343,6 +365,7 @@ def _toml(value: object) -> str:
 def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
     select_ordinal = None if args.paragraph is None else args.paragraph - 1
     witness = None
+    saved_view = None
     running_document_total = None
     try:
         storage = resolve_replay_storage(state_root, args.config)
@@ -372,10 +395,21 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             paragraph, running_document_total = running
             paragraphs = (paragraph,)
         if summary is not None:
-            ordinal, witness = resolve_copied_witness(summary, paragraphs)
+            snapshots = (
+                _project_saved_paragraphs(storage.ledger_path, storage.archive_path, paragraphs)
+                if running is None and not args.plain and _is_interactive(sys.stdout)
+                else ()
+            )
+            ordinal, witness = resolve_copied_witness(
+                summary,
+                paragraphs,
+                projections={snapshot.ordinal: snapshot for snapshot in snapshots},
+            )
             if select_ordinal is not None and select_ordinal != ordinal:
                 raise ValueError("The copied witness belongs to a different paragraph.")
             select_ordinal = ordinal
+            if snapshots:
+                saved_view = SavedParagraphView(snapshots, ordinal)
     except (OSError, ValueError, sqlite3.Error) as error:
         raise SystemExit(f"cannot replay existing state root {state_root}: {error}") from error
 
@@ -392,6 +426,7 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
         ledger_path=storage.ledger_path,
         archive_path=storage.archive_path,
         initial_witness=witness,
+        saved_view=saved_view,
         running_document_total=running_document_total,
     )
 

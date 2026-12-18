@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from io import StringIO
 
 from kotekomi_application.composition_inspection import COMPOSITION_LAYER, INSPECTION_LAYERS
@@ -128,6 +129,12 @@ Operation = Callable[[Callable[[ParagraphSnapshot], None], MessageStream, Messag
 CheckpointReader = Callable[[], tuple[tuple[ParagraphSnapshot, ...], bool]]
 
 
+@dataclass(frozen=True)
+class SavedParagraphView:
+    snapshots: tuple[ParagraphSnapshot, ...]
+    selected_ordinal: int
+
+
 class ReplayApp(App[int]):
     TITLE = "KoteKomi · Extraction intelligence"
     CSS = """
@@ -176,6 +183,7 @@ class ReplayApp(App[int]):
         cancel: InspectionControlPort,
         clipboard: InspectionClipboardPort | None = None,
         initial_witness: InspectionRecord | None = None,
+        saved_view: SavedParagraphView | None = None,
         running_checkpoint: bool = False,
         refresh_checkpoint: CheckpointReader | None = None,
     ) -> None:
@@ -197,6 +205,10 @@ class ReplayApp(App[int]):
         self.current: int | None = None
         self.latest: int | None = None
         self.following = True
+        if saved_view is not None:
+            self.current = saved_view.selected_ordinal
+            self.following = False
+            self._store_saved_snapshots(saved_view.snapshots)
         self.finished = False
         self.finished_event: FinishedEvent | None = None
         self.exit_requested = False
@@ -236,6 +248,8 @@ class ReplayApp(App[int]):
         self._set_layout()
         self.query_one(SourcePane).focus()
         self._refresh_status()
+        if self.current is not None:
+            self.call_after_refresh(self._refresh_view)
         self._run_operation()
 
     @work(thread=True, exclusive=True)
@@ -390,16 +404,19 @@ class ReplayApp(App[int]):
         if checkpoint is not None:
             self._checkpoint_error = ""
             snapshots, self._running_checkpoint = checkpoint
-            for snapshot in snapshots:
-                if snapshot.ordinal in self.snapshots:
-                    self._retain_witness(snapshot)
-                self.snapshots[snapshot.ordinal] = snapshot
-            self.latest = max(self.snapshots)
+            self._store_saved_snapshots(snapshots)
             if not self._running_checkpoint:
                 self.following = False
             self.refresh_bindings()
         self._refresh_view()
         self._refresh_status()
+
+    def _store_saved_snapshots(self, snapshots: tuple[ParagraphSnapshot, ...]) -> None:
+        for snapshot in snapshots:
+            if snapshot.ordinal == self.current or snapshot.ordinal in self.snapshots:
+                self._retain_witness(snapshot)
+            self.snapshots[snapshot.ordinal] = snapshot
+        self.latest = max(self.snapshots)
 
     def _composition_failure(self) -> CompositionFailure | None:
         if not self.finished or self.finished_event is None:

@@ -108,6 +108,13 @@ def _expect_terminal(terminal: int, *markers: str) -> None:
     raise AssertionError(f"Expected terminal to show {markers!r}; read {output[-3000:]!r}")
 
 
+def _browse_two_paragraphs(terminal: int, *witness: str) -> None:
+    os.write(terminal, b"]")
+    _expect_terminal(terminal, "Paragraph 2/2", "Caleb and Miriam made progress.")
+    os.write(terminal, b"[")
+    _expect_terminal(terminal, "Paragraph 1/2", *witness)
+
+
 def _receipt_with_altered_diagnostics(payload: bytes) -> bytes:
     receipt = hybrid_paragraph_receipt_from_bytes(payload)
     changed = receipt.stages[0].model_copy(update={"diagnostics": ("altered after publication",)})
@@ -417,14 +424,16 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 sibling_receipt.write_bytes(sibling_bytes)
             os.write(terminal, b"r")
             await asyncio.to_thread(_expect_terminal, terminal, "Run settled", *witness)
-            os.write(terminal, b"]")
-            await asyncio.to_thread(
-                _expect_terminal, terminal, "Paragraph 2/2", "Caleb and Miriam made progress."
-            )
-            os.write(terminal, b"[")
-            await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 1/2", *witness)
+            await asyncio.to_thread(_browse_two_paragraphs, terminal, *witness)
             os.write(terminal, b"q")
             assert await asyncio.to_thread(reader.wait, 5) == 0
+            with _open_replay_terminal(tmp_path, copied_summary) as (opened, reopened_reader):
+                await asyncio.to_thread(
+                    _expect_terminal, opened, "Replay of saved results complete", *witness
+                )
+                await asyncio.to_thread(_browse_two_paragraphs, opened, *witness)
+                os.write(opened, b"q")
+                assert await asyncio.to_thread(reopened_reader.wait, 5) == 0
             assert ledger.read_bytes() == settled_ledger_bytes
             await pilot.press("q")
 
@@ -458,4 +467,15 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     unavailable = reopen("--witness-summary", str(wrong_range))
     assert unavailable.returncode == 1 and not unavailable.stdout
     assert "its exact TextView range is unavailable" in unavailable.stderr
+
+    altered = json.loads(copied_summary.read_bytes())
+    handle = next(item for item in altered["artifacts"] if item["stage"] == MENTIONS)
+    handle["sha256"] = "0" * 64
+    wrong_digest = tmp_path / "wrong-digest.json"
+    wrong_digest.write_text(json.dumps(altered), encoding="utf-8")
+    with _open_replay_terminal(tmp_path, wrong_digest) as (terminal, reader):
+        _expect_terminal(
+            terminal, "The copied witness does not match a completed stage in the receipt."
+        )
+        assert reader.wait(timeout=5) == 1
     assert ledger.read_bytes() == before

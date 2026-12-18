@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -22,6 +22,7 @@ from kotekomi_application.ingestion_inspection import (
     InspectionRecord,
     ParagraphAnnotationProfile,
     ParagraphInput,
+    ParagraphSnapshot,
     build_profile,
 )
 
@@ -145,7 +146,10 @@ class DebugSummary(SummaryRecord):
 
 
 def resolve_copied_witness(
-    summary: DebugSummary, paragraphs: Collection[ParagraphInput]
+    summary: DebugSummary,
+    paragraphs: Collection[ParagraphInput],
+    *,
+    projections: Mapping[int, ParagraphSnapshot] | None = None,
 ) -> tuple[int, InspectionRecord]:
     """Locate a copied stage witness in independently validated saved inputs."""
     selected = [
@@ -182,13 +186,18 @@ def resolve_copied_witness(
     ):
         raise ValueError("The copied witness does not match a completed stage in the receipt.")
 
-    profile = build_profile(
-        text=paragraph.text,
-        representation_id=paragraph.representation_id,
-        paragraph_node_id=paragraph.paragraph_node_id,
-        node_start_char=paragraph.node_start_char,
-        stage_outputs=paragraph.stage_outputs,
-        bundle=paragraph.bundle,
+    snapshot = None if projections is None else projections.get(paragraph.ordinal)
+    profile = (
+        snapshot.profile
+        if snapshot is not None and snapshot.context == paragraph.context and snapshot.error is None
+        else build_profile(
+            text=paragraph.text,
+            representation_id=paragraph.representation_id,
+            paragraph_node_id=paragraph.paragraph_node_id,
+            node_start_char=paragraph.node_start_char,
+            stage_outputs=paragraph.stage_outputs,
+            bundle=paragraph.bundle,
+        )
     )
     witness = next(
         (
