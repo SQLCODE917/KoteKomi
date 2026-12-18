@@ -208,21 +208,36 @@ def _profile(paragraph: Any) -> Any:
 
 
 @pytest.fixture(scope="module")
-def fresh_interface_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def fresh_worker_capture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, _RecordingConnection]:
+    root = tmp_path_factory.mktemp("fresh-worker")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _install_fixtures(monkeypatch)
+        connection = _run_worker(root, monkeypatch)
+    assert connection.code() == 0, "Textual worker failed"
+    return root / "state", connection
+
+
+@pytest.fixture(scope="module")
+def fresh_cli_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("fresh-interface-parity")
     with pytest.MonkeyPatch.context() as monkeypatch:
         _install_fixtures(monkeypatch)
         assert _run_cli(root / "cli") == 0, "batch CLI ingestion failed"
         assert _run_plain_live(root / "plain") == 0, "plain live ingestion failed"
-        assert _run_worker(root / "worker", monkeypatch).code() == 0, "Textual worker failed"
     return root
 
 
 @pytest.fixture
-def fresh_interface_root(tmp_path: Path, fresh_interface_states: Path) -> Path:
+def fresh_interface_root(
+    tmp_path: Path, fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
+) -> Path:
     """Give each comparison its own Ledger and Archive from the three fresh runs."""
-    for name in ("cli", "plain", "worker"):
-        shutil.copytree(fresh_interface_states / name / "state", tmp_path / name / "state")
+    for name in ("cli", "plain"):
+        shutil.copytree(fresh_cli_states / name / "state", tmp_path / name / "state")
+    state, _ = fresh_worker_capture
+    shutil.copytree(state, tmp_path / "worker" / "state")
     return tmp_path
 
 
@@ -244,11 +259,10 @@ def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
 
 
 def test_live_session_receives_final_composition_outcomes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
 ) -> None:
     """ISC-01-C: the live screen sees final outcomes without reopening replay."""
-    _install_fixtures(monkeypatch)
-    connection = _run_worker(tmp_path / "worker", monkeypatch)
+    _, connection = fresh_worker_capture
 
     event_snapshots = [s for s in connection.snapshots() if s.profile.events]
     assert event_snapshots, "the chosen paragraph must realize an Event"
@@ -441,7 +455,9 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
 
 
 def test_reused_event_reports_the_newer_saved_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
 ) -> None:
     """A run's Event is read from the current Event-keyed store, not its attempt."""
     from kotekomi_pipelines.ingestion_composition_inspection import (
@@ -451,10 +467,10 @@ def test_reused_event_reports_the_newer_saved_outcome(
 
     _install_fixtures(monkeypatch)
     root = tmp_path / "reuse"
-    first = _run_worker(root, monkeypatch)
+    retained_state, _ = fresh_worker_capture
+    state = shutil.copytree(retained_state, root / "state")
     second = _run_worker(root, monkeypatch, run_id="igr_isc01_second")
-    state = root / "state"
-    assert first.code() == second.code() == 0
+    assert second.code() == 0
     assert any(snapshot.receipt_reused for snapshot in second.snapshots())
 
     first_events = [
