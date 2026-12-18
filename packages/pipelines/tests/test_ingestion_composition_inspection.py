@@ -43,6 +43,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
 )
+from kotekomi_application.ingestion_change_sets import build_ingestion_change_set_record
 from kotekomi_application.ingestion_inspection import build_profile
 from kotekomi_domain import (
     AssertionType,
@@ -112,10 +113,6 @@ class _JsonPayload(TypedDict):
     total_events: int
     counts: dict[str, int]
     events: list[_JsonRow]
-
-
-def _canonical(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
 def _row_locations(paragraphs: tuple[int, ...]) -> str:
@@ -271,17 +268,7 @@ def _create_portable_run(
 ) -> None:
     """Create one captured run over the two real paragraphs plus the gap paragraph."""
     with sqlite_ledger_transaction(journey.ledger) as ledger:
-        payload = {
-            "ingestion_run_id": PORTABLE_RUN,
-            "analysis_run_id": change_set.analysis_run_id,
-            "representation_id": change_set.representation_id,
-            "coverage_report_digest": report_digest,
-            "proposed_change_ids": list(change_set.proposed_change_ids),
-            "analysis_origin": change_set.analysis_origin.value,
-        }
-        digest = hashlib.sha256(_canonical(payload).encode()).hexdigest()
-        new_change_set = IngestionChangeSet(
-            id=f"ics_{digest[:24]}",
+        new_change_set = build_ingestion_change_set_record(
             ingestion_run_id=PORTABLE_RUN,
             analysis_run_id=change_set.analysis_run_id,
             representation_id=change_set.representation_id,
@@ -289,7 +276,6 @@ def _create_portable_run(
             proposed_change_ids=change_set.proposed_change_ids,
             analysis_origin=change_set.analysis_origin,
             closed_at=change_set.closed_at,
-            change_set_digest=digest,
         )
         ledger.create_ingestion_run(
             IngestionRun(

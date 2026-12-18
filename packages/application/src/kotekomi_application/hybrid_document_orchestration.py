@@ -65,6 +65,7 @@ from kotekomi_application.hybrid_standing_facts import (
     load_standing_fact_plan,
     standing_fact_plan_from_bytes,
 )
+from kotekomi_application.ingestion_change_sets import build_ingestion_change_set_record
 from kotekomi_application.ingestion_runs import (
     CompleteIngestionRunCapturedInput,
     IngestionRunRepository,
@@ -851,12 +852,16 @@ def close_hybrid_document_ingestion(
         submitted_at=input.closed_at,
         ledger=ledger,
     )
-    change_set = _ingestion_change_set(
-        input,
-        closure.analysis_run,
-        report,
-        closure.analysis_origin,
-        document_proposal_plan,
+    change_set = build_ingestion_change_set_record(
+        ingestion_run_id=input.ingestion_run_id,
+        analysis_run_id=closure.analysis_run.id,
+        representation_id=input.representation_id,
+        coverage_report_digest=hashlib.sha256(
+            canonical_hybrid_document_coverage_report_bytes(report)
+        ).hexdigest(),
+        proposed_change_ids=tuple(item.id for item in document_proposal_plan.proposed_changes),
+        analysis_origin=closure.analysis_origin,
+        closed_at=input.closed_at,
     )
     ledger.save_ingestion_change_set(change_set)
     captured = complete_ingestion_run_as_captured(
@@ -1042,37 +1047,6 @@ class _FixedClock:
 
     def now(self) -> datetime:
         return self.value
-
-
-def _ingestion_change_set(
-    input: HybridDocumentClosureInput,
-    analysis_run: AnalysisRun,
-    report: HybridDocumentCoverageReport,
-    analysis_origin: IngestionChangeSetOrigin,
-    document_proposal_plan: ReconciledDocumentProposalPlan,
-) -> IngestionChangeSet:
-    payload = {
-        "ingestion_run_id": input.ingestion_run_id,
-        "analysis_run_id": analysis_run.id,
-        "representation_id": input.representation_id,
-        "coverage_report_digest": hashlib.sha256(
-            canonical_hybrid_document_coverage_report_bytes(report)
-        ).hexdigest(),
-        "proposed_change_ids": [item.id for item in document_proposal_plan.proposed_changes],
-        "analysis_origin": analysis_origin.value,
-    }
-    digest = _digest(payload)
-    return IngestionChangeSet(
-        id=f"ics_{digest[:_HASH_ID_LENGTH]}",
-        ingestion_run_id=input.ingestion_run_id,
-        analysis_run_id=analysis_run.id,
-        representation_id=input.representation_id,
-        coverage_report_digest=cast(str, payload["coverage_report_digest"]),
-        proposed_change_ids=tuple(item.id for item in document_proposal_plan.proposed_changes),
-        analysis_origin=analysis_origin,
-        closed_at=input.closed_at,
-        change_set_digest=digest,
-    )
 
 
 def read_hybrid_stage_output(

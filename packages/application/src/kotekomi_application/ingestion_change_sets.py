@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, TypedDict, Unpack
 
 from kotekomi_domain import (
     IngestionChangeSet,
@@ -22,6 +22,48 @@ from kotekomi_application.analysis_coverage import (
 )
 
 HASH_ID_LENGTH = 24
+
+
+class _IngestionChangeSetIdentity(TypedDict):
+    ingestion_run_id: str
+    analysis_run_id: str
+    representation_id: str
+    coverage_report_digest: str
+    proposed_change_ids: tuple[str, ...]
+    analysis_origin: IngestionChangeSetOrigin
+
+
+def _change_set_identity(payload: _IngestionChangeSetIdentity) -> tuple[str, str]:
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
+    return f"ics_{digest[:HASH_ID_LENGTH]}", digest
+
+
+def build_ingestion_change_set_record(
+    *, closed_at: datetime, **payload: Unpack[_IngestionChangeSetIdentity]
+) -> IngestionChangeSet:
+    """Build the canonical ChangeSet from the closure's selected evidence."""
+    record_id, digest = _change_set_identity(payload)
+    return IngestionChangeSet(
+        id=record_id, change_set_digest=digest, closed_at=closed_at, **payload
+    )
+
+
+def validate_ingestion_change_set_digest(change_set: IngestionChangeSet) -> None:
+    """Verify a stored ChangeSet's content ID and full digest."""
+    expected = _change_set_identity(
+        {
+            "ingestion_run_id": change_set.ingestion_run_id,
+            "analysis_run_id": change_set.analysis_run_id,
+            "representation_id": change_set.representation_id,
+            "coverage_report_digest": change_set.coverage_report_digest,
+            "proposed_change_ids": change_set.proposed_change_ids,
+            "analysis_origin": change_set.analysis_origin,
+        }
+    )
+    if (change_set.id, change_set.change_set_digest) != expected:
+        raise ValueError("IngestionChangeSet digest is invalid.")
 
 
 class IngestionChangeSetLedger(AnalysisCoverageLedger, Protocol):
@@ -132,19 +174,7 @@ def close_ingestion_change_set(
             }
         )
     )
-    payload = {
-        "ingestion_run_id": ingestion_run.id,
-        "analysis_run_id": analysis_run.id,
-        "representation_id": analysis_run.representation_id,
-        "coverage_report_digest": report.report_digest,
-        "proposed_change_ids": proposal_ids,
-        "analysis_origin": input.analysis_origin.value,
-    }
-    digest = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
-    ).hexdigest()
-    change_set = IngestionChangeSet(
-        id=f"ics_{digest[:HASH_ID_LENGTH]}",
+    change_set = build_ingestion_change_set_record(
         ingestion_run_id=ingestion_run.id,
         analysis_run_id=analysis_run.id,
         representation_id=analysis_run.representation_id,
@@ -152,7 +182,6 @@ def close_ingestion_change_set(
         proposed_change_ids=proposal_ids,
         analysis_origin=input.analysis_origin,
         closed_at=input.closed_at,
-        change_set_digest=digest,
     )
     existing = ledger_repository.get_ingestion_change_set(change_set.id)
     if existing is not None:

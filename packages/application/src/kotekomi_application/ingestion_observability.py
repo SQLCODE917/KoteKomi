@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol, cast
@@ -43,6 +42,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     load_hybrid_document_coverage_with_stages,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.ingestion_change_sets import validate_ingestion_change_set_digest
 from kotekomi_application.model_run_logging import (
     ModelRunLogEntry,
     model_run_log_entry,
@@ -422,24 +422,7 @@ def require_ingestion_change_set(
         or change_set.representation_id != analysis.representation_id
     ):
         raise ValueError("IngestionRun references an invalid IngestionChangeSet.")
-    payload: dict[str, JsonValue] = {
-        "ingestion_run_id": change_set.ingestion_run_id,
-        "analysis_run_id": change_set.analysis_run_id,
-        "representation_id": change_set.representation_id,
-        "coverage_report_digest": change_set.coverage_report_digest,
-        "proposed_change_ids": list(change_set.proposed_change_ids),
-        "analysis_origin": change_set.analysis_origin.value,
-    }
-    digest = hashlib.sha256(
-        json.dumps(
-            payload,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
-    if change_set.change_set_digest != digest or change_set.id != f"ics_{digest[:24]}":
-        raise ValueError("IngestionChangeSet digest is invalid.")
+    validate_ingestion_change_set_digest(change_set)
     return change_set
 
 

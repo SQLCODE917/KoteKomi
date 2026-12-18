@@ -37,6 +37,7 @@ from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.evidence_targets import verify_evidence_target
+from kotekomi_application.ingestion_change_sets import validate_ingestion_change_set_digest
 from kotekomi_application.record_serialization import canonical_record_json
 
 CANDIDATE_WIKI_VIEW_POLICY_ID = "candidate_wiki_view_v5"
@@ -634,7 +635,7 @@ def _candidate_wiki_authority(
     change_set = ledger.get_ingestion_change_set(ingestion_run.ingestion_change_set_id)
     if change_set is None or change_set.ingestion_run_id != ingestion_run.id:
         raise ValueError("IngestionRun references an invalid IngestionChangeSet.")
-    _validate_change_set_digest(change_set)
+    validate_ingestion_change_set_digest(change_set)
     if change_set.representation_id != ingestion_run.representation_id:
         raise ValueError("IngestionRun and IngestionChangeSet representations differ.")
     source = ledger.get_source(ingestion_run.source_id)
@@ -2059,20 +2060,6 @@ def _audit_evidence_json(item: WikiEvidenceReference) -> dict[str, object]:
     value = _evidence_json(item)
     value.pop("citation_number")
     return value
-
-
-def _validate_change_set_digest(change_set: IngestionChangeSet) -> None:
-    payload = {
-        "ingestion_run_id": change_set.ingestion_run_id,
-        "analysis_run_id": change_set.analysis_run_id,
-        "representation_id": change_set.representation_id,
-        "coverage_report_digest": change_set.coverage_report_digest,
-        "proposed_change_ids": list(change_set.proposed_change_ids),
-        "analysis_origin": change_set.analysis_origin.value,
-    }
-    digest = _sha256_json(payload)
-    if change_set.change_set_digest != digest or change_set.id != f"ics_{digest[:HASH_ID_LENGTH]}":
-        raise ValueError("IngestionChangeSet digest is invalid.")
 
 
 def _manifest_json(manifest: WikiBuildManifest) -> dict[str, object]:
