@@ -289,13 +289,16 @@ class DocumentEntityReconciliationPreview(BaseModel):
             raise ValueError("Entity decision references a missing justification.")
         if len(self.decisions) != len(self.traces):
             raise ValueError("Every Entity Identity Decision requires one stage trace.")
-        traced_decision_ids = {
-            decision_id
-            for trace in self.traces
-            if isinstance((raw := trace.output.get("decision")), dict)
-            and isinstance((decision_id := raw.get("id")), str)
-        }
-        if traced_decision_ids != {item.id for item in self.decisions}:
+        trace_by_decision_id: dict[str, tuple[EntityIdentityDecision, ExtractionStageTrace]] = {}
+        for trace in self.traces:
+            raw_decision = trace.output.get("decision")
+            if not isinstance(raw_decision, dict):
+                raise ValueError("HP-9 stage trace is missing its identity decision.")
+            traced_decision = EntityIdentityDecision.model_validate_json(
+                _canonical_json(raw_decision)
+            )
+            trace_by_decision_id[traced_decision.id] = (traced_decision, trace)
+        if trace_by_decision_id.keys() != {item.id for item in self.decisions}:
             raise ValueError("HP-9 stage traces do not cover every identity decision.")
         clustered_proposal_ids = {
             item for cluster in self.clusters for item in cluster.member_proposed_change_ids
@@ -306,15 +309,6 @@ class DocumentEntityReconciliationPreview(BaseModel):
         for decision in self.decisions:
             decisions_by_cluster[decision.cluster_id].append(decision)
         justification_by_id = {item.id: item for item in self.justifications}
-        trace_by_decision_id: dict[str, ExtractionStageTrace] = {}
-        for trace in self.traces:
-            raw_decision = trace.output.get("decision")
-            if not isinstance(raw_decision, dict):
-                raise ValueError("HP-9 stage trace is missing its identity decision.")
-            parsed_decision = EntityIdentityDecision.model_validate_json(
-                _canonical_json(raw_decision)
-            )
-            trace_by_decision_id[parsed_decision.id] = trace
         for cluster in self.clusters:
             justification = justification_by_id.get(cluster.justification_id)
             if justification is None:
@@ -353,13 +347,10 @@ class DocumentEntityReconciliationPreview(BaseModel):
                     or decision.justification_id != justification.id
                 ):
                     raise ValueError("Entity identity decision conflicts with its cluster.")
-                trace = trace_by_decision_id[decision.id]
-                raw_decision = trace.output.get("decision")
+                traced_decision, trace = trace_by_decision_id[decision.id]
                 raw_justification = trace.output.get("justification")
                 if (
-                    not isinstance(raw_decision, dict)
-                    or EntityIdentityDecision.model_validate_json(_canonical_json(raw_decision))
-                    != decision
+                    traced_decision != decision
                     or not isinstance(raw_justification, dict)
                     or IdentityMatchJustification.model_validate_json(
                         _canonical_json(raw_justification)

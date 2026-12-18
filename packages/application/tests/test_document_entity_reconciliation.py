@@ -19,6 +19,7 @@ from kotekomi_application.document_entity_reconciliation import (
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     build_extraction_stage_trace,
+    extraction_stage_trace_from_json,
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalLedger,
@@ -524,6 +525,46 @@ def test_preview_rejects_cluster_members_that_disagree_with_justification() -> N
 
     with pytest.raises(ValueError, match="does not match its justification evidence"):
         type(preview).model_validate_json(_canonical_json(cast(JsonValue, payload)))
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("lineage", "stage trace does not replay its decision evidence"),
+        ("parent chain", "parents must be earlier records in the same chain"),
+    ],
+    ids=("lineage", "parent-chain"),
+)
+def test_preview_rejects_a_rehashed_trace_with_wrong_lineage_or_chain(
+    fault: str, error: str
+) -> None:
+    plan = _plan(
+        ordinal=1,
+        changes=(_organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),),
+    )
+    preview = build_document_entity_reconciliation_preview(
+        (plan,), cast(HybridProposalLedger, _Ledger())
+    )
+    payload = preview.model_dump(mode="json", exclude={"id"})
+    trace = payload["traces"][0]
+    if fault == "lineage":
+        evidence = trace["output"]["justification"]["evidence"][0]
+        evidence["hybrid_lineage"]["mention_candidate_id"] = "mnc_" + "2" * 24
+        trace["output_sha256"] = hashlib.sha256(
+            _canonical_json(trace["output"]).encode()
+        ).hexdigest()
+    else:
+        trace["parent_trace_ids"] = [plan.traces[0].id]
+    del trace["id"]
+    trace["id"] = _id("xst", _canonical_json(trace))
+    extraction_stage_trace_from_json(trace)
+    payload["id"] = _id("erp", _canonical_json(cast(JsonValue, payload)))
+
+    with pytest.raises(ValueError, match="HP-9 Preview is not valid JSON") as refusal:
+        document_entity_reconciliation_preview_from_bytes(
+            (_canonical_json(cast(JsonValue, payload)) + "\n").encode()
+        )
+    assert error in str(refusal.value.__cause__)
 
 
 def test_proposal_plan_rejects_a_rehashed_preview_with_a_mismatched_parent_digest() -> None:
