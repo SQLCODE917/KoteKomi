@@ -327,7 +327,10 @@ def build_hybrid_proposal_plan(
     archive: HybridProposalArchive,
 ) -> HybridProposalPlan:
     """Build one deterministic plan without changing proposal or accepted state."""
-    lineage = _load_lineage(preview_id, ledger, archive)
+    return _build_plan_from_lineage(_load_lineage(preview_id, ledger, archive))
+
+
+def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
     preview = lineage.preview
     provenance_id = _id("prv", HYBRID_PROPOSAL_ACTIVITY_TYPE, preview.parent_preview_id)
     planned_by_id: dict[str, PlannedProposedChange] = {}
@@ -689,14 +692,25 @@ def load_hybrid_proposal_plan(
     archive: HybridProposalArchive,
 ) -> HybridProposalPlan:
     """Reload a canonical Plan and replay the parent and source evidence it records."""
+    plan, _ = load_hybrid_proposal_plan_with_trigger(plan_id, ledger, archive)
+    return plan
+
+
+def load_hybrid_proposal_plan_with_trigger(
+    plan_id: str,
+    ledger: HybridProposalLedger,
+    archive: HybridProposalArchive,
+) -> tuple[HybridProposalPlan, HybridEventTriggerPreview]:
+    """Replay the Proposal Plan and return the trigger checked through its HP-6 parent."""
     payload = archive.read_hybrid_proposal_plan(plan_id)
     plan = hybrid_proposal_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("HP-7 Plan identity does not match its path.")
-    rebuilt = build_hybrid_proposal_plan(plan.parent_preview_id, ledger, archive)
+    lineage = _load_lineage(plan.parent_preview_id, ledger, archive)
+    rebuilt = _build_plan_from_lineage(lineage)
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
-    return plan
+    return plan, lineage.triggers
 
 
 def _load_lineage(

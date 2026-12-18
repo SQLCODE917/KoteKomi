@@ -591,6 +591,40 @@ def test_saved_pdf_checkpoint_replays_every_hybrid_stage(
     )
 
 
+def test_standing_fact_replay_uses_the_hp6_checked_by_its_parent_plan(
+    saved_pdf_checkpoint: SavedPdfCheckpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_application.hybrid_proposed_changes import hybrid_proposal_plan_from_bytes
+    from kotekomi_application.hybrid_standing_facts import (
+        load_standing_fact_plan,
+        standing_fact_plan_from_bytes,
+    )
+
+    state = saved_pdf_checkpoint.root / "state"
+    archive = LocalArchiveStore(state / "archive")
+    plan_path = min((archive.archive_root / "extraction/standing-fact-plans").glob("*.json"))
+    plan = standing_fact_plan_from_bytes(plan_path.read_bytes())
+    parent = hybrid_proposal_plan_from_bytes(archive.read_hybrid_proposal_plan(plan.parent_plan_id))
+    read = archive.read_hybrid_event_semantics_preview
+    consumed = False
+
+    def read_then_replace(preview_id: str) -> bytes:
+        nonlocal consumed
+        payload = read(preview_id)
+        if preview_id != parent.parent_preview_id:
+            return payload
+        if consumed:
+            return payload + b" "
+        consumed = True
+        return payload
+
+    monkeypatch.setattr(archive, "read_hybrid_event_semantics_preview", read_then_replace)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+        with pytest.raises(ValueError, match="does not use canonical encoding"):
+            load_standing_fact_plan(plan.id, ledger, archive)
+
+
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
