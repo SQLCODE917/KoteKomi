@@ -51,12 +51,13 @@ from kotekomi_pipelines.ingestion_token_artifact import (
 )
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+from pytest import MonkeyPatch
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     SUBJECT,
-    VERB,
     ChosenAnalyzer,
+    install_ingestion_analysis_fixtures,
 )
 
 TARGET_NODE_SUFFIX = "_0012"
@@ -149,48 +150,13 @@ class _ChosenEntityLinker:
         return EntityLinkingExecution(batch=batch, raw_output=batch.model_dump_json().encode())
 
 
-def _install_fixtures(monkeypatch) -> None:
-    from kotekomi_application import ModelTaskResponse
+def _install_fixtures(monkeypatch: MonkeyPatch) -> None:
     from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
-    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    analyzer = _ChosenAnalyzer()
-    monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=_ChosenAnalyzer(), subjects=(SUBJECT,)
+    )
     monkeypatch.setattr(_RuntimeResources, "linker", property(lambda self: _ChosenEntityLinker()))
-    original = FixtureModelTaskRuntime.run_model_task
-
-    def patched(self, task):
-        response = original(self, task)
-        schema = task.execution_spec.schema_id
-        rendered = task.rendered_input
-        chosen: bytes | None = None
-        if schema == "event_verb_role_text_v1" and VERB.encode() in rendered:
-            chosen = b"E"
-        elif schema == "event_binary_semantic_text_v1" and b"standing similarity" in rendered:
-            # The verb-similarity route shares this schema with HP6 semantics.
-            chosen = b"N"
-        elif schema == "event_binary_semantic_text_v1":
-            # HP6 event semantics: the chosen verb is the only realized Event.
-            chosen = b"Y"
-        elif (
-            schema == "hybrid_mention_interpretation_text_v2"
-            and b"candidate_text: " + SUBJECT.encode() in rendered
-        ):
-            # Only the chosen mention is a specific entity; the rest stay anaphoric.
-            chosen = (
-                b"candidate: c1\n"
-                b"referentiality: specific_entity\n"
-                b"contextual_kind: organization\n"
-                b"discourse_role: actor\n"
-                b"support: s1\n"
-            )
-        if chosen is not None:
-            return ModelTaskResponse(
-                raw_output=chosen, execution_receipt=response.execution_receipt
-            )
-        return response
-
-    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", patched)
 
 
 class _RecordingConnection:
@@ -214,7 +180,7 @@ class _RecordingConnection:
 
 
 def test_normal_worker_persists_the_hold_then_recomposition_composes(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     """The worker alone produces the hold; approval plus recomposition composes."""
     _install_fixtures(monkeypatch)

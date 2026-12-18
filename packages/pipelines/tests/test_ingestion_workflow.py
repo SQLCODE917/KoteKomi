@@ -32,8 +32,8 @@ from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
-    VERB,
     ChosenAnalyzer,
+    install_ingestion_analysis_fixtures,
 )
 
 SOURCE_URL = "https://example.test/pdf"
@@ -46,30 +46,7 @@ class _ChosenAnalyzer(ChosenAnalyzer):
 
 
 def _install_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
-    from kotekomi_application import ModelTaskResponse
-    from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
-    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
-
-    analyzer = _ChosenAnalyzer()
-    monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
-    original = FixtureModelTaskRuntime.run_model_task
-
-    def patched(self: Any, task: Any) -> ModelTaskResponse:
-        response = original(self, task)
-        schema = task.execution_spec.schema_id
-        rendered = task.rendered_input
-        chosen: bytes | None = None
-        if schema == "event_verb_role_text_v1" and VERB.encode() in rendered:
-            chosen = b"E"
-        elif schema == "event_binary_semantic_text_v1" and b"standing similarity" in rendered:
-            chosen = b"N"
-        elif schema == "event_binary_semantic_text_v1":
-            chosen = b"Y"
-        if chosen is None:
-            return response
-        return ModelTaskResponse(raw_output=chosen, execution_receipt=response.execution_receipt)
-
-    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", patched)
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=_ChosenAnalyzer())
 
 
 def _config(root: Path) -> Path:

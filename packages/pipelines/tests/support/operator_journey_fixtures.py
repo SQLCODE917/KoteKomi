@@ -25,6 +25,7 @@ from kotekomi_application import (
     LinguisticAnalysisInput,
     LinguisticToken,
     LinkedEntityClassEvidence,
+    ModelTaskRequest,
     ModelTaskResponse,
     UniversalPartOfSpeech,
 )
@@ -170,26 +171,22 @@ class ChosenEntityLinker:
         return EntityLinkingExecution(batch=batch, raw_output=batch.model_dump_json().encode())
 
 
-def install_ingestion_fixtures(
+def install_ingestion_analysis_fixtures(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    subjects: tuple[str, ...] = (SUBJECT,),
-    analyzer: ChosenAnalyzer | None = None,
+    analyzer: ChosenAnalyzer,
     event_verb: str = VERB,
+    subjects: tuple[str, ...] = (),
 ) -> None:
-    """Install deterministic analyzer, linker, and model responses."""
+    """Supply deterministic analyzer and model responses for a fixture ingestion."""
     from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    analyzer = analyzer or ChosenAnalyzer()
     monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
-    monkeypatch.setattr(
-        _RuntimeResources, "linker", property(lambda self: ChosenEntityLinker(subjects))
-    )
     original = FixtureModelTaskRuntime.run_model_task
 
-    def patched(self: Any, task: Any) -> ModelTaskResponse:
-        response = original(self, task)
+    def patched(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        response = original(runtime, task)
         schema = task.execution_spec.schema_id
         rendered = task.rendered_input
         chosen: bytes | None = None
@@ -214,6 +211,24 @@ def install_ingestion_fixtures(
         return ModelTaskResponse(raw_output=chosen, execution_receipt=response.execution_receipt)
 
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", patched)
+
+
+def install_ingestion_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    subjects: tuple[str, ...] = (SUBJECT,),
+    analyzer: ChosenAnalyzer | None = None,
+    event_verb: str = VERB,
+) -> None:
+    """Install the operator-journey analyzer, linker, and model responses."""
+    from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
+
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer or ChosenAnalyzer(), event_verb=event_verb, subjects=subjects
+    )
+    monkeypatch.setattr(
+        _RuntimeResources, "linker", property(lambda self: ChosenEntityLinker(subjects))
+    )
 
 
 def dependency_analysis(
