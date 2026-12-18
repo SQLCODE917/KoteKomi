@@ -7,8 +7,9 @@ import os
 import re
 import shutil
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from kotekomi_application import (
     ArchiveObject,
@@ -110,6 +111,11 @@ REVIEW_DIR = Path("review")
 WIKI_BUILDS_DIR = REVIEW_DIR / "wiki-builds"
 ACTIVE_WIKI_PATH = REVIEW_DIR / "wiki"
 STAGING_DIR = Path(".staging")
+
+
+class _IdentifiedHybridEvidence(Protocol):
+    @property
+    def id(self) -> str: ...
 
 
 class LocalArchiveStore:
@@ -454,17 +460,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_entity_grounding_preview(self, preview_id: str) -> bytes:
-        relative_path = HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview_id)}.json"
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR,
+            preview_id,
+            hybrid_entity_grounding_preview_from_bytes,
+            identity_error="Stored HybridEntityGroundingPreview failed canonical validation.",
         )
-        payload = self._absolute_path(relative_path).read_bytes()
-        preview = hybrid_entity_grounding_preview_from_bytes(payload)
-        if (
-            preview.id != preview_id
-            or canonical_hybrid_entity_grounding_preview_bytes(preview) != payload
-        ):
-            raise ValueError("Stored HybridEntityGroundingPreview failed canonical validation.")
-        return payload
 
     def put_hybrid_event_trigger_preview(
         self,
@@ -511,17 +512,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes:
-        relative_path = HYBRID_EVENT_TRIGGER_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview_id)}.json"
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_EVENT_TRIGGER_PREVIEWS_DIR,
+            preview_id,
+            hybrid_event_trigger_preview_from_bytes,
+            identity_error="Stored HybridEventTriggerPreview failed canonical validation.",
         )
-        payload = self._absolute_path(relative_path).read_bytes()
-        preview = hybrid_event_trigger_preview_from_bytes(payload)
-        if (
-            preview.id != preview_id
-            or canonical_hybrid_event_trigger_preview_bytes(preview) != payload
-        ):
-            raise ValueError("Stored HybridEventTriggerPreview failed canonical validation.")
-        return payload
 
     def put_hybrid_event_semantics_preview(
         self,
@@ -572,17 +568,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes:
-        relative_path = HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview_id)}.json"
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR,
+            preview_id,
+            hybrid_event_semantics_preview_from_bytes,
+            identity_error="Stored HybridEventSemanticsPreview failed canonical validation.",
         )
-        payload = self._absolute_path(relative_path).read_bytes()
-        preview = hybrid_event_semantics_preview_from_bytes(payload)
-        if (
-            preview.id != preview_id
-            or canonical_hybrid_event_semantics_preview_bytes(preview) != payload
-        ):
-            raise ValueError("Stored HybridEventSemanticsPreview failed canonical validation.")
-        return payload
 
     def put_hybrid_proposal_plan(
         self,
@@ -627,12 +618,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_proposal_plan(self, plan_id: str) -> bytes:
-        relative_path = HYBRID_PROPOSAL_PLANS_DIR / f"{_validate_archive_id(plan_id)}.json"
-        payload = self._absolute_path(relative_path).read_bytes()
-        plan = hybrid_proposal_plan_from_bytes(payload)
-        if plan.id != plan_id or canonical_hybrid_proposal_plan_bytes(plan) != payload:
-            raise ValueError("Stored HybridProposalPlan failed canonical validation.")
-        return payload
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_PROPOSAL_PLANS_DIR,
+            plan_id,
+            hybrid_proposal_plan_from_bytes,
+            identity_error="Stored HybridProposalPlan failed canonical validation.",
+        )
 
     def put_standing_fact_plan(
         self,
@@ -652,12 +643,12 @@ class LocalArchiveStore:
         )
 
     def read_standing_fact_plan(self, plan_id: str) -> bytes:
-        relative_path = STANDING_FACT_PLANS_DIR / f"{_validate_archive_id(plan_id)}.json"
-        payload = self._absolute_path(relative_path).read_bytes()
-        plan = standing_fact_plan_from_bytes(payload)
-        if plan.id != plan_id or canonical_standing_fact_plan_bytes(plan) != payload:
-            raise ValueError("Stored Standing Fact Plan failed canonical validation.")
-        return payload
+        return self._read_canonical_hybrid_evidence(
+            STANDING_FACT_PLANS_DIR,
+            plan_id,
+            standing_fact_plan_from_bytes,
+            identity_error="Stored Standing Fact Plan failed canonical validation.",
+        )
 
     def put_hybrid_pipeline_policy_manifest(
         self,
@@ -677,12 +668,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_pipeline_policy_manifest(self, manifest_id: str) -> bytes:
-        relative_path = HYBRID_DOCUMENT_POLICIES_DIR / (f"{_validate_archive_id(manifest_id)}.json")
-        payload = self._absolute_path(relative_path).read_bytes()
-        manifest = hybrid_pipeline_policy_manifest_from_bytes(payload)
-        if manifest.id != manifest_id:
-            raise ValueError("Stored Hybrid Pipeline Policy failed canonical validation.")
-        return payload
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_DOCUMENT_POLICIES_DIR,
+            manifest_id,
+            hybrid_pipeline_policy_manifest_from_bytes,
+            identity_error="Stored Hybrid Pipeline Policy failed canonical validation.",
+        )
 
     def put_hybrid_paragraph_receipt(
         self,
@@ -702,12 +693,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_paragraph_receipt(self, receipt_id: str) -> bytes:
-        relative_path = HYBRID_PARAGRAPH_RECEIPTS_DIR / (f"{_validate_archive_id(receipt_id)}.json")
-        payload = self._absolute_path(relative_path).read_bytes()
-        receipt = hybrid_paragraph_receipt_from_bytes(payload)
-        if receipt.id != receipt_id:
-            raise ValueError("Stored Paragraph Receipt failed canonical validation.")
-        return payload
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_PARAGRAPH_RECEIPTS_DIR,
+            receipt_id,
+            hybrid_paragraph_receipt_from_bytes,
+            identity_error="Stored Paragraph Receipt failed canonical validation.",
+        )
 
     def put_hybrid_document_coverage_report(
         self,
@@ -727,12 +718,12 @@ class LocalArchiveStore:
         )
 
     def read_hybrid_document_coverage_report(self, report_id: str) -> bytes:
-        relative_path = HYBRID_DOCUMENT_COVERAGE_DIR / (f"{_validate_archive_id(report_id)}.json")
-        payload = self._absolute_path(relative_path).read_bytes()
-        report = hybrid_document_coverage_report_from_bytes(payload)
-        if report.id != report_id:
-            raise ValueError("Stored Hybrid coverage report failed canonical validation.")
-        return payload
+        return self._read_canonical_hybrid_evidence(
+            HYBRID_DOCUMENT_COVERAGE_DIR,
+            report_id,
+            hybrid_document_coverage_report_from_bytes,
+            identity_error="Stored Hybrid coverage report failed canonical validation.",
+        )
 
     def put_document_entity_reconciliation_preview(
         self,
@@ -755,17 +746,12 @@ class LocalArchiveStore:
         )
 
     def read_document_entity_reconciliation_preview(self, preview_id: str) -> bytes:
-        relative_path = DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview_id)}.json"
+        return self._read_canonical_hybrid_evidence(
+            DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR,
+            preview_id,
+            document_entity_reconciliation_preview_from_bytes,
+            identity_error="Stored HP-9 Preview failed canonical validation.",
         )
-        payload = self._absolute_path(relative_path).read_bytes()
-        preview = document_entity_reconciliation_preview_from_bytes(payload)
-        if (
-            preview.id != preview_id
-            or canonical_document_entity_reconciliation_preview_bytes(preview) != payload
-        ):
-            raise ValueError("Stored HP-9 Preview failed canonical validation.")
-        return payload
 
     def put_reconciled_document_proposal_plan(
         self,
@@ -785,14 +771,12 @@ class LocalArchiveStore:
         )
 
     def read_reconciled_document_proposal_plan(self, plan_id: str) -> bytes:
-        relative_path = RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR / (
-            f"{_validate_archive_id(plan_id)}.json"
+        return self._read_canonical_hybrid_evidence(
+            RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR,
+            plan_id,
+            reconciled_document_proposal_plan_from_bytes,
+            identity_error="Stored HP-9 Document Plan failed canonical validation.",
         )
-        payload = self._absolute_path(relative_path).read_bytes()
-        plan = reconciled_document_proposal_plan_from_bytes(payload)
-        if plan.id != plan_id or canonical_reconciled_document_proposal_plan_bytes(plan) != payload:
-            raise ValueError("Stored HP-9 Document Plan failed canonical validation.")
-        return payload
 
     def find_hybrid_document_coverage_report_by_sha256(self, expected_sha256: str) -> str | None:
         if re.fullmatch(r"[a-f0-9]{64}", expected_sha256) is None:
@@ -915,6 +899,21 @@ class LocalArchiveStore:
             relative_path=relative_path.as_posix(),
             size_bytes=len(content),
         )
+
+    def _read_canonical_hybrid_evidence(
+        self,
+        relative_dir: Path,
+        record_id: str,
+        decode: Callable[[bytes], _IdentifiedHybridEvidence],
+        *,
+        identity_error: str,
+    ) -> bytes:
+        """Read evidence through a decoder that checks the raw canonical encoding."""
+        relative_path = relative_dir / f"{_validate_archive_id(record_id)}.json"
+        payload = self._absolute_path(relative_path).read_bytes()
+        if decode(payload).id != record_id:
+            raise ValueError(identity_error)
+        return payload
 
     def _put_hybrid_evidence(
         self,
