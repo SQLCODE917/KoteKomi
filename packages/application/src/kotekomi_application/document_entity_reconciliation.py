@@ -461,9 +461,9 @@ def build_document_entity_reconciliation_preview(
     justifications: list[IdentityMatchJustification] = []
     traces: list[ExtractionStageTrace] = []
     for (record_type, name_key), members_list in sorted(grouped.items()):
-        members = tuple(sorted(members_list, key=_mention_sort_key))
+        members = tuple(sorted(members_list, key=lambda item: item.proposed_change_id))
         method = _match_method(members, name_key)
-        proposed_change_ids = tuple(sorted(item.proposed_change_id for item in members))
+        proposed_change_ids = tuple(item.proposed_change_id for item in members)
         justification = IdentityMatchJustification(
             id=_id(
                 "imj",
@@ -475,7 +475,7 @@ def build_document_entity_reconciliation_preview(
             method=method,
             name_key=name_key,
             proposed_change_ids=proposed_change_ids,
-            evidence=tuple(sorted(members, key=lambda item: item.proposed_change_id)),
+            evidence=members,
         )
         prefix = "act" if record_type == "Actor" else "org"
         record_id = _id(
@@ -508,8 +508,12 @@ def build_document_entity_reconciliation_preview(
         )
         clusters.append(cluster)
         justifications.append(justification)
-        for member in sorted(members, key=lambda item: item.proposed_change_id):
-            status = _decision_status(member, len(members))
+        status = (
+            IdentityDecisionStatus.CLUSTERED
+            if len(members) > 1
+            else IdentityDecisionStatus.SINGLETON
+        )
+        for member in members:
             decision = EntityIdentityDecision(
                 id=_id(
                     "eid",
@@ -829,11 +833,6 @@ def _entity_occurrences(
     return tuple(sorted(occurrences, key=lambda item: item.proposed_change_id))
 
 
-def _mention_sort_key(item: EntityMentionEvidence) -> tuple[str, int, int, str]:
-    location = item.evidence.location
-    return (location.text_view_id, location.start_char, location.end_char, item.proposed_change_id)
-
-
 def _match_method(
     members: tuple[EntityMentionEvidence, ...], canonical_name_key: str
 ) -> IdentityMatchMethod:
@@ -906,13 +905,6 @@ def _entity_type_conflict_diagnostics(
             if record_types == {"Actor", "Organization"}
         )
     )
-
-
-def _decision_status(member: EntityMentionEvidence, member_count: int) -> IdentityDecisionStatus:
-    del member
-    if member_count > 1:
-        return IdentityDecisionStatus.CLUSTERED
-    return IdentityDecisionStatus.SINGLETON
 
 
 def _observed_organization_types(
