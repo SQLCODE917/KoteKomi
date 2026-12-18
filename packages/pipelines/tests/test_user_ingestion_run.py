@@ -470,6 +470,55 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
     assert all(item["authority"] == "derived_diagnostic" for item in traces)
 
 
+@pytest.mark.parametrize(
+    "fault",
+    ("missing-preview", "malformed-preview", "missing-parent"),
+)
+def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    state = tmp_path / "state"
+    extraction = state / "archive" / "extraction"
+    (preview,) = (extraction / "entity-reconciliation-previews").glob("*.json")
+    (report_path,) = (extraction / "document-coverage").glob("*.json")
+    report = hybrid_document_coverage_report_from_bytes(report_path.read_bytes())
+    with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
+        (run,) = repository.list_ingestion_runs()
+        assert run.ingestion_change_set_id is not None
+        change_set = repository.get_ingestion_change_set(run.ingestion_change_set_id)
+    assert change_set is not None
+    assert change_set.proposed_change_ids == report.proposed_change_ids
+
+    expected_error = None
+    if fault == "malformed-preview":
+        preview.write_bytes(b"invalid Preview")
+        expected_error = "HP-9 Preview is not valid JSON.\n"
+    else:
+        preview.unlink()
+    if fault == "missing-parent":
+        parent = sorted((extraction / "standing-fact-plans").glob("*.json"))[0]
+        parent.unlink()
+        expected_error = f"[Errno 2] No such file or directory: '{parent}'\n"
+
+    code = main(["--config", str(config), "ingestions", "artifacts", run.id, "--format", "jsonl"])
+    output = capsys.readouterr()
+    if expected_error is None:
+        assert code == 0
+        assert not output.err
+        record_types = {json.loads(line)["record_type"] for line in output.out.splitlines()}
+        assert "HybridDocumentCoverageReport" in record_types
+        assert "DocumentEntityReconciliationPreview" not in record_types
+        assert "ReconciledDocumentProposalPlan" not in record_types
+    else:
+        assert code == 1
+        assert not output.out
+        assert output.err == expected_error
+
+
 def test_saved_pdf_checkpoint_replays_every_hybrid_stage(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
 ) -> None:

@@ -28,8 +28,6 @@ from kotekomi_application.document_entity_reconciliation import (
     build_reconciled_document_proposal_plan,
     canonical_document_entity_reconciliation_preview_bytes,
     canonical_reconciled_document_proposal_plan_bytes,
-    load_document_entity_reconciliation_preview,
-    load_reconciled_document_proposal_plan,
 )
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageTrace,
@@ -462,9 +460,8 @@ def _load_hybrid_evidence(
     )
     if report_id is None:
         raise ValueError("Ingestion coverage report is missing from the Archive.")
-    report = load_hybrid_document_coverage_report(
-        report_id, cast(HybridDocumentLedger, ledger), archive
-    )
+    hybrid_ledger = cast(HybridDocumentLedger, ledger)
+    report = load_hybrid_document_coverage_report(report_id, hybrid_ledger, archive)
     if report.representation_id != change_set.representation_id:
         raise ValueError("Ingestion coverage report uses the wrong representation.")
     report_bytes = archive.read_hybrid_document_coverage_report(report.id)
@@ -541,25 +538,23 @@ def _load_hybrid_evidence(
             if not all(isinstance(item, str) for item in candidate_model_run_ids):
                 raise ValueError("Hybrid stage output ModelRun IDs are invalid.")
             model_run_ids.update(cast(tuple[str, ...], candidate_model_run_ids))
+    # Coverage replay and the receipt digests bind these Plans to the selected run.
+    plans = tuple(proposal_plans)
     reconciliation = build_document_entity_reconciliation_preview(
-        tuple(proposal_plans),
-        cast(HybridDocumentLedger, ledger),
-        representation_id=report.representation_id,
+        plans, hybrid_ledger, representation_id=report.representation_id
     )
     try:
-        archive.read_document_entity_reconciliation_preview(reconciliation.id)
+        reconciliation_bytes = archive.read_document_entity_reconciliation_preview(
+            reconciliation.id
+        )
     except FileNotFoundError:
         if change_set.proposed_change_ids != report.proposed_change_ids:
             raise ValueError("Ingestion HP-9 reconciliation evidence is missing.") from None
     else:
-        reconciliation = load_document_entity_reconciliation_preview(
-            reconciliation.id,
-            ledger=cast(HybridDocumentLedger, ledger),
-            archive=archive,
-        )
-        reconciliation_bytes = canonical_document_entity_reconciliation_preview_bytes(
+        if reconciliation_bytes != canonical_document_entity_reconciliation_preview_bytes(
             reconciliation
-        )
+        ):
+            raise ValueError("Stored HP-9 Preview no longer matches its parent evidence.")
         evidence.append(
             IngestionEvidenceEntry(
                 "derived",
@@ -572,16 +567,11 @@ def _load_hybrid_evidence(
             )
         )
         document_plan = build_reconciled_document_proposal_plan(
-            reconciliation,
-            tuple(proposal_plans),
-            cast(HybridDocumentLedger, ledger),
+            reconciliation, plans, hybrid_ledger
         )
-        document_plan = load_reconciled_document_proposal_plan(
-            document_plan.id,
-            ledger=cast(HybridDocumentLedger, ledger),
-            archive=archive,
-        )
-        document_plan_bytes = canonical_reconciled_document_proposal_plan_bytes(document_plan)
+        document_plan_bytes = archive.read_reconciled_document_proposal_plan(document_plan.id)
+        if document_plan_bytes != canonical_reconciled_document_proposal_plan_bytes(document_plan):
+            raise ValueError("Stored HP-9 Document Plan no longer matches its parent evidence.")
         if change_set.proposed_change_ids != tuple(
             item.id for item in document_plan.proposed_changes
         ):
