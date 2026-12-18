@@ -38,6 +38,7 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_domain import (
     AnalysisRunState,
+    DocumentRepresentationBundle,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
     IngestionFailureCode,
@@ -623,6 +624,39 @@ def test_standing_fact_replay_uses_the_hp6_checked_by_its_parent_plan(
         assert load_standing_fact_plan(plan.id, ledger, archive) == plan
         with pytest.raises(ValueError, match="does not use canonical encoding"):
             load_standing_fact_plan(plan.id, ledger, archive)
+
+
+def test_standing_fact_replay_uses_the_bundle_checked_by_its_parent_plan(
+    saved_pdf_checkpoint: SavedPdfCheckpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_application.hybrid_proposed_changes import load_hybrid_proposal_plan
+    from kotekomi_application.hybrid_standing_facts import (
+        load_standing_fact_plan,
+        standing_fact_plan_from_bytes,
+    )
+
+    state = saved_pdf_checkpoint.root / "state"
+    archive = LocalArchiveStore(state / "archive")
+    plan_path = min((archive.archive_root / "extraction/standing-fact-plans").glob("*.json"))
+    plan = standing_fact_plan_from_bytes(plan_path.read_bytes())
+    bundle_reads = 0
+
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        read = ledger.get_document_representation_bundle
+
+        def observe(representation_id: str) -> DocumentRepresentationBundle | None:
+            nonlocal bundle_reads
+            bundle_reads += 1
+            return read(representation_id)
+
+        monkeypatch.setattr(ledger, "get_document_representation_bundle", observe)
+        load_hybrid_proposal_plan(plan.parent_plan_id, ledger, archive)
+        parent_read_count = bundle_reads
+        assert parent_read_count > 0
+        bundle_reads = 0
+
+        assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+        assert bundle_reads == parent_read_count
 
 
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(

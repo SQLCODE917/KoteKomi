@@ -69,7 +69,6 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
-from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
 )
@@ -89,8 +88,9 @@ from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalLedger,
     HybridProposalPlan,
     PlannedProposedChange,
+    ReplayedHybridProposalPlan,
     canonical_hybrid_proposal_plan_bytes,
-    load_hybrid_proposal_plan_with_trigger,
+    replay_hybrid_proposal_plan,
     validate_planned_proposed_changes,
 )
 from kotekomi_application.hybrid_standing_fact_model_output import (
@@ -597,8 +597,8 @@ def run_hybrid_standing_fact_plan(
     nli_runtime: NaturalLanguageInferencePort,
 ) -> HybridStandingFactResult:
     """Propose paragraph-local standing facts without writing accepted state."""
-    parent, hp4 = load_hybrid_proposal_plan_with_trigger(command.parent_plan_id, ledger, archive)
-    context = _load_context(parent, hp4, ledger, archive)
+    parent = replay_hybrid_proposal_plan(command.parent_plan_id, ledger, archive)
+    context = _load_context(parent, ledger, archive)
     candidates_by_segment = _eligible_candidates(context)
     source_value_subject_segments = frozenset(
         context.segment_ids[segment.label]
@@ -1003,13 +1003,13 @@ def load_standing_fact_plan(
     plan = standing_fact_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("Standing Fact Plan identity does not match its path.")
-    parent, hp4 = load_hybrid_proposal_plan_with_trigger(plan.parent_plan_id, ledger, archive)
+    parent = replay_hybrid_proposal_plan(plan.parent_plan_id, ledger, archive)
     if (
-        hashlib.sha256(canonical_hybrid_proposal_plan_bytes(parent)).hexdigest()
+        hashlib.sha256(canonical_hybrid_proposal_plan_bytes(parent.plan)).hexdigest()
         != plan.parent_plan_sha256
     ):
         raise ValueError("Standing Fact Plan parent digest is stale.")
-    context = _load_context(parent, hp4, ledger, archive)
+    context = _load_context(parent, ledger, archive)
     if (
         context.mentions.id != plan.mention_preview_id
         or context.mention_preview_sha256 != plan.mention_preview_sha256
@@ -1036,11 +1036,12 @@ def standing_fact_plan_from_bytes(payload: bytes) -> StandingFactPlan:
 
 
 def _load_context(
-    parent: HybridProposalPlan,
-    hp4: HybridEventTriggerPreview,
+    replayed_parent: ReplayedHybridProposalPlan,
     ledger: HybridStandingFactLedger,
     archive: HybridStandingFactArchive,
 ) -> _SourceContext:
+    parent = replayed_parent.plan
+    hp4 = replayed_parent.trigger_preview
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
     mentions = hybrid_extraction_preview_from_bytes(mention_payload)
     mention_sha256 = hashlib.sha256(mention_payload).hexdigest()
@@ -1057,9 +1058,7 @@ def _load_context(
         or reference_sha256 != hp4.reference_preview_sha256
     ):
         raise ValueError("HP-10 HP-2 lineage does not match its pinned bytes.")
-    bundle = ledger.get_document_representation_bundle(parent.representation_id)
-    if bundle is None:
-        raise ValueError("HP-10 authoritative DocumentRepresentationBundle is missing.")
+    bundle = replayed_parent.bundle
     document = ledger.get_document(bundle.representation.document_id)
     if document is None:
         raise ValueError("HP-10 authoritative Document is missing.")

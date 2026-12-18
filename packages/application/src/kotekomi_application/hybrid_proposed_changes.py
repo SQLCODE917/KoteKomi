@@ -251,6 +251,13 @@ class HybridProposalResult:
 
 
 @dataclass(frozen=True)
+class ReplayedHybridProposalPlan:
+    plan: HybridProposalPlan
+    trigger_preview: HybridEventTriggerPreview
+    bundle: DocumentRepresentationBundle
+
+
+@dataclass(frozen=True)
 class _Lineage:
     preview: HybridEventSemanticsPreview
     hp4_preview_id: str
@@ -692,16 +699,15 @@ def load_hybrid_proposal_plan(
     archive: HybridProposalArchive,
 ) -> HybridProposalPlan:
     """Reload a canonical Plan and replay the parent and source evidence it records."""
-    plan, _ = load_hybrid_proposal_plan_with_trigger(plan_id, ledger, archive)
-    return plan
+    return replay_hybrid_proposal_plan(plan_id, ledger, archive).plan
 
 
-def load_hybrid_proposal_plan_with_trigger(
+def replay_hybrid_proposal_plan(
     plan_id: str,
     ledger: HybridProposalLedger,
     archive: HybridProposalArchive,
-) -> tuple[HybridProposalPlan, HybridEventTriggerPreview]:
-    """Replay the Proposal Plan and return the trigger checked through its HP-6 parent."""
+) -> ReplayedHybridProposalPlan:
+    """Reload a Plan with the source evidence checked in the caller's snapshot."""
     payload = archive.read_hybrid_proposal_plan(plan_id)
     plan = hybrid_proposal_plan_from_bytes(payload)
     if plan.id != plan_id:
@@ -710,7 +716,7 @@ def load_hybrid_proposal_plan_with_trigger(
     rebuilt = _build_plan_from_lineage(lineage)
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
-    return plan, lineage.triggers
+    return ReplayedHybridProposalPlan(plan, lineage.triggers, lineage.bundle)
 
 
 def _load_lineage(
@@ -738,6 +744,8 @@ def _load_lineage(
     bundle = ledger.get_document_representation_bundle(preview.representation_id)
     if bundle is None:
         raise ValueError("HP-7 authoritative DocumentRepresentationBundle is missing.")
+    if bundle.representation.id != preview.representation_id:
+        raise ValueError("HP-7 authoritative representation identity does not match HP-6.")
     document = ledger.get_document(bundle.representation.document_id)
     if document is None:
         raise ValueError("HP-7 authoritative Document is missing.")
