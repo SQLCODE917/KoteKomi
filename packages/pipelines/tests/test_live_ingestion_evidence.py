@@ -108,6 +108,14 @@ def _expect_terminal(terminal: int, *markers: str) -> None:
     raise AssertionError(f"Expected terminal to show {markers!r}; read {output[-3000:]!r}")
 
 
+def _receipt_with_altered_diagnostics(payload: bytes) -> bytes:
+    receipt = hybrid_paragraph_receipt_from_bytes(payload)
+    changed = receipt.stages[0].model_copy(update={"diagnostics": ("altered after publication",)})
+    return canonical_hybrid_paragraph_receipt_bytes(
+        receipt.model_copy(update={"stages": (changed, *receipt.stages[1:])})
+    )
+
+
 def _pause_at_second_paragraph(
     paused: ProcessGate,
     resume: ProcessGate,
@@ -359,17 +367,8 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 )
                 raw_receipt = receipt_path.read_bytes()
                 assert hashlib.sha256(raw_receipt).hexdigest() == checkpoint.receipt_sha256
-                receipt = hybrid_paragraph_receipt_from_bytes(raw_receipt)
-                altered_stage = receipt.stages[0].model_copy(
-                    update={"diagnostics": ("altered after publication",)}
-                )
-                altered_receipt = receipt.model_copy(
-                    update={"stages": (altered_stage, *receipt.stages[1:])}
-                )
                 try:
-                    receipt_path.write_bytes(
-                        canonical_hybrid_paragraph_receipt_bytes(altered_receipt)
-                    )
+                    receipt_path.write_bytes(_receipt_with_altered_diagnostics(raw_receipt))
                     os.write(terminal, b"r")
                     await asyncio.to_thread(
                         _expect_terminal,
@@ -401,8 +400,29 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             assert len(retained) == 2
             assert retained[0].text == first.profile.text and artifact in retained[0].artifacts
             settled_ledger_bytes = ledger.read_bytes()
+            sibling_context = retained[1].context
+            assert sibling_context is not None and sibling_context.receipt_id is not None
+            sibling_receipt = receipt_path.with_name(f"{sibling_context.receipt_id}.json")
+            sibling_bytes = sibling_receipt.read_bytes()
+            try:
+                sibling_receipt.write_bytes(_receipt_with_altered_diagnostics(sibling_bytes))
+                os.write(terminal, b"r")
+                await asyncio.to_thread(
+                    _expect_terminal,
+                    terminal,
+                    "Saved evidence unavailable",
+                    "Paragraph receipt digest does not match coverage",
+                )
+            finally:
+                sibling_receipt.write_bytes(sibling_bytes)
             os.write(terminal, b"r")
             await asyncio.to_thread(_expect_terminal, terminal, "Run settled", *witness)
+            os.write(terminal, b"]")
+            await asyncio.to_thread(
+                _expect_terminal, terminal, "Paragraph 2/2", "Caleb and Miriam made progress."
+            )
+            os.write(terminal, b"[")
+            await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 1/2", *witness)
             os.write(terminal, b"q")
             assert await asyncio.to_thread(reader.wait, 5) == 0
             assert ledger.read_bytes() == settled_ledger_bytes

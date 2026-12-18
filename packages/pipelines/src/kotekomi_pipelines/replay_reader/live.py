@@ -191,7 +191,7 @@ def finalize_stopped_ingestion(
 
 def _refresh_bound_paragraph(
     ledger_path: Path, archive_path: Path, opened: ParagraphInput
-) -> tuple[ParagraphSnapshot, bool]:
+) -> tuple[tuple[ParagraphSnapshot, ...], bool]:
     context = opened.context
     if context is None or context.receipt_id is None:
         raise ValueError("The opened paragraph has no Run-bound receipt.")
@@ -205,6 +205,7 @@ def _refresh_bound_paragraph(
     )
     if running is not None:
         paragraph, total = running
+        paragraphs = (paragraph,)
     else:
         with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
             run = ledger.get_ingestion_run(run_id)
@@ -232,11 +233,11 @@ def _refresh_bound_paragraph(
         on_snapshot=snapshots.append,
         show_composition=running is None,
     )
-    presenter.replay_stored((paragraph,), paragraph.ordinal, document_total=total)
-    snapshot = snapshots[-1]
-    if snapshot.error is not None:
-        raise ValueError(snapshot.error)
-    return snapshot, running is not None
+    presenter.replay_stored(paragraphs, None, document_total=total, emit_progress=False)
+    opened_snapshot = next(snapshot for snapshot in snapshots if snapshot.ordinal == opened.ordinal)
+    if opened_snapshot.error is not None:
+        raise ValueError(opened_snapshot.error)
+    return tuple(snapshots), running is not None
 
 
 def replay_paragraphs(

@@ -125,6 +125,7 @@ class PhasePane(Static):
 
 
 Operation = Callable[[Callable[[ParagraphSnapshot], None], MessageStream, MessageStream], int]
+CheckpointReader = Callable[[], tuple[tuple[ParagraphSnapshot, ...], bool]]
 
 
 class ReplayApp(App[int]):
@@ -176,7 +177,7 @@ class ReplayApp(App[int]):
         clipboard: InspectionClipboardPort | None = None,
         initial_witness: InspectionRecord | None = None,
         running_checkpoint: bool = False,
-        refresh_checkpoint: Callable[[], tuple[ParagraphSnapshot, bool]] | None = None,
+        refresh_checkpoint: CheckpointReader | None = None,
     ) -> None:
         super().__init__()
         self.operation = operation
@@ -367,6 +368,7 @@ class ReplayApp(App[int]):
         if (
             not self._running_checkpoint
             or self._read_checkpoint is None
+            or self.current is None
             or not self.finished
             or self._refreshing_checkpoint
         ):
@@ -376,9 +378,7 @@ class ReplayApp(App[int]):
         self._run_checkpoint_refresh(self._read_checkpoint)
 
     @work(group="checkpoint_refresh")
-    async def _run_checkpoint_refresh(
-        self, read: Callable[[], tuple[ParagraphSnapshot, bool]]
-    ) -> None:
+    async def _run_checkpoint_refresh(self, read: CheckpointReader) -> None:
         try:
             checkpoint = await asyncio.to_thread(read)
         except Exception as error:
@@ -389,11 +389,16 @@ class ReplayApp(App[int]):
         self._refreshing_checkpoint = False
         if checkpoint is not None:
             self._checkpoint_error = ""
-            snapshot, self._running_checkpoint = checkpoint
-            self.on_paragraph_changed(ParagraphChanged(snapshot))
+            snapshots, self._running_checkpoint = checkpoint
+            for snapshot in snapshots:
+                if snapshot.ordinal in self.snapshots:
+                    self._retain_witness(snapshot)
+                self.snapshots[snapshot.ordinal] = snapshot
+            self.latest = max(self.snapshots)
+            if not self._running_checkpoint:
+                self.following = False
             self.refresh_bindings()
-        else:
-            self._refresh_view()
+        self._refresh_view()
         self._refresh_status()
 
     def _composition_failure(self) -> CompositionFailure | None:
