@@ -579,18 +579,25 @@ def build_reconciled_document_proposal_plan(
         for proposed_change_id in cluster.member_proposed_change_ids
     }
     record_mapping: dict[str, str] = {}
+    decision_ids_by_cluster: dict[str, list[str]] = defaultdict(list)
     for decision in preview.decisions:
         prior = record_mapping.setdefault(
             decision.original_record_id, decision.reconciled_record_id
         )
         if prior != decision.reconciled_record_id:
             raise ValueError("HP-9 assigned one original record to conflicting clusters.")
+        decision_ids_by_cluster[decision.cluster_id].append(decision.id)
     provenance_id = _id("prv", DOCUMENT_PROPOSAL_ACTIVITY_TYPE, preview.id)
     final_changes: list[PlannedProposedChange] = []
     for cluster in preview.clusters:
         members = tuple(raw_changes[item] for item in cluster.member_proposed_change_ids)
         proposed_json = _cluster_proposed_json(
-            cluster, members, justification_by_id[cluster.justification_id], preview, record_mapping
+            cluster,
+            members,
+            justification_by_id[cluster.justification_id],
+            preview_id=preview.id,
+            decision_ids=decision_ids_by_cluster[cluster.id],
+            record_mapping=record_mapping,
         )
         final_changes.append(_planned_change(provenance_id, members[0], proposed_json))
     for change in raw_changes.values():
@@ -969,7 +976,9 @@ def _cluster_proposed_json(
     cluster: EntityIdentityCluster,
     members: tuple[PlannedProposedChange, ...],
     justification: IdentityMatchJustification,
-    preview: DocumentEntityReconciliationPreview,
+    *,
+    preview_id: str,
+    decision_ids: list[str],
     record_mapping: dict[str, str],
 ) -> dict[str, JsonValue]:
     member_evidence = tuple(
@@ -1010,7 +1019,6 @@ def _cluster_proposed_json(
     record_json = cast(
         dict[str, JsonValue], record.model_dump(mode="json", exclude={"created_at", "updated_at"})
     )
-    decisions = tuple(item for item in preview.decisions if item.cluster_id == cluster.id)
     return cast(
         dict[str, JsonValue],
         {
@@ -1019,10 +1027,10 @@ def _cluster_proposed_json(
             "record": record_json,
             "evidence": cast(JsonValue, member_evidence[0].model_dump(mode="json")),
             "identity_reconciliation": {
-                "preview_id": preview.id,
+                "preview_id": preview_id,
                 "cluster_id": cluster.id,
                 "justification_id": cluster.justification_id,
-                "decision_ids": sorted(item.id for item in decisions),
+                "decision_ids": decision_ids,
                 "member_proposed_change_ids": list(cluster.member_proposed_change_ids),
                 "member_record_ids": list(cluster.member_record_ids),
                 "mention_evidence": [

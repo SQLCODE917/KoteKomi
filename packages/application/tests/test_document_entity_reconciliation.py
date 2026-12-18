@@ -137,6 +137,7 @@ def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
     assert organization.id == cluster.record_id
     assert organization.organization_type is None
     reconciliation = cast(dict[str, JsonValue], entity.proposed_json["identity_reconciliation"])
+    assert reconciliation["decision_ids"] == [item.id for item in preview.decisions]
     assert reconciliation["mention_evidence"] == [
         _evidence(0, "Anthropic"),
         _evidence(TEXT.rindex("Anthropic"), "Anthropic"),
@@ -352,6 +353,9 @@ def test_actor_and_organization_with_same_label_remain_separate() -> None:
     for change in plan.proposed_changes:
         original = originals[cast(str, change.proposed_json["record_type"])]
         reconciliation = cast(dict[str, JsonValue], change.proposed_json["identity_reconciliation"])
+        assert reconciliation["decision_ids"] == [
+            item.id for item in preview.decisions if item.proposed_change_id == original.id
+        ]
         assert reconciliation["mention_evidence"] == [original.proposed_json["evidence"]]
         assert reconciliation["member_hybrid_lineage"] == [
             {
