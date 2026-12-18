@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
+import pytest
 from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
@@ -168,6 +169,20 @@ def _portable_journey(tmp_path: Path) -> Journey:
     return journey
 
 
+@pytest.fixture(scope="module")
+def portable_capture(tmp_path_factory: pytest.TempPathFactory) -> Journey:
+    return _portable_journey(tmp_path_factory.mktemp("portable-composition"))
+
+
+@pytest.fixture
+def portable_journey(tmp_path: Path, portable_capture: Journey) -> Journey:
+    journey = Journey(tmp_path)
+    journey.prepare()
+    shutil.copytree(portable_capture.state, journey.state)
+    journey.run_id = portable_capture.run_id
+    return journey
+
+
 def _add_gap_paragraph(journey: Journey, archive: LocalArchiveStore) -> None:
     """Add one explicit gap paragraph with captured HP-1 evidence and later stages off."""
     with sqlite_ledger_transaction(journey.ledger) as ledger:
@@ -309,7 +324,7 @@ def _create_portable_run(
         assert ledger.complete_ingestion_run_if_running(terminal)
 
 
-def _event_evidence(journey: Journey) -> tuple[list[int], list[_Event]]:
+def _event_evidence(journey: Journey) -> tuple[tuple[int, ...], tuple[_Event, ...]]:
     paragraphs = load_paragraph_inputs(
         journey.ledger, journey.archive, ingestion_run_id=journey.run_id
     )
@@ -327,7 +342,14 @@ def _event_evidence(journey: Journey) -> tuple[list[int], list[_Event]]:
         counts.append(len(profile.events))
         digest = hashlib.sha256(paragraph.text.encode()).hexdigest()
         events.extend(_Event(event.event_id, paragraph.ordinal, digest) for event in profile.events)
-    return counts, events
+    return tuple(counts), tuple(events)
+
+
+@pytest.fixture(scope="module")
+def portable_event_evidence(
+    portable_capture: Journey,
+) -> tuple[tuple[int, ...], tuple[_Event, ...]]:
+    return _event_evidence(portable_capture)
 
 
 def _compose_established(journey: Journey) -> None:
@@ -372,11 +394,13 @@ def _save_held(store: CompositionOutcomeStore, event: _Event) -> None:
     )
 
 
-def test_portable_mixed_outcomes_are_reported(tmp_path: Path) -> None:
+def test_portable_mixed_outcomes_are_reported(
+    portable_journey: Journey, portable_event_evidence: tuple[tuple[int, ...], tuple[_Event, ...]]
+) -> None:
     """A clean-checkout retained run shows composed, held, missing, and no-Event evidence."""
-    journey = _portable_journey(tmp_path)
-    counts, events = _event_evidence(journey)
-    assert counts == [8, 16, 0]
+    journey = portable_journey
+    counts, events = portable_event_evidence
+    assert counts == (8, 16, 0)
     assert len(events) == EXPECTED_EVENTS
     assert all(event.paragraph_ordinal != GAP_ORDINAL for event in events)
 
@@ -424,10 +448,12 @@ def test_portable_mixed_outcomes_are_reported(tmp_path: Path) -> None:
     assert all(3 not in row["paragraphs"] for row in payload["events"])
 
 
-def test_portable_invalid_evidence_is_actionable_and_not_repaired(tmp_path: Path) -> None:
+def test_portable_invalid_evidence_is_actionable_and_not_repaired(
+    portable_journey: Journey, portable_event_evidence: tuple[tuple[int, ...], tuple[_Event, ...]]
+) -> None:
     """Malformed and mismatched portable evidence is invalid; unrelated files are ignored."""
-    journey = _portable_journey(tmp_path)
-    _, events = _event_evidence(journey)
+    journey = portable_journey
+    _, events = portable_event_evidence
     malformed_event, mismatched_event = events[0], events[1]
     outcomes = journey.state / "composition-outcomes"
     outcomes.mkdir(parents=True)
@@ -479,9 +505,9 @@ def test_portable_invalid_evidence_is_actionable_and_not_repaired(tmp_path: Path
     assert not (outcomes / f"{MISSING_EVENT}.json").exists()
 
 
-def test_portable_newer_saved_outcome_is_reported_as_current(tmp_path: Path) -> None:
+def test_portable_newer_saved_outcome_is_reported_as_current(portable_journey: Journey) -> None:
     """A later saved outcome replaces the earlier result without historical claims."""
-    journey = _portable_journey(tmp_path)
+    journey = portable_journey
     _compose_established(journey)
     store = CompositionOutcomeStore(journey.state / "composition-outcomes")
     current = store.load(COMPOSED_EVENT)
