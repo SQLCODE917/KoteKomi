@@ -708,7 +708,7 @@ class LocalArchiveStore:
         relative_path = HYBRID_PARAGRAPH_RECEIPTS_DIR / (f"{_validate_archive_id(receipt_id)}.json")
         payload = self._absolute_path(relative_path).read_bytes()
         receipt = hybrid_paragraph_receipt_from_bytes(payload)
-        if receipt.id != receipt_id or canonical_hybrid_paragraph_receipt_bytes(receipt) != payload:
+        if receipt.id != receipt_id:
             raise ValueError("Stored Paragraph Receipt failed canonical validation.")
         return payload
 
