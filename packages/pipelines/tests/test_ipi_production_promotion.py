@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -182,25 +183,42 @@ def _seed_capture(journey: Journey, *, overlay: Path | None = None) -> None:
     journey.run_id = RUN
 
 
-def _journey(tmp_path: Path, trigger: str) -> Journey:
-    journey = Journey(tmp_path)
-    _seed_capture(journey)
-    paragraphs = load_paragraph_inputs(journey.ledger, journey.archive, ingestion_run_id=RUN)
-    events = [
-        event
-        for paragraph in paragraphs
-        for event in build_profile(
+@dataclass(frozen=True)
+class _CapturedEventInput:
+    state: Path
+    event_ids: dict[str, tuple[str, ...]]
+
+
+@pytest.fixture(scope="module")
+def captured_event_input(tmp_path_factory: pytest.TempPathFactory) -> _CapturedEventInput:
+    capture = Journey(tmp_path_factory.mktemp("ipi-captured-event-input"))
+    _seed_capture(capture)
+    paragraphs = load_paragraph_inputs(capture.ledger, capture.archive, ingestion_run_id=RUN)
+    matches: dict[str, list[str]] = {}
+    for paragraph in paragraphs:
+        profile = build_profile(
             text=paragraph.text,
             representation_id=paragraph.representation_id,
             paragraph_node_id=paragraph.paragraph_node_id,
             node_start_char=paragraph.node_start_char,
             stage_outputs=paragraph.stage_outputs,
             bundle=paragraph.bundle,
-        ).events
-        if event.trigger_span.text == trigger
-    ]
-    assert len(events) == 1
-    journey.event_id = events[0].event_id
+        )
+        for event in profile.events:
+            matches.setdefault(event.trigger_span.text, []).append(event.event_id)
+
+    return _CapturedEventInput(
+        capture.state, {trigger: tuple(ids) for trigger, ids in matches.items()}
+    )
+
+
+def _journey(tmp_path: Path, trigger: str, captured: _CapturedEventInput) -> Journey:
+    journey = Journey(tmp_path)
+    shutil.copytree(captured.state, journey.state)
+    journey.run_id = RUN
+    ids = captured.event_ids.get(trigger, ())
+    assert len(ids) == 1, (trigger, ids)
+    journey.event_id = ids[0]
     return journey
 
 
@@ -262,9 +280,14 @@ def _overlay_capture_token(
 
 @pytest.mark.parametrize(("predicate", "subject", "object_text", "time"), CASES)
 def test_captured_input_packet_to_replay(
-    tmp_path: Path, predicate: str, subject: str, object_text: str, time: str | None
+    tmp_path: Path,
+    captured_event_input: _CapturedEventInput,
+    predicate: str,
+    subject: str,
+    object_text: str,
+    time: str | None,
 ) -> None:
-    journey = _journey(tmp_path, predicate)
+    journey = _journey(tmp_path, predicate, captured_event_input)
     packet = journey.packet()
     assert packet.subject_text == subject
     if predicate == "agreement":
@@ -448,9 +471,11 @@ def test_captured_input_packet_to_replay(
     assert records[-1].data["proposals"] == [{"id": proposal.id, "review_status": "pending"}]
 
 
-def test_disconnected_authorization_holds_to_saved_replay(tmp_path: Path) -> None:
+def test_disconnected_authorization_holds_to_saved_replay(
+    tmp_path: Path, captured_event_input: _CapturedEventInput
+) -> None:
     """A token inside the action attached elsewhere must prevent completion."""
-    journey = _journey(tmp_path, "authorized")
+    journey = _journey(tmp_path, "authorized", captured_event_input)
     _overlay_capture_token(
         journey, token_id="t76", dependency_relation="advmod", head_token_id="t71"
     )
@@ -538,9 +563,11 @@ def test_disconnected_authorization_holds_to_saved_replay(tmp_path: Path) -> Non
     assert records[-1].data.get("assertion_status") is None
 
 
-def test_mixed_blocker_keeps_the_earlier_hold_authoritative(tmp_path: Path) -> None:
+def test_mixed_blocker_keeps_the_earlier_hold_authoritative(
+    tmp_path: Path, captured_event_input: _CapturedEventInput
+) -> None:
     """An unsupported trigger oblique remains authoritative over the new preview."""
-    journey = _journey(tmp_path, "authorized")
+    journey = _journey(tmp_path, "authorized", captured_event_input)
     _overlay_capture_token(journey, token_id="t64", dependency_relation="obl", head_token_id="t71")
     packet = journey.packet()
 
@@ -602,9 +629,10 @@ def test_mixed_blocker_keeps_the_earlier_hold_authoritative(tmp_path: Path) -> N
 
 def test_indirect_object_selection_does_not_activate_the_governed_action_hold(
     tmp_path: Path,
+    captured_event_input: _CapturedEventInput,
 ) -> None:
     """An indirect-object-only selection keeps the existing composition behavior."""
-    journey = _journey(tmp_path, "authorized")
+    journey = _journey(tmp_path, "authorized", captured_event_input)
     _overlay_capture_token(journey, token_id="t73", dependency_relation="iobj", head_token_id="t71")
     packet = journey.packet()
 
@@ -631,11 +659,14 @@ def test_indirect_object_selection_does_not_activate_the_governed_action_hold(
 
 @pytest.mark.parametrize("failure_stage", ["decision", "proposal", "outcome"])
 def test_captured_time_journey_preserves_transaction_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
+    tmp_path: Path,
+    captured_event_input: _CapturedEventInput,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
 ) -> None:
     from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 
-    journey = _journey(tmp_path, "established")
+    journey = _journey(tmp_path, "established", captured_event_input)
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         target_count = len(ledger.list_evidence_targets())
         proposal_ids = {p.id for p in ledger.list_proposed_changes()}
@@ -841,7 +872,7 @@ def test_wikidata_snapshot_only_supplements_the_packet(
 
 
 def test_announcement_requires_reviewed_evidence_for_the_full_clause(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, captured_event_input: _CapturedEventInput, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Reopening a shorter pre-change review must not extend its approved evidence."""
     from kotekomi_application import EventConstructionReviewError
@@ -851,7 +882,7 @@ def test_announcement_requires_reviewed_evidence_for_the_full_clause(
     def absent_in_old_packet(**_kwargs: object) -> None:
         return None
 
-    journey = _journey(tmp_path, "announced")
+    journey = _journey(tmp_path, "announced", captured_event_input)
     with monkeypatch.context() as old:
         old.setattr(event_review_workflow, "derive_clause_content", absent_in_old_packet)
 
