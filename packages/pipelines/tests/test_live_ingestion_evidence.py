@@ -146,22 +146,22 @@ def _pause_before_later_paragraphs(
                         f"The terminal test did not release paragraph {snapshot.ordinal + 1}."
                     )
 
-    def propose_one_name(
+    def propose_fixture_names(
         proposer: _FixtureMentionProposer, request: MentionProposalInput
     ) -> MentionProposalBatch:
         batch = fixture_propose(proposer, request)
-        name = "Miss Pross"
         return replace(
             batch,
             proposals=tuple(
                 MentionProposal(segment.label, name, 0, len(name), ("person",))
                 for segment in request.source_segments
+                for name in ("Miss Pross", "Caleb")
                 if segment.exact_text.startswith(name)
             ),
         )
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_FixtureMentionProposer, "propose", propose_one_name)
+        patch.setattr(_FixtureMentionProposer, "propose", propose_fixture_names)
         patch.setattr(ingestion_worker, "send_event", publish)
         ingestion_worker.run_ingestion_worker(request, connection)
 
@@ -211,13 +211,15 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     spawn = multiprocessing.get_context("spawn")
     paused, resume = spawn.Event(), spawn.Event()
     third_paused, resume_third = spawn.Event(), spawn.Event()
-    second_visible, completed = Event(), Event()
+    second_visible, third_visible, completed = Event(), Event(), Event()
 
     class ObservedReplay(ReplayApp):
         def on_paragraph_changed(self, event: ParagraphChanged) -> None:
             super().on_paragraph_changed(event)
             if event.snapshot.ordinal == 1:
                 second_visible.set()
+            elif event.snapshot.ordinal == 2:
+                third_visible.set()
 
         def on_operation_finished(self, event: OperationFinished) -> None:
             super().on_operation_finished(event)
@@ -411,6 +413,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
 
                 resume.set()
                 assert await asyncio.to_thread(third_paused.wait, 45)
+                assert await asyncio.to_thread(third_visible.wait, 10)
                 assert not resume_third.is_set() and not app.finished
                 with sqlite_ledger_transaction(ledger, create=False) as repository:
                     assert repository.get_ingestion_run(run_id) == run
@@ -441,6 +444,30 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     )
                 finally:
                     active_sibling.write_bytes(active_sibling_bytes)
+                os.write(terminal, b"r")
+                await asyncio.to_thread(
+                    _expect_terminal, terminal, "Ledger recorded the Run as running", *witness
+                )
+                second_profile = app.snapshots[1].profile
+                second_record = next(
+                    item
+                    for item in second_profile.records
+                    if item.stage == MENTIONS and item.spans and item.spans[0].text == "Caleb"
+                )
+                mention_stage = hybrid_paragraph_receipt_from_bytes(active_sibling_bytes).stages[0]
+                assert mention_stage.stage_id.value == MENTIONS
+                second_witness = (
+                    'Source: "Caleb"',
+                    "Range: 0:5",
+                    f"Record: {second_record.record_id}",
+                    f"Archive evidence · {mention_stage.output_id}",
+                    f"IngestionRun: {run_id}",
+                    f"SHA-256: {mention_stage.output_sha256}",
+                )
+                os.write(terminal, b"]")
+                await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 2/3")
+                os.write(terminal, b"n")
+                await asyncio.to_thread(_expect_terminal, terminal, *second_witness)
                 unbound = await asyncio.to_thread(
                     reopen, "--ingestion-run", run_id, "--paragraph", "3"
                 )
@@ -475,8 +502,18 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             finally:
                 sibling_receipt.write_bytes(sibling_bytes)
             os.write(terminal, b"r")
-            await asyncio.to_thread(_expect_terminal, terminal, "Run settled", *witness)
-            await asyncio.to_thread(_browse_two_paragraphs, terminal, *witness)
+            await asyncio.to_thread(
+                _expect_terminal, terminal, "Run settled", "Paragraph 2/3", *second_witness
+            )
+            os.write(terminal, b"]")
+            await asyncio.to_thread(
+                _expect_terminal,
+                terminal,
+                "Paragraph 3/3",
+                "Mrs. Reynolds and Mr. Darcy led the way.",
+            )
+            os.write(terminal, b"[")
+            await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 2/3", *second_witness)
             os.write(terminal, b"q")
             assert await asyncio.to_thread(reader.wait, 5) == 0
             with _open_replay_terminal(tmp_path, copied_summary) as (opened, reopened_reader):

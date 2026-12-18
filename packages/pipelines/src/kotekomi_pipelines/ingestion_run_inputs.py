@@ -9,7 +9,7 @@ from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerRepository, sqlite_
 from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.ingestion_inspection_reader import (
     load_run_inspection_paragraphs,
-    load_running_inspection_paragraphs,
+    load_selected_inspection_paragraphs,
 )
 
 
@@ -45,17 +45,17 @@ def load_ingestion_run_inputs(
         )
 
 
-def load_running_ingestion_paragraphs(
+def load_selected_ingestion_paragraphs(
     ledger_path: Path,
     archive_path: Path,
     *,
     ingestion_run_id: str,
     ordinal: int | None,
     paragraph_node_id: str | None,
-    include_linked: bool = False,
-) -> tuple[tuple[ParagraphInput, ...], int] | None:
+    refresh: bool = False,
+) -> tuple[tuple[ParagraphInput, ...], int | None]:
     with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
-        return load_running_inspection_paragraphs(
+        return load_selected_inspection_paragraphs(
             ingestion_run_id,
             str(ledger_path.parent),
             ledger,
@@ -63,5 +63,5 @@ def load_running_ingestion_paragraphs(
             ordinal=ordinal,
             paragraph_node_id=paragraph_node_id,
             archive_root=inspection_archive_root(ledger_path, archive_path),
-            include_linked=include_linked,
+            refresh=refresh,
         )

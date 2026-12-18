@@ -192,11 +192,25 @@ def load_run_inspection_paragraphs(
     archive_root: str | None = None,
 ) -> tuple[ParagraphInput, ...]:
     """Use one verified coverage report to load the selected run's paragraphs in source order."""
-    run = _require_inspection_run(ingestion_run_id, ledger)
+    return _load_covered_run_paragraphs(
+        _require_inspection_run(ingestion_run_id, ledger),
+        state_root,
+        ledger,
+        archive,
+        archive_root=archive_root,
+    )
+
+
+def _load_covered_run_paragraphs(
+    run: IngestionRun,
+    state_root: str,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+    *,
+    archive_root: str | None,
+) -> tuple[ParagraphInput, ...]:
     if run.ingestion_change_set_id is None:
-        raise ValueError(
-            f"IngestionRun {ingestion_run_id} has no completed Hybrid coverage report."
-        )
+        raise ValueError(f"IngestionRun {run.id} has no completed Hybrid coverage report.")
     report = _read_inspection_coverage(run, ledger, archive)
     if not report.records:
         return ()
@@ -207,7 +221,7 @@ def load_run_inspection_paragraphs(
     for record in report.records:
         paragraph = _load_covered_paragraph(
             InspectParagraphInput(
-                ingestion_run_id=ingestion_run_id,
+                ingestion_run_id=run.id,
                 paragraph_node_id=record.paragraph_node_id,
                 state_root=state_root,
                 archive_root=archive_root,
@@ -225,7 +239,7 @@ def load_run_inspection_paragraphs(
     return tuple(paragraphs)
 
 
-def load_running_inspection_paragraphs(
+def load_selected_inspection_paragraphs(
     ingestion_run_id: str,
     state_root: str,
     ledger: RunningInspectionLedger,
@@ -234,12 +248,39 @@ def load_running_inspection_paragraphs(
     ordinal: int | None,
     paragraph_node_id: str | None,
     archive_root: str | None,
-    include_linked: bool = False,
-) -> tuple[tuple[ParagraphInput, ...], int] | None:
-    """Read the selected running paragraph and, on refresh, its committed siblings."""
+    refresh: bool = False,
+) -> tuple[tuple[ParagraphInput, ...], int | None]:
+    """Choose receipt links or completed coverage within the caller's Ledger snapshot."""
     run = _require_inspection_run(ingestion_run_id, ledger)
-    if run.status is not IngestionRunStatus.RUNNING:
-        return None
+    if run.status is IngestionRunStatus.RUNNING:
+        return _load_running_inspection_paragraphs(
+            run,
+            state_root,
+            ledger,
+            archive,
+            ordinal=ordinal,
+            paragraph_node_id=paragraph_node_id,
+            archive_root=archive_root,
+            include_linked=refresh,
+        )
+    if refresh and run.status is not IngestionRunStatus.CAPTURED:
+        raise ValueError(run.safe_failure_message or "The IngestionRun has not settled.")
+    return _load_covered_run_paragraphs(
+        run, state_root, ledger, archive, archive_root=archive_root
+    ), None
+
+
+def _load_running_inspection_paragraphs(
+    run: IngestionRun,
+    state_root: str,
+    ledger: RunningInspectionLedger,
+    archive: IngestionObservabilityArchive,
+    *,
+    ordinal: int | None,
+    paragraph_node_id: str | None,
+    archive_root: str | None,
+    include_linked: bool,
+) -> tuple[tuple[ParagraphInput, ...], int]:
     if ordinal is None and paragraph_node_id is None:
         raise ValueError("Running ingestion replay requires one selected paragraph.")
     linked = ledger.list_ingestion_paragraph_checkpoints(run.id) if include_linked else ()

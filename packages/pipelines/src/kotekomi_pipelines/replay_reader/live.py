@@ -50,13 +50,12 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.ingestion_runs import UtcIngestionRunClock
 from kotekomi_application.inspection_session import InspectionSession
-from kotekomi_domain import IngestionRun, IngestionRunStatus
+from kotekomi_domain import IngestionRun
 
 from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
-    load_ingestion_run_inputs,
-    load_running_ingestion_paragraphs,
+    load_selected_ingestion_paragraphs,
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
@@ -215,28 +214,14 @@ def _refresh_bound_paragraph(
     context = opened.context
     if context is None or context.receipt_id is None:
         raise ValueError("The opened paragraph has no Run-bound receipt.")
-    run_id = context.ingestion_run_id
-    running = load_running_ingestion_paragraphs(
+    paragraphs, running_document_total = load_selected_ingestion_paragraphs(
         ledger_path,
         archive_path,
-        ingestion_run_id=run_id,
+        ingestion_run_id=context.ingestion_run_id,
         ordinal=opened.ordinal,
         paragraph_node_id=opened.paragraph_node_id,
-        include_linked=True,
+        refresh=True,
     )
-    if running is not None:
-        paragraphs, running_document_total = running
-    else:
-        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
-            run = ledger.get_ingestion_run(run_id)
-            if run is None or run.id != run_id:
-                raise ValueError(f"The opened IngestionRun {run_id} is unavailable.")
-            if run.status is not IngestionRunStatus.CAPTURED:
-                raise ValueError(run.safe_failure_message or "The IngestionRun has not settled.")
-            paragraphs = load_ingestion_run_inputs(
-                ledger_path, archive_path, ingestion_run_id=run_id, ledger=ledger
-            )
-        running_document_total = None
 
     paragraph = next((p for p in paragraphs if p.ordinal == opened.ordinal), None)
     if (
@@ -255,7 +240,7 @@ def _refresh_bound_paragraph(
     opened_snapshot = next(snapshot for snapshot in snapshots if snapshot.ordinal == opened.ordinal)
     if opened_snapshot.error is not None:
         raise ValueError(opened_snapshot.error)
-    return snapshots, running is not None
+    return snapshots, running_document_total is not None
 
 
 def replay_paragraphs(
@@ -378,25 +363,22 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             if run_id is not None and run_id != summary.context.ingestion_run_id:
                 raise ValueError("The copied witness belongs to a different IngestionRun.")
             run_id = summary.context.ingestion_run_id
-        running = None
         if run_id is not None and (select_ordinal is not None or summary is not None):
-            running = load_running_ingestion_paragraphs(
+            paragraphs, running_document_total = load_selected_ingestion_paragraphs(
                 storage.ledger_path,
                 storage.archive_path,
                 ingestion_run_id=run_id,
                 ordinal=select_ordinal,
                 paragraph_node_id=None if summary is None else summary.source.paragraph_node_id,
             )
-        if running is None:
+        else:
             paragraphs = load_paragraph_inputs(
                 storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
             )
-        else:
-            paragraphs, running_document_total = running
         if summary is not None:
             snapshots = (
                 _project_saved_paragraphs(storage.ledger_path, storage.archive_path, paragraphs)
-                if running is None and not args.plain and _is_interactive(sys.stdout)
+                if running_document_total is None and not args.plain and _is_interactive(sys.stdout)
                 else ()
             )
             ordinal, witness = resolve_copied_witness(
