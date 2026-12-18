@@ -10,6 +10,7 @@ import pytest
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
     HybridDocumentArchive,
+    HybridDocumentClosureInput,
     HybridDocumentLedger,
     HybridParagraphStageRecord,
     HybridStageDisposition,
@@ -18,6 +19,11 @@ from kotekomi_application.hybrid_document_orchestration import (
     build_hybrid_paragraph_receipt,
     canonical_hybrid_document_coverage_report_bytes,
     canonical_hybrid_paragraph_receipt_bytes,
+    close_hybrid_document_ingestion,
+    hybrid_document_coverage_report_from_bytes,
+    hybrid_paragraph_receipt_from_bytes,
+    hybrid_pipeline_policy_manifest_from_bytes,
+    load_hybrid_document_coverage_report,
 )
 from kotekomi_application.hybrid_mention_interpretation import hybrid_extraction_preview_from_bytes
 from kotekomi_application.ingestion_debug_summary import SnapshotOperation, build_debug_summary
@@ -39,6 +45,7 @@ from kotekomi_application.ingestion_inspection_reader import (
 from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
 from kotekomi_application.inspection_session import InspectionSession
 from kotekomi_domain import (
+    AnalysisPlanArtifact,
     AnalysisRun,
     DocumentRepresentationBundle,
     IngestionChangeSet,
@@ -375,6 +382,87 @@ def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() ->
     assert all(p.status == "not run" and p.diagnostic_count == 1 for p in result.summary.phases[1:])
     assert len(set(archive.receipt_reads)) == 1
     assert result.summary.context and result.summary.context.receipt_id == archive.receipt_reads[0]
+
+
+def test_coverage_binds_digest_to_the_receipt_it_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    ledger, archive = closed_fixture()
+    (raw_report,) = archive.reports.values()
+    report = hybrid_document_coverage_report_from_bytes(raw_report)
+    manifest = hybrid_pipeline_policy_manifest_from_bytes(
+        archive.manifests[report.policy_manifest_id]
+    )
+    record = report.records[0]
+    receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[record.receipt_id])
+    first, *rest = receipt.stages
+    corrupted = first.model_copy(update={"output_sha256": "0" * 64})
+    replacement = canonical_hybrid_paragraph_receipt_bytes(
+        receipt.model_copy(update={"stages": (corrupted, *rest)})
+    )
+    read = archive.read_hybrid_paragraph_receipt
+
+    def swap_after_read(receipt_id: str) -> bytes:
+        payload = read(receipt_id)
+        if receipt_id == record.receipt_id:
+            archive.receipts[receipt_id] = replacement
+        return payload
+
+    monkeypatch.setattr(archive, "read_hybrid_paragraph_receipt", swap_after_read)
+    assert (
+        build_hybrid_document_coverage_report(
+            manifest=manifest,
+            ledger=cast(HybridDocumentLedger, ledger),
+            archive=cast(HybridDocumentArchive, archive),
+        )
+        == report
+    )
+    with pytest.raises(ValueError, match="stage digest does not match Archive bytes"):
+        load_hybrid_document_coverage_report(
+            report.id, cast(HybridDocumentLedger, ledger), cast(HybridDocumentArchive, archive)
+        )
+
+
+def test_closure_rejects_a_receipt_swapped_after_coverage_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger, archive = closed_fixture()
+    (raw_report,) = archive.reports.values()
+    report = hybrid_document_coverage_report_from_bytes(raw_report)
+    record = report.records[0]
+    receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[record.receipt_id])
+    first, *rest = receipt.stages
+    changed = first.model_copy(update={"diagnostics": ("changed_after_coverage",)})
+    read = ledger.get_analysis_plan_artifact
+
+    def swap_at_closure(record_id: str) -> AnalysisPlanArtifact | None:
+        archive.receipts[record.receipt_id] = canonical_hybrid_paragraph_receipt_bytes(
+            receipt.model_copy(update={"stages": (changed, *rest)})
+        )
+        return read(record_id)
+
+    def reject_write(**_kwargs: object) -> None:
+        pytest.fail("Closure attempted a Ledger write after its Paragraph Receipt changed.")
+
+    monkeypatch.setattr(ledger, "get_analysis_plan_artifact", swap_at_closure)
+    monkeypatch.setattr(ledger, "commit_analysis_run_scope", reject_write, raising=False)
+    run = ledger.run
+    assert run.source_id and run.document_id and run.provenance_activity_id
+    assert run.completed_at and run.normalized_source_url
+    with pytest.raises(ValueError, match="does not match its coverage digest"):
+        close_hybrid_document_ingestion(
+            HybridDocumentClosureInput(
+                ingestion_run_id=run.id,
+                source_id=run.source_id,
+                document_id=run.document_id,
+                representation_id=report.representation_id,
+                capture_provenance_activity_id=run.provenance_activity_id,
+                normalized_source_url=run.normalized_source_url,
+                report_id=report.id,
+                analysis_origin=ledger.change_set.analysis_origin,
+                closed_at=run.completed_at,
+            ),
+            ledger=cast(HybridDocumentLedger, ledger),
+            archive=cast(HybridDocumentArchive, archive),
+        )
 
 
 @pytest.mark.parametrize("first_read_is_valid", [True, False], ids=["late-swap", "wrong-digest"])

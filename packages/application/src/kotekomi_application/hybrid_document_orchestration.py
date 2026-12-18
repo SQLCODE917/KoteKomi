@@ -557,12 +557,26 @@ def load_validated_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
 ) -> ValidatedHybridParagraphReceipt | None:
     """Load one reusable checkpoint with the Source and stages validated against it."""
+    loaded = _read_validated_hybrid_paragraph_receipt(
+        manifest=manifest, work=work, ledger=ledger, archive=archive
+    )
+    return loaded[0] if loaded is not None else None
+
+
+def _read_validated_hybrid_paragraph_receipt(
+    *,
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
     try:
         payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
     except FileNotFoundError:
         return None
     receipt = hybrid_paragraph_receipt_from_bytes(payload)
-    return validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    return validated, hashlib.sha256(payload).hexdigest()
 
 
 def load_reusable_hybrid_paragraph_receipt(
@@ -680,22 +694,23 @@ def _reconcile_hybrid_document_coverage_report(
     manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
     records: list[HybridDocumentCoverageRecord] = []
     for work in manifest.work_items:
-        receipt = load_reusable_hybrid_paragraph_receipt(
+        loaded = _read_validated_hybrid_paragraph_receipt(
             manifest=manifest,
             work=work,
             ledger=ledger,
             archive=archive,
         )
-        if receipt is None:
+        if loaded is None:
             raise ValueError(f"Hybrid document coverage is missing paragraph {work.ordinal}.")
-        receipt_payload = archive.read_hybrid_paragraph_receipt(receipt.id)
+        validated, receipt_sha256 = loaded
+        receipt = validated.receipt
         records.append(
             HybridDocumentCoverageRecord(
                 ordinal=work.ordinal,
                 paragraph_node_id=work.paragraph_node_id,
                 input_fingerprint=work.input_fingerprint,
                 receipt_id=receipt.id,
-                receipt_sha256=hashlib.sha256(receipt_payload).hexdigest(),
+                receipt_sha256=receipt_sha256,
                 status=receipt.status,
                 proposed_change_ids=receipt.proposed_change_ids,
                 gap_reasons=receipt.gap_reasons,
@@ -745,18 +760,18 @@ def close_hybrid_document_ingestion(
     if ingestion_run is None:
         raise ValueError("HP-8 closure references a missing IngestionRun.")
     frozen = load_frozen_analysis_plan(manifest.frozen_analysis_plan_id, ledger)
-    receipts = tuple(
-        load_reusable_hybrid_paragraph_receipt(
-            manifest=manifest,
-            work=work,
-            ledger=ledger,
-            archive=archive,
+    receipts: list[HybridParagraphReceipt] = []
+    for work, record in zip(manifest.work_items, report.records, strict=True):
+        loaded = _read_validated_hybrid_paragraph_receipt(
+            manifest=manifest, work=work, ledger=ledger, archive=archive
         )
-        for work in manifest.work_items
-    )
-    if any(item is None for item in receipts):
-        raise ValueError("HP-8 closure lost one validated Paragraph Receipt.")
-    typed_receipts = cast(tuple[HybridParagraphReceipt, ...], receipts)
+        if loaded is None:
+            raise ValueError("HP-8 closure lost one validated Paragraph Receipt.")
+        validated, receipt_sha256 = loaded
+        if receipt_sha256 != record.receipt_sha256:
+            raise ValueError("HP-8 closure Paragraph Receipt does not match its coverage digest.")
+        receipts.append(validated.receipt)
+    typed_receipts = tuple(receipts)
     run_id = _content_id("arn", {"coverage_report_id": report.id})
     existing_run = ledger.get_analysis_run(run_id)
     existing_items = (
