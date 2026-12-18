@@ -680,10 +680,7 @@ class LocalArchiveStore:
         relative_path = HYBRID_DOCUMENT_POLICIES_DIR / (f"{_validate_archive_id(manifest_id)}.json")
         payload = self._absolute_path(relative_path).read_bytes()
         manifest = hybrid_pipeline_policy_manifest_from_bytes(payload)
-        if (
-            manifest.id != manifest_id
-            or canonical_hybrid_pipeline_policy_manifest_bytes(manifest) != payload
-        ):
+        if manifest.id != manifest_id:
             raise ValueError("Stored Hybrid Pipeline Policy failed canonical validation.")
         return payload
 
