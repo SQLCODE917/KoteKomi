@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -13,6 +14,7 @@ from kotekomi_domain import (
     AnalysisItemAttempt,
     AnalysisRun,
     AnalysisRunState,
+    DocumentNode,
     DocumentRepresentationBundle,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
@@ -553,14 +555,24 @@ def load_reusable_hybrid_paragraph_receipt(
     return receipt
 
 
+@dataclass(frozen=True)
+class ValidatedHybridParagraphReceipt:
+    """The Source and stage outputs that passed one Paragraph Receipt's checks."""
+
+    bundle: DocumentRepresentationBundle
+    node: DocumentNode
+    source_text: str
+    stage_outputs: Mapping[HybridStageId, object]
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
     work: HybridParagraphWork,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
-) -> dict[HybridStageId, object]:
-    """Validate one receipt against its evidence and return the validated stage outputs."""
+) -> ValidatedHybridParagraphReceipt:
+    """Validate one receipt against its evidence and return the validated inputs."""
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
     if (
         hybrid_pipeline_policy_manifest_from_bytes(manifest_payload) != manifest
@@ -577,7 +589,11 @@ def validate_hybrid_paragraph_receipt(
         raise ValueError("Paragraph Receipt does not match its planned work.")
     bundle = _require_bundle(receipt.representation_id, ledger)
     node = next((item for item in bundle.nodes if item.id == receipt.paragraph_node_id), None)
-    if node is None or node.node_type != "paragraph":
+    if (
+        node is None
+        or node.node_type != "paragraph"
+        or bundle.representation.id != receipt.representation_id
+    ):
         raise ValueError("Paragraph Receipt authoritative node is missing or invalid.")
     text_view = next(
         (item for item in bundle.text_views if item.id == node.text_view_id),
@@ -585,10 +601,8 @@ def validate_hybrid_paragraph_receipt(
     )
     if text_view is None:
         raise ValueError("Paragraph Receipt authoritative text view is missing.")
-    source_text_sha256 = hashlib.sha256(
-        text_view.text[node.start_char : node.end_char].encode()
-    ).hexdigest()
-    if source_text_sha256 != work.source_text_sha256:
+    source_text = text_view.text[node.start_char : node.end_char]
+    if hashlib.sha256(source_text.encode()).hexdigest() != work.source_text_sha256:
         raise ValueError("Paragraph Receipt authoritative text digest changed.")
     outputs: dict[HybridStageId, object] = {}
     for stage in receipt.stages:
@@ -619,7 +633,7 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
-    return outputs
+    return ValidatedHybridParagraphReceipt(bundle, node, source_text, outputs)
 
 
 def build_hybrid_document_coverage_report(

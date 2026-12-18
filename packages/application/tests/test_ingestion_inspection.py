@@ -414,6 +414,41 @@ def test_paragraph_lookup_returns_stage_evidence_bound_to_receipt(
     assert paragraph.artifacts[0].sha256 == hashlib.sha256(original).hexdigest()
 
 
+@pytest.mark.parametrize("source_exists_at_validation", [True, False], ids=["late-loss", "missing"])
+def test_paragraph_lookup_projects_the_source_validated_by_its_receipt(
+    monkeypatch: pytest.MonkeyPatch, source_exists_at_validation: bool
+) -> None:
+    ledger, archive = closed_fixture()
+    bundle = ledger.bundle
+    snapshots = iter((bundle, None) if source_exists_at_validation else (None,))
+
+    def read(representation_id: str) -> DocumentRepresentationBundle | None:
+        assert representation_id == bundle.representation.id
+        return next(snapshots, None)
+
+    monkeypatch.setattr(ledger, "get_document_representation_bundle", read)
+    request = InspectParagraphInput(
+        ingestion_run_id=ledger.run.id, paragraph_node_id="nod_first", state_root="/local/state"
+    )
+    if not source_exists_at_validation:
+        with pytest.raises(ValueError, match="requires a representation"):
+            load_inspection_paragraph(
+                request,
+                cast(InspectionLedger, ledger),
+                cast(IngestionObservabilityArchive, archive),
+            )
+        return
+
+    paragraph = load_inspection_paragraph(
+        request, cast(InspectionLedger, ledger), cast(IngestionObservabilityArchive, archive)
+    )
+    node = next(item for item in bundle.nodes if item.id == request.paragraph_node_id)
+    view = next(item for item in bundle.text_views if item.id == node.text_view_id)
+    assert paragraph.bundle == bundle
+    assert paragraph.node_start_char == node.start_char
+    assert paragraph.text == view.text[node.start_char : node.end_char]
+
+
 @pytest.mark.parametrize("failure", ["run", "node", "digest", "receipt"])
 def test_narrow_lookup_rejects_missing_and_tampered_evidence(failure: str) -> None:
     ledger, archive = closed_fixture()

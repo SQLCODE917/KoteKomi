@@ -240,12 +240,7 @@ def _load_covered_paragraph(
     )
     if work is None:
         raise ValueError("Paragraph does not belong to the policy manifest.")
-    outputs = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
-    bundle = ledger.get_document_representation_bundle(report.representation_id)
-    if bundle is None:
-        raise ValueError("Missing source representation.")
-    node = next(n for n in bundle.nodes if n.id == input.paragraph_node_id)
-    view = next(v for v in bundle.text_views if v.id == node.text_view_id)
+    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:
         if stage.output_id is None:
@@ -261,14 +256,14 @@ def _load_covered_paragraph(
         )
     return ParagraphInput(
         coverage.ordinal,
-        view.text[node.start_char : node.end_char],
+        validated.source_text,
         report.representation_id,
-        node.id,
-        node.start_char,
+        validated.node.id,
+        validated.node.start_char,
         receipt.status.value,
         receipt.gap_reasons,
-        {stage.value: output for stage, output in outputs.items()},
-        bundle,
+        {stage.value: output for stage, output in validated.stage_outputs.items()},
+        validated.bundle,
         InspectionContext(run.id, input.state_root, receipt.id, manifest.id, report.id),
         tuple(artifacts),
         tuple((s.stage_id.value, s.terminal_status or "not run") for s in receipt.stages),
