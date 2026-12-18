@@ -136,8 +136,12 @@ def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
     assert organization.id == cluster.record_id
     assert organization.organization_type is None
     reconciliation = cast(dict[str, JsonValue], entity.proposed_json["identity_reconciliation"])
-    evidence = cast(list[JsonValue], reconciliation["mention_evidence"])
-    assert len(evidence) == 2
+    assert reconciliation["mention_evidence"] == [
+        _evidence(0, "Anthropic"),
+        _evidence(TEXT.rindex("Anthropic"), "Anthropic"),
+    ]
+    assert entity.proposed_json["evidence"] == _evidence(0, "Anthropic")
+    assert entity.provenance_activity_id == plan.provenance_activity_id
     event_json = next(
         item.proposed_json
         for item in plan.proposed_changes
@@ -182,6 +186,24 @@ def test_reconciliation_is_order_independent_and_conservative() -> None:
     assert len(forward.clusters) == 1
     assert normalize_entity_name("  ANTHROPIC\t") == "anthropic"
     assert normalize_entity_name("OpenAI") != normalize_entity_name("Open AI")
+
+
+def test_preview_deduplicates_exact_proposals_and_rejects_a_conflicting_source() -> None:
+    change = _organization_change("org_" + "1" * 24, 0, "Anthropic", "company")
+    first = _plan(ordinal=1, changes=(change,))
+    repeated = _plan(ordinal=2, changes=(change,))
+    ledger = cast(HybridProposalLedger, _Ledger())
+
+    preview = build_document_entity_reconciliation_preview((first, repeated), ledger)
+    assert tuple(item.proposed_change_id for item in preview.decisions) == (change.id,)
+    assert len(preview.justifications[0].evidence) == 1
+
+    conflicting = PlannedProposedChange.model_validate(
+        {**change.model_dump(), "source_id": "src_other"}
+    )
+    other_source = _plan(ordinal=2, changes=(conflicting,))
+    with pytest.raises(ValueError, match="parent Plans conflict for one ProposedChange ID"):
+        build_document_entity_reconciliation_preview((other_source, first), ledger)
 
 
 def test_conflicting_alias_lineage_remains_a_reviewable_singleton() -> None:
@@ -559,7 +581,7 @@ def _plan(ordinal: int, changes: tuple[PlannedProposedChange, ...]) -> HybridPro
         parent_preview_sha256=str(ordinal) * 64,
         representation_id=REPRESENTATION_ID,
         paragraph_node_id=f"nod_{ordinal}",
-        provenance_activity_id="prv_" + str(ordinal) * 24,
+        provenance_activity_id=changes[0].provenance_activity_id,
         decisions=(decision,),
         proposed_changes=tuple(sorted(changes, key=lambda item: item.id)),
         traces=(trace,),

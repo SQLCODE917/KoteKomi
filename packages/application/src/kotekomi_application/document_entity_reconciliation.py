@@ -6,6 +6,7 @@ import hashlib
 import json
 import unicodedata
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
@@ -443,12 +444,12 @@ def build_document_entity_reconciliation_preview(
     bundle = ledger.get_document_representation_bundle(representation_id)
     if bundle is None:
         raise ValueError("HP-9 authoritative DocumentRepresentationBundle is missing.")
-    raw_changes = tuple(_unique_raw_changes(plans).values())
-    if any(item.document_id != bundle.representation.document_id for item in raw_changes):
+    raw_changes = _unique_raw_changes(plans)
+    if any(item.document_id != bundle.representation.document_id for item in raw_changes.values()):
         raise ValueError("HP-9 parent Plan contains a foreign Document proposal.")
-    if len({item.source_id for item in raw_changes}) > 1:
+    if len({item.source_id for item in raw_changes.values()}) > 1:
         raise ValueError("HP-9 parent Plans contain proposals from multiple Sources.")
-    occurrences = _entity_occurrences(plans, bundle)
+    occurrences = _entity_occurrences(raw_changes.values(), bundle)
     canonical_keys = _document_local_name_keys(occurrences)
     grouped: dict[tuple[ReconciledRecordType, str], list[EntityMentionEvidence]] = defaultdict(list)
     for occurrence in occurrences:
@@ -491,7 +492,7 @@ def build_document_entity_reconciliation_preview(
             DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID,
             name_key,
         )
-        observed_types = _observed_organization_types(plans, proposed_change_ids)
+        observed_types = _observed_organization_types(raw_changes, proposed_change_ids)
         cluster = EntityIdentityCluster(
             id=cluster_id,
             representation_id=representation_id,
@@ -790,11 +791,11 @@ def _unique_raw_changes(
 
 
 def _entity_occurrences(
-    plans: tuple[ParagraphProposalPlan, ...],
+    changes: Iterable[PlannedProposedChange],
     bundle: DocumentRepresentationBundle,
 ) -> tuple[EntityMentionEvidence, ...]:
     occurrences: list[EntityMentionEvidence] = []
-    for change in _unique_raw_changes(plans).values():
+    for change in changes:
         record_type = change.proposed_json.get("record_type")
         if record_type not in {"Actor", "Organization"}:
             continue
@@ -921,9 +922,8 @@ def _decision_status(member: EntityMentionEvidence, member_count: int) -> Identi
 
 
 def _observed_organization_types(
-    plans: tuple[ParagraphProposalPlan, ...], proposal_ids: tuple[str, ...]
+    changes: Mapping[str, PlannedProposedChange], proposal_ids: tuple[str, ...]
 ) -> tuple[str, ...]:
-    changes = _unique_raw_changes(plans)
     values: set[str] = set()
     for proposal_id in proposal_ids:
         change = changes[proposal_id]
