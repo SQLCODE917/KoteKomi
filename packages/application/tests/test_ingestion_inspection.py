@@ -41,6 +41,7 @@ from kotekomi_application.ingestion_inspection_reader import (
     InspectParagraphInput,
     inspect_ingestion_paragraph,
     load_inspection_paragraph,
+    load_run_inspection_paragraphs,
 )
 from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
 from kotekomi_application.inspection_session import InspectionSession
@@ -535,6 +536,28 @@ def test_paragraph_lookup_projects_the_source_validated_by_its_receipt(
     assert paragraph.bundle == bundle
     assert paragraph.node_start_char == node.start_char
     assert paragraph.text == view.text[node.start_char : node.end_char]
+
+
+def test_run_lookup_checks_policy_evidence_for_a_later_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger, archive = closed_fixture()
+    competing_archive = _PlanningArchive()
+    competing = _plan(_policy_input("b" * 64), _PlanningLedger(), competing_archive)
+    competing_bytes = competing_archive.read_hybrid_pipeline_policy_manifest(competing.manifest.id)
+    read = archive.read_hybrid_pipeline_policy_manifest
+
+    def read_policy(manifest_id: str) -> bytes:
+        return competing_bytes if len(archive.receipt_reads) > 1 else read(manifest_id)
+
+    monkeypatch.setattr(archive, "read_hybrid_pipeline_policy_manifest", read_policy)
+    with pytest.raises(ValueError, match="Paragraph Receipt policy evidence does not match"):
+        load_run_inspection_paragraphs(
+            ledger.run.id,
+            "/local/state",
+            cast(InspectionLedger, ledger),
+            cast(IngestionObservabilityArchive, archive),
+        )
 
 
 @pytest.mark.parametrize("failure", ["run", "node", "digest", "receipt"])
