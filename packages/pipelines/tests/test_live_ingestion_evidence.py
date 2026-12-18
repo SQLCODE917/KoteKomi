@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import multiprocessing
 import os
 import subprocess
@@ -25,6 +26,7 @@ from kotekomi_adapters.extraction_view.tui import (
     ReplayApp,
     SourcePane,
 )
+from kotekomi_application.ingestion_debug_summary import DebugSummary
 from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
@@ -154,8 +156,9 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     )
     run_id = process.request.ingestion_run_id
     app = ObservedReplay(process.run, mode="ingestion", cancel=process.cancel)
+    copied_summary = tmp_path / "copied-witness.json"
 
-    def reopen() -> subprocess.CompletedProcess[str]:
+    def reopen(*selection: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             (
                 sys.executable,
@@ -164,8 +167,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 "--plain",
                 "--state-root",
                 str(tmp_path),
-                "--ingestion-run",
-                run_id,
+                *selection,
             ),
             capture_output=True,
             text=True,
@@ -228,7 +230,14 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     f"verified_snapshot_to_click_ns={monotonic_ns() - verified_at}\n"
                     f"artifact_mtime_to_click_ns={time_ns() - path.stat().st_mtime_ns}\n"
                 )
-                active_reopen = await asyncio.to_thread(reopen)
+                await pilot.press("c")
+                assert DebugSummary.model_validate_json(app.clipboard).selected_record_id == (
+                    record.record_id
+                )
+                copied_summary.write_text(app.clipboard, encoding="utf-8")
+                active_reopen = await asyncio.to_thread(
+                    reopen, "--witness-summary", str(copied_summary)
+                )
                 assert active_reopen.returncode == 1
                 assert f"IngestionRun {run_id} has no completed Hybrid coverage report" in (
                     active_reopen.stderr
@@ -250,6 +259,28 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     finally:
         process.cancel()
 
-    reopened = reopen()
+    before = ledger.read_bytes()
+    restored = DebugSummary.model_validate_json(copied_summary.read_bytes())
+    reopened = reopen("--witness-summary", str(copied_summary))
     assert reopened.returncode == 0, reopened.stderr
+    assert f'Witness {restored.selected_record_id} · 0:10 "Miss Pross"' in reopened.stdout
     assert "Miss Pross took charge." in reopened.stdout
+    assert "Caleb and Miriam made progress." not in reopened.stdout
+
+    wrong_run = reopen(
+        "--witness-summary", str(copied_summary), "--ingestion-run", "igr_" + "0" * 32
+    )
+    assert wrong_run.returncode == 1 and not wrong_run.stdout
+    assert "belongs to a different IngestionRun" in wrong_run.stderr
+
+    shifted = json.loads(copied_summary.read_bytes())
+    selection = next(
+        r for r in shifted["records"][MENTIONS] if r["record_id"] == restored.selected_record_id
+    )
+    shifted["spans"][selection["spans"][0]] = [0, 4]
+    wrong_range = tmp_path / "wrong-range.json"
+    wrong_range.write_text(json.dumps(shifted), encoding="utf-8")
+    unavailable = reopen("--witness-summary", str(wrong_range))
+    assert unavailable.returncode == 1 and not unavailable.stdout
+    assert "its exact TextView range is unavailable" in unavailable.stderr
+    assert ledger.read_bytes() == before

@@ -19,7 +19,10 @@ from kotekomi_application.ingestion_inspection import (
     STAGE_ORDER,
     ArtifactHandle,
     InspectionContext,
+    InspectionRecord,
     ParagraphAnnotationProfile,
+    ParagraphInput,
+    build_profile,
 )
 
 OperationMode = Literal["ingestion", "replay"]
@@ -139,6 +142,71 @@ class DebugSummary(SummaryRecord):
         import json
 
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def resolve_copied_witness(
+    summary: DebugSummary, paragraphs: Collection[ParagraphInput]
+) -> tuple[int, InspectionRecord]:
+    """Locate a copied stage witness in independently validated saved inputs."""
+    selected = [
+        (stage, record)
+        for stage, records in summary.records.items()
+        for record in records
+        if record.record_id == summary.selected_record_id
+    ]
+    context = summary.context
+    if context is None or len(selected) != 1:
+        raise ValueError("The copied summary must identify one witness and its IngestionRun.")
+    ((stage, record),) = selected
+    source = summary.source
+    paragraph = next(
+        (item for item in paragraphs if item.paragraph_node_id == source.paragraph_node_id), None
+    )
+    if (
+        paragraph is None
+        or paragraph.context is None
+        or paragraph.context.ingestion_run_id != context.ingestion_run_id
+        or paragraph.context.receipt_id is None
+        or (context.receipt_id is not None and context.receipt_id != paragraph.context.receipt_id)
+        or paragraph.representation_id != source.representation_id
+        or paragraph.node_start_char != source.node_start_char
+        or paragraph.text != source.text
+    ):
+        raise ValueError("The copied witness does not match this Run's saved paragraph.")
+
+    artifact = next((item for item in summary.artifacts if item.stage == stage), None)
+    if (
+        artifact is None
+        or artifact not in paragraph.artifacts
+        or dict(paragraph.phase_states).get(stage) != "complete"
+    ):
+        raise ValueError("The copied witness does not match a completed stage in the receipt.")
+
+    profile = build_profile(
+        text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    witness = next(
+        (
+            item
+            for item in profile.records
+            if item.stage == stage and item.record_id == record.record_id
+        ),
+        None,
+    )
+    if (
+        witness is None
+        or profile.text_view_id is None
+        or profile.text_view_id != source.text_view_id
+        or tuple((span.start, span.end) for span in witness.spans)
+        != tuple(summary.spans[index] for index in record.spans)
+    ):
+        raise ValueError("The copied witness or its exact TextView range is unavailable.")
+    return paragraph.ordinal, witness
 
 
 def phase_statuses(

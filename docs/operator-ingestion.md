@@ -134,6 +134,15 @@ When evidence overlaps, choose its source-attached annotation label or use **n**
 The inspector shows the IngestionRun, exact TextView range, artifact identity, and digest as soon as the stage publishes its validated result.
 Document completion still waits for coverage and closure.
 
+To reopen a stage witness, press **c** while it is selected and save the copied JSON to a file.
+After the Run commits coverage, reopen that witness with:
+
+```bash
+uv run kotekomi-live-replay --state-root <state-root> --witness-summary witness.json
+```
+
+Replay checks the selected record, exact TextView range, and artifact against the copied Run's receipt.
+
 ## 5. Review one Event and accept its prerequisites
 
 Ingestion produces grounding candidates, not accepted identities.

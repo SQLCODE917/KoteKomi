@@ -24,6 +24,7 @@ from kotekomi_application.ingestion_execution import (
 from kotekomi_application.ingestion_inspection import (
     InspectionClipboardPort,
     InspectionControlPort,
+    InspectionRecord,
     ParagraphSnapshot,
 )
 from rich.style import Style
@@ -172,6 +173,7 @@ class ReplayApp(App[int]):
         mode: OperationMode,
         cancel: InspectionControlPort,
         clipboard: InspectionClipboardPort | None = None,
+        initial_witness: InspectionRecord | None = None,
     ) -> None:
         super().__init__()
         self.operation = operation
@@ -183,6 +185,7 @@ class ReplayApp(App[int]):
         self.snapshots: dict[int, ParagraphSnapshot] = {}
         self.visible_stages = set(INSPECTION_LAYERS)
         self.selected_keys: dict[int, str | None] = {}
+        self._initial_witness = initial_witness
         self.current: int | None = None
         self.latest: int | None = None
         self.following = True
@@ -265,12 +268,53 @@ class ReplayApp(App[int]):
             # A worker message may land after teardown starts; a closing view has no widgets.
             return
         snapshot = event.snapshot
+        self._retain_witness(snapshot)
         self.snapshots[snapshot.ordinal] = snapshot
         self.latest = snapshot.ordinal
         if self.current is None or self.following:
             self._switch_paragraph(snapshot.ordinal)
         elif self.current == snapshot.ordinal:
             self._refresh_view()
+
+    def _retain_witness(self, snapshot: ParagraphSnapshot) -> None:
+        ordinal = snapshot.ordinal
+        witness = self._initial_witness
+        if witness is None:
+            previous = self.snapshots.get(ordinal)
+            key = self.selected_keys.get(ordinal)
+            if previous is None or key is None:
+                return
+            old, new = previous.profile, snapshot.profile
+            if (
+                (previous.context and previous.context.ingestion_run_id)
+                != (snapshot.context and snapshot.context.ingestion_run_id)
+                or old.representation_id != new.representation_id
+                or old.paragraph_node_id != new.paragraph_node_id
+                or old.text_view_id != new.text_view_id
+                or old.node_start_char != new.node_start_char
+            ):
+                self.selected_keys.pop(ordinal)
+                return
+            witness = next((item for item in old.records if item.key == key), None)
+            if witness is None:
+                return
+            artifact = next((item for item in old.artifacts if item.stage == witness.stage), None)
+            if artifact is not None and artifact not in new.artifacts:
+                self.selected_keys.pop(ordinal)
+                return
+        next_key = next(
+            (
+                item.key
+                for item in snapshot.profile.records
+                if item.stage == witness.stage
+                and item.record_id == witness.record_id
+                and item.spans == witness.spans
+            ),
+            None,
+        )
+        if self._initial_witness is None or next_key is not None:
+            self.selected_keys[ordinal] = next_key
+            self._initial_witness = None
 
     def on_status_changed(self, event: StatusChanged) -> None:
         if not self.is_running:

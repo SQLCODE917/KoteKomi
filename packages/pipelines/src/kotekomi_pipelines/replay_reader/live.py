@@ -34,6 +34,7 @@ from kotekomi_application.composition_inspection import (
     CompositionSourceDigestMismatchError,
     enrich_composition_annotation,
 )
+from kotekomi_application.ingestion_debug_summary import DebugSummary, resolve_copied_witness
 from kotekomi_application.ingestion_execution import (
     StoppedExecutionInput,
     StoppedExecutionResult,
@@ -42,6 +43,7 @@ from kotekomi_application.ingestion_execution import (
 from kotekomi_application.ingestion_inspection import (
     CompositionAnnotation,
     InspectionContext,
+    InspectionRecord,
     ParagraphInput,
     ParagraphSnapshot,
 )
@@ -189,6 +191,7 @@ def replay_paragraphs(
     delay: float,
     ledger_path: Path,
     archive_path: Path | None = None,
+    initial_witness: InspectionRecord | None = None,
 ) -> int:
     stop = Event()
 
@@ -203,12 +206,21 @@ def replay_paragraphs(
 
     if plain or not _is_interactive(sys.stdout):
         try:
+            if initial_witness is not None:
+                span = initial_witness.spans[0]
+                sys.stdout.write(
+                    f"Witness {initial_witness.record_id} · {span.start}:{span.end} "
+                    f"{json.dumps(span.text, ensure_ascii=False)}\n"
+                )
             return operation(lambda snapshot: None, sys.stdout)
         except CompositionSourceDigestMismatchError as error:
             sys.stderr.write(f"Presentation error: {error}\n")
             return 1
     app = ReplayApp(
-        lambda on_snapshot, out, err: operation(on_snapshot), mode="replay", cancel=stop.set
+        lambda on_snapshot, out, err: operation(on_snapshot),
+        mode="replay",
+        cancel=stop.set,
+        initial_witness=initial_witness,
     )
     result = app.run()
     return app.operation_code if result is None else result
@@ -252,15 +264,30 @@ def _toml(value: object) -> str:
 
 
 def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
+    select_ordinal = None if args.paragraph is None else args.paragraph - 1
+    witness = None
     try:
         storage = resolve_replay_storage(state_root, args.config)
+        run_id = args.ingestion_run
+        summary = None
+        if args.witness_summary is not None:
+            summary = DebugSummary.model_validate_json(args.witness_summary.read_bytes())
+            if summary.context is None:
+                raise ValueError("The copied summary has no IngestionRun.")
+            if run_id is not None and run_id != summary.context.ingestion_run_id:
+                raise ValueError("The copied witness belongs to a different IngestionRun.")
+            run_id = summary.context.ingestion_run_id
         paragraphs = load_paragraph_inputs(
-            storage.ledger_path, storage.archive_path, ingestion_run_id=args.ingestion_run
+            storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
         )
+        if summary is not None:
+            ordinal, witness = resolve_copied_witness(summary, paragraphs)
+            if select_ordinal is not None and select_ordinal != ordinal:
+                raise ValueError("The copied witness belongs to a different paragraph.")
+            select_ordinal = ordinal
     except (OSError, ValueError, sqlite3.Error) as error:
         raise SystemExit(f"cannot replay existing state root {state_root}: {error}") from error
 
-    select_ordinal = None if args.paragraph is None else args.paragraph - 1
     if select_ordinal is not None and not any(
         paragraph.ordinal == select_ordinal for paragraph in paragraphs
     ):
@@ -273,6 +300,7 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
         delay=args.delay,
         ledger_path=storage.ledger_path,
         archive_path=storage.archive_path,
+        initial_witness=witness,
     )
 
 
@@ -317,6 +345,11 @@ def main(argv: list[str] | None = None) -> int:
         help="stored IngestionRun ID to replay; defaults to the latest run in Ledger history",
     )
     parser.add_argument(
+        "--witness-summary",
+        type=Path,
+        help="reopen the selected stage witness from a copied paragraph summary JSON file",
+    )
+    parser.add_argument(
         "--paragraph",
         type=int,
         default=None,
@@ -349,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ingestion_run is not None:
         parser.error("--ingestion-run requires an existing --state-root")
+    if args.witness_summary is not None:
+        parser.error("--witness-summary requires an existing --state-root")
 
     if args.config is None or args.source is None or args.url is None:
         parser.error("--config, --source, and --url are required to run ingestion")

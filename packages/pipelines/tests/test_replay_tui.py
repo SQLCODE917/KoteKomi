@@ -339,6 +339,17 @@ def test_long_frames_scroll_and_selection_survives_new_phase() -> None:
     profile = example_profile()
     profile = replace(profile, text=profile.text + "\n" + ("source line\n" * 80))
     first = replace(profile, present_stages=frozenset({"hp1_mentions"}))
+    original = profile.records[0]
+    other_span = profile.triggers[0].span
+    profile = replace(
+        profile,
+        mentions=(replace(profile.mentions[0], span=other_span), *profile.mentions),
+        records=(
+            replace(original, record_id="mnc_reordered", spans=(other_span,)),
+            replace(original, key="hp1_mentions:1"),
+            *profile.records[1:],
+        ),
+    )
     advance = Event()
     posted = Event()
     completed = Event()
@@ -354,12 +365,12 @@ def test_long_frames_scroll_and_selection_survives_new_phase() -> None:
         return 0
 
     async def scenario() -> None:
-        app = ReplayApp(operation, mode="replay", cancel=lambda: None)
+        app = ReplayApp(operation, mode="replay", cancel=lambda: None, initial_witness=original)
         async with app.run_test(size=(80, 24)) as pilot:
             try:
                 assert await asyncio.to_thread(posted.wait, 2)
                 await pilot.pause()
-                await pilot.press("n")
+                assert 'Source: "Acme Corp"' in content(app, "#inspector")
                 pane = app.query_one("#source-scroll", VerticalScroll)
                 pane.scroll_to(y=25, animate=False)
                 await pilot.pause()
@@ -372,7 +383,9 @@ def test_long_frames_scroll_and_selection_survives_new_phase() -> None:
                 advance.set()
                 assert await asyncio.to_thread(completed.wait, 2)
                 await pilot.pause()
-                assert app.selected_keys[0] == "hp1_mentions:0"
+                assert app.selected_keys[0] == "hp1_mentions:1"
+                assert 'Source: "Acme Corp"' in content(app, "#inspector")
+                assert "Record: mnc_fixture" in content(app, "#inspector")
                 after_rows = annotated_rows(profile, app.visible_stages, width)
                 assert after_rows[int(pane.scroll_y)].source_start == before_offset
                 assert "Grounding ·" in content(app, "#source")
