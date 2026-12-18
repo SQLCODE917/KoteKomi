@@ -14,6 +14,8 @@ Keep fixture dependencies within the tested responsibility.
 A selection test needs ingestion records, not Organizations, evidence proposals, or a rendered Wiki.
 An integration test can span components when their connection is the claim; isolate its storage setup from narrow tests.
 Use captured, validated boundary inputs when the upstream producer is outside that claim.
+Share expensive setup or a validated read-only snapshot for cases with the same starting state.
+Give each test isolated mutable state and retain fresh intake in tests that prove it.
 Keep fixtures with their owning tests and share only for concrete consumers; never load a test module from another repository.
 A preserved behavior keeps its assertions through private refactoring.
 A changed input or persistence contract can require updating its owning fixture without rewriting unrelated test expectations.
@@ -49,7 +51,8 @@ This reasoning belongs beside the existing criterion or test, not in another rep
 
 When touching a feature or adding a regression, map the tests that reach the changed behavior if their overlap could affect what you keep.
 Identify a realistic fault each test would catch and keep the least costly test that proves each behavior.
-Keep tests for distinct boundary guarantees even when they execute the same code.
+Keep tests for distinct boundary guarantees, including refusal and rollback, even when they execute the same code.
+Before retiring an overlapping test, verify that a retained test catches a realistic fault in that behavior.
 Explain any net growth or retirement in the existing handoff.
 Use test line counts, fixture and mock dependencies, meaningful runtime measurements, and the files a future change would touch.
 

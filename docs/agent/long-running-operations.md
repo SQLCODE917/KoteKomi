@@ -24,7 +24,11 @@ Access to a secret grants no additional authority.
 
 1. Choose a bounded deadline and define success before starting.
    Use the existing command or workflow and a fresh output location for local checks.
-2. Start once. Retain the tested revision, command or workflow, log location and outcome.
+   Before the first expensive offline suite, preflight the pinned dependencies and model assets its scope requires.
+   Include the declared Docling layout or TableFormer assets only when the suite exercises them.
+   If an input is missing, record the environment blocker, provision the approved pinned input and rerun the same scope.
+2. Start once. Retain the exact tested SHA, environment profile, command or workflow, and outcome.
+   Report failures and skips separately with their reasons. Keep JUnit output if the runner emits it.
    Record the run identifier for jobs that provide one.
    Use ordinary logs outside the checkout or the GitHub run link.
 3. Prefer a completion notification or a blocking wait with a timeout.
