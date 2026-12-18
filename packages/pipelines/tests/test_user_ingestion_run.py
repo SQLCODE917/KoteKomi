@@ -20,6 +20,7 @@ from kotekomi_adapters import (
 )
 from kotekomi_application import (
     HYBRID_STAGE_ORDER,
+    HybridParagraphReceipt,
     ModelTaskRequest,
     ModelTaskResponse,
     canonical_hybrid_paragraph_receipt_bytes,
@@ -692,6 +693,60 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
         IngestionRunStatus.CAPTURED,
         IngestionRunStatus.ERROR,
     }
+
+
+def test_user_ingest_finishes_a_paragraph_only_after_receipt_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = write_fixture_ingestion_config(tmp_path)
+    source = FIXTURE_PATH.with_name("took-charge.pdf")
+    receipt_dir = tmp_path / "state" / "archive" / "extraction" / "paragraph-receipts"
+    attempted: list[HybridParagraphReceipt] = []
+    stage_events: list[HybridParagraphStageProgress] = []
+    stderr = StringIO()
+
+    def fail_receipt_write(
+        self: LocalArchiveStore,
+        receipt: HybridParagraphReceipt,
+        payload: bytes,
+        expected_sha256: str,
+    ) -> None:
+        attempted.append(receipt)
+        raise OSError("fixture receipt publication fault")
+
+    def ingest() -> int:
+        return ingest_user_file(
+            config_path=config_path,
+            source_file_path=source,
+            source_url="https://example.test/articles/receipt-publication",
+            stage_progress=stage_events.append,
+            stdout=StringIO(),
+            stderr=stderr,
+        )
+
+    with monkeypatch.context() as failure:
+        failure.setattr(LocalArchiveStore, "put_hybrid_paragraph_receipt", fail_receipt_write)
+        assert ingest() == 1
+    (receipt,) = attempted
+    assert receipt.status.value == "complete"
+    assert stderr.getvalue() == "Automatic extraction could not complete.\n"
+    assert tuple(item.stage_id for item in stage_events if item.stage_id) == HYBRID_STAGE_ORDER
+    assert not any(item.finished for item in stage_events)
+    assert not list(receipt_dir.glob("*.json"))
+
+    stage_events.clear()
+    assert ingest() == 0
+    saved = hybrid_paragraph_receipt_from_bytes((receipt_dir / f"{receipt.id}.json").read_bytes())
+    assert saved.paragraph_node_id == receipt.paragraph_node_id
+    assert saved.status == receipt.status
+    assert [item.finished for item in stage_events] == [False] * (len(HYBRID_STAGE_ORDER) + 1) + [
+        True
+    ]
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as repository:
+        runs = {run.status: run for run in repository.list_ingestion_runs()}
+    assert set(runs) == {IngestionRunStatus.CAPTURED, IngestionRunStatus.ERROR}
+    assert runs[IngestionRunStatus.ERROR].ingestion_change_set_id is None
+    assert runs[IngestionRunStatus.CAPTURED].ingestion_change_set_id is not None
 
 
 def test_user_ingest_continues_after_one_proposer_fails_and_closes_with_gaps(

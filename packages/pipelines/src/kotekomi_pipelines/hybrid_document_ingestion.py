@@ -589,7 +589,6 @@ def run_hybrid_document_ingestion(
             archive,
         )
     resources = _RuntimeResources(config, runtime)
-    receipts: list[HybridParagraphReceipt] = []
     reused_count = 0
     total = len(plan.manifest.work_items)
     try:
@@ -615,6 +614,7 @@ def run_hybrid_document_ingestion(
                     stage_progress=stage_progress,
                     total=total,
                 )
+                publish_hybrid_paragraph_receipt(receipt, archive)
             else:
                 receipt = validated.receipt
                 reused_count += 1
@@ -636,20 +636,19 @@ def run_hybrid_document_ingestion(
                             stage_id=stage_id,
                             stage_output=output,
                         )
-                _emit_stage_progress(
-                    stage_progress,
-                    ordinal=work.ordinal,
-                    total=total,
-                    representation_id=plan.manifest.representation_id,
-                    paragraph_node_id=work.paragraph_node_id,
-                    finished=True,
-                )
-            receipts.append(receipt)
+            _emit_stage_progress(
+                stage_progress,
+                ordinal=work.ordinal,
+                total=total,
+                representation_id=plan.manifest.representation_id,
+                paragraph_node_id=work.paragraph_node_id,
+                finished=True,
+            )
             if progress is not None:
                 progress(
                     HybridParagraphProgress(
                         ordinal=work.ordinal,
-                        total=len(plan.manifest.work_items),
+                        total=total,
                         status=receipt.status.value,
                         receipt_reused=validated is not None,
                     )
@@ -671,7 +670,7 @@ def run_hybrid_document_ingestion(
                     report_id=report.id,
                     analysis_origin=(
                         IngestionChangeSetOrigin.REUSED
-                        if reused_count == len(receipts)
+                        if reused_count == total
                         else IngestionChangeSetOrigin.EXECUTED
                     ),
                     closed_at=datetime.now(UTC),
@@ -766,22 +765,12 @@ def _run_paragraph(
     )
     if hp1.preview.terminal_status is HybridPreviewStatus.BLOCKED:
         stages.extend(_not_run_stages(HybridStageId.HP1_MENTIONS, "blocked"))
-        receipt = build_hybrid_paragraph_receipt(
+        return build_hybrid_paragraph_receipt(
             manifest=manifest,
             work=work,
             context_manifest_id=hp1.preview.context_manifest_id,
             stages=tuple(stages),
         )
-        publish_hybrid_paragraph_receipt(receipt, archive)
-        _emit_stage_progress(
-            stage_progress,
-            ordinal=work_ordinal,
-            total=total,
-            representation_id=manifest.representation_id,
-            paragraph_node_id=work.paragraph_node_id,
-            finished=True,
-        )
-        return receipt
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp2 = run_hybrid_reference_preview(
@@ -960,23 +949,13 @@ def _run_paragraph(
         stage_id=HybridStageId.HP10_STANDING_FACTS,
         stage_output=hp10.plan,
     )
-    receipt = build_hybrid_paragraph_receipt(
+    return build_hybrid_paragraph_receipt(
         manifest=manifest,
         work=work,
         context_manifest_id=hp1.preview.context_manifest_id,
         stages=tuple(stages),
         proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
     )
-    publish_hybrid_paragraph_receipt(receipt, archive)
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-        finished=True,
-    )
-    return receipt
 
 
 def _stage(stage_id: HybridStageId, result: _StageResult) -> HybridParagraphStageRecord:
