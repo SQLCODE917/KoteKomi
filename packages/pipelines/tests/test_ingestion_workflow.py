@@ -8,7 +8,6 @@ Ingestion, composition, persistence, and replay run through production code.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import io
 import json
@@ -177,11 +176,13 @@ def _composition_outcomes(
     return sorted(outcomes, key=lambda item: tuple(str(part) for part in item))
 
 
-def _archive_hashes(root: Path) -> list[tuple[str, str]]:
+def _state_snapshot(root: Path) -> list[tuple[str, str | None]]:
     return [
-        (path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+        (
+            path.relative_to(root).as_posix(),
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+        )
         for path in sorted(root.rglob("*"))
-        if path.is_file()
     ]
 
 
@@ -428,21 +429,22 @@ def test_composition_readback_failure_keeps_the_original_diagnostic(
 
 
 def test_stored_replay_starts_no_ingestion(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    post_capture_failure: tuple[Path, _RecordingConnection],
 ) -> None:
     """ISC-01-D: stored replay stays read-only and starts no ingestion."""
-    from packages.pipelines.tests.test_ipi_production_promotion import _seed_capture
-    from packages.pipelines.tests.test_operator_journey import Journey
+    retained_state, _ = post_capture_failure
+    state = shutil.copytree(retained_state, tmp_path / "state")
+    assert not (state / "composition-outcomes").exists()
+    before = _state_snapshot(state)
 
-    journey = Journey(tmp_path)
-    _seed_capture(journey)
-    before = sorted(journey.state.rglob("*"))
-
-    assert live.main(["--state-root", str(journey.state), "--plain"]) == 0
-
-    assert "└─ Mention" in capsys.readouterr().out
-    assert sorted(journey.state.rglob("*")) == before
-    assert _ingestion_run_ids(journey.ledger) == [journey.run_id]
+    assert live.main(["--state-root", str(state), "--plain"]) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    assert "└─ Mention" in output.out
+    assert _ingestion_run_ids(state / "kotekomi.db") == ["igr_isc01_worker"]
+    assert _state_snapshot(state) == before
 
 
 def _ingestion_run_ids(ledger_path: Path) -> list[str]:
@@ -561,13 +563,9 @@ def test_reused_event_reports_the_newer_saved_outcome(
 def test_composition_inspection_reopens_a_failed_run_without_writes(
     tmp_path: Path,
     post_capture_failure: tuple[Path, _RecordingConnection],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A retained post-capture failure is inspectable with no analyzer or writes."""
-    from kotekomi_pipelines.ingestion_composition_inspection import (
-        InspectCompositionOutcomesInput,
-        inspect_composition_outcomes,
-    )
-
     retained_state, connection = post_capture_failure
     worker = tmp_path / "worker"
     state = shutil.copytree(retained_state, worker / "state")
@@ -581,27 +579,16 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
         for event in _profile(paragraph).events
     }
     assert expected
-    run_ids_before = _ingestion_run_ids(state / "kotekomi.db")
-    archive_before = _archive_hashes(state / "archive")
-    ledger_before = hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest()
-    outcomes_before = _composition_outcomes(worker)
-    assert outcomes_before == []
+    assert _composition_outcomes(worker) == []
+    before = _state_snapshot(state)
 
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = cli.main(
-            [
-                "--config",
-                str(write_fixture_ingestion_config(worker)),
-                "ingestions",
-                "composition",
-                "igr_isc01_worker",
-                "--format",
-                "json",
-            ]
-        )
-    assert (code, err.getvalue()) == (0, "")
-    payload = json.loads(out.getvalue())
+    config = write_fixture_ingestion_config(worker)
+    command = ["--config", str(config), "ingestions", "composition", "igr_isc01_worker"]
+    assert cli.main([*command, "--format", "json"]) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    payload = json.loads(output.out)
+    assert payload["ingestion_run_id"] == "igr_isc01_worker"
     assert payload["total_events"] == len(expected)
     assert payload["counts"] == {
         "composed": 0,
@@ -609,18 +596,9 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
         "missing": len(expected),
         "invalid": 0,
     }
-    result = inspect_composition_outcomes(
-        InspectCompositionOutcomesInput(
-            ledger_path=state / "kotekomi.db",
-            archive_path=state / "archive",
-            ingestion_run_id="igr_isc01_worker",
-        )
-    )
-    assert {(row.event_id, row.paragraphs) for row in result.rows} == {
-        (event_id, (paragraph,)) for event_id, paragraph in expected
+    rows = payload["events"]
+    assert len(rows) == len(expected)
+    assert {(row["event_id"], tuple(row["paragraphs"]), row["status"]) for row in rows} == {
+        (event_id, (paragraph,), "missing") for event_id, paragraph in expected
     }
-
-    assert _ingestion_run_ids(state / "kotekomi.db") == run_ids_before
-    assert _archive_hashes(state / "archive") == archive_before
-    assert hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest() == ledger_before
-    assert _composition_outcomes(worker) == outcomes_before
+    assert _state_snapshot(state) == before
