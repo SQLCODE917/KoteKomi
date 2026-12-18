@@ -16,6 +16,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import TextIO
@@ -49,11 +50,12 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.ingestion_runs import UtcIngestionRunClock
 from kotekomi_application.inspection_session import InspectionSession
-from kotekomi_domain import IngestionRun
+from kotekomi_domain import IngestionRun, IngestionRunStatus
 
 from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
+    load_ingestion_run_inputs,
     load_running_ingestion_paragraph,
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
@@ -187,6 +189,56 @@ def finalize_stopped_ingestion(
         raise
 
 
+def _refresh_bound_paragraph(
+    ledger_path: Path, archive_path: Path, opened: ParagraphInput
+) -> tuple[ParagraphSnapshot, bool]:
+    context = opened.context
+    if context is None or context.receipt_id is None:
+        raise ValueError("The opened paragraph has no Run-bound receipt.")
+    run_id = context.ingestion_run_id
+    running = load_running_ingestion_paragraph(
+        ledger_path,
+        archive_path,
+        ingestion_run_id=run_id,
+        ordinal=opened.ordinal,
+        paragraph_node_id=opened.paragraph_node_id,
+    )
+    if running is not None:
+        paragraph, total = running
+    else:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            run = ledger.get_ingestion_run(run_id)
+            if run is None or run.id != run_id:
+                raise ValueError(f"The opened IngestionRun {run_id} is unavailable.")
+            if run.status is not IngestionRunStatus.CAPTURED:
+                raise ValueError(run.safe_failure_message or "The IngestionRun has not settled.")
+            paragraphs = load_ingestion_run_inputs(
+                ledger_path, archive_path, ingestion_run_id=run_id, ledger=ledger
+            )
+        paragraph = next((p for p in paragraphs if p.ordinal == opened.ordinal), None)
+        total = len(paragraphs)
+
+    if (
+        paragraph is None
+        or paragraph.context is None
+        or replace(paragraph, context=replace(paragraph.context, coverage_report_id=None)) != opened
+    ):
+        raise ValueError("The opened paragraph no longer matches this Run's saved evidence.")
+
+    snapshots: list[ParagraphSnapshot] = []
+    presenter = create_inspection_session(
+        ledger_path,
+        archive_path=archive_path,
+        on_snapshot=snapshots.append,
+        show_composition=running is None,
+    )
+    presenter.replay_stored((paragraph,), paragraph.ordinal, document_total=total)
+    snapshot = snapshots[-1]
+    if snapshot.error is not None:
+        raise ValueError(snapshot.error)
+    return snapshot, running is not None
+
+
 def replay_paragraphs(
     paragraphs: Sequence[ParagraphInput],
     select_ordinal: int | None,
@@ -235,6 +287,16 @@ def replay_paragraphs(
         cancel=stop.set,
         initial_witness=initial_witness,
         running_checkpoint=running_document_total is not None,
+        refresh_checkpoint=(
+            partial(
+                _refresh_bound_paragraph,
+                ledger_path,
+                archive_path or ledger_path.parent / "archive",
+                paragraphs[0],
+            )
+            if running_document_total is not None
+            else None
+        ),
     )
     result = app.run()
     return app.operation_code if result is None else result

@@ -7,15 +7,22 @@ import hashlib
 import json
 import multiprocessing
 import os
+import pty
+import re
+import select
 import subprocess
 import sys
+import termios
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from functools import partial
 from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event as ProcessGate
 from pathlib import Path
 from threading import Event
-from time import monotonic_ns, time_ns
+from time import monotonic, monotonic_ns, time_ns
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
@@ -54,6 +61,51 @@ from textual.widgets import Static
 
 FIXTURES = Path(__file__).parent / "fixtures" / "source_files"
 MENTIONS = "hp1_mentions"
+REPLAY = str(Path(sys.executable).with_name("kotekomi-live-replay"))
+
+
+@contextmanager
+def _open_replay_terminal(
+    state_root: Path, summary: Path
+) -> Generator[tuple[int, subprocess.Popen[bytes]]]:
+    terminal, slave = pty.openpty()
+    try:
+        try:
+            termios.tcsetwinsize(slave, (45, 280))
+            reader = subprocess.Popen(
+                (REPLAY, "--state-root", str(state_root), "--witness-summary", str(summary)),
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"},
+            )
+        finally:
+            os.close(slave)
+        try:
+            yield terminal, reader
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+                reader.wait(timeout=5)
+    finally:
+        os.close(terminal)
+
+
+def _expect_terminal(terminal: int, *markers: str) -> None:
+    end = monotonic() + 15
+    output = bytearray()
+    ansi = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07|[()][A-Za-z0-9])")
+    while select.select([terminal], [], [], max(0, end - monotonic()))[0]:
+        try:
+            output.extend(os.read(terminal, 65536))
+        except OSError:
+            break
+        display = ansi.sub(b"", output).decode(errors="replace")
+        if all(marker in display for marker in markers):
+            return
+        if monotonic() >= end:
+            break
+    raise AssertionError(f"Expected terminal to show {markers!r}; read {output[-3000:]!r}")
 
 
 def _pause_at_second_paragraph(
@@ -162,11 +214,12 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     run_id = process.request.ingestion_run_id
     app = ObservedReplay(process.run, mode="ingestion", cancel=process.cancel)
     copied_summary = tmp_path / "copied-witness.json"
+    terminals = ExitStack()
 
     def reopen(*selection: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             (
-                str(Path(sys.executable).with_name("kotekomi-live-replay")),
+                REPLAY,
                 "--plain",
                 "--state-root",
                 str(tmp_path),
@@ -208,7 +261,15 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     )
                     assert checkpoint is not None
                     other_id = Uuid4IngestionRunIdFactory().new_ingestion_run_id()
-                    repository.create_ingestion_run(run.model_copy(update={"id": other_id}))
+                    repository.create_ingestion_run(
+                        run.model_copy(
+                            update={
+                                "id": other_id,
+                                "started_at": run.started_at + timedelta(seconds=1),
+                            }
+                        )
+                    )
+                    assert repository.latest_ingestion_run_id() == other_id
                 active_ledger_bytes = ledger.read_bytes()
 
                 assert any(
@@ -259,6 +320,20 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 )
                 assert "paragraph 1/2 · complete" in active_reopen.stdout
                 assert second.profile.text not in active_reopen.stdout
+                terminal, reader = terminals.enter_context(
+                    _open_replay_terminal(tmp_path, copied_summary)
+                )
+                witness = (
+                    f'Source: "{span.text}"',
+                    f"Range: {span.start}:{span.end}",
+                    f"Archive evidence · {artifact.output_id}",
+                    f"IngestionRun: {run_id}",
+                    f"TextView: {first.profile.text_view_id} · {start}:{end}",
+                    artifact.sha256,
+                )
+                await asyncio.to_thread(
+                    _expect_terminal, terminal, "Saved paragraph only", *witness
+                )
 
                 by_number = await asyncio.to_thread(
                     reopen, "--ingestion-run", run_id, "--paragraph", "1"
@@ -295,13 +370,16 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     receipt_path.write_bytes(
                         canonical_hybrid_paragraph_receipt_bytes(altered_receipt)
                     )
-                    refused = await asyncio.to_thread(
-                        reopen, "--witness-summary", str(copied_summary)
+                    os.write(terminal, b"r")
+                    await asyncio.to_thread(
+                        _expect_terminal,
+                        terminal,
+                        "Saved evidence unavailable",
+                        "Paragraph receipt digest does not match the Run checkpoint",
                     )
-                    assert refused.returncode == 1 and not refused.stdout
-                    assert (
-                        "Paragraph receipt digest does not match the Run checkpoint"
-                        in refused.stderr
+                    os.write(terminal, b"c")
+                    await asyncio.to_thread(
+                        _expect_terminal, terminal, "No verified paragraph is available to copy."
                     )
                 finally:
                     receipt_path.write_bytes(raw_receipt)
@@ -322,12 +400,19 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             retained = load_ingestion_run_inputs(ledger, archive, ingestion_run_id=run_id)
             assert len(retained) == 2
             assert retained[0].text == first.profile.text and artifact in retained[0].artifacts
+            settled_ledger_bytes = ledger.read_bytes()
+            os.write(terminal, b"r")
+            await asyncio.to_thread(_expect_terminal, terminal, "Run settled", *witness)
+            os.write(terminal, b"q")
+            assert await asyncio.to_thread(reader.wait, 5) == 0
+            assert ledger.read_bytes() == settled_ledger_bytes
             await pilot.press("q")
 
-    try:
-        asyncio.run(drive())
-    finally:
-        process.cancel()
+    with terminals:
+        try:
+            asyncio.run(drive())
+        finally:
+            process.cancel()
 
     before = ledger.read_bytes()
     restored = DebugSummary.model_validate_json(copied_summary.read_bytes())

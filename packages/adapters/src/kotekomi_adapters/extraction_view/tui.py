@@ -151,6 +151,7 @@ class ReplayApp(App[int]):
     BINDINGS = [
         Binding("q,ctrl+c", "quit", "Quit", priority=True),
         Binding("c", "copy_snapshot", "Copy summary"),
+        Binding("r", "refresh_checkpoint", "Refresh saved evidence"),
         Binding("w", "output", "Output"),
         Binding("left_square_bracket", "paragraph(-1)", "Previous paragraph"),
         Binding("right_square_bracket", "paragraph(1)", "Next paragraph"),
@@ -175,6 +176,7 @@ class ReplayApp(App[int]):
         clipboard: InspectionClipboardPort | None = None,
         initial_witness: InspectionRecord | None = None,
         running_checkpoint: bool = False,
+        refresh_checkpoint: Callable[[], tuple[ParagraphSnapshot, bool]] | None = None,
     ) -> None:
         super().__init__()
         self.operation = operation
@@ -184,6 +186,9 @@ class ReplayApp(App[int]):
         )
         self.mode: OperationMode = mode
         self._running_checkpoint = running_checkpoint
+        self._read_checkpoint = refresh_checkpoint
+        self._refreshing_checkpoint = False
+        self._checkpoint_error = ""
         self.snapshots: dict[int, ParagraphSnapshot] = {}
         self.visible_stages = set(INSPECTION_LAYERS)
         self.selected_keys: dict[int, str | None] = {}
@@ -353,6 +358,38 @@ class ReplayApp(App[int]):
         self._refresh_view()
         self._refresh_status()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "refresh_checkpoint":
+            return self._read_checkpoint is not None
+        return super().check_action(action, parameters)
+
+    def action_refresh_checkpoint(self) -> None:
+        if self._read_checkpoint is None or not self.finished or self._refreshing_checkpoint:
+            return
+        self._refreshing_checkpoint = True
+        self._refresh_status()
+        self._run_checkpoint_refresh(self._read_checkpoint)
+
+    @work(group="checkpoint_refresh")
+    async def _run_checkpoint_refresh(
+        self, read: Callable[[], tuple[ParagraphSnapshot, bool]]
+    ) -> None:
+        try:
+            checkpoint = await asyncio.to_thread(read)
+        except Exception as error:
+            checkpoint = None
+            self._checkpoint_error = str(error) or type(error).__name__
+        if not self.is_running:
+            return
+        self._refreshing_checkpoint = False
+        if checkpoint is not None:
+            self._checkpoint_error = ""
+            snapshot, self._running_checkpoint = checkpoint
+            self.on_paragraph_changed(ParagraphChanged(snapshot))
+        else:
+            self._refresh_view()
+        self._refresh_status()
+
     def _composition_failure(self) -> CompositionFailure | None:
         if not self.finished or self.finished_event is None:
             return None
@@ -371,10 +408,20 @@ class ReplayApp(App[int]):
                 if self.finished
                 else operation_label + " running"
             )
-        if self._running_checkpoint:
+        if self._refreshing_checkpoint:
+            terminal = "Refreshing saved evidence…"
+        elif self._checkpoint_error:
+            terminal = "Saved evidence unavailable · Press r to retry"
+        elif self._running_checkpoint:
             terminal += " · Saved paragraph only (Ledger recorded the Run as running)"
+        elif self._read_checkpoint is not None and self.finished:
+            terminal += " · Run settled (coverage committed)"
         if self.finished:
-            terminal += " · Browse intelligence or press q to exit"
+            terminal += (
+                " · Press q to exit"
+                if self._checkpoint_error
+                else " · Browse intelligence or press q to exit"
+            )
         self.query_one("#status", Static).update(Text("\n".join([terminal, *self._status_lines])))
         self.query_one("#error", Static).update(Text("\n".join(self._visible_errors())))
 
@@ -387,7 +434,11 @@ class ReplayApp(App[int]):
             ),
             "",
         )
-        return tuple(text for text in (self._operation_error, presentation_error) if text)
+        return tuple(
+            text
+            for text in (self._checkpoint_error, self._operation_error, presentation_error)
+            if text
+        )
 
     def _switch_paragraph(self, ordinal: int) -> None:
         pane = self.query_one("#source-scroll", VerticalScroll)
@@ -441,6 +492,11 @@ class ReplayApp(App[int]):
         if not self.is_running:
             return
         if self.current is None or not self._view_mounted:
+            return
+        if self._checkpoint_error:
+            self.query_one(SourcePane).update("Saved paragraph evidence is unavailable.")
+            self.query_one("#progress", Static).update("")
+            self.query_one("#inspector", Static).update("")
             return
         snapshot = self.snapshots[self.current]
         visible = [
@@ -504,10 +560,11 @@ class ReplayApp(App[int]):
             if not self._scroll_restore_scheduled:
                 self._scroll_restore_scheduled = True
                 self.call_after_refresh(self._restore_scroll)
+        composition_status = "not run" if self.finished else "pending"
+        if self._read_checkpoint is not None:
+            composition_status = "pending" if self._running_checkpoint else "not saved"
         statuses[COMPOSITION_LAYER] = (
-            "received"
-            if snapshot.profile.composition
-            else ("not run" if self.finished else "pending")
+            "received" if snapshot.profile.composition else composition_status
         )
         inspector = (
             "Select a Source span or annotation label. Use n / p to cycle annotations."
@@ -551,9 +608,13 @@ class ReplayApp(App[int]):
             progress.append(f"{assertions} Assertion(s), {holds} held Event(s) · a to inspect\n")
         for index, stage in enumerate(INSPECTION_LAYERS):
             state = statuses[stage]
-            mark = {"complete": "✓", "received": "✓", "pending": "·", "not run": "—"}.get(
-                state, "!"
-            )
+            mark = {
+                "complete": "✓",
+                "received": "✓",
+                "pending": "·",
+                "not run": "—",
+                "not saved": "—",
+            }.get(state, "!")
             token = Text(
                 f"{index + 1} {STAGE_LABELS[stage]}{mark}"
                 + (" [off]" if stage not in self.visible_stages else "")
@@ -582,7 +643,7 @@ class ReplayApp(App[int]):
             self._select_annotation(event.key)
 
     def _select_annotation(self, key: str) -> None:
-        if self.current is None:
+        if self.current is None or self._checkpoint_error:
             return
         self.selected_keys[self.current] = key
         self._refresh_view(preserve_scroll=False)
@@ -664,8 +725,16 @@ class ReplayApp(App[int]):
             self._refresh_view()
 
     async def action_copy_snapshot(self) -> None:
-        if self.current is None:
-            self.notify("No paragraph is available to copy yet.", severity="warning")
+        if self._refreshing_checkpoint:
+            self.notify("Wait for saved evidence to finish refreshing.", severity="warning")
+            return
+        if self.current is None or self._checkpoint_error:
+            message = (
+                "No verified paragraph is available to copy."
+                if self._checkpoint_error
+                else "No paragraph is available to copy yet."
+            )
+            self.notify(message, severity="warning")
             return
         snapshot = self.snapshots[self.current]
         failure = self._composition_failure()
