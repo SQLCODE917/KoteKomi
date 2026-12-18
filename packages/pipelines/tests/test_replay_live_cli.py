@@ -13,11 +13,7 @@ from pathlib import Path
 from typing import TextIO
 
 import pytest
-from kotekomi_application.ingestion_inspection import (
-    HybridParagraphProgress,
-    HybridParagraphStageProgress,
-    ParagraphInput,
-)
+from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_pipelines.replay_reader.live import create_inspection_session, main
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
@@ -328,113 +324,37 @@ def test_injected_ingestion_streams_keep_failure_output_off_global_stdout(
 def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from collections.abc import Callable, Generator
-    from contextlib import contextmanager, redirect_stdout
+    from collections.abc import Callable
+    from contextlib import redirect_stdout
 
-    from kotekomi_adapters.extraction_view.tui import (
-        MessageStream,
-        ReplayApp,
-        StatusChanged,
-    )
-    from kotekomi_application import HybridStageId
+    from kotekomi_adapters.extraction_view.execution import IngestionProcess
+    from kotekomi_adapters.extraction_view.tui import MessageStream, ReplayApp, StatusChanged
     from kotekomi_application.ingestion_inspection import ParagraphSnapshot
-    from kotekomi_domain import DocumentRepresentationBundle
     from kotekomi_pipelines.replay_reader import live
     from textual.message import Message
 
-    from packages.application.tests.test_hybrid_document_references import (
-        _bundle,  # pyright: ignore[reportPrivateUsage]
-        _parent_preview,  # pyright: ignore[reportPrivateUsage]
-    )
+    from packages.pipelines.tests.support.replay_fixtures import example_profile
 
-    bundle = _bundle(("Acme acted.",))
-    parent = _parent_preview(bundle, paragraph_index=0, candidate_texts=("Acme",))
+    snapshot = ParagraphSnapshot(0, 1, example_profile(), "complete")
     snapshots: list[ParagraphSnapshot] = []
     messages: list[Message] = []
-
-    class BundleLedger:
-        def get_document_representation_bundle(
-            self, record_id: str
-        ) -> DocumentRepresentationBundle:
-            assert record_id == bundle.representation.id
-            return bundle
-
-    @contextmanager
-    def transaction(path: Path) -> Generator[BundleLedger, None, None]:
-        yield BundleLedger()
 
     def is_interactive(stream: TextIO) -> bool:
         return not isinstance(stream, io.StringIO)
 
-    def fake_ingest(
-        *,
-        config_path: Path,
-        source_file_path: Path,
-        source_url: str,
-        stage_progress: Callable[[HybridParagraphStageProgress], None],
-        paragraph_progress: Callable[[HybridParagraphProgress], None],
-        stdout: TextIO,
-        stderr: TextIO,
+    def run_process(
+        _process: IngestionProcess,
+        publish: Callable[[ParagraphSnapshot], None],
+        out: TextIO,
+        _err: TextIO,
     ) -> int:
-        stdout.write("Ingestion run: igr_fixture\n")
-        stage_progress(
-            HybridParagraphStageProgress(
-                0, 1, bundle.representation.id, parent.paragraph_node_id, None, None, False
-            )
-        )
-        stage_progress(
-            HybridParagraphStageProgress(
-                0,
-                1,
-                bundle.representation.id,
-                parent.paragraph_node_id,
-                HybridStageId.HP1_MENTIONS,
-                parent,
-                False,
-            )
-        )
-        paragraph_progress(HybridParagraphProgress(0, 1, "complete", False))
+        out.write("Ingestion run: igr_fixture\n")
+        publish(snapshot)
         return 0
 
     def post(message: Message) -> bool:
         messages.append(message)
         return True
-
-    class InlineProcess:
-        def __init__(
-            self,
-            *,
-            config_path: str,
-            source_path: str,
-            source_url: str,
-            ledger_path: str,
-            paragraph_ordinal: int | None,
-            worker: object,
-            on_stopped: object,
-        ) -> None:
-            self.config_path = Path(config_path)
-            self.source_path = Path(source_path)
-            self.source_url = source_url
-            self.ledger_path = Path(ledger_path)
-
-        def cancel(self) -> None:
-            raise AssertionError("This completed fixture must not be cancelled.")
-
-        def run(
-            self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
-        ) -> int:
-            from kotekomi_application.inspection_session import InspectionSession
-
-            presenter = InspectionSession(BundleLedger(), on_snapshot=publish)
-            return fake_ingest(
-                config_path=self.config_path,
-                source_file_path=self.source_path,
-                source_url=self.source_url,
-                stage_progress=presenter.on_stage_progress,
-                paragraph_progress=presenter.on_paragraph_progress,
-                stdout=out,
-                stderr=err,
-            )
 
     def run(app: ReplayApp) -> int:
         assert app.mode == "ingestion"
@@ -444,8 +364,7 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
             )
 
     monkeypatch.setattr(live, "_is_interactive", is_interactive)
-    monkeypatch.setattr(live, "sqlite_ledger_transaction", transaction)
-    monkeypatch.setattr(live, "IngestionProcess", InlineProcess)
+    monkeypatch.setattr(IngestionProcess, "run", run_process)
     monkeypatch.setattr(ReplayApp, "run", run)
     config = tmp_path / "source.toml"
     config.write_text(
@@ -468,7 +387,7 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
         )
         == 0
     )
-    assert snapshots[-1].profile.mentions[0].span.text == "Acme"
+    assert snapshots == [snapshot]
     assert [message.text for message in messages if isinstance(message, StatusChanged)] == [
         "Ingestion run: igr_fixture"
     ]
