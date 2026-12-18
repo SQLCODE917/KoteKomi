@@ -747,6 +747,7 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
     receipt_path = next(
         (tmp_path / "state" / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
     )
+    receipt = hybrid_paragraph_receipt_from_bytes(receipt_path.read_bytes())
     receipt_path.write_bytes(b"corrupt checkpoint")
 
     assert main(command) == 1
@@ -756,6 +757,13 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
     assert output.err == "Automatic extraction could not complete.\n"
     with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as repository:
         runs = repository.list_ingestion_runs()
+        (failed,) = [run for run in runs if run.status is IngestionRunStatus.ERROR]
+        assert (
+            repository.get_ingestion_paragraph_checkpoint(
+                failed.id, ordinal=None, paragraph_node_id=receipt.paragraph_node_id
+            )
+            is None
+        )
     assert len(runs) == 2
     assert {run.status for run in runs} == {
         IngestionRunStatus.CAPTURED,

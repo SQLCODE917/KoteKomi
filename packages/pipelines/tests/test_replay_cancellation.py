@@ -9,18 +9,27 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from multiprocessing import get_context
 from multiprocessing.connection import Connection
+from multiprocessing.synchronize import Event as ProcessGate
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
 from typing import TextIO
 
 import pytest
-from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
+from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
-from kotekomi_application.hybrid_document_orchestration import HybridStageId
+from kotekomi_application.hybrid_document_orchestration import (
+    HybridStageId,
+    IngestionParagraphCheckpoint,
+    hybrid_paragraph_receipt_from_bytes,
+)
 from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
     FinishedEvent,
@@ -35,7 +44,12 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     ParagraphSnapshot,
 )
-from kotekomi_domain import IngestionFailureCode, IngestionFailureStage, IngestionRunStatus
+from kotekomi_domain import (
+    IngestionChangeSetOrigin,
+    IngestionFailureCode,
+    IngestionFailureStage,
+    IngestionRunStatus,
+)
 from kotekomi_pipelines.cli import ingest_user_file
 from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
@@ -74,6 +88,25 @@ def blocked_worker(request: IngestionProcessRequest, connection: Connection) -> 
             signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Prove bounded escalation to SIGKILL.
         send_event(connection, TextEvent(text="blocked", is_error=False))
         Event().wait()
+
+
+def pause_before_receipt_binding(
+    reached: ProcessGate, request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+
+    def before_binding(
+        _ledger: SQLiteLedgerRepository,
+        _checkpoint: IngestionParagraphCheckpoint,
+        *,
+        representation_id: str,
+    ) -> None:
+        reached.set()
+        Event().wait()
+
+    with pytest.MonkeyPatch.context() as pause:
+        pause.setattr(SQLiteLedgerRepository, "save_ingestion_paragraph_checkpoint", before_binding)
+        run_ingestion_worker(request, connection)
 
 
 def worker_with_descendant(request: IngestionProcessRequest, connection: Connection) -> None:
@@ -413,6 +446,140 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
     finally:
         process.cancel()
         thread.join(timeout=2)
+
+
+def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
+    fresh_process_root: Path,
+) -> None:
+    root = fresh_process_root
+    ledger_path = root / "kotekomi.db"
+    archive = root / "archive"
+    source = Path(__file__).parent / "fixtures" / "source_files" / "took-charge.pdf"
+    reached = get_context("spawn").Event()
+    process = controller(root, source_path=source)
+    process.worker = partial(pause_before_receipt_binding, reached)
+    run_id = process.request.ingestion_run_id
+
+    def archive_hashes() -> dict[Path, str]:
+        return {
+            path.relative_to(archive): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in archive.rglob("*")
+            if path.is_file()
+        }
+
+    def replay(selected_run: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            (
+                str(Path(sys.executable).with_name("kotekomi-live-replay")),
+                "--plain",
+                "--state-root",
+                str(root),
+                "--ingestion-run",
+                selected_run,
+                "--paragraph",
+                "1",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    err = io.StringIO()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(process.run, lambda _snapshot: None, io.StringIO(), err)
+        try:
+            assert reached.wait(90), err.getvalue()
+            assert process.process is not None and process.process.is_alive()
+            (receipt_path,) = (archive / "extraction/paragraph-receipts").glob("*.json")
+            receipt = hybrid_paragraph_receipt_from_bytes(receipt_path.read_bytes())
+            early = archive_hashes()
+            store = LocalArchiveStore(archive)
+            for stage in receipt.stages:
+                if stage.output_id is not None:
+                    path = store.ingestion_evidence_path(stage.stage_id.value, stage.output_id)
+                    assert early[Path(path)] == stage.output_sha256
+            assert not list((archive / "extraction/document-coverage").glob("*.json"))
+            with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+                running = ledger.get_ingestion_run(run_id)
+                assert running is not None and running.status is IngestionRunStatus.RUNNING
+                assert (
+                    ledger.get_ingestion_paragraph_checkpoint(
+                        run_id, ordinal=0, paragraph_node_id=receipt.paragraph_node_id
+                    )
+                    is None
+                )
+                captures = ledger.list_source_captures()
+                provenance = ledger.list_provenance_activities()
+                tasks = ledger.list_extraction_tasks()
+                model_runs = ledger.list_model_runs()
+
+            before_read = ledger_path.read_bytes()
+            refused = replay(run_id)
+            assert refused.returncode == 1 and not refused.stdout
+            assert "has no committed receipt for that paragraph" in refused.stderr
+            assert archive_hashes() == early and ledger_path.read_bytes() == before_read
+        finally:
+            process.cancel()
+        assert result.result(timeout=5) == 130, err.getvalue()
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        stopped = ledger.get_ingestion_run(run_id)
+        assert stopped is not None and stopped.status is IngestionRunStatus.ERROR
+        assert stopped.failure_code is IngestionFailureCode.USER_INTERRUPTED
+        assert stopped.ingestion_change_set_id is None
+    assert archive_hashes() == early
+
+    retried = subprocess.run(
+        (
+            str(Path(sys.executable).with_name("kotekomi")),
+            "--config",
+            process.request.config_path,
+            "ingest",
+            str(source),
+            "--url",
+            process.request.source_url,
+        ),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert retried.returncode == 0, retried.stderr
+    assert "Extraction paragraph 1/1: complete (reused)" in retried.stdout
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        retry, original = ledger.list_ingestion_runs()
+        assert original == stopped
+        assert retry.id != run_id and retry.status is IngestionRunStatus.CAPTURED
+        assert retry.representation_id == receipt.representation_id
+        assert retry.provenance_activity_id in {activity.id for activity in provenance}
+        assert retry.ingestion_change_set_id is not None
+        change_set = ledger.get_ingestion_change_set(retry.ingestion_change_set_id)
+        assert (
+            change_set is not None and change_set.analysis_origin is IngestionChangeSetOrigin.REUSED
+        )
+        assert ledger.list_source_captures() == captures
+        assert ledger.list_extraction_tasks() == tasks and ledger.list_model_runs() == model_runs
+        assert not ledger.list_assertions()
+        assert all(
+            change.proposed_json.get("record_type") != "Assertion"
+            for change in ledger.list_proposed_changes()
+        )
+    digest = early[receipt_path.relative_to(archive)]
+    with sqlite3.connect(f"{ledger_path.as_uri()}?mode=ro", uri=True) as connection:
+        assert connection.execute(
+            "SELECT ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256 "
+            "FROM ingestion_paragraph_checkpoints"
+        ).fetchall() == [(retry.id, 0, receipt.paragraph_node_id, receipt.id, digest)]
+    early_directories = {path.parent for path in early}
+    assert {
+        path: digest
+        for path, digest in archive_hashes().items()
+        if path.parent in early_directories
+    } == early
+    refused = replay(run_id)
+    assert refused.returncode == 1 and not refused.stdout
+    assert "has no completed Hybrid coverage report" in refused.stderr
+    reopened = replay(retry.id)
+    assert reopened.returncode == 0 and "Miss Pross took charge." in reopened.stdout
 
 
 def test_cancel_before_process_start_creates_no_run(fresh_process_root: Path) -> None:
