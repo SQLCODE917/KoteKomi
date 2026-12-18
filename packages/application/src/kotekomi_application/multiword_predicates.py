@@ -1,5 +1,6 @@
 """Offer a complete verb phrase for review without deciding its meaning."""
 
+from dataclasses import dataclass
 from itertools import pairwise
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -85,13 +86,20 @@ def complete_action_candidate(
     return source_exact_range(text, phrase, tokens)
 
 
-def nominal_action_verb(
+@dataclass(frozen=True)
+class NominalAction:
+    verb: EventEntityLinguisticToken
+    phrase: SourceRange
+    object_range: tuple[int, int]
+
+
+def nominal_action_candidate(
     text: str,
     trigger: tuple[int, int],
     tokens: tuple[EventEntityLinguisticToken, ...],
     event_spans: frozenset[tuple[int, int]],
-) -> EventEntityLinguisticToken | None:
-    """Use the governing verb for review while retaining the selected noun Event."""
+) -> NominalAction | None:
+    """Recognize the whole action while retaining the selected noun Event."""
     noun = trigger_head_token(*trigger, tokens)
     if (
         noun is None
@@ -113,8 +121,9 @@ def nominal_action_verb(
     # A separate complement belongs to the existing nominal construction.
     # The complete-action matcher rejects both noun and verb attachments.
     words = dependency_subtree(noun, children_by_head(tokens))
-    phrase = complete_action_candidate(text, verb, tokens, (words[0].start, noun.end))
-    return verb if phrase is not None else None
+    object_range = (words[0].start, noun.end)
+    phrase = complete_action_candidate(text, verb, tokens, object_range)
+    return NominalAction(verb, phrase, object_range) if phrase is not None else None
 
 
 def reviewed_action_span(

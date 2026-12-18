@@ -42,7 +42,6 @@ from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
-from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.event_participants import bind_event_participants
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
@@ -55,7 +54,11 @@ from kotekomi_application.ingestion_event_inputs import (
     ingestion_event_inputs,
 )
 from kotekomi_application.ingestion_inspection import ParagraphInput
-from kotekomi_application.multiword_predicates import complete_action_candidate, nominal_action_verb
+from kotekomi_application.multiword_predicates import (
+    NominalAction,
+    complete_action_candidate,
+    nominal_action_candidate,
+)
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.quoted_subject_review import (
     QuotedSubjectDecision,
@@ -101,11 +104,11 @@ class _EventReviewContext:
     inventory: ConstituentCandidateInventory
     view: TextView
     covered_by_nominal: bool
-    action_verb: EventEntityLinguisticToken | None
+    nominal_action: NominalAction | None
 
     @property
     def argument_span(self) -> tuple[int, int]:
-        head = self.action_verb or self.event.trigger_span
+        head = self.nominal_action.verb if self.nominal_action else self.event.trigger_span
         return head.start, head.end
 
 
@@ -190,8 +193,8 @@ def _load_event_review_context(
     view = next(view for view in bundle.text_views if view.id == event.text_view_id)
     event_spans = frozenset((item.trigger_span.start, item.trigger_span.end) for item in events)
     trigger = (event.trigger_span.start, event.trigger_span.end)
-    action_verb = nominal_action_verb(paragraph.text, trigger, artifact.tokens, event_spans)
-    head = action_verb or event.trigger_span
+    nominal_action = nominal_action_candidate(paragraph.text, trigger, artifact.tokens, event_spans)
+    head = nominal_action.verb if nominal_action else event.trigger_span
     inventory = build_constituent_candidate_inventory(
         source_text=paragraph.text,
         event_id=event_id,
@@ -211,7 +214,7 @@ def _load_event_review_context(
         inventory,
         view,
         trigger in covered,
-        action_verb,
+        nominal_action,
     )
 
 
@@ -418,11 +421,15 @@ def _build_event_review_packet(
         if review is None and preview_hold is not None
         else (persisted_hold if persisted_hold is not None else preview_hold)
     )
-    candidate_phrase = (
-        complete_action_candidate(paragraph.text, head, artifact.tokens, completed_object_range)
-        if head and completed_object_range and subject_range and preview_hold is None
-        else None
-    )
+    candidate_phrase = None
+    if head and completed_object_range and subject_range and preview_hold is None:
+        action = context.nominal_action
+        if action is None:
+            candidate_phrase = complete_action_candidate(
+                paragraph.text, head, artifact.tokens, completed_object_range
+            )
+        elif completed_object_range == action.object_range:
+            candidate_phrase = action.phrase
     required = _REQUIRED_DECISIONS
     if recipient:
         required = (*required, "recipient")
@@ -608,8 +615,8 @@ def recompose_reviewed_event(
             tokens=artifact.tokens,
             assertion_inputs=assertion_inputs_from_review(
                 review,
-                relation_label=context.action_verb.lemma.casefold()
-                if context.action_verb and context.inventory.exact_arguments is None
+                relation_label=context.nominal_action.verb.lemma.casefold()
+                if context.nominal_action and context.inventory.exact_arguments is None
                 else packet.relation_label,
                 constructed_at=now,
             ),

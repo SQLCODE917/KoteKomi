@@ -4,7 +4,7 @@ import pytest
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.multiword_predicates import (
     complete_action_candidate,
-    nominal_action_verb,
+    nominal_action_candidate,
     reviewed_action_span,
 )
 from kotekomi_domain.models import complete_action_predicate
@@ -101,18 +101,31 @@ def test_other_verb_dependents_prevent_an_unqualified_action(
     )
 
 
-def test_nominal_review_requires_the_exact_unclaimed_dependency() -> None:
-    text = "Ana took charge."
-    tokens = _parse(text, "take")
-    verb, noun = tokens[1:3]
+@pytest.mark.parametrize(
+    ("text", "lemma", "object_text"),
+    [("Ana took charge.", "take", "charge"), ("Ana led the way.", "lead", "the way")],
+)
+def test_nominal_review_requires_the_exact_unclaimed_dependency(
+    text: str, lemma: str, object_text: str
+) -> None:
+    tokens = _parse(text, lemma)
+    verb, noun = tokens[1], tokens[-2]
     trigger = (noun.start, noun.end)
     spans = frozenset({trigger})
-    assert nominal_action_verb(text, trigger, tokens, spans) == verb
-    assert nominal_action_verb(text, (noun.start + 1, noun.end), tokens, spans) is None
-    assert nominal_action_verb(text, trigger, tokens, spans | {(verb.start, verb.end)}) is None
+    action = nominal_action_candidate(text, trigger, tokens, spans)
+    assert action is not None
+    assert action.verb == verb
+    assert action.object_range == (text.index(object_text), noun.end)
+    assert (action.phrase.start, action.phrase.end, action.phrase.text) == (
+        verb.start,
+        noun.end,
+        text[verb.start : noun.end],
+    )
+    assert nominal_action_candidate(text, (noun.start + 1, noun.end), tokens, spans) is None
+    assert nominal_action_candidate(text, trigger, tokens, spans | {(verb.start, verb.end)}) is None
     for updates in ({"head_token_id": "t1"}, {"sentence_id": "s2"}, {"dependency_relation": "obl"}):
-        detached = (*tokens[:2], noun.model_copy(update=updates), tokens[-1])
-        assert nominal_action_verb(text, trigger, detached, spans) is None
+        detached = (*tokens[:-2], noun.model_copy(update=updates), tokens[-1])
+        assert nominal_action_candidate(text, trigger, detached, spans) is None
 
 
 @pytest.mark.parametrize(
@@ -135,7 +148,7 @@ def test_nominal_review_rejects_qualified_or_literal_objects(
             *tokens[3:],
         )
     trigger = (tokens[-2].start, tokens[-2].end)
-    assert nominal_action_verb(text, trigger, tokens, frozenset({trigger})) is None
+    assert nominal_action_candidate(text, trigger, tokens, frozenset({trigger})) is None
 
 
 def test_reviewed_span_uses_the_selected_occurrence() -> None:
