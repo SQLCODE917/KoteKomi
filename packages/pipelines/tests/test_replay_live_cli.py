@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import io
 import shutil
+import sqlite3
+from datetime import timedelta
 from pathlib import Path
 from typing import TextIO
 
@@ -263,6 +265,78 @@ def test_invalid_selected_evidence_is_a_clean_cli_error_without_older_fallback(
     assert selected.id in message
     assert diagnostic in message
     assert "Traceback" not in message
+
+
+def test_default_replay_leaves_unselected_history_unread(multiple_ingestion_root: Path) -> None:
+    from kotekomi_adapters import sqlite_ledger_transaction
+
+    ledger_path = multiple_ingestion_root / "kotekomi.db"
+    with sqlite_ledger_transaction(ledger_path) as ledger:
+        _, older = ledger.list_ingestion_runs()
+    with sqlite3.connect(ledger_path) as database:
+        database.execute("UPDATE ingestion_runs SET payload_json = ? WHERE id = ?", ("{", older.id))
+
+    command = ["--state-root", str(multiple_ingestion_root), "--plain"]
+    assert main(command) == 0
+    with pytest.raises(SystemExit, match="Invalid JSON"):
+        main([*command, "--ingestion-run", older.id])
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_replay_refuses_selected_run_with_another_rows_payload(
+    multiple_ingestion_root: Path, explicit: bool
+) -> None:
+    from kotekomi_adapters import sqlite_ledger_transaction
+
+    ledger_path = multiple_ingestion_root / "kotekomi.db"
+    with sqlite_ledger_transaction(ledger_path) as ledger:
+        selected, older = ledger.list_ingestion_runs()
+    with sqlite3.connect(ledger_path) as database:
+        database.execute(
+            "UPDATE ingestion_runs SET payload_json = "
+            "(SELECT payload_json FROM ingestion_runs WHERE id = ?) WHERE id = ?",
+            (older.id, selected.id),
+        )
+
+    command = ["--state-root", str(multiple_ingestion_root), "--plain"]
+    if explicit:
+        command.extend(("--ingestion-run", selected.id))
+    with pytest.raises(SystemExit, match=f"IngestionRun {selected.id}: Ledger row identity"):
+        main(command)
+
+
+def test_default_replay_refuses_latest_failed_run(multiple_ingestion_root: Path) -> None:
+    from kotekomi_adapters import sqlite_ledger_transaction
+    from kotekomi_domain import (
+        IngestionFailureCode,
+        IngestionFailureStage,
+        IngestionRun,
+        IngestionRunStatus,
+    )
+
+    with sqlite_ledger_transaction(multiple_ingestion_root / "kotekomi.db") as ledger:
+        captured, _ = ledger.list_ingestion_runs()
+        later = captured.started_at + timedelta(seconds=1)
+        failed = IngestionRun(
+            id="igr_latest_failure",
+            requested_path="missing.pdf",
+            display_filename="missing.pdf",
+            requested_source_url="https://example.test/missing",
+            status=IngestionRunStatus.ERROR,
+            started_at=later,
+            completed_at=later,
+            failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
+            failure_code=IngestionFailureCode.FILE_NOT_FOUND,
+            safe_failure_message="The requested deposited file was not found.",
+        )
+        ledger.create_ingestion_run(failed)
+
+    command = ["--state-root", str(multiple_ingestion_root), "--plain"]
+    with pytest.raises(
+        SystemExit, match=f"IngestionRun {failed.id} .*no completed Hybrid coverage"
+    ):
+        main(command)
+    assert main([*command, "--ingestion-run", captured.id]) == 0
 
 
 @pytest.mark.parametrize("command", ["replay", "live-replay"])

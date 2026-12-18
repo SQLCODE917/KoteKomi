@@ -197,6 +197,10 @@ def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> 
     run = ledger.get_ingestion_run(ingestion_run_id)
     if run is None:
         raise ValueError(f"IngestionRun not found: {ingestion_run_id}")
+    if run.id != ingestion_run_id:
+        raise ValueError(
+            f"IngestionRun {ingestion_run_id}: Ledger row identity does not match its payload."
+        )
     return run
 
 

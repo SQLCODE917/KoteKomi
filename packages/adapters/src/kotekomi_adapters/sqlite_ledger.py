@@ -473,6 +473,8 @@ REQUIRED_LEDGER_TABLES = (
     "ingestion_change_sets",
 )
 
+_INGESTION_RUN_HISTORY_ORDER = "ORDER BY started_at DESC, id DESC"
+
 
 def _connect(ledger_path: Path, *, create: bool = True) -> sqlite3.Connection:
     if create:
@@ -800,9 +802,16 @@ class SQLiteLedgerRepository:
 
     def list_ingestion_runs(self) -> tuple[IngestionRun, ...]:
         rows = self._connection.execute(
-            "SELECT payload_json FROM ingestion_runs ORDER BY started_at DESC, id DESC"
+            f"SELECT payload_json FROM ingestion_runs {_INGESTION_RUN_HISTORY_ORDER}"
         ).fetchall()
         return tuple(IngestionRun.model_validate_json(str(row[0])) for row in rows)
+
+    def latest_ingestion_run_id(self) -> str | None:
+        """Select the first Ledger history key without decoding unrelated Runs."""
+        row = self._connection.execute(
+            f"SELECT id FROM ingestion_runs {_INGESTION_RUN_HISTORY_ORDER} LIMIT 1"
+        ).fetchone()
+        return str(row[0]) if row is not None else None
 
     def _validate_ingestion_run_references(self, record: IngestionRun) -> None:
         references = (

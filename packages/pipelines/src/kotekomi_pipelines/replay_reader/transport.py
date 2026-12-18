@@ -12,8 +12,6 @@ import math
 import sqlite3
 from pathlib import Path
 
-from kotekomi_adapters import sqlite_ledger_transaction
-from kotekomi_application import ListIngestionHistoryInput, list_ingestion_history
 from kotekomi_application.ingestion_inspection import ParagraphInput
 
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
@@ -22,12 +20,6 @@ from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 def load_paragraph_inputs(
     ledger_path: Path, archive_path: Path, *, ingestion_run_id: str | None = None
 ) -> tuple[ParagraphInput, ...]:
-    if ingestion_run_id is None:
-        with sqlite_ledger_transaction(ledger_path) as ledger:
-            history = list_ingestion_history(ListIngestionHistoryInput(limit=1), ledger)
-            if not history.entries:
-                raise ValueError("The Ledger contains no IngestionRuns to replay.")
-            ingestion_run_id = history.entries[0].ingestion_run_id
     return load_ingestion_run_inputs(ledger_path, archive_path, ingestion_run_id=ingestion_run_id)
 
 

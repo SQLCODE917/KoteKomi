@@ -30,9 +30,12 @@ def test_sqlite_ingestion_runs_round_trip_and_order(tmp_path: Path) -> None:
 
     assert "010" in result.applied_migrations
     with sqlite_ledger_transaction(ledger_path) as repository:
-        repository.create_ingestion_run(_run("igr_a"))
+        assert repository.latest_ingestion_run_id() is None
         repository.create_ingestion_run(_run("igr_b"))
+        repository.create_ingestion_run(_run("igr_a"))
+        assert repository.latest_ingestion_run_id() == "igr_b"
         repository.create_ingestion_run(_run("igr_c", started_at=NOW + timedelta(seconds=1)))
+        assert repository.latest_ingestion_run_id() == "igr_c"
         runs = repository.list_ingestion_runs()
         accepted_records = repository.list_accepted_canonical_records()
 

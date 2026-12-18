@@ -15,11 +15,15 @@ def inspection_archive_root(ledger_path: Path, archive_path: Path) -> str | None
 
 
 def load_ingestion_run_inputs(
-    ledger_path: Path, archive_path: Path, *, ingestion_run_id: str
+    ledger_path: Path, archive_path: Path, *, ingestion_run_id: str | None
 ) -> tuple[ParagraphInput, ...]:
-    """Load one explicit run through coverage, Archive, and paragraph validation."""
+    """Validate saved inputs for the requested Run or the latest Run in Ledger history."""
     archive = LocalArchiveStore(archive_path)
     with sqlite_ledger_transaction(ledger_path) as ledger:
+        if ingestion_run_id is None:
+            ingestion_run_id = ledger.latest_ingestion_run_id()
+            if ingestion_run_id is None:
+                raise ValueError("The Ledger contains no IngestionRuns to replay.")
         return load_run_inspection_paragraphs(
             ingestion_run_id,
             str(ledger_path.parent),
