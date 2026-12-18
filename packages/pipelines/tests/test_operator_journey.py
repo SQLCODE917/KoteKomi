@@ -371,6 +371,30 @@ def test_recomposition_without_a_review_keeps_the_hold(journey: Journey) -> None
     assert assertions == []
 
 
+@pytest.mark.parametrize(
+    "field",
+    ("representation_id", "text_view_id", "paragraph_node_id", "node_start_char", "node_end_char"),
+)
+def test_recomposition_rejects_token_artifact_with_mismatched_source_binding(
+    journey: Journey, field: str
+) -> None:
+    packet = journey.packet()
+    journey.decide(packet)
+    path = journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
+    artifact = json.loads(path.read_text())
+    value = artifact[field]
+    artifact[field] = value + 1 if isinstance(value, int) else f"{value}_different"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    earlier = store.load(journey.event_id)
+
+    with pytest.raises(EventConstructionReviewError, match="token artifact does not match"):
+        journey.recompose()
+
+    assert store.load(journey.event_id) == earlier
+    assert journey.assertion_proposals() == []
+
+
 def test_cli_commands_drive_the_journey_without_json_authoring(
     journey: Journey, capsys: pytest.CaptureFixture[str]
 ) -> None:

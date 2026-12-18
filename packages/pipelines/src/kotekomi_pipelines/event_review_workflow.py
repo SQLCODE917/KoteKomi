@@ -192,6 +192,16 @@ def _load_event_review_context(
     )
     if event.text_view_id is None:
         raise EventConstructionReviewError("The selected Event has no bound TextView.")
+    if (
+        artifact.representation_id != paragraph.representation_id
+        or artifact.text_view_id != event.text_view_id
+        or artifact.paragraph_node_id != paragraph.paragraph_node_id
+        or artifact.node_start_char != paragraph.node_start_char
+        or artifact.node_end_char != paragraph.node_start_char + len(paragraph.text)
+    ):
+        raise EventConstructionReviewError(
+            "The token artifact does not match the selected paragraph's source binding."
+        )
     view = next(view for view in bundle.text_views if view.id == event.text_view_id)
     event_spans = frozenset((item.trigger_span.start, item.trigger_span.end) for item in events)
     trigger = (event.trigger_span.start, event.trigger_span.end)
@@ -565,7 +575,7 @@ def recompose_reviewed_event(
                 constructed_at=now,
             ),
             representation_id=paragraph.representation_id,
-            text_view_id=artifact.text_view_id,
+            text_view_id=context.view.id,
             node_start_char=paragraph.node_start_char,
             object_completion=packet.object_completion,
             covered_by_nominal=context.covered_by_nominal,
