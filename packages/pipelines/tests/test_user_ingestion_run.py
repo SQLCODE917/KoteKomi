@@ -10,6 +10,7 @@ from typing import cast
 
 import pytest
 from kotekomi_adapters import (
+    LocalArchiveStore,
     SQLiteLedgerRepository,
     fcoref_expected_resource_identity,
     nli_expected_resource_identity,
@@ -351,6 +352,20 @@ def test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint(
     assert {item.model_run_id for item in item_attempts if item.model_run_id is not None} == set(
         model_run_ids
     )
+    archive = LocalArchiveStore(archive_root)
+    receipt_by_unit = {receipt.analysis_unit_id: receipt for receipt in receipts}
+    expected_attempts: set[tuple[str, str, str]] = set()
+    for item in planned_items:
+        for stage in receipt_by_unit[item.analysis_unit_id].stages:
+            assert stage.output_id is not None
+            output_path = archive_root / archive.ingestion_evidence_path(
+                stage.stage_id.value, stage.output_id
+            )
+            ids = cast(list[str], json.loads(output_path.read_bytes()).get("model_run_ids", []))
+            expected_attempts.update((item.id, stage.stage_id.value, run_id) for run_id in ids)
+    assert {
+        (item.planned_item_id, item.execution_role, item.model_run_id) for item in item_attempts
+    } == expected_attempts
 
 
 def test_saved_pdf_checkpoint_accounts_for_every_release_region(

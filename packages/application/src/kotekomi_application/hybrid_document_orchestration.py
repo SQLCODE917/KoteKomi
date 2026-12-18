@@ -761,6 +761,7 @@ def close_hybrid_document_ingestion(
         raise ValueError("HP-8 closure references a missing IngestionRun.")
     frozen = load_frozen_analysis_plan(manifest.frozen_analysis_plan_id, ledger)
     receipts: list[HybridParagraphReceipt] = []
+    model_runs_by_paragraph: list[tuple[tuple[HybridStageId, str], ...]] = []
     for work, record in zip(manifest.work_items, report.records, strict=True):
         loaded = _read_validated_hybrid_paragraph_receipt(
             manifest=manifest, work=work, ledger=ledger, archive=archive
@@ -771,7 +772,7 @@ def close_hybrid_document_ingestion(
         if receipt_sha256 != record.receipt_sha256:
             raise ValueError("HP-8 closure Paragraph Receipt does not match its coverage digest.")
         receipts.append(validated.receipt)
-    typed_receipts = tuple(receipts)
+        model_runs_by_paragraph.append(_stage_model_runs(validated.stage_outputs))
     run_id = _content_id("arn", {"coverage_report_id": report.id})
     existing_run = ledger.get_analysis_run(run_id)
     existing_items = (
@@ -785,7 +786,7 @@ def close_hybrid_document_ingestion(
         manifest=manifest,
         ingestion_run=ingestion_run,
         frozen_analysis_plan_id=frozen.id,
-        receipts=typed_receipts,
+        receipts=tuple(receipts),
         existing_run=existing_run,
         existing_items=existing_items,
     )
@@ -796,12 +797,11 @@ def close_hybrid_document_ingestion(
         )
     _record_hybrid_analysis_attempts(
         planned_items=closure.planned_items,
-        receipts=typed_receipts,
+        model_runs_by_paragraph=tuple(model_runs_by_paragraph),
         ledger=ledger,
-        archive=archive,
     )
     parent_plans: list[StandingFactPlan] = []
-    for receipt in typed_receipts:
+    for receipt in receipts:
         stage = receipt.stages[-1]
         if stage.disposition is HybridStageDisposition.NOT_RUN:
             continue
@@ -1062,30 +1062,32 @@ def read_hybrid_stage_output(
     return raw, parsed
 
 
+def _stage_model_runs(
+    outputs: Mapping[HybridStageId, object],
+) -> tuple[tuple[HybridStageId, str], ...]:
+    references: list[tuple[HybridStageId, str]] = []
+    for stage_id, output in outputs.items():
+        raw_model_run_ids = getattr(output, "model_run_ids", ())
+        if not isinstance(raw_model_run_ids, tuple):
+            raise ValueError("Hybrid stage ModelRun references are invalid.")
+        for model_run_id in cast(tuple[object, ...], raw_model_run_ids):
+            if not isinstance(model_run_id, str):
+                raise ValueError("Hybrid stage ModelRun references are invalid.")
+            references.append((stage_id, model_run_id))
+    return tuple(references)
+
+
 def _record_hybrid_analysis_attempts(
     *,
     planned_items: tuple[PlannedAnalysisItem, ...],
-    receipts: tuple[HybridParagraphReceipt, ...],
+    model_runs_by_paragraph: tuple[tuple[tuple[HybridStageId, str], ...], ...],
     ledger: HybridDocumentLedger,
-    archive: HybridDocumentArchive,
 ) -> None:
-    memberships: list[tuple[PlannedAnalysisItem, HybridStageId, str]] = []
-    for item, receipt in zip(planned_items, receipts, strict=True):
-        for stage in receipt.stages:
-            if stage.disposition is HybridStageDisposition.NOT_RUN:
-                continue
-            assert stage.output_id is not None
-            _, output = read_hybrid_stage_output(stage.stage_id, stage.output_id, archive)
-            raw_model_run_ids = getattr(output, "model_run_ids", ())
-            if not isinstance(raw_model_run_ids, tuple):
-                raise ValueError("Hybrid stage ModelRun references are invalid.")
-            candidate_model_run_ids = cast(tuple[object, ...], raw_model_run_ids)
-            if not all(isinstance(item, str) for item in candidate_model_run_ids):
-                raise ValueError("Hybrid stage ModelRun references are invalid.")
-            model_run_ids = tuple(cast(str, item) for item in candidate_model_run_ids)
-            memberships.extend(
-                (item, stage.stage_id, model_run_id) for model_run_id in model_run_ids
-            )
+    memberships = tuple(
+        (item, stage_id, model_run_id)
+        for item, model_runs in zip(planned_items, model_runs_by_paragraph, strict=True)
+        for stage_id, model_run_id in model_runs
+    )
     requested_ids = tuple(sorted({model_run_id for _, _, model_run_id in memberships}))
     found_ids = {run.id for run in ledger.list_model_runs_by_ids(requested_ids)}
     if found_ids != set(requested_ids):
