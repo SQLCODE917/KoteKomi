@@ -56,7 +56,7 @@ from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
     load_ingestion_run_inputs,
-    load_running_ingestion_paragraph,
+    load_running_ingestion_paragraphs,
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
@@ -216,16 +216,16 @@ def _refresh_bound_paragraph(
     if context is None or context.receipt_id is None:
         raise ValueError("The opened paragraph has no Run-bound receipt.")
     run_id = context.ingestion_run_id
-    running = load_running_ingestion_paragraph(
+    running = load_running_ingestion_paragraphs(
         ledger_path,
         archive_path,
         ingestion_run_id=run_id,
         ordinal=opened.ordinal,
         paragraph_node_id=opened.paragraph_node_id,
+        include_linked=True,
     )
     if running is not None:
-        paragraph, running_document_total = running
-        paragraphs = (paragraph,)
+        paragraphs, running_document_total = running
     else:
         with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
             run = ledger.get_ingestion_run(run_id)
@@ -236,9 +236,9 @@ def _refresh_bound_paragraph(
             paragraphs = load_ingestion_run_inputs(
                 ledger_path, archive_path, ingestion_run_id=run_id, ledger=ledger
             )
-        paragraph = next((p for p in paragraphs if p.ordinal == opened.ordinal), None)
         running_document_total = None
 
+    paragraph = next((p for p in paragraphs if p.ordinal == opened.ordinal), None)
     if (
         paragraph is None
         or paragraph.context is None
@@ -380,7 +380,7 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             run_id = summary.context.ingestion_run_id
         running = None
         if run_id is not None and (select_ordinal is not None or summary is not None):
-            running = load_running_ingestion_paragraph(
+            running = load_running_ingestion_paragraphs(
                 storage.ledger_path,
                 storage.archive_path,
                 ingestion_run_id=run_id,
@@ -392,8 +392,7 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
                 storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
             )
         else:
-            paragraph, running_document_total = running
-            paragraphs = (paragraph,)
+            paragraphs, running_document_total = running
         if summary is not None:
             snapshots = (
                 _project_saved_paragraphs(storage.ledger_path, storage.archive_path, paragraphs)

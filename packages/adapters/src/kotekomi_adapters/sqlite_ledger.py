@@ -769,16 +769,29 @@ class SQLiteLedgerRepository:
     def get_ingestion_paragraph_checkpoint(
         self, ingestion_run_id: str, *, ordinal: int | None, paragraph_node_id: str | None
     ) -> IngestionParagraphCheckpoint | None:
-        row = self._connection.execute(
+        checkpoints = self.list_ingestion_paragraph_checkpoints(
+            ingestion_run_id, ordinal=ordinal, paragraph_node_id=paragraph_node_id
+        )
+        return checkpoints[0] if checkpoints else None
+
+    def list_ingestion_paragraph_checkpoints(
+        self,
+        ingestion_run_id: str,
+        *,
+        ordinal: int | None = None,
+        paragraph_node_id: str | None = None,
+    ) -> tuple[IngestionParagraphCheckpoint, ...]:
+        rows = self._connection.execute(
             """
             SELECT ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256
             FROM ingestion_paragraph_checkpoints
             WHERE ingestion_run_id = ? AND (? IS NULL OR ordinal = ?)
               AND (? IS NULL OR paragraph_node_id = ?)
+            ORDER BY ordinal
             """,
             (ingestion_run_id, ordinal, ordinal, paragraph_node_id, paragraph_node_id),
-        ).fetchone()
-        return IngestionParagraphCheckpoint(*row) if row is not None else None
+        ).fetchall()
+        return tuple(IngestionParagraphCheckpoint(*row) for row in rows)
 
     def save_ingestion_change_set(self, record: IngestionChangeSet) -> None:
         if self.get_ingestion_run(record.ingestion_run_id) is None:

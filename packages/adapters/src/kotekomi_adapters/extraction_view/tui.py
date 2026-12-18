@@ -441,7 +441,8 @@ class ReplayApp(App[int]):
         elif self._checkpoint_error:
             terminal = "Saved evidence unavailable · Press r to retry"
         elif self._running_checkpoint:
-            terminal += " · Saved paragraph only (Ledger recorded the Run as running)"
+            paragraphs = "paragraphs" if len(self.snapshots) > 1 else "paragraph"
+            terminal += f" · Saved {paragraphs} only (Ledger recorded the Run as running)"
         elif self._read_checkpoint is not None and self.finished:
             terminal += " · Run settled (coverage committed)"
         if self.finished:

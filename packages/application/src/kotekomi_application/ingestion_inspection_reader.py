@@ -60,6 +60,9 @@ class RunningInspectionLedger(InspectionLedger, Protocol):
     def get_ingestion_paragraph_checkpoint(
         self, ingestion_run_id: str, *, ordinal: int | None, paragraph_node_id: str | None
     ) -> IngestionParagraphCheckpoint | None: ...
+    def list_ingestion_paragraph_checkpoints(
+        self, ingestion_run_id: str
+    ) -> tuple[IngestionParagraphCheckpoint, ...]: ...
 
 
 class InspectParagraphInput(BaseModel):
@@ -222,7 +225,7 @@ def load_run_inspection_paragraphs(
     return tuple(paragraphs)
 
 
-def load_running_inspection_paragraph(
+def load_running_inspection_paragraphs(
     ingestion_run_id: str,
     state_root: str,
     ledger: RunningInspectionLedger,
@@ -231,23 +234,71 @@ def load_running_inspection_paragraph(
     ordinal: int | None,
     paragraph_node_id: str | None,
     archive_root: str | None,
-) -> tuple[ParagraphInput, int] | None:
-    """Read one committed paragraph from a running Run without claiming document closure."""
+    include_linked: bool = False,
+) -> tuple[tuple[ParagraphInput, ...], int] | None:
+    """Read the selected running paragraph and, on refresh, its committed siblings."""
     run = _require_inspection_run(ingestion_run_id, ledger)
     if run.status is not IngestionRunStatus.RUNNING:
         return None
     if ordinal is None and paragraph_node_id is None:
         raise ValueError("Running ingestion replay requires one selected paragraph.")
-    checkpoint = ledger.get_ingestion_paragraph_checkpoint(
-        run.id, ordinal=ordinal, paragraph_node_id=paragraph_node_id
+    linked = ledger.list_ingestion_paragraph_checkpoints(run.id) if include_linked else ()
+    checkpoint = (
+        next(
+            (
+                link
+                for link in linked
+                if (ordinal is None or link.ordinal == ordinal)
+                and (paragraph_node_id is None or link.paragraph_node_id == paragraph_node_id)
+            ),
+            None,
+        )
+        if include_linked
+        else ledger.get_ingestion_paragraph_checkpoint(
+            run.id, ordinal=ordinal, paragraph_node_id=paragraph_node_id
+        )
     )
     if checkpoint is None:
         raise ValueError(f"IngestionRun {run.id} has no committed receipt for that paragraph.")
-    if (
-        checkpoint.ingestion_run_id != run.id
-        or (ordinal is not None and checkpoint.ordinal != ordinal)
-        or (paragraph_node_id is not None and checkpoint.paragraph_node_id != paragraph_node_id)
+    if (ordinal is not None and checkpoint.ordinal != ordinal) or (
+        paragraph_node_id is not None and checkpoint.paragraph_node_id != paragraph_node_id
     ):
+        raise ValueError(
+            "Paragraph checkpoint does not match the selected IngestionRun and paragraph."
+        )
+    selected, manifest = _load_linked_checkpoint(
+        checkpoint, run.id, state_root, ledger, archive, archive_root=archive_root
+    )
+    paragraphs = tuple(
+        selected
+        if link == checkpoint
+        else _load_linked_checkpoint(
+            link,
+            run.id,
+            state_root,
+            ledger,
+            archive,
+            archive_root=archive_root,
+            manifest=manifest,
+            source_bundle=selected.bundle,
+        )[0]
+        for link in linked
+    )
+    return paragraphs or (selected,), len(manifest.work_items)
+
+
+def _load_linked_checkpoint(
+    checkpoint: IngestionParagraphCheckpoint,
+    ingestion_run_id: str,
+    state_root: str,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+    *,
+    archive_root: str | None,
+    manifest: HybridPipelinePolicyManifest | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
+) -> tuple[ParagraphInput, HybridPipelinePolicyManifest]:
+    if checkpoint.ingestion_run_id != ingestion_run_id:
         raise ValueError(
             "Paragraph checkpoint does not match the selected IngestionRun and paragraph."
         )
@@ -257,17 +308,20 @@ def load_running_inspection_paragraph(
     receipt = hybrid_paragraph_receipt_from_bytes(raw)
     if receipt.id != checkpoint.receipt_id:
         raise ValueError("Paragraph receipt identity does not match the Run checkpoint.")
-    manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+    if manifest is None:
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
     if not 0 <= checkpoint.ordinal < len(manifest.work_items):
         raise ValueError("Paragraph checkpoint is outside the policy manifest.")
     work = manifest.work_items[checkpoint.ordinal]
     if work.paragraph_node_id != checkpoint.paragraph_node_id:
         raise ValueError("Paragraph checkpoint does not match its manifest work.")
-    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
-    context = InspectionContext(
-        run.id, state_root, receipt.id, manifest.id, archive_root=archive_root
+    validated = validate_hybrid_paragraph_receipt(
+        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
     )
-    return _paragraph_input(validated, context, work.ordinal, archive), len(manifest.work_items)
+    context = InspectionContext(
+        ingestion_run_id, state_root, receipt.id, manifest.id, archive_root=archive_root
+    )
+    return _paragraph_input(validated, context, work.ordinal, archive), manifest
 
 
 def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> IngestionRun:

@@ -110,9 +110,9 @@ def _expect_terminal(terminal: int, *markers: str) -> None:
 
 def _browse_two_paragraphs(terminal: int, *witness: str) -> None:
     os.write(terminal, b"]")
-    _expect_terminal(terminal, "Paragraph 2/2", "Caleb and Miriam made progress.")
+    _expect_terminal(terminal, "Paragraph 2/3", "Caleb and Miriam made progress.")
     os.write(terminal, b"[")
-    _expect_terminal(terminal, "Paragraph 1/2", *witness)
+    _expect_terminal(terminal, "Paragraph 1/3", *witness)
 
 
 def _receipt_with_altered_diagnostics(payload: bytes) -> bytes:
@@ -123,9 +123,8 @@ def _receipt_with_altered_diagnostics(payload: bytes) -> bytes:
     )
 
 
-def _pause_at_second_paragraph(
-    paused: ProcessGate,
-    resume: ProcessGate,
+def _pause_before_later_paragraphs(
+    gates: tuple[tuple[ProcessGate, ProcessGate], ...],
     request: IngestionProcessRequest,
     connection: Connection,
 ) -> None:
@@ -139,10 +138,13 @@ def _pause_at_second_paragraph(
         send_event(channel, event)
         if isinstance(event, ParagraphEvent):
             snapshot = event.snapshot
-            if snapshot.ordinal == 1 and not snapshot.profile.present_stages:
+            if 0 < snapshot.ordinal <= len(gates) and not snapshot.profile.present_stages:
+                paused, resume = gates[snapshot.ordinal - 1]
                 paused.set()
                 if not resume.wait(45):
-                    raise TimeoutError("The terminal test did not release paragraph two.")
+                    raise TimeoutError(
+                        f"The terminal test did not release paragraph {snapshot.ordinal + 1}."
+                    )
 
     def propose_one_name(
         proposer: _FixtureMentionProposer, request: MentionProposalInput
@@ -169,13 +171,17 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
 ) -> None:
     first = FIXTURES / "took-charge.pdf"
     second = FIXTURES / "made-progress.pdf"
+    third = FIXTURES / "led-the-way.pdf"
     assert hashlib.sha256(first.read_bytes()).hexdigest() == (
         "55e1953783e58e90f125968141146a9c445ccdcccc95831a3e657572c3578e25"
     )
     assert hashlib.sha256(second.read_bytes()).hexdigest() == (
         "26699168712406876db9055e747f068af4507d5c8087917d2bb388021fec256d"
     )
-    source = tmp_path / "two-paragraphs.pdf"
+    assert hashlib.sha256(third.read_bytes()).hexdigest() == (
+        "5d76d1098d504cd034cd0198f462520759436176c7b05d67943f9e0676a6fcd4"
+    )
+    source = tmp_path / "three-paragraphs.pdf"
     subprocess.run(
         (
             os.environ.get("KOTEKOMI_QPDF_EXECUTABLE", "qpdf"),
@@ -185,6 +191,8 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             str(first),
             "1",
             str(second),
+            "1",
+            str(third),
             "1",
             "--",
             str(source),
@@ -202,6 +210,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     )
     spawn = multiprocessing.get_context("spawn")
     paused, resume = spawn.Event(), spawn.Event()
+    third_paused, resume_third = spawn.Event(), spawn.Event()
     second_visible, completed = Event(), Event()
 
     class ObservedReplay(ReplayApp):
@@ -220,10 +229,12 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     process = IngestionProcess(
         config_path=str(config),
         source_path=str(source),
-        source_url="https://example.test/two-paragraphs",
+        source_url="https://example.test/three-paragraphs",
         ledger_path=str(ledger),
         paragraph_ordinal=None,
-        worker=partial(_pause_at_second_paragraph, paused, resume),
+        worker=partial(
+            _pause_before_later_paragraphs, ((paused, resume), (third_paused, resume_third))
+        ),
         on_stopped=stopped,
     )
     run_id = process.request.ingestion_run_id
@@ -257,7 +268,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 assert await asyncio.to_thread(second_visible.wait, 10)
                 first = app.snapshots[0]
                 second = app.snapshots[1]
-                assert first.total == second.total == 2
+                assert first.total == second.total == 3
                 assert not second.profile.present_stages and not app.finished
                 assert first.profile.text == "Miss Pross took charge."
                 assert second.profile.text == "Caleb and Miriam made progress."
@@ -333,7 +344,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 assert f'Witness {record.record_id} · {span.start}:{span.end} "{span.text}"' in (
                     active_reopen.stdout
                 )
-                assert "paragraph 1/2 · complete" in active_reopen.stdout
+                assert "paragraph 1/3 · complete" in active_reopen.stdout
                 assert second.profile.text not in active_reopen.stdout
                 terminal, reader = terminals.enter_context(
                     _open_replay_terminal(tmp_path, copied_summary)
@@ -397,14 +408,55 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     assert repository.list_assertions() == ()
                 assert ledger.read_bytes() == active_ledger_bytes
                 assert not tuple((archive / "extraction" / "document-coverage").glob("*.json"))
+
+                resume.set()
+                assert await asyncio.to_thread(third_paused.wait, 45)
+                assert not resume_third.is_set() and not app.finished
+                with sqlite_ledger_transaction(ledger, create=False) as repository:
+                    assert repository.get_ingestion_run(run_id) == run
+                    second_link = repository.get_ingestion_paragraph_checkpoint(
+                        run_id, ordinal=1, paragraph_node_id=second.profile.paragraph_node_id
+                    )
+                    assert second_link is not None
+                    repository.save_ingestion_paragraph_checkpoint(
+                        replace(second_link, ingestion_run_id=other_id),
+                        representation_id=second.profile.representation_id,
+                    )
+                active_ledger_bytes = ledger.read_bytes()
+                os.write(terminal, b"r")
+                await asyncio.to_thread(
+                    _expect_terminal, terminal, "Ledger recorded the Run as running", *witness
+                )
+                await asyncio.to_thread(_browse_two_paragraphs, terminal, *witness)
+                active_sibling = receipt_path.with_name(f"{second_link.receipt_id}.json")
+                active_sibling_bytes = active_sibling.read_bytes()
+                try:
+                    active_sibling.write_bytes(active_sibling_bytes + b"\n")
+                    os.write(terminal, b"r")
+                    await asyncio.to_thread(
+                        _expect_terminal,
+                        terminal,
+                        "Saved evidence unavailable",
+                        "Paragraph Receipt does not use canonical encoding",
+                    )
+                finally:
+                    active_sibling.write_bytes(active_sibling_bytes)
+                unbound = await asyncio.to_thread(
+                    reopen, "--ingestion-run", run_id, "--paragraph", "3"
+                )
+                assert unbound.returncode == 1 and not unbound.stdout
+                assert "has no committed receipt for that paragraph" in unbound.stderr
+                assert ledger.read_bytes() == active_ledger_bytes
+                assert not tuple((archive / "extraction" / "document-coverage").glob("*.json"))
             finally:
                 resume.set()
+                resume_third.set()
             assert await asyncio.to_thread(completed.wait, 90)
             assert app.operation_code == 0
             assert app.current == 0 and app.selected_keys[0] == selected
             assert inspector() == early
             retained = load_ingestion_run_inputs(ledger, archive, ingestion_run_id=run_id)
-            assert len(retained) == 2
+            assert len(retained) == 3
             assert retained[0].text == first.profile.text and artifact in retained[0].artifacts
             settled_ledger_bytes = ledger.read_bytes()
             sibling_context = retained[1].context
