@@ -1,4 +1,4 @@
-"""Deterministic ingestion fixtures for the operator-journey tests.
+"""Deterministic fixtures for ingestion and operator journeys.
 
 These fixtures supply external analyzer, linker, and model output only.
 Ingestion, selection, composition, review acceptance, persistence, and replay run
@@ -57,6 +57,10 @@ PDF_FIXTURE = (
 class ChosenAnalyzer:
     """Deterministic analyzer: one verb root with a subject and an object."""
 
+    producer_id = "operator-journey-analyzer"
+    model_id = "operator-journey-analyzer-model"
+    resource_identity = "f" * 64
+
     def __init__(self) -> None:
         self._fallback = _FixtureLinguisticAnalyzer()
 
@@ -96,10 +100,10 @@ class ChosenAnalyzer:
             )
         return LinguisticAnalysis(
             source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
-            producer_id="operator-journey-analyzer",
-            model_id="operator-journey-analyzer-model",
+            producer_id=self.producer_id,
+            model_id=self.model_id,
             model_version="1",
-            resource_identity="f" * 64,
+            resource_identity=self.resource_identity,
             tokens=tuple(tokens),
         )
 

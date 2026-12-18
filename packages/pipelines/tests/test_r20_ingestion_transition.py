@@ -25,9 +25,7 @@ from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionStatus,
     IdentityOccurrenceProposalInput,
-    LinguisticAnalysis,
     LinguisticAnalysisInput,
-    LinguisticToken,
     UniversalPartOfSpeech,
     accept_identity_occurrence,
     ingested_grounding_candidates,
@@ -38,14 +36,12 @@ from kotekomi_application.ingestion_inspection import build_profile
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
     IdentityOccurrenceKind,
     SourceAuthority,
 )
-from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
 from kotekomi_pipelines.ingestion_composition_command import (
     RecompositionRequest,
     run_recomposition,
@@ -56,21 +52,16 @@ from kotekomi_pipelines.ingestion_token_artifact import (
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
-PDF_FIXTURE = (
-    Path(__file__).resolve().parents[2]
-    / "adapters"
-    / "tests"
-    / "fixtures"
-    / "pdf"
-    / "2025-community-health-improvement-plan-press-release.pdf"
+from packages.pipelines.tests.support.operator_journey_fixtures import (
+    PDF_FIXTURE,
+    SUBJECT,
+    VERB,
+    ChosenAnalyzer,
 )
+
 TARGET_NODE_SUFFIX = "_0012"
 NOW = datetime(2026, 10, 30, tzinfo=UTC)
 ROUTE_MARKER = "HealthyJoCo"
-
-VERB = "share"
-SUBJECT = "HealthyJoCo"
-OBJECT = "Plan"
 
 
 def _config(tmp_path: Path) -> Path:
@@ -90,54 +81,10 @@ representation_policy_version = "deposited-source-v1"
     return config_path
 
 
-class _ChosenAnalyzer:
-    """Deterministic analyzer: a rich parse for the chosen SourceSegment."""
-
-    def __init__(self) -> None:
-        self._fallback = _FixtureLinguisticAnalyzer()
-
-    def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        occurrences = source_occurrences(request.source_text)
-        texts = {occurrence.text for occurrence in occurrences}
-        if VERB not in texts or SUBJECT not in texts:
-            return self._fallback.analyze(request)
-        verb_id = next(
-            f"t{index}"
-            for index, occurrence in enumerate(occurrences, start=1)
-            if occurrence.text == VERB
-        )
-        tokens: list[LinguisticToken] = []
-        for index, occurrence in enumerate(occurrences, start=1):
-            token_id = f"t{index}"
-            if token_id == verb_id:
-                part, relation, head = UniversalPartOfSpeech.VERB, "root", None
-            elif occurrence.text == SUBJECT:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "nsubj", verb_id
-            elif occurrence.text == OBJECT:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "obj", verb_id
-            else:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "dep", verb_id
-            tokens.append(
-                LinguisticToken(
-                    token_id=token_id,
-                    sentence_id="s1",
-                    text=occurrence.text,
-                    start=occurrence.start,
-                    end=occurrence.end,
-                    lemma=occurrence.text.casefold(),
-                    part_of_speech=part,
-                    dependency_relation=relation,
-                    head_token_id=head,
-                )
-            )
-        return LinguisticAnalysis(
-            source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
-            producer_id="r20-chosen-analyzer",
-            model_id="r20-chosen-model",
-            model_version="1",
-            resource_identity="c" * 64,
-            tokens=tuple(tokens),
-        )
+class _ChosenAnalyzer(ChosenAnalyzer):
+    producer_id = "r20-chosen-analyzer"
+    model_id = "r20-chosen-model"
+    resource_identity = "c" * 64
 
 
 class _ChosenEntityLinker:

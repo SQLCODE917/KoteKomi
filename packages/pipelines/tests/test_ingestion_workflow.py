@@ -22,82 +22,27 @@ from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionRecord,
     EventCompositionStatus,
-    LinguisticAnalysis,
-    LinguisticAnalysisInput,
-    LinguisticToken,
-    UniversalPartOfSpeech,
 )
 from kotekomi_application.ingestion_execution import IngestionProcessRequest
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
-from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines import cli
-from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
 from kotekomi_pipelines.replay_reader import live
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
-PDF_FIXTURE = (
-    Path(__file__).resolve().parents[2]
-    / "adapters"
-    / "tests"
-    / "fixtures"
-    / "pdf"
-    / "2025-community-health-improvement-plan-press-release.pdf"
+from packages.pipelines.tests.support.operator_journey_fixtures import (
+    PDF_FIXTURE,
+    VERB,
+    ChosenAnalyzer,
 )
+
 SOURCE_URL = "https://example.test/pdf"
-VERB = "share"
-SUBJECT = "HealthyJoCo"
-OBJECT = "Plan"
 
 
-class _ChosenAnalyzer:
-    """Deterministic analyzer: one verb root with a subject and an object."""
-
-    def __init__(self) -> None:
-        self._fallback = _FixtureLinguisticAnalyzer()
-
-    def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        occurrences = source_occurrences(request.source_text)
-        texts = {occurrence.text for occurrence in occurrences}
-        if VERB not in texts or SUBJECT not in texts:
-            return self._fallback.analyze(request)
-        verb_id = next(
-            f"t{index}"
-            for index, occurrence in enumerate(occurrences, start=1)
-            if occurrence.text == VERB
-        )
-        tokens: list[LinguisticToken] = []
-        for index, occurrence in enumerate(occurrences, start=1):
-            token_id = f"t{index}"
-            if token_id == verb_id:
-                part, relation, head = UniversalPartOfSpeech.VERB, "root", None
-            elif occurrence.text == SUBJECT:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "nsubj", verb_id
-            elif occurrence.text == OBJECT:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "obj", verb_id
-            else:
-                part, relation, head = UniversalPartOfSpeech.PROPER_NOUN, "dep", verb_id
-            tokens.append(
-                LinguisticToken(
-                    token_id=token_id,
-                    sentence_id="s1",
-                    text=occurrence.text,
-                    start=occurrence.start,
-                    end=occurrence.end,
-                    lemma=occurrence.text.casefold(),
-                    part_of_speech=part,
-                    dependency_relation=relation,
-                    head_token_id=head,
-                )
-            )
-        return LinguisticAnalysis(
-            source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
-            producer_id="isc01-analyzer",
-            model_id="isc01-analyzer-model",
-            model_version="1",
-            resource_identity="e" * 64,
-            tokens=tuple(tokens),
-        )
+class _ChosenAnalyzer(ChosenAnalyzer):
+    producer_id = "isc01-analyzer"
+    model_id = "isc01-analyzer-model"
+    resource_identity = "e" * 64
 
 
 def _install_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
