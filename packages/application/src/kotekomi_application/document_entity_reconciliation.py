@@ -44,6 +44,7 @@ from kotekomi_application.hybrid_standing_facts import (
     canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 
 DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID = "document_entity_reconciliation_v2"
 DOCUMENT_PROPOSAL_PLAN_POLICY_ID = "reconciled_document_proposal_plan_v2"
@@ -404,7 +405,7 @@ class DocumentEntityReconciliationArchive(HybridStandingFactArchive, Protocol):
         preview: DocumentEntityReconciliationPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_document_entity_reconciliation_preview(self, preview_id: str) -> bytes: ...
 
@@ -413,7 +414,7 @@ class DocumentEntityReconciliationArchive(HybridStandingFactArchive, Protocol):
         plan: ReconciledDocumentProposalPlan,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_reconciled_document_proposal_plan(self, plan_id: str) -> bytes: ...
 
@@ -630,8 +631,8 @@ def publish_document_entity_reconciliation_preview(
 ) -> tuple[str, str]:
     payload = canonical_document_entity_reconciliation_preview_bytes(preview)
     digest = hashlib.sha256(payload).hexdigest()
-    archive.put_document_entity_reconciliation_preview(preview, payload, digest)
-    return digest, f"extraction/entity-reconciliation-previews/{preview.id}.json"
+    stored = archive.put_document_entity_reconciliation_preview(preview, payload, digest)
+    return digest, stored.object.relative_path
 
 
 def publish_reconciled_document_proposal_plan(
@@ -640,8 +641,8 @@ def publish_reconciled_document_proposal_plan(
 ) -> tuple[str, str]:
     payload = canonical_reconciled_document_proposal_plan_bytes(plan)
     digest = hashlib.sha256(payload).hexdigest()
-    archive.put_reconciled_document_proposal_plan(plan, payload, digest)
-    return digest, f"extraction/document-proposal-plans/{plan.id}.json"
+    stored = archive.put_reconciled_document_proposal_plan(plan, payload, digest)
+    return digest, stored.object.relative_path
 
 
 def submit_reconciled_document_proposal_plan(

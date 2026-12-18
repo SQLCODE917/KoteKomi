@@ -9,12 +9,16 @@ from typing import cast
 import pytest
 from kotekomi_application import (
     HYBRID_STAGE_ORDER,
+    ArchiveObject,
+    ArchivePutDisposition,
+    ArchivePutOutcome,
     HybridDocumentArchive,
     HybridDocumentCoverageRecord,
     HybridDocumentCoverageReport,
     HybridDocumentCoverageStatus,
     HybridDocumentLedger,
     HybridDocumentPlan,
+    HybridParagraphReceipt,
     HybridParagraphStageRecord,
     HybridParagraphStatus,
     HybridPipelinePolicyManifest,
@@ -29,6 +33,7 @@ from kotekomi_application import (
     hybrid_document_coverage_report_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
     plan_hybrid_document,
+    publish_hybrid_paragraph_receipt,
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_domain import (
@@ -83,16 +88,34 @@ class _PlanningArchive:
         manifest: HybridPipelinePolicyManifest,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         record_id = manifest.id
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
+        already_stored = record_id in self.manifests
         prior = self.manifests.setdefault(record_id, payload)
         if prior != payload:
             raise ValueError("immutable conflict")
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.REUSED if already_stored else ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/policies/{record_id}.json", len(payload)),
+        )
 
     def read_hybrid_pipeline_policy_manifest(self, manifest_id: str) -> bytes:
         return self.manifests[manifest_id]
+
+    def put_hybrid_paragraph_receipt(
+        self,
+        receipt: HybridParagraphReceipt,
+        payload: bytes,
+        expected_sha256: str,
+    ) -> ArchivePutOutcome:
+        assert hashlib.sha256(payload).hexdigest() == expected_sha256
+        assert receipt.id not in self.receipts
+        self.receipts[receipt.id] = payload
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/receipts/{receipt.id}.json", len(payload)),
+        )
 
     def read_hybrid_paragraph_receipt(self, receipt_id: str) -> bytes:
         try:
@@ -123,6 +146,7 @@ def test_hybrid_document_plan_selects_every_paragraph_in_reading_order() -> None
 
     result = _plan(_policy_input(), ledger, archive)
 
+    assert result.archive_path == f"fixture/policies/{result.manifest.id}.json"
     assert result.manifest.selected_node_count == 2
     assert result.manifest.excluded_node_count == 1
     assert tuple(item.paragraph_node_id for item in result.manifest.work_items) == (
@@ -144,6 +168,22 @@ def test_changed_policy_pin_changes_every_paragraph_fingerprint() -> None:
     assert tuple(item.input_fingerprint for item in first.manifest.work_items) != tuple(
         item.input_fingerprint for item in changed.manifest.work_items
     )
+
+
+def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None:
+    archive = _PlanningArchive()
+    plan = _plan(_policy_input(), _PlanningLedger(), archive)
+    receipt = build_hybrid_paragraph_receipt(
+        manifest=plan.manifest,
+        work=plan.manifest.work_items[0],
+        context_manifest_id="ctx_fixture",
+        stages=tuple(map(_stage, HYBRID_STAGE_ORDER)),
+    )
+
+    digest, path = publish_hybrid_paragraph_receipt(receipt, cast(HybridDocumentArchive, archive))
+
+    assert path == f"fixture/receipts/{receipt.id}.json"
+    assert digest == hashlib.sha256(archive.read_hybrid_paragraph_receipt(receipt.id)).hexdigest()
 
 
 def test_each_policy_configuration_input_changes_every_paragraph_fingerprint() -> None:

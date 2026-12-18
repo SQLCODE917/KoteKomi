@@ -71,6 +71,7 @@ from kotekomi_application.ingestion_runs import (
     IngestionRunRepository,
     complete_ingestion_run_as_captured,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -357,7 +358,7 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
         manifest: HybridPipelinePolicyManifest,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_pipeline_policy_manifest(self, manifest_id: str) -> bytes: ...
 
@@ -366,7 +367,7 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
         receipt: HybridParagraphReceipt,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_paragraph_receipt(self, receipt_id: str) -> bytes: ...
 
@@ -509,11 +510,11 @@ def plan_hybrid_document(
     )
     canonical = canonical_hybrid_pipeline_policy_manifest_bytes(manifest)
     digest = hashlib.sha256(canonical).hexdigest()
-    archive.put_hybrid_pipeline_policy_manifest(manifest, canonical, digest)
+    stored = archive.put_hybrid_pipeline_policy_manifest(manifest, canonical, digest)
     return HybridDocumentPlan(
         manifest,
         digest,
-        f"extraction/document-policies/{manifest.id}.json",
+        stored.object.relative_path,
     )
 
 
@@ -567,8 +568,8 @@ def publish_hybrid_paragraph_receipt(
 ) -> tuple[str, str]:
     payload = canonical_hybrid_paragraph_receipt_bytes(receipt)
     digest = hashlib.sha256(payload).hexdigest()
-    archive.put_hybrid_paragraph_receipt(receipt, payload, digest)
-    return digest, f"extraction/paragraph-receipts/{receipt.id}.json"
+    stored = archive.put_hybrid_paragraph_receipt(receipt, payload, digest)
+    return digest, stored.object.relative_path
 
 
 @dataclass(frozen=True)

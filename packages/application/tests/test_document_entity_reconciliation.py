@@ -3,17 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from kotekomi_application.document_entity_reconciliation import (
+    DocumentEntityReconciliationArchive,
+    DocumentEntityReconciliationPreview,
     IdentityDecisionStatus,
     IdentityMatchMethod,
+    ReconciledDocumentProposalPlan,
     build_document_entity_reconciliation_preview,
     build_reconciled_document_proposal_plan,
     canonical_document_entity_reconciliation_preview_bytes,
     document_entity_reconciliation_preview_from_bytes,
     normalize_entity_name,
+    publish_document_entity_reconciliation_preview,
+    publish_reconciled_document_proposal_plan,
     submit_reconciled_document_proposal_plan,
 )
 from kotekomi_application.extraction_stage_trace import (
@@ -29,6 +35,7 @@ from kotekomi_application.hybrid_proposed_changes import (
     build_hybrid_proposal_plan_record,
     canonical_hybrid_proposal_plan_bytes,
 )
+from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_domain import (
     Actor,
     AssertionType,
@@ -97,6 +104,42 @@ class _Ledger:
     ) -> None:
         self.provenance_activities[provenance_activity.id] = provenance_activity
         self.proposed_changes.update({item.id: item for item in proposed_changes})
+
+
+def test_reconciliation_publications_report_the_paths_committed_by_the_archive() -> None:
+    ledger = cast(HybridProposalLedger, _Ledger())
+    preview = build_document_entity_reconciliation_preview(
+        (), ledger, representation_id=REPRESENTATION_ID
+    )
+    plan = build_reconciled_document_proposal_plan(preview, (), ledger)
+    stored_payloads: dict[str, bytes] = {}
+
+    def put(
+        artifact: DocumentEntityReconciliationPreview | ReconciledDocumentProposalPlan,
+        payload: bytes,
+        expected_sha256: str,
+    ) -> ArchivePutOutcome:
+        assert hashlib.sha256(payload).hexdigest() == expected_sha256
+        stored_payloads[artifact.id] = payload
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/reconciliation/{artifact.id}.json", len(payload)),
+        )
+
+    archive = cast(
+        DocumentEntityReconciliationArchive,
+        SimpleNamespace(
+            put_document_entity_reconciliation_preview=put,
+            put_reconciled_document_proposal_plan=put,
+        ),
+    )
+    preview_digest, preview_path = publish_document_entity_reconciliation_preview(preview, archive)
+    plan_digest, plan_path = publish_reconciled_document_proposal_plan(plan, archive)
+
+    assert preview_path == f"fixture/reconciliation/{preview.id}.json"
+    assert plan_path == f"fixture/reconciliation/{plan.id}.json"
+    assert preview_digest == hashlib.sha256(stored_payloads[preview.id]).hexdigest()
+    assert plan_digest == hashlib.sha256(stored_payloads[plan.id]).hexdigest()
 
 
 def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
