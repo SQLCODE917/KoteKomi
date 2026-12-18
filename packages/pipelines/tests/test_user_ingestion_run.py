@@ -627,7 +627,8 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     ledger_path = tmp_path / "state" / "kotekomi.db"
     archive_root = tmp_path / "state" / "archive"
     coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
-    report = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
+    coverage_bytes = coverage_path.read_bytes()
+    report = hybrid_document_coverage_report_from_bytes(coverage_bytes)
     with sqlite_ledger_transaction(ledger_path) as repository:
         first_task_ids = tuple(item.id for item in repository.list_extraction_tasks())
         first_model_run_ids = tuple(item.id for item in repository.list_model_runs())
@@ -688,6 +689,10 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         IngestionChangeSetOrigin.EXECUTED,
         IngestionChangeSetOrigin.REUSED,
     }
+    assert {item.coverage_report_digest for item in replay_change_sets if item is not None} == {
+        hashlib.sha256(coverage_bytes).hexdigest()
+    }
+    assert coverage_path.read_bytes() == coverage_bytes
     assert len(runs) == 2
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
 

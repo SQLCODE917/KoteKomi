@@ -777,7 +777,10 @@ def close_hybrid_document_ingestion(
     archive: HybridDocumentArchive,
 ) -> HybridDocumentClosureResult:
     """Close one fully accounted HP-8 document inside the caller's transaction."""
-    report = load_hybrid_document_coverage_report(input.report_id, ledger, archive)
+    coverage_bytes = archive.read_hybrid_document_coverage_report(input.report_id)
+    report = _replay_hybrid_document_coverage_report(
+        input.report_id, coverage_bytes, ledger, archive
+    )
     manifest = load_hybrid_pipeline_policy_manifest(report.policy_manifest_id, archive)
     if (
         report.representation_id != input.representation_id
@@ -857,9 +860,7 @@ def close_hybrid_document_ingestion(
         ingestion_run_id=input.ingestion_run_id,
         analysis_run_id=closure.analysis_run.id,
         representation_id=input.representation_id,
-        coverage_report_digest=hashlib.sha256(
-            canonical_hybrid_document_coverage_report_bytes(report)
-        ).hexdigest(),
+        coverage_report_digest=hashlib.sha256(coverage_bytes).hexdigest(),
         proposed_change_ids=tuple(item.id for item in document_proposal_plan.proposed_changes),
         analysis_origin=closure.analysis_origin,
         closed_at=input.closed_at,
