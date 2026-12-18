@@ -560,6 +560,34 @@ def test_run_lookup_checks_policy_evidence_for_a_later_receipt(
         )
 
 
+def test_run_lookup_reuses_the_representation_only_within_its_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger, archive = closed_fixture()
+
+    def load() -> tuple[ParagraphInput, ...]:
+        return load_run_inspection_paragraphs(
+            ledger.run.id,
+            "/local/state",
+            cast(InspectionLedger, ledger),
+            cast(IngestionObservabilityArchive, archive),
+        )
+
+    expected = load()
+    assert len(expected) > 1
+    bundle = ledger.bundle
+    snapshots = iter((bundle, None))
+
+    def read(representation_id: str) -> DocumentRepresentationBundle | None:
+        assert representation_id == bundle.representation.id
+        return next(snapshots, None)
+
+    monkeypatch.setattr(ledger, "get_document_representation_bundle", read)
+    assert load() == expected
+    with pytest.raises(ValueError, match="requires a representation"):
+        load()
+
+
 @pytest.mark.parametrize("failure", ["run", "node", "digest", "receipt"])
 def test_narrow_lookup_rejects_missing_and_tampered_evidence(failure: str) -> None:
     ledger, archive = closed_fixture()

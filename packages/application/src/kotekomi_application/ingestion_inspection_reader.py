@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import replace
 from typing import Literal, Protocol, cast
 
-from kotekomi_domain import IngestionChangeSet, IngestionRun
+from kotekomi_domain import DocumentRepresentationBundle, IngestionChangeSet, IngestionRun
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -175,8 +175,10 @@ def load_run_inspection_paragraphs(
         return ()
     # Pin the Run's expected policy once. Each receipt still checks the Archive bytes.
     manifest = _read_inspection_policy(report, archive)
-    return tuple(
-        _load_covered_paragraph(
+    paragraphs: list[ParagraphInput] = []
+    source_bundle: DocumentRepresentationBundle | None = None
+    for record in report.records:
+        paragraph = _load_covered_paragraph(
             InspectParagraphInput(
                 ingestion_run_id=ingestion_run_id,
                 paragraph_node_id=record.paragraph_node_id,
@@ -188,9 +190,12 @@ def load_run_inspection_paragraphs(
             ledger,
             archive,
             manifest=manifest,
+            source_bundle=source_bundle,
         )
-        for record in report.records
-    )
+        paragraphs.append(paragraph)
+        # The first receipt obtains the bundle from this Run's Ledger snapshot.
+        source_bundle = paragraph.bundle
+    return tuple(paragraphs)
 
 
 def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> IngestionRun:
@@ -231,6 +236,7 @@ def _load_covered_paragraph(
     archive: IngestionObservabilityArchive,
     *,
     manifest: HybridPipelinePolicyManifest | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphInput:
     coverage = next(
         (r for r in report.records if r.paragraph_node_id == input.paragraph_node_id), None
@@ -250,7 +256,9 @@ def _load_covered_paragraph(
     )
     if work is None:
         raise ValueError("Paragraph does not belong to the policy manifest.")
-    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    validated = validate_hybrid_paragraph_receipt(
+        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+    )
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:
         if stage.output_id is None:

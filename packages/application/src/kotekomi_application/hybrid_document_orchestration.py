@@ -634,8 +634,10 @@ def validate_hybrid_paragraph_receipt(
     work: HybridParagraphWork,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
+    *,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ValidatedHybridParagraphReceipt:
-    """Validate one receipt against its evidence and return the validated inputs."""
+    """Validate one receipt, optionally reusing a bundle from the same Ledger snapshot."""
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
     if (
         hybrid_pipeline_policy_manifest_from_bytes(manifest_payload) != manifest
@@ -650,7 +652,11 @@ def validate_hybrid_paragraph_receipt(
         or receipt.input_fingerprint != work.input_fingerprint
     ):
         raise ValueError("Paragraph Receipt does not match its planned work.")
-    bundle = _require_bundle(receipt.representation_id, ledger)
+    bundle = (
+        source_bundle
+        if source_bundle is not None
+        else _require_bundle(receipt.representation_id, ledger)
+    )
     node = next((item for item in bundle.nodes if item.id == receipt.paragraph_node_id), None)
     if (
         node is None
