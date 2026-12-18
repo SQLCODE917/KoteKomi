@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
@@ -57,7 +58,11 @@ from kotekomi_application import (
     run_hybrid_mention_preview,
     run_hybrid_reference_preview,
 )
-from kotekomi_application.hybrid_document_references import HybridReferencePreview
+from kotekomi_application.hybrid_document_references import (
+    HybridReferencePreview,
+    ReferenceStatus,
+    hybrid_reference_preview_from_bytes,
+)
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
@@ -375,18 +380,16 @@ class _MentionProposer:
         proposals: list[MentionProposal] = []
         for segment in proposal_input.source_segments:
             for text, kind in self.mentions:
-                if text not in segment.exact_text:
-                    continue
-                start = segment.exact_text.index(text)
-                proposals.append(
+                proposals.extend(
                     MentionProposal(
                         segment.label,
                         text,
-                        start,
-                        start + len(text),
+                        match.start(),
+                        match.end(),
                         (kind,),
                         0.95,
                     )
+                    for match in re.finditer(re.escape(text), segment.exact_text)
                 )
         return MentionProposalBatch(
             proposer_id="fixture-gliner",
@@ -623,12 +626,12 @@ class _Runtime:
 
 
 class _Ledger:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, source_key: str = "hsq6-fixture") -> None:
         self.source = Source(
-            id="src_hsq6_fixture",
+            id=f"src_{source_key.replace('-', '_')}",
             source_type=SourceType.MANUAL_FILE,
             identity_policy_id="fixture_v1",
-            canonical_identity_key="hsq6-fixture",
+            canonical_identity_key=source_key,
         )
         self.document = Document(
             id="doc_hsq6_fixture",
@@ -2230,6 +2233,74 @@ def test_governed_task_exposes_resolved_reference_metadata_without_transferring_
     assert any(item.get("name") == "New York Times" for item in proposed_organizations)
 
 
+def test_proposal_replay_keeps_the_exact_witness_for_repeated_document_aliases() -> None:
+    for conflict, status, reference_offsets, proposed_offsets in (
+        ("", ReferenceStatus.RESOLVED, (7, 36, 66), (7,)),
+        (
+            ", alongside New York Tribune (NYT)",
+            ReferenceStatus.AMBIGUOUS,
+            (7, 36, 66, 100),
+            (7, 36, 66, 100),
+        ),
+    ):
+        text = f"Events\nNYT published an article for NYT, formally New York Times (NYT){conflict}."
+        mentions = (("NYT", "organization"), ("New York Times", "organization"))
+        runtime = _Runtime(
+            mentions=mentions, trigger_output=b"event: o2 | publication\n", semantic_output=b""
+        )
+        ledger, archive, hp4 = _run_to_triggers(
+            text,
+            mentions,
+            runtime,
+            linguistic_analyzer=_LinguisticAnalyzer({"published": UniversalPartOfSpeech.VERB}),
+            source_key=f"hsq6-{status.value}",
+        )
+        hp6 = _run_source_grounding(ledger, archive, hp4, runtime)
+        plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+        publish_hybrid_proposal_plan(plan, archive)
+
+        references = hybrid_reference_preview_from_bytes(
+            archive.read_hybrid_reference_preview(hp4.preview.reference_preview_id)
+        )
+        alias_decisions = {
+            item.reference_span.start_char: item
+            for item in references.reference_decisions
+            if item.reference_span.text == "NYT"
+        }
+        assert tuple(alias_decisions) == reference_offsets
+        assert {item.status for item in alias_decisions.values()} == {status}
+        observed_offsets: list[int] = []
+        for change in plan.proposed_changes:
+            if change.proposed_json["record_type"] != "Organization":
+                continue
+            evidence = cast(JsonObject, change.proposed_json["evidence"])
+            if evidence["exact_text"] != "NYT":
+                continue
+            record = cast(JsonObject, change.proposed_json["record"])
+            assert record["name"] == ("NYT" if conflict else "New York Times")
+            location = cast(JsonObject, evidence["location"])
+            start = cast(int, location["start_char"])
+            witness = alias_decisions[start]
+            assert location == {
+                "representation_id": plan.representation_id,
+                "text_view_id": witness.reference_span.text_view_id,
+                "start_char": start,
+                "end_char": start + len("NYT"),
+                "node_ids": [plan.paragraph_node_id],
+            }
+            assert text[start : start + len("NYT")] == "NYT"
+            lineage = cast(JsonObject, change.proposed_json["hybrid_lineage"])
+            assert lineage["mention_candidate_id"] == witness.candidate_id
+            assert lineage["reference_decision_ids"] == [witness.id]
+            assert evidence["source_id"] == change.source_id == ledger.source.id
+            assert evidence["document_id"] == change.document_id == ledger.document.id
+            observed_offsets.append(start)
+        assert tuple(sorted(observed_offsets)) == proposed_offsets
+        assert len(plan.decisions) == 1
+        assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+        assert not ledger.accepted_state_called
+
+
 def _run_to_triggers(
     text: str,
     mentions: tuple[tuple[str, str], ...],
@@ -2237,8 +2308,9 @@ def _run_to_triggers(
     *,
     short_answer_limit: int = 2,
     linguistic_analyzer: LinguisticAnalyzer | None = None,
+    source_key: str = "hsq6-fixture",
 ) -> tuple[_Ledger, _Archive, HybridEventTriggerResult]:
-    ledger = _Ledger(text)
+    ledger = _Ledger(text, source_key)
     archive = _Archive()
     mention = run_hybrid_mention_preview(
         command=HybridMentionPreviewCommand(

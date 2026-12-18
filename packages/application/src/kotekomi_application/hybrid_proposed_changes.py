@@ -276,6 +276,7 @@ class _TypedTarget:
     record_type: Literal["Actor", "Organization"]
     record_id: str
     record_json: dict[str, JsonValue]
+    matches_canonical_spelling: bool
 
 
 @dataclass(frozen=True)
@@ -901,12 +902,15 @@ def _typed_candidate(
     if not source_name.admitted:
         return None
     name, identity = _resolved_name(lineage.references, candidate)
+    matches_canonical_spelling = candidate.text == name
     if interpreted.contextual_kind is ContextualKind.PERSON:
         record_id = _id("act", lineage.preview.representation_id, identity)
         record = Actor(id=record_id, name=name).model_dump(
             mode="json", exclude={"created_at", "updated_at"}
         )
-        return _TypedTarget("Actor", record_id, cast(dict[str, JsonValue], record))
+        return _TypedTarget(
+            "Actor", record_id, cast(dict[str, JsonValue], record), matches_canonical_spelling
+        )
     is_organization = interpreted.contextual_kind in {
         ContextualKind.ORGANIZATION,
         ContextualKind.GOVERNMENT,
@@ -923,7 +927,9 @@ def _typed_candidate(
         name=name,
         organization_type=organization_type,
     ).model_dump(mode="json", exclude={"created_at", "updated_at"})
-    return _TypedTarget("Organization", record_id, cast(dict[str, JsonValue], record))
+    return _TypedTarget(
+        "Organization", record_id, cast(dict[str, JsonValue], record), matches_canonical_spelling
+    )
 
 
 def _canonical_candidate_id(
@@ -937,8 +943,7 @@ def _canonical_candidate_id(
         typed = typed_candidates[candidate.id]
         if typed is None or typed.record_id != record_id:
             continue
-        resolved_name, _ = _resolved_name(lineage.references, candidate)
-        matches.append((candidate.text != resolved_name, ordinal, candidate.id))
+        matches.append((not typed.matches_canonical_spelling, ordinal, candidate.id))
     if not matches:
         raise ValueError("HP-7 typed record has no source MentionCandidate.")
     return min(matches)[2]
