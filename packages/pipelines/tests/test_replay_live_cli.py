@@ -210,9 +210,20 @@ def test_multiple_reports_resolve_through_selected_ingestion_run(
     assert reads and set(reads) == {report_id}
 
 
-@pytest.mark.parametrize("command", ["replay", "live-replay"])
+@pytest.mark.parametrize(
+    ("command", "swap_after_lookup"),
+    [
+        pytest.param("replay", False, id="replay"),
+        pytest.param("live-replay", False, id="live-replay"),
+        pytest.param("live-replay", True, id="coverage-swapped-after-lookup"),
+    ],
+)
 def test_invalid_selected_evidence_is_a_clean_cli_error_without_older_fallback(
-    multiple_ingestion_root: Path, capsys: pytest.CaptureFixture[str], command: str
+    multiple_ingestion_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    swap_after_lookup: bool,
 ) -> None:
     from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
     from kotekomi_pipelines.replay_reader import live, transport
@@ -227,14 +238,27 @@ def test_invalid_selected_evidence_is_a_clean_cli_error_without_older_fallback(
             root / "archive"
         ).find_hybrid_document_coverage_report_by_sha256(change_set.coverage_report_digest)
     report_path = root / f"archive/extraction/document-coverage/{report_id}.json"
-    report_path.write_bytes(report_path.read_bytes() + b" ")  # Negative fixture: wrong digest.
+    if swap_after_lookup:
+        other_report = next(
+            path for path in report_path.parent.glob("*.json") if path != report_path
+        )
+
+        def read(_archive: LocalArchiveStore, requested_id: str) -> bytes:
+            assert requested_id == report_id
+            return other_report.read_bytes()
+
+        monkeypatch.setattr(LocalArchiveStore, "read_hybrid_document_coverage_report", read)
+        diagnostic = "Coverage report digest mismatch"
+    else:
+        report_path.write_bytes(report_path.read_bytes() + b" ")
+        diagnostic = "coverage report is missing"
     run = transport.main if command == "replay" else live.main
     with pytest.raises(SystemExit) as error:
         run(["--state-root", str(root), "--plain"])
     message = capsys.readouterr().err + str(error.value)
     assert "cannot replay" in message
     assert selected.id in message
-    assert "coverage report is missing" in message
+    assert diagnostic in message
     assert "Traceback" not in message
 
 

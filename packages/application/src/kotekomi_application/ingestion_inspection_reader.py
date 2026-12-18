@@ -11,6 +11,7 @@ from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.hybrid_document_orchestration import (
+    HybridDocumentCoverageReport,
     HybridDocumentLedger,
     HybridStageId,
     hybrid_document_coverage_report_from_bytes,
@@ -144,26 +145,77 @@ def select_stage_record(
 def load_inspection_paragraph(
     input: InspectParagraphInput, ledger: InspectionLedger, archive: IngestionObservabilityArchive
 ) -> ParagraphInput:
-    run = ledger.get_ingestion_run(input.ingestion_run_id)
-    if run is None:
-        raise ValueError(f"IngestionRun not found: {input.ingestion_run_id}")
+    run = _require_inspection_run(input.ingestion_run_id, ledger)
     if run.ingestion_change_set_id is None:
         raise ValueError(
             "No completed receipt yet; use --phase --artifact-id --sha256 from the copied handle."
         )
+    report = _read_inspection_coverage(run, ledger, archive)
+    return _load_covered_paragraph(input, run, report, ledger, archive)
+
+
+def load_run_inspection_paragraphs(
+    ingestion_run_id: str,
+    state_root: str,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+) -> tuple[ParagraphInput, ...]:
+    """Use one verified coverage report to load the selected run's paragraphs in source order."""
+    run = _require_inspection_run(ingestion_run_id, ledger)
+    if run.ingestion_change_set_id is None:
+        raise ValueError(
+            f"IngestionRun {ingestion_run_id} has no completed Hybrid coverage report."
+        )
+    report = _read_inspection_coverage(run, ledger, archive)
+    return tuple(
+        _load_covered_paragraph(
+            InspectParagraphInput(
+                ingestion_run_id=ingestion_run_id,
+                paragraph_node_id=record.paragraph_node_id,
+                state_root=state_root,
+            ),
+            run,
+            report,
+            ledger,
+            archive,
+        )
+        for record in report.records
+    )
+
+
+def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> IngestionRun:
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None:
+        raise ValueError(f"IngestionRun not found: {ingestion_run_id}")
+    return run
+
+
+def _read_inspection_coverage(
+    run: IngestionRun, ledger: InspectionLedger, archive: IngestionObservabilityArchive
+) -> HybridDocumentCoverageReport:
     analysis = require_ingestion_analysis(run, ledger)
     change_set = require_ingestion_change_set(run, analysis, ledger)
     report_id = archive.find_hybrid_document_coverage_report_by_sha256(
         change_set.coverage_report_digest
     )
     if report_id is None:
-        raise ValueError("Ingestion coverage report is missing from the Archive.")
+        raise ValueError(f"IngestionRun {run.id}: coverage report is missing from the Archive.")
     raw = archive.read_hybrid_document_coverage_report(report_id)
     if hashlib.sha256(raw).hexdigest() != change_set.coverage_report_digest:
-        raise ValueError("Coverage report digest mismatch.")
+        raise ValueError(f"Coverage report digest mismatch for IngestionRun {run.id}.")
     report = hybrid_document_coverage_report_from_bytes(raw)
     if report.id != report_id or report.representation_id != change_set.representation_id:
         raise ValueError("Coverage report source identity is invalid.")
+    return report
+
+
+def _load_covered_paragraph(
+    input: InspectParagraphInput,
+    run: IngestionRun,
+    report: HybridDocumentCoverageReport,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+) -> ParagraphInput:
     coverage = next(
         (r for r in report.records if r.paragraph_node_id == input.paragraph_node_id), None
     )
