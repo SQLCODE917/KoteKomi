@@ -12,6 +12,7 @@ from typing import Annotated, Literal, Protocol, Self, cast
 from kotekomi_domain import (
     Actor,
     Document,
+    DocumentNode,
     DocumentRepresentationBundle,
     Event,
     EvidenceTarget,
@@ -22,6 +23,7 @@ from kotekomi_domain import (
     ProvenanceActivity,
     ReviewStatus,
     Source,
+    TextView,
 )
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -260,16 +262,13 @@ class ReplayedHybridProposalPlan:
 @dataclass(frozen=True)
 class _Lineage:
     preview: HybridEventSemanticsPreview
-    hp4_preview_id: str
     triggers: HybridEventTriggerPreview
-    hp3_preview_id: str
     mentions: HybridExtractionPreview
     references: HybridReferencePreview
     bundle: DocumentRepresentationBundle
     source_id: str
     document_id: str
     evidence_by_id: dict[str, EvidenceTarget]
-    attempt_by_evidence_id: dict[str, EvidenceValidationAttempt]
 
 
 @dataclass(frozen=True)
@@ -281,6 +280,8 @@ class _TypedTarget:
 
 @dataclass(frozen=True)
 class _SourceNameContext:
+    paragraph: DocumentNode
+    text_view: TextView
     candidates_by_id: dict[str, MentionCandidate]
     source_segments_by_id: dict[str, SourceSegment]
     support_by_segment_id: dict[str, EvidenceTarget]
@@ -753,35 +754,28 @@ def _load_lineage(
     if source is None:
         raise ValueError("HP-7 authoritative Source is missing.")
     evidence_by_id: dict[str, EvidenceTarget] = {}
-    attempts_by_evidence_id: dict[str, list[EvidenceValidationAttempt]] = {}
     for target_id in preview.evidence_target_ids:
         target = ledger.get_evidence_target(target_id)
         if target is None:
             raise ValueError("HP-7 evidence target is missing.")
         evidence_by_id[target.id] = target
+    attempted_target_ids: set[str] = set()
     for attempt_id in preview.evidence_validation_attempt_ids:
         attempt = ledger.get_evidence_validation_attempt(attempt_id)
         if attempt is None:
             raise ValueError("HP-7 evidence validation attempt is missing.")
-        attempts_by_evidence_id.setdefault(attempt.evidence_target_id, []).append(attempt)
-    attempt_by_evidence_id = {
-        target_id: sorted(attempts, key=lambda item: item.id)[0]
-        for target_id, attempts in attempts_by_evidence_id.items()
-    }
-    if not set(evidence_by_id).issubset(attempt_by_evidence_id):
+        attempted_target_ids.add(attempt.evidence_target_id)
+    if not attempted_target_ids.issuperset(evidence_by_id):
         raise ValueError("HP-7 evidence validation coverage is incomplete.")
     return _Lineage(
         preview=preview,
-        hp4_preview_id=hp4.id,
         triggers=hp4,
-        hp3_preview_id=hp4.parent_preview_id,
         mentions=mentions,
         references=references,
         bundle=bundle,
         source_id=source.id,
         document_id=document.id,
         evidence_by_id=evidence_by_id,
-        attempt_by_evidence_id=attempt_by_evidence_id,
     )
 
 
@@ -823,8 +817,8 @@ def _build_source_grounded_event_change(
             "hybrid_lineage": {
                 "hp1_preview_id": lineage.mentions.id,
                 "hp2_preview_id": lineage.references.id,
-                "hp3_preview_id": lineage.hp3_preview_id,
-                "hp4_preview_id": lineage.hp4_preview_id,
+                "hp3_preview_id": lineage.triggers.parent_preview_id,
+                "hp4_preview_id": lineage.triggers.id,
                 "source_grounded_event_id": source_event.id,
                 "event_trigger_id": trigger.id,
                 "model_run_ids": [trigger.model_run_id],
@@ -954,48 +948,28 @@ def _candidate_evidence_json(
     lineage: _Lineage,
     candidate_id: str,
     *,
-    source_names: _SourceNameContext | None = None,
+    source_names: _SourceNameContext,
 ) -> dict[str, JsonValue]:
-    candidate = next(
-        (item for item in lineage.mentions.candidates if item.id == candidate_id),
-        None,
-    )
+    candidate = source_names.candidates_by_id.get(candidate_id)
     if candidate is None:
         raise ValueError("HP-7 candidate evidence references an unknown MentionCandidate.")
-    node = next(
-        (item for item in lineage.bundle.nodes if item.id == lineage.preview.paragraph_node_id),
-        None,
-    )
-    if node is None or node.node_type != "paragraph":
-        raise ValueError("HP-7 candidate evidence paragraph is missing or invalid.")
-    view = next(
-        (item for item in lineage.bundle.text_views if item.id == node.text_view_id),
-        None,
-    )
-    if view is None:
-        raise ValueError("HP-7 candidate evidence TextView is missing.")
-    if source_names is None:
-        segment = _candidate_source_segment(lineage, candidate)
-        segment_start = node.start_char + segment.start_char
-        segment_text = segment.exact_text
-    else:
-        support = source_names.support_by_segment_id.get(candidate.source_segment_id)
-        if support is None:
-            raise ValueError("HP-7 candidate support SourceSegment is missing.")
-        if (
-            support.source_id != lineage.source_id
-            or support.document_id != lineage.document_id
-            or support.representation_id != lineage.preview.representation_id
-            or support.text_view_id != view.id
-            or support.node_ids != (node.id,)
-        ):
-            raise ValueError("HP-7 candidate support SourceSegment scope changed.")
-        segment_start = support.start_char
-        segment_text = support.exact_text
-    if segment_text[candidate.start : candidate.end] != candidate.text:
+    node = source_names.paragraph
+    view = source_names.text_view
+    support = source_names.support_by_segment_id.get(candidate.source_segment_id)
+    if support is None:
+        raise ValueError("HP-7 candidate support SourceSegment is missing.")
+    if (
+        support.source_id != lineage.source_id
+        or support.document_id != lineage.document_id
+        or support.representation_id != lineage.preview.representation_id
+        or support.text_view_id != view.id
+        or support.node_ids != (node.id,)
+    ):
+        raise ValueError("HP-7 candidate support SourceSegment scope changed.")
+    if support.exact_text[candidate.start : candidate.end] != candidate.text:
         raise ValueError("HP-7 candidate evidence does not match its SourceSegment.")
-    start = segment_start + candidate.start
-    end = segment_start + candidate.end
+    start = support.start_char + candidate.start
+    end = support.start_char + candidate.end
     if view.text[start:end] != candidate.text:
         raise ValueError("HP-7 candidate evidence does not replay exact source characters.")
     return {
@@ -1015,14 +989,7 @@ def _candidate_evidence_json(
     }
 
 
-def _candidate_source_segment(lineage: _Lineage, candidate: MentionCandidate) -> SourceSegment:
-    segment = _candidate_source_segments(lineage).get(candidate.source_segment_id)
-    if segment is None:
-        raise ValueError("HP-7 candidate evidence SourceSegment is missing.")
-    return segment
-
-
-def _candidate_source_segments(lineage: _Lineage) -> dict[str, SourceSegment]:
+def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
     node = next(
         (item for item in lineage.bundle.nodes if item.id == lineage.preview.paragraph_node_id),
         None,
@@ -1036,15 +1003,11 @@ def _candidate_source_segments(lineage: _Lineage) -> dict[str, SourceSegment]:
     if view is None:
         raise ValueError("HP-7 candidate evidence TextView is missing.")
     paragraph_text = view.text[node.start_char : node.end_char]
-    return {
+    source_segments_by_id = {
         hybrid_source_segment_id(lineage.preview.representation_id, node.id, item): item
         for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
     }
-
-
-def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
     candidates_by_id = {item.id: item for item in lineage.mentions.candidates}
-    source_segments_by_id = _candidate_source_segments(lineage)
     interpretations_by_candidate_id: dict[str, list[MentionInterpretation]] = {}
     for interpretation in lineage.mentions.interpretations:
         interpretations_by_candidate_id.setdefault(interpretation.candidate_id, []).append(
@@ -1081,6 +1044,8 @@ def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
         if existing != support:
             raise ValueError("HP-7 source segment has conflicting support evidence.")
     return _SourceNameContext(
+        paragraph=node,
+        text_view=view,
         candidates_by_id=candidates_by_id,
         source_segments_by_id=source_segments_by_id,
         support_by_segment_id=support_by_segment_id,
@@ -1128,8 +1093,8 @@ def _typed_candidate_lineage_json(
         {
             "hp1_preview_id": lineage.mentions.id,
             "hp2_preview_id": lineage.references.id,
-            "hp3_preview_id": lineage.hp3_preview_id,
-            "hp4_preview_id": lineage.hp4_preview_id,
+            "hp3_preview_id": lineage.triggers.parent_preview_id,
+            "hp4_preview_id": lineage.triggers.id,
             "mention_candidate_id": candidate_id,
             "mention_interpretation_ids": sorted(item.id for item in interpretations),
             "reference_decision_ids": sorted(item.id for item in reference_decisions),
