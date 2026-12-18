@@ -8,6 +8,7 @@ that a fresh root still falls through to ingestion.
 from __future__ import annotations
 
 import io
+import shutil
 from pathlib import Path
 from typing import TextIO
 
@@ -148,19 +149,20 @@ def test_both_stored_commands_share_output_selection(
     assert "\033" not in output
 
 
-@pytest.fixture
-def multiple_ingestion_root(tmp_path: Path) -> Path:
+@pytest.fixture(scope="module")
+def multiple_ingestion_capture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Two distinct, current-schema coverage reports in a real Ledger and Archive."""
     from kotekomi_pipelines.cli import ingest_user_file
 
-    config = tmp_path / "kotekomi.toml"
-    config.write_text(
-        f'ledger_path = "{tmp_path}/kotekomi.db"\n'
-        f'archive_path = "{tmp_path}/archive"\nruntime_profile = "fixture"\n'
-        '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        write_fixture_ingestion_config,
     )
+
+    root = tmp_path_factory.mktemp("multiple-ingestion")
+    state = root / "state"
+    config = write_fixture_ingestion_config(root)
     for name in ("first", "second"):
-        source = tmp_path / f"{name}.md"
+        source = root / f"{name}.md"
         source.write_text(f"# {name}\n\nAcme acted.\n")
         assert (
             ingest_user_file(
@@ -172,9 +174,14 @@ def multiple_ingestion_root(tmp_path: Path) -> Path:
             )
             == 0
         )
-    reports = tuple((tmp_path / "archive/extraction/document-coverage").glob("*.json"))
+    reports = tuple((state / "archive/extraction/document-coverage").glob("*.json"))
     assert len(reports) == 2
-    return tmp_path
+    return state
+
+
+@pytest.fixture
+def multiple_ingestion_root(tmp_path: Path, multiple_ingestion_capture: Path) -> Path:
+    return shutil.copytree(multiple_ingestion_capture, tmp_path / "state")
 
 
 @pytest.mark.parametrize("older", [False, True])
