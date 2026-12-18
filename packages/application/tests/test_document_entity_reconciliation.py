@@ -26,6 +26,7 @@ from kotekomi_application.hybrid_proposed_changes import (
     PlannedProposedChange,
     ProposalAdmissionDecision,
     build_hybrid_proposal_plan_record,
+    canonical_hybrid_proposal_plan_bytes,
 )
 from kotekomi_domain import (
     Actor,
@@ -423,6 +424,29 @@ def test_preview_rejects_cluster_members_that_disagree_with_justification() -> N
 
     with pytest.raises(ValueError, match="does not match its justification evidence"):
         type(preview).model_validate_json(_canonical_json(cast(JsonValue, payload)))
+
+
+def test_proposal_plan_rejects_a_rehashed_preview_with_a_mismatched_parent_digest() -> None:
+    change = _organization_change("org_" + "1" * 24, 0, "Anthropic", "company")
+    parent = _plan(ordinal=1, changes=(change,))
+    other_parent = _plan(ordinal=2, changes=(change,))
+    fake = _Ledger()
+    ledger = cast(HybridProposalLedger, fake)
+    preview = build_document_entity_reconciliation_preview((parent,), ledger)
+    payload = preview.model_dump(mode="json", exclude={"id"})
+    payload["parent_plans"][0]["sha256"] = hashlib.sha256(
+        canonical_hybrid_proposal_plan_bytes(other_parent)
+    ).hexdigest()
+    payload["id"] = _id("erp", _canonical_json(cast(JsonValue, payload)))
+    forged = document_entity_reconciliation_preview_from_bytes(
+        (_canonical_json(cast(JsonValue, payload)) + "\n").encode()
+    )
+
+    with pytest.raises(ValueError, match="HP-9 Preview does not match its parent Plans"):
+        build_reconciled_document_proposal_plan(forged, (parent,), ledger)
+
+    assert not fake.proposed_changes
+    assert not fake.provenance_activities
 
 
 def test_submission_reuses_exact_batch_without_resetting_review_status() -> None:

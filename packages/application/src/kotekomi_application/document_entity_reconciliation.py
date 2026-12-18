@@ -529,39 +529,30 @@ def build_document_entity_reconciliation_preview(
             )
             decisions.append(decision)
             traces.append(_decision_trace(decision, member, cluster, justification))
+    ordered_records = {
+        "parent_plans": parent_plans,
+        "clusters": tuple(sorted(clusters, key=lambda item: item.id)),
+        "decisions": tuple(sorted(decisions, key=lambda item: item.id)),
+        "justifications": tuple(sorted(justifications, key=lambda item: item.id)),
+        "traces": tuple(sorted(traces, key=lambda item: item.id)),
+    }
+    diagnostics = _entity_type_conflict_diagnostics(occurrences)
     payload: dict[str, JsonValue] = {
         "schema_version": "document_entity_reconciliation_preview_v2",
         "representation_id": representation_id,
         "policy_id": DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID,
-        "parent_plans": [cast(JsonValue, item.model_dump(mode="json")) for item in parent_plans],
-        "clusters": [
-            cast(JsonValue, item.model_dump(mode="json"))
-            for item in sorted(clusters, key=lambda x: x.id)
-        ],
-        "decisions": [
-            cast(JsonValue, item.model_dump(mode="json"))
-            for item in sorted(decisions, key=lambda x: x.id)
-        ],
-        "justifications": [
-            cast(JsonValue, item.model_dump(mode="json"))
-            for item in sorted(justifications, key=lambda x: x.id)
-        ],
-        "traces": [
-            cast(JsonValue, item.model_dump(mode="json"))
-            for item in sorted(traces, key=lambda x: x.id)
-        ],
-        "diagnostics": list(_entity_type_conflict_diagnostics(occurrences)),
+        **{
+            field: [cast(JsonValue, item.model_dump(mode="json")) for item in records]
+            for field, records in ordered_records.items()
+        },
+        "diagnostics": list(diagnostics),
     }
     return DocumentEntityReconciliationPreview.model_validate(
         {
             **payload,
             "id": _content_id("erp", payload),
-            "parent_plans": parent_plans,
-            "clusters": tuple(sorted(clusters, key=lambda item: item.id)),
-            "decisions": tuple(sorted(decisions, key=lambda item: item.id)),
-            "justifications": tuple(sorted(justifications, key=lambda item: item.id)),
-            "traces": tuple(sorted(traces, key=lambda item: item.id)),
-            "diagnostics": _entity_type_conflict_diagnostics(occurrences),
+            **ordered_records,
+            "diagnostics": diagnostics,
         }
     )
 
