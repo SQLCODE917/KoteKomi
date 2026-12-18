@@ -94,13 +94,15 @@ RAW_SOURCE_DIR = Path("sources/raw")
 ATTACHMENTS_DIR = Path("attachments")
 BRIEFING_DAILY_DIR = Path("briefings/daily")
 MODEL_RUNS_DIR = Path("model-runs")
-HYBRID_EXTRACTION_PREVIEWS_DIR = Path("extraction/previews")
-HYBRID_REFERENCE_PREVIEWS_DIR = Path("extraction/reference-previews")
-HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR = Path("extraction/entity-grounding-previews")
-HYBRID_EVENT_TRIGGER_PREVIEWS_DIR = Path("extraction/event-trigger-previews")
-HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR = Path("extraction/event-semantic-previews")
-HYBRID_PROPOSAL_PLANS_DIR = Path("extraction/proposal-plans")
-STANDING_FACT_PLANS_DIR = Path("extraction/standing-fact-plans")
+_HYBRID_STAGE_DIRECTORIES = {
+    HybridStageId.HP1_MENTIONS: Path("extraction/previews"),
+    HybridStageId.HP2_REFERENCES: Path("extraction/reference-previews"),
+    HybridStageId.HP3_GROUNDING: Path("extraction/entity-grounding-previews"),
+    HybridStageId.HP4_EVENT_TRIGGERS: Path("extraction/event-trigger-previews"),
+    HybridStageId.HP6_EVENT_SEMANTICS: Path("extraction/event-semantic-previews"),
+    HybridStageId.HP7_PROPOSAL_PLAN: Path("extraction/proposal-plans"),
+    HybridStageId.HP10_STANDING_FACTS: Path("extraction/standing-fact-plans"),
+}
 HYBRID_DOCUMENT_POLICIES_DIR = Path("extraction/document-policies")
 HYBRID_PARAGRAPH_RECEIPTS_DIR = Path("extraction/paragraph-receipts")
 HYBRID_DOCUMENT_COVERAGE_DIR = Path("extraction/document-coverage")
@@ -128,13 +130,7 @@ class LocalArchiveStore:
             ATTACHMENTS_DIR,
             BRIEFING_DAILY_DIR,
             MODEL_RUNS_DIR,
-            HYBRID_EXTRACTION_PREVIEWS_DIR,
-            HYBRID_REFERENCE_PREVIEWS_DIR,
-            HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR,
-            HYBRID_EVENT_TRIGGER_PREVIEWS_DIR,
-            HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR,
-            HYBRID_PROPOSAL_PLANS_DIR,
-            STANDING_FACT_PLANS_DIR,
+            *_HYBRID_STAGE_DIRECTORIES.values(),
             HYBRID_DOCUMENT_POLICIES_DIR,
             HYBRID_PARAGRAPH_RECEIPTS_DIR,
             HYBRID_DOCUMENT_COVERAGE_DIR,
@@ -312,44 +308,16 @@ class LocalArchiveStore:
         parsed = hybrid_extraction_preview_from_bytes(payload)
         if parsed != preview or canonical_hybrid_extraction_preview_bytes(parsed) != payload:
             raise ValueError("HybridExtractionPreview payload is not its canonical DTO encoding.")
-        actual_digest = hashlib.sha256(payload).hexdigest()
-        if actual_digest != expected_sha256:
-            raise ValueError("HybridExtractionPreview payload does not match expected digest.")
-        relative_path = HYBRID_EXTRACTION_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview.id)}.json"
-        )
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError("HybridExtractionPreview conflicts with its immutable identity.")
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridExtractionPreview conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP1_MENTIONS],
+            preview.id,
+            payload,
+            expected_sha256,
+            "HybridExtractionPreview",
         )
 
     def read_hybrid_extraction_preview(self, preview_id: str) -> bytes:
-        relative_path = HYBRID_EXTRACTION_PREVIEWS_DIR / (
+        relative_path = _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP1_MENTIONS] / (
             f"{_validate_archive_id(preview_id)}.json"
         )
         payload = self._absolute_path(relative_path).read_bytes()
@@ -370,41 +338,18 @@ class LocalArchiveStore:
         parsed = hybrid_reference_preview_from_bytes(payload)
         if parsed != preview or canonical_hybrid_reference_preview_bytes(parsed) != payload:
             raise ValueError("HybridReferencePreview payload is not its canonical DTO encoding.")
-        if hashlib.sha256(payload).hexdigest() != expected_sha256:
-            raise ValueError("HybridReferencePreview payload does not match expected digest.")
-        relative_path = HYBRID_REFERENCE_PREVIEWS_DIR / (f"{_validate_archive_id(preview.id)}.json")
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError("HybridReferencePreview conflicts with its immutable identity.")
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridReferencePreview conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP2_REFERENCES],
+            preview.id,
+            payload,
+            expected_sha256,
+            "HybridReferencePreview",
         )
 
     def read_hybrid_reference_preview(self, preview_id: str) -> bytes:
-        relative_path = HYBRID_REFERENCE_PREVIEWS_DIR / (f"{_validate_archive_id(preview_id)}.json")
+        relative_path = _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP2_REFERENCES] / (
+            f"{_validate_archive_id(preview_id)}.json"
+        )
         payload = self._absolute_path(relative_path).read_bytes()
         preview = hybrid_reference_preview_from_bytes(payload)
         if preview.id != preview_id or canonical_hybrid_reference_preview_bytes(preview) != payload:
@@ -422,46 +367,17 @@ class LocalArchiveStore:
             raise ValueError(
                 "HybridEntityGroundingPreview payload is not its canonical DTO encoding."
             )
-        if hashlib.sha256(payload).hexdigest() != expected_sha256:
-            raise ValueError("HybridEntityGroundingPreview payload does not match expected digest.")
-        relative_path = HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview.id)}.json"
-        )
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridEntityGroundingPreview conflicts with its immutable identity."
-                )
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridEntityGroundingPreview conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP3_GROUNDING],
+            preview.id,
+            payload,
+            expected_sha256,
+            "HybridEntityGroundingPreview",
         )
 
     def read_hybrid_entity_grounding_preview(self, preview_id: str) -> bytes:
         return self._read_canonical_hybrid_evidence(
-            HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP3_GROUNDING],
             preview_id,
             hybrid_entity_grounding_preview_from_bytes,
             identity_error="Stored HybridEntityGroundingPreview failed canonical validation.",
@@ -476,44 +392,17 @@ class LocalArchiveStore:
         parsed = hybrid_event_trigger_preview_from_bytes(payload)
         if parsed != preview or canonical_hybrid_event_trigger_preview_bytes(parsed) != payload:
             raise ValueError("HybridEventTriggerPreview payload is not its canonical DTO encoding.")
-        if hashlib.sha256(payload).hexdigest() != expected_sha256:
-            raise ValueError("HybridEventTriggerPreview payload does not match expected digest.")
-        relative_path = HYBRID_EVENT_TRIGGER_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview.id)}.json"
-        )
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError("HybridEventTriggerPreview conflicts with its immutable identity.")
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridEventTriggerPreview conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP4_EVENT_TRIGGERS],
+            preview.id,
+            payload,
+            expected_sha256,
+            "HybridEventTriggerPreview",
         )
 
     def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes:
         return self._read_canonical_hybrid_evidence(
-            HYBRID_EVENT_TRIGGER_PREVIEWS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP4_EVENT_TRIGGERS],
             preview_id,
             hybrid_event_trigger_preview_from_bytes,
             identity_error="Stored HybridEventTriggerPreview failed canonical validation.",
@@ -530,46 +419,17 @@ class LocalArchiveStore:
             raise ValueError(
                 "HybridEventSemanticsPreview payload is not its canonical DTO encoding."
             )
-        if hashlib.sha256(payload).hexdigest() != expected_sha256:
-            raise ValueError("HybridEventSemanticsPreview payload does not match expected digest.")
-        relative_path = HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR / (
-            f"{_validate_archive_id(preview.id)}.json"
-        )
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridEventSemanticsPreview conflicts with its immutable identity."
-                )
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridEventSemanticsPreview conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP6_EVENT_SEMANTICS],
+            preview.id,
+            payload,
+            expected_sha256,
+            "HybridEventSemanticsPreview",
         )
 
     def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes:
         return self._read_canonical_hybrid_evidence(
-            HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP6_EVENT_SEMANTICS],
             preview_id,
             hybrid_event_semantics_preview_from_bytes,
             identity_error="Stored HybridEventSemanticsPreview failed canonical validation.",
@@ -584,42 +444,17 @@ class LocalArchiveStore:
         parsed = hybrid_proposal_plan_from_bytes(payload)
         if parsed != plan or canonical_hybrid_proposal_plan_bytes(parsed) != payload:
             raise ValueError("HybridProposalPlan payload is not its canonical DTO encoding.")
-        if hashlib.sha256(payload).hexdigest() != expected_sha256:
-            raise ValueError("HybridProposalPlan payload does not match expected digest.")
-        relative_path = HYBRID_PROPOSAL_PLANS_DIR / f"{_validate_archive_id(plan.id)}.json"
-        absolute_path = self._absolute_path(relative_path)
-        if absolute_path.exists():
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError("HybridProposalPlan conflicts with its immutable identity.")
-            return ArchivePutOutcome(
-                ArchivePutDisposition.REUSED,
-                ArchiveObject(relative_path.as_posix(), len(existing)),
-            )
-        staged_relative = _staged_relative_path(relative_path)
-        staged_path = self._absolute_path(staged_relative)
-        self._write_bytes(staged_relative, staged_path, payload)
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
-        disposition = ArchivePutDisposition.CREATED
-        try:
-            os.link(staged_path, absolute_path)
-        except FileExistsError:
-            existing = absolute_path.read_bytes()
-            if existing != payload:
-                raise ValueError(
-                    "HybridProposalPlan conflicts with its immutable identity."
-                ) from None
-            disposition = ArchivePutDisposition.REUSED
-        finally:
-            staged_path.unlink(missing_ok=True)
-        return ArchivePutOutcome(
-            disposition,
-            ArchiveObject(relative_path.as_posix(), len(payload)),
+        return self._put_hybrid_evidence(
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP7_PROPOSAL_PLAN],
+            plan.id,
+            payload,
+            expected_sha256,
+            "HybridProposalPlan",
         )
 
     def read_hybrid_proposal_plan(self, plan_id: str) -> bytes:
         return self._read_canonical_hybrid_evidence(
-            HYBRID_PROPOSAL_PLANS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP7_PROPOSAL_PLAN],
             plan_id,
             hybrid_proposal_plan_from_bytes,
             identity_error="Stored HybridProposalPlan failed canonical validation.",
@@ -635,7 +470,7 @@ class LocalArchiveStore:
         if parsed != plan or canonical_standing_fact_plan_bytes(parsed) != payload:
             raise ValueError("Standing Fact Plan payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
-            STANDING_FACT_PLANS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP10_STANDING_FACTS],
             plan.id,
             payload,
             expected_sha256,
@@ -644,7 +479,7 @@ class LocalArchiveStore:
 
     def read_standing_fact_plan(self, plan_id: str) -> bytes:
         return self._read_canonical_hybrid_evidence(
-            STANDING_FACT_PLANS_DIR,
+            _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP10_STANDING_FACTS],
             plan_id,
             standing_fact_plan_from_bytes,
             identity_error="Stored Standing Fact Plan failed canonical validation.",
@@ -805,13 +640,7 @@ class LocalArchiveStore:
             "HybridParagraphReceipt": HYBRID_PARAGRAPH_RECEIPTS_DIR,
             "DocumentEntityReconciliationPreview": (DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR),
             "ReconciledDocumentProposalPlan": RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR,
-            HybridStageId.HP1_MENTIONS.value: HYBRID_EXTRACTION_PREVIEWS_DIR,
-            HybridStageId.HP2_REFERENCES.value: HYBRID_REFERENCE_PREVIEWS_DIR,
-            HybridStageId.HP3_GROUNDING.value: HYBRID_ENTITY_GROUNDING_PREVIEWS_DIR,
-            HybridStageId.HP4_EVENT_TRIGGERS.value: HYBRID_EVENT_TRIGGER_PREVIEWS_DIR,
-            HybridStageId.HP6_EVENT_SEMANTICS.value: HYBRID_EVENT_SEMANTICS_PREVIEWS_DIR,
-            HybridStageId.HP7_PROPOSAL_PLAN.value: HYBRID_PROPOSAL_PLANS_DIR,
-            HybridStageId.HP10_STANDING_FACTS.value: STANDING_FACT_PLANS_DIR,
+            **{stage.value: directory for stage, directory in _HYBRID_STAGE_DIRECTORIES.items()},
         }
         try:
             directory = directories[record_type]

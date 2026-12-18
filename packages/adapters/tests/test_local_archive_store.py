@@ -185,6 +185,9 @@ def test_put_reuse_and_restart_hybrid_extraction_preview(tmp_path: Path) -> None
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/previews/{preview.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp1_mentions", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_extraction_preview(preview.id) == payload
 
@@ -237,6 +240,9 @@ def test_put_reuse_and_restart_hybrid_reference_preview(tmp_path: Path) -> None:
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/reference-previews/{preview.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp2_references", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_reference_preview(preview.id) == payload
 
@@ -297,6 +303,9 @@ def test_put_reuse_and_restart_hybrid_entity_grounding_preview(tmp_path: Path) -
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/entity-grounding-previews/{preview.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp3_grounding", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_entity_grounding_preview(preview.id) == payload
 
@@ -324,6 +333,9 @@ def test_put_reuse_and_restart_hybrid_event_trigger_preview(tmp_path: Path) -> N
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/event-trigger-previews/{preview.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp4_event_triggers", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_event_trigger_preview(preview.id) == payload
 
@@ -392,6 +404,9 @@ def test_put_reuse_and_restart_hybrid_event_semantics_preview(tmp_path: Path) ->
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/event-semantic-previews/{preview.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp6_event_semantics", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_event_semantics_preview(preview.id) == payload
 
@@ -423,6 +438,9 @@ def test_put_reuse_restart_and_corruption_rejection_for_hybrid_proposal_plan(
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/proposal-plans/{plan.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp7_proposal_plan", plan.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_proposal_plan(plan.id) == payload
 
@@ -477,6 +495,9 @@ def test_put_reuse_restart_and_corruption_rejection_for_standing_fact_plan(
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
+    expected_path = f"extraction/standing-fact-plans/{plan.id}.json"
+    assert created.object.relative_path == expected_path
+    assert store.ingestion_evidence_path("hp10_standing_facts", plan.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_standing_fact_plan(plan.id) == payload
 
