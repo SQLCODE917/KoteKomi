@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
@@ -9,6 +10,7 @@ import pytest
 from kotekomi_application import (
     HYBRID_STAGE_ORDER,
     HybridDocumentArchive,
+    HybridDocumentCoverageRecord,
     HybridDocumentCoverageReport,
     HybridDocumentCoverageStatus,
     HybridDocumentLedger,
@@ -24,6 +26,7 @@ from kotekomi_application import (
     build_hybrid_paragraph_receipt,
     canonical_hybrid_document_coverage_report_bytes,
     canonical_hybrid_pipeline_policy_manifest_bytes,
+    hybrid_document_coverage_report_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
     plan_hybrid_document,
     validate_hybrid_paragraph_receipt,
@@ -248,6 +251,68 @@ def test_empty_document_produces_complete_empty_coverage() -> None:
     assert report.gap_paragraph_count == 0
     assert report.records == ()
     assert archive.reports[report.id] == canonical_hybrid_document_coverage_report_bytes(report)
+
+
+def _mixed_coverage_report() -> HybridDocumentCoverageReport:
+    outcomes = (
+        (HybridParagraphStatus.COMPLETE, ("proposal_z", "proposal_a"), ()),
+        (HybridParagraphStatus.GAP, ("proposal_b", "proposal_a"), ("hp1_mentions:partial",)),
+        (HybridParagraphStatus.COMPLETE, (), ()),
+    )
+    return HybridDocumentCoverageReport.from_records(
+        policy_manifest_id="hpm_" + "0" * 24,
+        policy_manifest_sha256="a" * 64,
+        representation_id="rep_fixture",
+        records=tuple(
+            HybridDocumentCoverageRecord(
+                ordinal=ordinal,
+                paragraph_node_id=f"nod_{ordinal}",
+                input_fingerprint=f"{ordinal:064x}",
+                receipt_id=f"hpr_{ordinal:024x}",
+                receipt_sha256=f"{ordinal + 1:064x}",
+                status=status,
+                proposed_change_ids=proposals,
+                gap_reasons=gaps,
+            )
+            for ordinal, (status, proposals, gaps) in enumerate(outcomes)
+        ),
+    )
+
+
+def test_coverage_outcome_uses_the_ordered_paragraph_results() -> None:
+    report = _mixed_coverage_report()
+
+    assert report.status is HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
+    assert report.required_paragraph_count == 3
+    assert (report.complete_paragraph_count, report.gap_paragraph_count) == (2, 1)
+    assert report.proposed_change_ids == ("proposal_a", "proposal_b", "proposal_z")
+    assert tuple(record.paragraph_node_id for record in report.records) == (
+        "nod_0",
+        "nod_1",
+        "nod_2",
+    )
+
+
+@pytest.mark.parametrize(
+    ("altered", "reason"),
+    [
+        ({"complete_paragraph_count": 1, "gap_paragraph_count": 2}, "status counts"),
+        ({"status": "complete"}, "terminal status"),
+        ({"proposed_change_ids": ["proposal_a", "proposal_z"]}, "ProposedChange union"),
+    ],
+    ids=("swapped-counts", "erased-gap", "lost-proposal-from-gap"),
+)
+def test_replay_rejects_a_rehashed_coverage_report_with_incorrect_outcome(
+    altered: dict[str, object], reason: str
+) -> None:
+    report = _mixed_coverage_report()
+    payload = report.model_dump(mode="json", exclude={"id"}) | altered
+    content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    payload["id"] = "hdc_" + hashlib.sha256(content.encode()).hexdigest()[:24]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+
+    with pytest.raises(ValueError, match=reason):
+        hybrid_document_coverage_report_from_bytes(raw.encode())
 
 
 def test_receipt_replay_rejects_changed_authoritative_paragraph_characters() -> None:

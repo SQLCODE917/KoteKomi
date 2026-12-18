@@ -269,6 +269,31 @@ class HybridDocumentCoverageRecord(BaseModel):
     gap_reasons: tuple[Annotated[str, Field(min_length=1)], ...] = ()
 
 
+@dataclass(frozen=True)
+class _CoverageOutcome:
+    status: HybridDocumentCoverageStatus
+    complete_count: int
+    gap_count: int
+    proposed_change_ids: tuple[str, ...]
+
+
+def _coverage_outcome(records: tuple[HybridDocumentCoverageRecord, ...]) -> _CoverageOutcome:
+    complete_count = sum(record.status is HybridParagraphStatus.COMPLETE for record in records)
+    gap_count = sum(record.status is HybridParagraphStatus.GAP for record in records)
+    return _CoverageOutcome(
+        status=(
+            HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
+            if gap_count
+            else HybridDocumentCoverageStatus.COMPLETE
+        ),
+        complete_count=complete_count,
+        gap_count=gap_count,
+        proposed_change_ids=tuple(
+            sorted({item for record in records for item in record.proposed_change_ids})
+        ),
+    )
+
+
 class HybridDocumentCoverageReport(BaseModel):
     """Immutable complete reconciliation for one Hybrid Pipeline Policy."""
 
@@ -288,30 +313,48 @@ class HybridDocumentCoverageReport(BaseModel):
     records: tuple[HybridDocumentCoverageRecord, ...]
     proposed_change_ids: tuple[Annotated[str, Field(min_length=1)], ...] = ()
 
+    @classmethod
+    def from_records(
+        cls,
+        *,
+        policy_manifest_id: str,
+        policy_manifest_sha256: str,
+        representation_id: str,
+        records: tuple[HybridDocumentCoverageRecord, ...],
+    ) -> HybridDocumentCoverageReport:
+        """Derive the coverage outcome and identity from ordered paragraph records."""
+        outcome = _coverage_outcome(records)
+        payload: dict[str, JsonValue] = {
+            "schema_version": "hybrid_document_coverage_report_v1",
+            "policy_manifest_id": policy_manifest_id,
+            "policy_manifest_sha256": policy_manifest_sha256,
+            "representation_id": representation_id,
+            "status": outcome.status.value,
+            "required_paragraph_count": len(records),
+            "complete_paragraph_count": outcome.complete_count,
+            "gap_paragraph_count": outcome.gap_count,
+            "records": [record.model_dump(mode="json") for record in records],
+            "proposed_change_ids": list(outcome.proposed_change_ids),
+        }
+        return cls.model_validate_json(
+            _canonical_json({**payload, "id": _content_id("hdc", payload)})
+        )
+
     @model_validator(mode="after")
     def validate_contract(self) -> HybridDocumentCoverageReport:
         if self.required_paragraph_count != len(self.records):
             raise ValueError("Hybrid coverage count does not match its records.")
         if tuple(item.ordinal for item in self.records) != tuple(range(len(self.records))):
             raise ValueError("Hybrid coverage records must use contiguous source order.")
-        complete_count = sum(item.status is HybridParagraphStatus.COMPLETE for item in self.records)
-        gap_count = sum(item.status is HybridParagraphStatus.GAP for item in self.records)
-        if (complete_count, gap_count) != (
+        outcome = _coverage_outcome(self.records)
+        if (outcome.complete_count, outcome.gap_count) != (
             self.complete_paragraph_count,
             self.gap_paragraph_count,
         ):
             raise ValueError("Hybrid coverage status counts do not match its records.")
-        expected_status = (
-            HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
-            if gap_count
-            else HybridDocumentCoverageStatus.COMPLETE
-        )
-        if self.status is not expected_status:
+        if self.status is not outcome.status:
             raise ValueError("Hybrid coverage terminal status does not match its records.")
-        expected_proposals = tuple(
-            sorted({item for record in self.records for item in record.proposed_change_ids})
-        )
-        if self.proposed_change_ids != expected_proposals:
+        if self.proposed_change_ids != outcome.proposed_change_ids:
             raise ValueError("Hybrid coverage ProposedChange union is invalid.")
         if self.id != _content_id("hdc", self.model_dump(mode="json", exclude={"id"})):
             raise ValueError("Hybrid coverage identity does not match its contents.")
@@ -716,30 +759,12 @@ def _reconcile_hybrid_document_coverage_report(
                 gap_reasons=receipt.gap_reasons,
             )
         )
-    gap_count = sum(item.status is HybridParagraphStatus.GAP for item in records)
-    payload: dict[str, JsonValue] = {
-        "schema_version": "hybrid_document_coverage_report_v1",
-        "policy_manifest_id": manifest.id,
-        "policy_manifest_sha256": manifest_sha256,
-        "representation_id": manifest.representation_id,
-        "status": (
-            HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS.value
-            if gap_count
-            else HybridDocumentCoverageStatus.COMPLETE.value
-        ),
-        "required_paragraph_count": len(records),
-        "complete_paragraph_count": len(records) - gap_count,
-        "gap_paragraph_count": gap_count,
-        "records": [item.model_dump(mode="json") for item in records],
-        "proposed_change_ids": cast(
-            JsonValue,
-            sorted({item for record in records for item in record.proposed_change_ids}),
-        ),
-    }
-    report = HybridDocumentCoverageReport.model_validate_json(
-        _canonical_json({**payload, "id": _content_id("hdc", payload)})
+    return HybridDocumentCoverageReport.from_records(
+        policy_manifest_id=manifest.id,
+        policy_manifest_sha256=manifest_sha256,
+        representation_id=manifest.representation_id,
+        records=tuple(records),
     )
-    return report
 
 
 def close_hybrid_document_ingestion(
