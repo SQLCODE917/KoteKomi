@@ -987,19 +987,12 @@ def _cluster_proposed_json(
             organization_ids=tuple(
                 sorted(
                     {
-                        organization_id
+                        record_mapping.get(organization_id, organization_id)
                         for item in records
                         for organization_id in item.organization_ids
                     }
                 )
             ),
-        )
-        record = record.model_copy(
-            update={
-                "organization_ids": tuple(
-                    sorted({record_mapping.get(item, item) for item in record.organization_ids})
-                )
-            }
         )
     else:
         organization_type = (

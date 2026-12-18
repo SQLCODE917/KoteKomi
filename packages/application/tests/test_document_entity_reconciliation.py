@@ -189,6 +189,45 @@ def test_reconciliation_is_order_independent_and_conservative() -> None:
     assert normalize_entity_name("OpenAI") != normalize_entity_name("Open AI")
 
 
+def test_actor_affiliations_reconcile_local_ids_and_preserve_unmapped_ids() -> None:
+    text = "Mira Chen spoke.  Anthropic replied. Anthropic and Beta Labs joined Mira Chen."
+    first_org = "org_" + "1" * 24
+    second_org = "org_" + "2" * 24
+    unmapped_org = "org_" + "3" * 24
+    original_actor = _actor_change(
+        "act_" + "1" * 24,
+        0,
+        "Mira Chen",
+        evidence_text="Mira Chen",
+        source_text=text,
+        organization_ids=(second_org, unmapped_org, first_org),
+    )
+    aliases = tuple(
+        _organization_change(record_id, start, "Anthropic", "company", source_text=text, ordinal=2)
+        for record_id, start in (
+            (first_org, text.index("Anthropic")),
+            (second_org, text.rindex("Anthropic")),
+        )
+    )
+    parents = (_plan(1, (original_actor,)), _plan(2, aliases))
+    ledger = cast(HybridProposalLedger, _Ledger(text))
+    preview = build_document_entity_reconciliation_preview(parents, ledger)
+    plan = build_reconciled_document_proposal_plan(preview, parents, ledger)
+
+    assert build_reconciled_document_proposal_plan(preview, parents[::-1], ledger) == plan
+    (organization,) = (
+        cluster for cluster in preview.clusters if cluster.record_type == "Organization"
+    )
+    (actor,) = (
+        item for item in plan.proposed_changes if item.proposed_json["record_type"] == "Actor"
+    )
+    record = Actor.model_validate_json(_canonical_json(actor.proposed_json["record"]))
+    assert record.organization_ids == tuple(sorted((organization.record_id, unmapped_org)))
+    assert actor.provenance_activity_id == plan.provenance_activity_id
+    reconciliation = cast(dict[str, JsonValue], actor.proposed_json["identity_reconciliation"])
+    assert reconciliation["mention_evidence"] == [original_actor.proposed_json["evidence"]]
+
+
 def test_preview_deduplicates_exact_proposals_and_rejects_a_conflicting_source() -> None:
     change = _organization_change("org_" + "1" * 24, 0, "Anthropic", "company")
     first = _plan(ordinal=1, changes=(change,))
@@ -513,8 +552,9 @@ def _actor_change(
     evidence_text: str = "Anthropic",
     source_text: str = TEXT,
     ordinal: int = 1,
+    organization_ids: tuple[str, ...] = (),
 ) -> PlannedProposedChange:
-    record = Actor(id=record_id, name=name).model_dump(
+    record = Actor(id=record_id, name=name, organization_ids=organization_ids).model_dump(
         mode="json", exclude={"created_at", "updated_at"}
     )
     return _change(
