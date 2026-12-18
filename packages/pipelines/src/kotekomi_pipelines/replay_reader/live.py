@@ -32,6 +32,7 @@ from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
 from kotekomi_application.composition_inspection import enrich_composition_annotation
 from kotekomi_application.ingestion_execution import (
     StoppedExecutionInput,
+    StoppedExecutionResult,
     finalize_inspection_execution,
 )
 from kotekomi_application.ingestion_inspection import (
@@ -105,6 +106,26 @@ def create_inspection_session(
         artifacts_port=InspectionArtifactLoader(archive),
         composition_source=composition_source,
     )
+
+
+def finalize_stopped_ingestion(
+    ledger_path: Path, record_id: str, interrupted: bool
+) -> StoppedExecutionResult:
+    """Close an admitted run without creating storage after a pre-admission stop."""
+    try:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            return finalize_inspection_execution(
+                StoppedExecutionInput(record_id, interrupted), ledger, UtcIngestionRunClock()
+            )
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN and not ledger_path.exists():
+            return StoppedExecutionResult("not_started", None)
+        # A worker stopped during initialization may have created the file without the Run table.
+        if error.sqlite_errorcode == sqlite3.SQLITE_ERROR and str(error) == (
+            "no such table: ingestion_runs"
+        ):
+            return StoppedExecutionResult("not_started", None)
+        raise
 
 
 def replay_paragraphs(
@@ -289,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         root.mkdir(parents=True)
 
     try:
-        ledger_path = root / "kotekomi.db"
+        ledger_path = (root / "kotekomi.db").resolve()
         archive_path = root / "archive"
         config_path = root / "kotekomi.toml"
         config_path.write_text(
@@ -316,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 stderr=err,
                 stage_progress=presenter.on_stage_progress,
                 paragraph_progress=presenter.on_paragraph_progress,
+                inspection_ledger_path=ledger_path,
                 on_composed=lambda _records: presenter.refresh_composition(),
             ).ingestion_code
 
@@ -323,10 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             return ingest(lambda snapshot: None, sys.stdout, sys.stderr)
 
         def stopped(record_id: str, interrupted: bool) -> None:
-            with sqlite_ledger_transaction(ledger_path) as ledger:
-                finalize_inspection_execution(
-                    StoppedExecutionInput(record_id, interrupted), ledger, UtcIngestionRunClock()
-                )
+            finalize_stopped_ingestion(ledger_path, record_id, interrupted)
 
         process = IngestionProcess(
             config_path=str(config_path),

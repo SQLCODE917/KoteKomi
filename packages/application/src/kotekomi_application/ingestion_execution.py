@@ -57,9 +57,12 @@ class FinishedEvent(ProcessRecord):
     kind: Literal["finished"] = "finished"
     code: int
     composition_failure: CompositionFailure | None = None
+    admission_refused: bool = Field(default=False, exclude_if=lambda refused: not refused)
 
     @model_validator(mode="after")
-    def validate_captured_source(self) -> FinishedEvent:
+    def validate_run_outcome(self) -> FinishedEvent:
+        if self.admission_refused and self.code == 0:
+            raise ValueError("Ingestion admission refusal requires a failed exit code.")
         if self.composition_failure is not None and self.code != 0:
             raise ValueError("A Composition failure preserves the successful ingestion exit code.")
         return self

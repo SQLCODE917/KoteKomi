@@ -28,18 +28,18 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
     # Revalidate the process request before opening canonical state.
     request = IngestionProcessRequest.model_validate_json(request.model_dump_json())
     out, err = ProcessOutput(connection), ProcessOutput(connection, is_error=True)
+    admission_refused = False
 
     def publish(snapshot: ParagraphSnapshot) -> None:
         send_event(connection, ParagraphEvent(snapshot=snapshot))
 
     try:
+        ledger_path = Path(request.ledger_path).resolve()
         presenter = create_inspection_session(
-            Path(request.ledger_path),
+            ledger_path,
             on_snapshot=publish,
             select_ordinal=request.paragraph_ordinal,
-            context=InspectionContext(
-                request.ingestion_run_id, str(Path(request.ledger_path).parent)
-            ),
+            context=InspectionContext(request.ingestion_run_id, str(ledger_path.parent)),
         )
         with redirect_stdout(out), redirect_stderr(err):
             result = run_ingestion_workflow(
@@ -51,9 +51,11 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
                 stage_progress=presenter.on_stage_progress,
                 paragraph_progress=presenter.on_paragraph_progress,
                 ingestion_run_id_factory=AssignedIngestionRunIdFactory(request.ingestion_run_id),
+                inspection_ledger_path=ledger_path,
                 on_composed=lambda _records: presenter.refresh_composition(),
             )
             code = result.ingestion_code
+            admission_refused = code != 0 and result.ingestion_run_id is None
             composition_failure = None
             if result.composition_error is not None:
                 if result.ingestion_run_id is None:
@@ -77,5 +79,10 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
     finally:
         out.flush()
         err.flush()
-    send_event(connection, FinishedEvent(code=code, composition_failure=composition_failure))
+    send_event(
+        connection,
+        FinishedEvent(
+            code=code, composition_failure=composition_failure, admission_refused=admission_refused
+        ),
+    )
     connection.close()

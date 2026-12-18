@@ -210,10 +210,19 @@ def load_processing_storage_config(
     )
 
 
-def load_ingestion_config(*, config_path: Path | None) -> tuple[PipelineConfig, BuildIdentity]:
+def load_ingestion_config(
+    *, config_path: Path | None, inspection_ledger_path: Path | None = None
+) -> tuple[PipelineConfig, BuildIdentity]:
     """Bind build identity, runtime settings and storage to one configuration read."""
     selected_config_path, raw_config = _read_processing_config(config_path)
     processing = _processing_storage_config(selected_config_path, raw_config)
+    if (
+        inspection_ledger_path is not None
+        and processing.storage.ledger_path != inspection_ledger_path
+    ):
+        raise InvalidProcessingConfigurationError(
+            "Configured Ledger does not match the inspection Ledger."
+        )
     identity = _validated_build_identity(processing.representation_policy_version)
     config_base = selected_config_path.parent
     model_runtime = _model_runtime_from_config(

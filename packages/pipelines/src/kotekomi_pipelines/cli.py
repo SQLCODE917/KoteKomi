@@ -2500,12 +2500,15 @@ def run_user_ingestion(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
+    inspection_ledger_path: Path | None = None,
 ) -> UserIngestionResult:
     """Return the admitted Run and pass its configuration to Composition on success."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     try:
-        config, build_identity = load_ingestion_config(config_path=config_path)
+        config, build_identity = load_ingestion_config(
+            config_path=config_path, inspection_ledger_path=inspection_ledger_path
+        )
         if config.model_execution.adapter != "fixture":
             resource_report = inspect_configured_model_resources(config)
             if not resource_report.ready:

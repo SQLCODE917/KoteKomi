@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 from multiprocessing.connection import Connection
@@ -14,7 +15,7 @@ from time import monotonic
 from typing import TextIO
 
 import pytest
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
@@ -22,14 +23,14 @@ from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
     FinishedEvent,
     IngestionProcessRequest,
+    IngestionProcessResult,
     ParagraphEvent,
-    StoppedExecutionInput,
     TextEvent,
-    finalize_inspection_execution,
 )
 from kotekomi_application.ingestion_inspection import ParagraphInput, ParagraphSnapshot
 from kotekomi_domain import IngestionFailureCode, IngestionFailureStage, IngestionRunStatus
 from kotekomi_pipelines.cli import ingest_user_file
+from kotekomi_pipelines.replay_reader.live import finalize_stopped_ingestion
 from textual.pilot import Pilot
 
 from packages.pipelines.tests.support.replay_fixtures import example_profile
@@ -92,73 +93,156 @@ def terminal_failure_worker(request: IngestionProcessRequest, connection: Connec
     connection.close()
 
 
+def missing_terminal_worker(request: IngestionProcessRequest, connection: Connection) -> None:
+    start_worker_run(request)
+    connection.close()
+
+
 @pytest.fixture
-def process_root(tmp_path: Path) -> Path:
+def fresh_process_root(tmp_path: Path) -> Path:
     config = tmp_path / "kotekomi.toml"
     config.write_text(
-        f'ledger_path = "{tmp_path}/kotekomi.db"\n'
-        f'archive_path = "{tmp_path}/archive"\nruntime_profile = "fixture"\n'
+        'ledger_path = "kotekomi.db"\n'
+        'archive_path = "archive"\nruntime_profile = "fixture"\n'
         '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
     )
     source = tmp_path / "source.md"
     source.write_text("# Source\n\nA coherent deposited fixture.\n")
+    return tmp_path
+
+
+@pytest.fixture
+def process_root(fresh_process_root: Path) -> Path:
     # Leave actual committed capture and coverage evidence to prove cancellation preserves it.
     assert (
         ingest_user_file(
-            config_path=config,
-            source_file_path=source,
+            config_path=fresh_process_root / "kotekomi.toml",
+            source_file_path=fresh_process_root / "source.md",
             source_url="https://example.test/source",
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
         == 0
     )
-    return tmp_path
+    return fresh_process_root
 
 
-def controller(root: Path) -> IngestionProcess:
+def controller(root: Path, *, ledger_path: Path | None = None) -> IngestionProcess:
     from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 
-    def stopped(run_id: str, interrupted: bool) -> None:
-        with sqlite_ledger_transaction(root / "kotekomi.db") as ledger:
-            finalize_inspection_execution(
-                StoppedExecutionInput(run_id, interrupted), ledger, UtcIngestionRunClock()
-            )
+    ledger_path = ledger_path or (root / "kotekomi.db")
 
-    return IngestionProcess(
+    def stopped(run_id: str, interrupted: bool) -> None:
+        finalize_stopped_ingestion(Path(process.request.ledger_path), run_id, interrupted)
+
+    process = IngestionProcess(
         config_path=str(root / "kotekomi.toml"),
         source_path=str(root / "source.md"),
         source_url="https://example.test/source",
-        ledger_path=str(root / "kotekomi.db"),
+        ledger_path=str(ledger_path),
         paragraph_ordinal=None,
         worker=run_ingestion_worker,
         on_stopped=stopped,
     )
+    return process
 
 
-def test_spawned_ingestion_finishes_with_assigned_run_identity(process_root: Path) -> None:
-    process = controller(process_root)
+@pytest.mark.parametrize("symlink", [False, True], ids=["relative-config", "symlink-request"])
+def test_spawned_ingestion_finishes_with_assigned_run_identity(
+    fresh_process_root: Path, symlink: bool
+) -> None:
+    ledger_path = fresh_process_root / "kotekomi.db"
+    expected = ledger_path
+    if symlink:
+        alias_directory = fresh_process_root / "alias"
+        alias_directory.mkdir()
+        expected = alias_directory / "ledger-link.db"
+        expected.symlink_to("../kotekomi.db")
+    process = controller(fresh_process_root, ledger_path=expected)
     out, err = io.StringIO(), io.StringIO()
     assert process.run(lambda snapshot: None, out, err) == 0
     assert process.request.ingestion_run_id in out.getvalue()
     assert err.getvalue() == ""
     assert process.process is None
-    with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
+    assert process.request.ledger_path == str(ledger_path)
+    with sqlite_ledger_transaction(ledger_path) as ledger:
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.CAPTURED
+    assert (fresh_process_root / "archive").is_dir()
+    if symlink:
+        assert not (expected.parent / "archive").exists()
 
 
+@pytest.mark.parametrize("existing_ledgers", [False, True], ids=["new", "existing"])
+def test_worker_refuses_ledger_mismatch_before_writes(
+    tmp_path: Path, existing_ledgers: bool
+) -> None:
+    from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+
+    requested = tmp_path / "requested" / "kotekomi.db"
+    configured = tmp_path / "configured" / "kotekomi.db"
+    archive = configured.parent / "archive"
+    config = tmp_path / "kotekomi.toml"
+    config.write_text(
+        'ledger_path = "configured/kotekomi.db"\narchive_path = "configured/archive"\n'
+        'runtime_profile = "fixture"\n[processing]\n'
+        'representation_policy_version = "deposited-source-v1"\n'
+    )
+    source = tmp_path / "source.txt"
+    source.write_text("Synthetic deposited Source.\n")
+    prior: dict[Path, bytes] = {}
+    if existing_ledgers:
+        for ledger_path in (requested, configured):
+            SQLiteLedgerInitializer(ledger_path).initialize()
+            prior[ledger_path] = ledger_path.read_bytes()
+    stopped: list[tuple[str, bool]] = []
+    snapshots: list[ParagraphSnapshot] = []
+    process = IngestionProcess(
+        config_path=str(config),
+        source_path=str(source),
+        source_url="https://example.test/mismatched-ledger",
+        ledger_path=str(requested),
+        paragraph_ordinal=None,
+        worker=run_ingestion_worker,
+        on_stopped=lambda record_id, interrupted: stopped.append((record_id, interrupted)),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    result = process.run(snapshots.append, out, err)
+
+    assert result == 1
+    assert isinstance(result, IngestionProcessResult)
+    assert result.finished.admission_refused
+    assert err.getvalue() == "Configured Ledger does not match the inspection Ledger.\n"
+    assert out.getvalue() == "" and not snapshots and not stopped
+    assert not archive.exists() and process.process is None
+    if existing_ledgers:
+        assert {path: path.read_bytes() for path in prior} == prior
+    else:
+        assert not requested.parent.exists() and not configured.parent.exists()
+
+
+@pytest.mark.parametrize("reports_terminal", [True, False], ids=["error-status", "missing-status"])
 def test_unexpected_worker_failure_closes_its_running_ingestion_record(
     process_root: Path,
     monkeypatch: pytest.MonkeyPatch,
+    reports_terminal: bool,
 ) -> None:
     from kotekomi_pipelines.replay_reader import ingestion_worker as ingestion_process
 
-    monkeypatch.setattr(ingestion_process, "run_ingestion_worker", terminal_failure_worker)
+    monkeypatch.setattr(
+        ingestion_process,
+        "run_ingestion_worker",
+        terminal_failure_worker if reports_terminal else missing_terminal_worker,
+    )
     process = controller(process_root)
     out, err = io.StringIO(), io.StringIO()
-    assert process.run(lambda snapshot: None, out, err) == 1
-    assert err.getvalue() == "Unexpected runtime failure\n"
+    if reports_terminal:
+        assert process.run(lambda snapshot: None, out, err) == 1
+        assert err.getvalue() == "Unexpected runtime failure\n"
+    else:
+        with pytest.raises(RuntimeError, match="without a terminal result|closed unexpectedly"):
+            process.run(lambda snapshot: None, out, err)
+    assert process.process is None
     with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.ERROR
@@ -231,12 +315,29 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
         thread.join(timeout=2)
 
 
-def test_cancel_before_process_start_creates_no_run(process_root: Path) -> None:
-    process = controller(process_root)
+def test_cancel_before_process_start_creates_no_run(fresh_process_root: Path) -> None:
+    process = controller(fresh_process_root)
     process.cancel()
     assert process.run(lambda snapshot: None, io.StringIO(), io.StringIO()) == 130
-    with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
-        assert ledger.get_ingestion_run(process.request.ingestion_run_id) is None
+    assert not (fresh_process_root / "kotekomi.db").exists()
+    assert not (fresh_process_root / "archive").exists()
+
+
+@pytest.mark.parametrize("empty_ledger", [False, True], ids=["missing", "unmigrated"])
+def test_stop_before_admission_preserves_uninitialized_storage(
+    tmp_path: Path, empty_ledger: bool
+) -> None:
+    ledger = tmp_path / "kotekomi.db"
+    if empty_ledger:
+        sqlite3.connect(ledger).close()
+
+    stopped = finalize_stopped_ingestion(ledger, "igr_not_started", interrupted=True)
+
+    assert stopped.disposition == "not_started"
+    assert stopped.run is None
+    assert ledger.exists() is empty_ledger
+    if empty_ledger:
+        assert ledger.read_bytes() == b""
 
 
 def test_sync_tui_run_returns_to_caller_while_worker_was_blocked(

@@ -50,6 +50,7 @@ def run_ingestion_workflow(
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
     analyzer: LinguisticAnalyzer | None = None,
     on_composed: Callable[[tuple[EventCompositionRecord, ...]], None] | None = None,
+    inspection_ledger_path: Path | None = None,
 ) -> IngestionWorkflowResult:
     """Ingest the source, then derive composition bound to the assigned run.
 
@@ -67,6 +68,7 @@ def run_ingestion_workflow(
         stdout=stdout,
         stderr=stderr,
         ingestion_run_id_factory=ingestion_run_id_factory,
+        inspection_ledger_path=inspection_ledger_path,
     )
     identity = ingestion.run.id if ingestion.run is not None else None
     if ingestion.code != 0:

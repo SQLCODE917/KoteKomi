@@ -474,8 +474,11 @@ REQUIRED_LEDGER_TABLES = (
 )
 
 
-def _connect(ledger_path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(ledger_path)
+def _connect(ledger_path: Path, *, create: bool = True) -> sqlite3.Connection:
+    if create:
+        connection = sqlite3.connect(ledger_path)
+    else:
+        connection = sqlite3.connect(f"{ledger_path.absolute().as_uri()}?mode=rw", uri=True)
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
@@ -548,8 +551,10 @@ class SQLiteLedgerInitializer:
 
 
 @contextmanager
-def sqlite_ledger_transaction(ledger_path: Path) -> Generator[SQLiteLedgerRepository]:
-    connection = _connect(ledger_path)
+def sqlite_ledger_transaction(
+    ledger_path: Path, *, create: bool = True
+) -> Generator[SQLiteLedgerRepository]:
+    connection = _connect(ledger_path, create=create)
     try:
         connection.execute("BEGIN")
         yield SQLiteLedgerRepository(connection)

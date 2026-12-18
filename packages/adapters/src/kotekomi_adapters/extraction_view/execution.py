@@ -15,6 +15,7 @@ from threading import Event, Lock
 from typing import TextIO
 
 from kotekomi_application.ingestion_execution import (
+    FinishedEvent,
     IngestionProcessRequest,
     IngestionProcessResult,
     ParagraphEvent,
@@ -24,8 +25,6 @@ from kotekomi_application.ingestion_execution import (
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
 from pydantic import TypeAdapter
-
-from kotekomi_adapters import SQLiteLedgerInitializer
 
 INTERRUPTED_EXIT_CODE = 130
 _FRAME_LIMIT = 16 * 1024 * 1024
@@ -91,7 +90,7 @@ class IngestionProcess:
             config_path=config_path,
             source_path=source_path,
             source_url=source_url,
-            ledger_path=ledger_path,
+            ledger_path=str(Path(ledger_path).resolve()),
             ingestion_run_id=Uuid4IngestionRunIdFactory().new_ingestion_run_id(),
             paragraph_ordinal=paragraph_ordinal,
         )
@@ -130,15 +129,15 @@ class IngestionProcess:
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         process = context.Process(target=self.worker, args=(self.request, send))
-        terminal_received = False
-        reported_code: int | None = None
+        started = False
+        terminal: FinishedEvent | None = None
         try:
-            SQLiteLedgerInitializer(Path(self.request.ledger_path)).initialize()
             with self.lock:
                 if self.cancelled.is_set():
                     return INTERRUPTED_EXIT_CODE
                 self.process = process
                 process.start()
+                started = True
             send.close()
             while not self.cancelled.is_set():
                 if not receive.poll(0.05):
@@ -152,8 +151,7 @@ class IngestionProcess:
                     stream = err if event.is_error else out
                     stream.write(event.text + "\n")
                 else:
-                    terminal_received = True
-                    reported_code = event.code
+                    terminal = event
                     return IngestionProcessResult(event)
             return INTERRUPTED_EXIT_CODE
         except (EOFError, OSError) as error:
@@ -166,7 +164,7 @@ class IngestionProcess:
             # Bounded cleanup; an explicit cancel already stopped the whole group.
             with self.lock:
                 if self.process is not None and process.pid is not None:
-                    if not terminal_received and not self.cancelled.is_set():
+                    if terminal is None and not self.cancelled.is_set():
                         self._signal(signal.SIGTERM)
                     process.join(timeout=0.25)
                     if process.is_alive():
@@ -178,5 +176,8 @@ class IngestionProcess:
                     process.close()
             receive.close()
             send.close()
-            if self.cancelled.is_set() or reported_code != 0:
+            should_finalize = terminal is None or (
+                not terminal.admission_refused and (self.cancelled.is_set() or terminal.code != 0)
+            )
+            if started and should_finalize:
                 self.on_stopped(self.request.ingestion_run_id, self.cancelled.is_set())
