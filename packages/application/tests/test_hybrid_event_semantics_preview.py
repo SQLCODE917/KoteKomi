@@ -89,6 +89,7 @@ from kotekomi_application.hybrid_reference_preview import (
     HybridReferenceArchive,
     HybridReferenceLedger,
 )
+from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
     Actor,
@@ -773,20 +774,26 @@ class _Archive:
 
     def put_hybrid_extraction_preview(
         self, preview: HybridExtractionPreview, payload: bytes, expected: str
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected
         self.mention_previews[preview.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_extraction_preview(self, preview_id: str) -> bytes:
         return self.mention_previews[preview_id]
 
     def put_hybrid_reference_preview(
         self, preview: HybridReferencePreview, payload: bytes, expected: str
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected
         self.reference_previews[preview.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/reference-previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_reference_preview(self, preview_id: str) -> bytes:
         return self.reference_previews[preview_id]
@@ -799,10 +806,13 @@ class _Archive:
         preview: HybridEventTriggerPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
         self.trigger_previews[preview.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/event-trigger-previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes:
         return self.trigger_previews[preview_id]
@@ -817,6 +827,10 @@ class _Archive:
         self.semantic_previews[preview.id] = payload
         return object()
 
+    def ingestion_evidence_path(self, record_type: str, record_id: str) -> str:
+        assert record_type == "hp6_event_semantics"
+        return f"fixture/event-semantic-previews/{record_id}.json"
+
     def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes:
         return self.semantic_previews[preview_id]
 
@@ -825,10 +839,13 @@ class _Archive:
         plan: HybridProposalPlan,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
         self.proposal_plans[plan.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/proposal-plans/{plan.id}.json", len(payload)),
+        )
 
     def read_hybrid_proposal_plan(self, plan_id: str) -> bytes:
         return self.proposal_plans[plan_id]
@@ -2159,6 +2176,8 @@ def test_blocked_trigger_parent_preserves_unrequested_enrichment_contract() -> N
     assert result.preview.terminal_status is HybridEventSemanticsStatus.BLOCKED
     assert result.preview.governed_enrichment_requested is False
     assert result.preview.event_type_assignments == ()
+    assert result.archive_path == f"fixture/event-semantic-previews/{result.preview.id}.json"
+    assert result.preview.id not in archive.semantic_previews
 
 
 def test_invalid_source_grounding_isolated_from_a_valid_sibling_event() -> None:

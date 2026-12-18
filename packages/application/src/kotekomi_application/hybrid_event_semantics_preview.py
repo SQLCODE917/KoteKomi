@@ -204,6 +204,8 @@ class HybridEventSemanticsArchive(HybridEventTriggerArchive, Protocol):
 
     def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes: ...
 
+    def ingestion_evidence_path(self, record_type: str, record_id: str) -> str: ...
+
 
 @dataclass(frozen=True)
 class HybridEventSemanticsCommand:
@@ -350,7 +352,7 @@ def run_hybrid_event_semantics_preview(
             terminal_status=HybridEventSemanticsStatus.BLOCKED,
             diagnostics=("hp4_status:blocked",),
         )
-        return _result(preview)
+        return _result(preview, archive)
 
     events: list[EventSemanticDraft] = []
     targets: list[EventArgumentTargetDraft] = []
@@ -414,7 +416,7 @@ def run_hybrid_event_semantics_preview(
             ),
             diagnostics=tuple(sorted(set(diagnostics))),
         )
-        return _result(preview)
+        return _result(preview, archive)
 
     for subject in subjects:
         trigger = context.triggers[subject.trigger_id]
@@ -1140,7 +1142,7 @@ def run_hybrid_event_semantics_preview(
         terminal_status=status,
         diagnostics=tuple(sorted(set(diagnostics))),
     )
-    return _result(preview)
+    return _result(preview, archive)
 
 
 def publish_hybrid_event_semantics_preview(
@@ -2933,11 +2935,13 @@ def _preview_common(
     }
 
 
-def _result(preview: HybridEventSemanticsPreview) -> HybridEventSemanticsResult:
+def _result(
+    preview: HybridEventSemanticsPreview, archive: HybridEventSemanticsArchive
+) -> HybridEventSemanticsResult:
     return HybridEventSemanticsResult(
         preview,
         hybrid_event_semantics_preview_sha256(preview),
-        f"extraction/event-semantic-previews/{preview.id}.json",
+        archive.ingestion_evidence_path("hp6_event_semantics", preview.id),
     )
 
 

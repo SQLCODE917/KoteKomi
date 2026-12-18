@@ -43,6 +43,7 @@ from kotekomi_application.organization_mention_qualification import (
 from kotekomi_application.organization_mention_qualification import (
     MentionProposalObservation as OrganizationMentionProposalObservation,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.source_occurrences import source_occurrences
 
 HYBRID_MENTION_BOUNDARY_POLICY_ID = "hybrid_mention_boundary_v2"
@@ -507,7 +508,7 @@ class PreviewStore(Protocol):
         preview: HybridExtractionPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_extraction_preview(self, preview_id: str) -> bytes: ...
 

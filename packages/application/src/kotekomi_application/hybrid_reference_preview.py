@@ -31,6 +31,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_reference_challenge_model_output import (
     parse_semantic_reference_challenge_output,
     semantic_reference_challenge_schema_bytes,
@@ -87,7 +88,7 @@ class HybridReferenceReadArchive(PreviewStore, Protocol):
         preview: HybridReferencePreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_reference_preview(self, preview_id: str) -> bytes: ...
 
@@ -229,11 +230,11 @@ def run_hybrid_reference_preview(
     )
     payload = canonical_hybrid_reference_preview_bytes(preview)
     digest = hybrid_reference_preview_sha256(preview)
-    archive.put_hybrid_reference_preview(preview, payload, digest)
+    stored = archive.put_hybrid_reference_preview(preview, payload, digest)
     return HybridReferencePreviewResult(
         preview=preview,
         sha256=digest,
-        archive_path=f"extraction/reference-previews/{preview.id}.json",
+        archive_path=stored.object.relative_path,
     )
 
 

@@ -1589,11 +1589,11 @@ def _publish_preview(
     )
     payload = canonical_hybrid_extraction_preview_bytes(preview)
     digest = hybrid_extraction_preview_sha256(preview)
-    archive.put_hybrid_extraction_preview(preview, payload, digest)
+    stored = archive.put_hybrid_extraction_preview(preview, payload, digest)
     return HybridMentionPreviewResult(
         preview=preview,
         sha256=digest,
-        archive_path=f"extraction/previews/{preview.id}.json",
+        archive_path=stored.object.relative_path,
     )
 
 

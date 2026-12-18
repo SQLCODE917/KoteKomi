@@ -70,6 +70,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
     load_event_mention_evidence,
@@ -239,7 +240,7 @@ class HybridProposalArchive(HybridEventSemanticsArchive, Protocol):
         plan: HybridProposalPlan,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_proposal_plan(self, plan_id: str) -> bytes: ...
 
@@ -465,8 +466,8 @@ def publish_hybrid_proposal_plan(
 ) -> tuple[str, str]:
     payload = canonical_hybrid_proposal_plan_bytes(plan)
     digest = hashlib.sha256(payload).hexdigest()
-    archive.put_hybrid_proposal_plan(plan, payload, digest)
-    return digest, f"extraction/proposal-plans/{plan.id}.json"
+    stored = archive.put_hybrid_proposal_plan(plan, payload, digest)
+    return digest, stored.object.relative_path
 
 
 def submit_hybrid_proposal_plan(

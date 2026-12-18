@@ -45,6 +45,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 
 
 class HybridEntityGroundingLedger(ContextPlanningLedger, Protocol):
@@ -71,7 +72,7 @@ class HybridEntityGroundingArchive(Protocol):
         preview: HybridEntityGroundingPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
 
 @dataclass(frozen=True)
@@ -346,11 +347,11 @@ def run_hybrid_entity_grounding_preview(
     )
     payload = canonical_hybrid_entity_grounding_preview_bytes(preview)
     digest = hybrid_entity_grounding_preview_sha256(preview)
-    archive.put_hybrid_entity_grounding_preview(preview, payload, digest)
+    stored = archive.put_hybrid_entity_grounding_preview(preview, payload, digest)
     return HybridEntityGroundingResult(
         preview=preview,
         sha256=digest,
-        archive_path=f"extraction/entity-grounding-previews/{preview.id}.json",
+        archive_path=stored.object.relative_path,
     )
 
 

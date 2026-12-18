@@ -105,6 +105,7 @@ from kotekomi_application.hybrid_standing_fact_qualification_model_output import
     parse_standing_fact_qualification_output,
     standing_fact_qualification_schema_bytes,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     NaturalLanguageInferenceInput,
@@ -484,7 +485,7 @@ class HybridStandingFactArchive(HybridProposalArchive, Protocol):
         plan: StandingFactPlan,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_standing_fact_plan(self, plan_id: str) -> bytes: ...
 
@@ -986,11 +987,11 @@ def run_hybrid_standing_fact_plan(
     )
     payload = canonical_standing_fact_plan_bytes(plan)
     digest = hashlib.sha256(payload).hexdigest()
-    archive.put_standing_fact_plan(plan, payload, digest)
+    stored = archive.put_standing_fact_plan(plan, payload, digest)
     return HybridStandingFactResult(
         plan,
         digest,
-        f"extraction/standing-fact-plans/{plan.id}.json",
+        stored.object.relative_path,
     )
 
 

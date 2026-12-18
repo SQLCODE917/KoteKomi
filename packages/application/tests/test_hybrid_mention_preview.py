@@ -28,6 +28,7 @@ from kotekomi_application.hybrid_mention_preview import (
     HybridMentionLedger,
     HybridMentionPreviewResult,
 )
+from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_application.staged_model_extraction import (
     generation_parameters_digest,
     model_identity_snapshot_digest,
@@ -323,11 +324,14 @@ class FixtureArchive:
         preview: HybridExtractionPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
         assert preview.id not in self.previews
         self.previews[preview.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_extraction_preview(self, preview_id: str) -> bytes:
         return self.previews[preview_id]

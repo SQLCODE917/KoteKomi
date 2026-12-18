@@ -19,6 +19,7 @@ from kotekomi_application import (
     semantic_reference_candidate_validation_task_input,
     semantic_reference_challenge_task_input,
 )
+from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_domain import (
     DocumentNode,
     DocumentRepresentation,
@@ -54,7 +55,7 @@ class FixtureArchive:
         del preview_id
         return self.parent_payload
 
-    def put_hybrid_extraction_preview(self, *args: object, **kwargs: object) -> object:
+    def put_hybrid_extraction_preview(self, *args: object, **kwargs: object) -> ArchivePutOutcome:
         del args, kwargs
         raise AssertionError("HP-2 must not publish an HP-1 Preview.")
 
@@ -63,10 +64,13 @@ class FixtureArchive:
         preview: HybridReferencePreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
         self.reference_previews[preview.id] = payload
-        return object()
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/reference-previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_reference_preview(self, preview_id: str) -> bytes:
         return self.reference_previews[preview_id]
@@ -92,7 +96,7 @@ def test_run_hybrid_reference_preview_loads_parent_and_publishes_result() -> Non
 
     assert result.preview.parent_preview_id == parent.id
     assert result.preview.parent_preview_sha256 == hashlib.sha256(parent_payload).hexdigest()
-    assert result.archive_path == f"extraction/reference-previews/{result.preview.id}.json"
+    assert result.archive_path == f"fixture/reference-previews/{result.preview.id}.json"
     assert archive.read_hybrid_reference_preview(result.preview.id)
 
 

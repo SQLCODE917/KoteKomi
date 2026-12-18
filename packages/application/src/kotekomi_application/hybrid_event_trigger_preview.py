@@ -101,6 +101,7 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationAnalyzer,
     NominalizationCandidate,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_occurrences import SourceOccurrence
 from kotekomi_application.source_occurrences import source_occurrences as _source_occurrences
@@ -178,7 +179,7 @@ class HybridEventTriggerArchive(Protocol):
         preview: HybridEventTriggerPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
 
 @dataclass(frozen=True)
@@ -565,11 +566,11 @@ def run_hybrid_event_trigger_preview(
     )
     payload = canonical_hybrid_event_trigger_preview_bytes(preview)
     digest = hybrid_event_trigger_preview_sha256(preview)
-    archive.put_hybrid_event_trigger_preview(preview, payload, digest)
+    stored = archive.put_hybrid_event_trigger_preview(preview, payload, digest)
     return HybridEventTriggerResult(
         preview,
         digest,
-        f"extraction/event-trigger-previews/{preview.id}.json",
+        stored.object.relative_path,
     )
 
 
