@@ -55,6 +55,21 @@ PDF_FIXTURE = (
 )
 
 
+def write_fixture_ingestion_config(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state"
+    config = root / "kotekomi.toml"
+    config.write_text(
+        f'ledger_path = "{(state / "kotekomi.db").as_posix()}"\n'
+        f'archive_path = "{(state / "archive").as_posix()}"\n'
+        'runtime_profile = "fixture"\n'
+        "[processing]\n"
+        'representation_policy_version = "deposited-source-v1"\n',
+        encoding="utf-8",
+    )
+    return config
+
+
 class ChosenAnalyzer:
     """Deterministic analyzer: one verb root with a subject and an object."""
 

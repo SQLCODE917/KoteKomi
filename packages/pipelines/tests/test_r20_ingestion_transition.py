@@ -58,28 +58,12 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     SUBJECT,
     ChosenAnalyzer,
     install_ingestion_analysis_fixtures,
+    write_fixture_ingestion_config,
 )
 
 TARGET_NODE_SUFFIX = "_0012"
 NOW = datetime(2026, 10, 30, tzinfo=UTC)
 ROUTE_MARKER = "HealthyJoCo"
-
-
-def _config(tmp_path: Path) -> Path:
-    config_path = tmp_path / "kotekomi.toml"
-    config_path.write_text(
-        f"""
-ledger_path = "{(tmp_path / "state" / "kotekomi.db").as_posix()}"
-archive_path = "{(tmp_path / "state" / "archive").as_posix()}"
-
-runtime_profile = "fixture"
-
-[processing]
-representation_policy_version = "deposited-source-v1"
-""".lstrip(),
-        encoding="utf-8",
-    )
-    return config_path
 
 
 class _ChosenAnalyzer(ChosenAnalyzer):
@@ -186,7 +170,7 @@ def test_normal_worker_persists_the_hold_then_recomposition_composes(
     _install_fixtures(monkeypatch)
     # Session setup belongs to the spawned worker; in-process it is a no-op shim.
     monkeypatch.setattr(os, "setsid", lambda: None)
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
     state = tmp_path / "state"
 
     connection = _RecordingConnection()

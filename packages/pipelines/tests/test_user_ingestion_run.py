@@ -43,6 +43,13 @@ from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 from kotekomi_pipelines.replay_reader.live import create_inspection_session
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
+from packages.pipelines.tests.support.operator_journey_fixtures import (
+    PDF_FIXTURE as PDF_FIXTURE_PATH,
+)
+from packages.pipelines.tests.support.operator_journey_fixtures import (
+    write_fixture_ingestion_config,
+)
+
 FIXTURE_PATH = (
     Path(__file__).resolve().parent
     / "fixtures"
@@ -51,31 +58,6 @@ FIXTURE_PATH = (
 )
 SOURCE_URL = "https://example.test/articles/anthropic-review"
 PDF_SOURCE_URL = "https://example.test/articles/hybrid-replay"
-PDF_FIXTURE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "adapters"
-    / "tests"
-    / "fixtures"
-    / "pdf"
-    / "2025-community-health-improvement-plan-press-release.pdf"
-)
-
-
-def _config(tmp_path: Path) -> Path:
-    config_path = tmp_path / "kotekomi.toml"
-    config_path.write_text(
-        f'''
-ledger_path = "{(tmp_path / "state" / "kotekomi.db").as_posix()}"
-archive_path = "{(tmp_path / "state" / "archive").as_posix()}"
-
-runtime_profile = "fixture"
-
-[processing]
-representation_policy_version = "deposited-source-v1"
-'''.lstrip(),
-        encoding="utf-8",
-    )
-    return config_path
 
 
 @dataclass(frozen=True)
@@ -89,7 +71,7 @@ class SavedPdfCheckpoint:
 @pytest.fixture(scope="module")
 def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
     root = tmp_path_factory.mktemp("saved-pdf-checkpoint")
-    config_path = _config(root)
+    config_path = write_fixture_ingestion_config(root)
     stdout = StringIO()
     stderr = StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -108,13 +90,13 @@ def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCh
 
 def _copy_saved_pdf_checkpoint(saved: SavedPdfCheckpoint, tmp_path: Path) -> Path:
     shutil.copytree(saved.root / "state", tmp_path / "state")
-    return _config(tmp_path)
+    return write_fixture_ingestion_config(tmp_path)
 
 
 def test_user_ingest_auto_initializes_storage_and_records_history(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
 
     assert (
         main(["--config", str(config_path), "ingest", str(FIXTURE_PATH), "--url", SOURCE_URL]) == 0
@@ -143,7 +125,7 @@ def test_user_ingest_auto_initializes_storage_and_records_history(
 def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
     command = ["--config", str(config_path), "ingest", str(FIXTURE_PATH), "--url", SOURCE_URL]
 
     assert main(command) == 0
@@ -181,7 +163,7 @@ def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
 def test_user_ingest_accepts_project_pdf_and_text_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
     text_path = tmp_path / "deposited.txt"
     text_path.write_text("A deposited text fixture.\n", encoding="utf-8")
 
@@ -661,7 +643,7 @@ def test_user_ingest_continues_after_one_proposer_fails_and_closes_with_gaps(
         return result
 
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", invalid_mention_output)
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
 
     assert (
         main(
@@ -714,7 +696,7 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
         raise sqlite3.OperationalError("fixture closure fault")
 
     monkeypatch.setattr(SQLiteLedgerRepository, "save_ingestion_change_set", fail_change_set)
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
     ledger_path = tmp_path / "state" / "kotekomi.db"
 
     assert (
@@ -758,7 +740,7 @@ def test_user_ingest_persists_expected_failures(
     url: str,
     message: str,
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
 
     assert main(["--config", str(config_path), "ingest", path, "--url", url]) == 1
     output = capsys.readouterr()
@@ -775,7 +757,7 @@ def test_user_ingest_persists_expected_failures(
 def test_user_ingest_syntax_failure_creates_no_run(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
 
     with pytest.raises(SystemExit) as error:
         main(["--config", str(config_path), "ingest", str(FIXTURE_PATH)])
@@ -790,7 +772,7 @@ def test_user_ingest_records_unexpected_capture_failure_without_a_traceback(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config_path = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
 
     def raise_capture_failure(*args: object, **kwargs: object) -> None:
         del args, kwargs

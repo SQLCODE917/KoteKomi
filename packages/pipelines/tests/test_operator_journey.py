@@ -41,6 +41,7 @@ from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     install_ingestion_fixtures,
+    write_fixture_ingestion_config,
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -52,7 +53,6 @@ class Journey:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.config = root / "kotekomi.toml"
         self.state = root / "state"
         self.ledger = self.state / "kotekomi.db"
         self.archive = self.state / "archive"
@@ -60,14 +60,7 @@ class Journey:
         self.event_id = ""
 
     def prepare(self) -> None:
-        self.config.write_text(
-            f'ledger_path = "{self.ledger.as_posix()}"\n'
-            f'archive_path = "{self.archive.as_posix()}"\n'
-            'runtime_profile = "fixture"\n'
-            "[processing]\n"
-            'representation_policy_version = "deposited-source-v1"\n',
-            encoding="utf-8",
-        )
+        self.config = write_fixture_ingestion_config(self.root)
 
     def ingest(self) -> Any:
         return run_ingestion_workflow(

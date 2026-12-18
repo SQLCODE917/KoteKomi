@@ -34,6 +34,7 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     ChosenAnalyzer,
     install_ingestion_analysis_fixtures,
+    write_fixture_ingestion_config,
 )
 
 SOURCE_URL = "https://example.test/pdf"
@@ -47,20 +48,6 @@ class _ChosenAnalyzer(ChosenAnalyzer):
 
 def _install_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=_ChosenAnalyzer())
-
-
-def _config(root: Path) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    config_path = root / "kotekomi.toml"
-    config_path.write_text(
-        f'ledger_path = "{(root / "state" / "kotekomi.db").as_posix()}"\n'
-        f'archive_path = "{(root / "state" / "archive").as_posix()}"\n'
-        'runtime_profile = "fixture"\n'
-        "[processing]\n"
-        'representation_policy_version = "deposited-source-v1"\n',
-        encoding="utf-8",
-    )
-    return config_path
 
 
 def _raise_composition_outage(**_arguments: object) -> Any:
@@ -113,7 +100,14 @@ class _RecordingConnection:
 
 def _run_cli(root: Path) -> int:
     return cli.main(
-        ["--config", str(_config(root)), "ingest", str(PDF_FIXTURE), "--url", SOURCE_URL]
+        [
+            "--config",
+            str(write_fixture_ingestion_config(root)),
+            "ingest",
+            str(PDF_FIXTURE),
+            "--url",
+            SOURCE_URL,
+        ]
     )
 
 
@@ -121,7 +115,7 @@ def _run_plain_live(root: Path) -> int:
     return live.main(
         [
             "--config",
-            str(_config(root)),
+            str(write_fixture_ingestion_config(root)),
             "--source",
             str(PDF_FIXTURE),
             "--url",
@@ -142,7 +136,7 @@ def _run_worker(
     connection = _RecordingConnection()
     run_ingestion_worker(
         IngestionProcessRequest(
-            config_path=str(_config(root)),
+            config_path=str(write_fixture_ingestion_config(root)),
             source_path=str(PDF_FIXTURE),
             source_url=SOURCE_URL,
             ledger_path=str(state / "kotekomi.db"),
@@ -412,7 +406,7 @@ def test_failure_reports_on_the_error_stream_only(tmp_path: Path) -> None:
     """Characterization: a missing source reports on the error stream."""
     out, err = io.StringIO(), io.StringIO()
     code = cli.ingest_user_file(
-        config_path=_config(tmp_path),
+        config_path=write_fixture_ingestion_config(tmp_path),
         source_file_path=tmp_path / "missing.txt",
         source_url=SOURCE_URL,
         stdout=out,
@@ -550,7 +544,7 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
         code = cli.main(
             [
                 "--config",
-                str(_config(worker)),
+                str(write_fixture_ingestion_config(worker)),
                 "ingestions",
                 "composition",
                 "igr_isc01_worker",
