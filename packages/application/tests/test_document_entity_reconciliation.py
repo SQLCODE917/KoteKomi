@@ -105,7 +105,7 @@ def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
         ordinal=1,
         changes=(
             _organization_change(first_id, 0, "Anthropic", "organization"),
-            _event_change(first_id),
+            _event_change((second_id, first_id)),
             _assertion_change(first_id),
         ),
     )
@@ -150,6 +150,11 @@ def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
     )
     event = Event.model_validate_json(_canonical_json(event_json["record"]))
     assert event.participant_organization_ids == (cluster.record_id,)
+    event_reconciliation = cast(dict[str, JsonValue], event_json["identity_reconciliation"])
+    assert event_reconciliation["rewritten_record_ids"] == {
+        first_id: cluster.record_id,
+        second_id: cluster.record_id,
+    }
     assertion_json = next(
         item.proposed_json
         for item in plan.proposed_changes
@@ -572,11 +577,11 @@ def _actor_change(
     )
 
 
-def _event_change(organization_id: str) -> PlannedProposedChange:
+def _event_change(organization_ids: tuple[str, ...]) -> PlannedProposedChange:
     event = Event(
         id="evt_" + "1" * 24,
         name="signed [agreement]",
-        participant_organization_ids=(organization_id,),
+        participant_organization_ids=organization_ids,
     ).model_dump(mode="json", exclude={"created_at", "updated_at"})
     return _change(
         1,

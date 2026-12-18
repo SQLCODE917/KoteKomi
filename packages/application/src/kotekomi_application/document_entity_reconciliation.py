@@ -958,6 +958,13 @@ def _decision_trace(
     )
 
 
+def _reconciled_reference_ids(
+    reference_ids: Iterable[str], record_mapping: Mapping[str, str]
+) -> tuple[str, ...]:
+    """Resolve local identity aliases and preserve references outside reconciliation."""
+    return tuple(sorted({record_mapping.get(record_id, record_id) for record_id in reference_ids}))
+
+
 def _cluster_proposed_json(
     cluster: EntityIdentityCluster,
     members: tuple[PlannedProposedChange, ...],
@@ -984,14 +991,9 @@ def _cluster_proposed_json(
             id=cluster.record_id,
             name=cluster.preferred_name,
             role_names=tuple(sorted({role for item in records for role in item.role_names})),
-            organization_ids=tuple(
-                sorted(
-                    {
-                        record_mapping.get(organization_id, organization_id)
-                        for item in records
-                        for organization_id in item.organization_ids
-                    }
-                )
+            organization_ids=_reconciled_reference_ids(
+                (organization_id for item in records for organization_id in item.organization_ids),
+                record_mapping,
             ),
         )
     else:
@@ -1061,16 +1063,11 @@ def _rewrite_non_entity_proposal(
         }
         event = event.model_copy(
             update={
-                "participant_actor_ids": tuple(
-                    sorted({record_mapping.get(item, item) for item in event.participant_actor_ids})
+                "participant_actor_ids": _reconciled_reference_ids(
+                    event.participant_actor_ids, record_mapping
                 ),
-                "participant_organization_ids": tuple(
-                    sorted(
-                        {
-                            record_mapping.get(item, item)
-                            for item in event.participant_organization_ids
-                        }
-                    )
+                "participant_organization_ids": _reconciled_reference_ids(
+                    event.participant_organization_ids, record_mapping
                 ),
             }
         )
