@@ -2,15 +2,17 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 import pytest
 from kotekomi_adapters import (
     LocalArchiveStore,
+    SQLiteLedgerInitializer,
     SQLiteLedgerRepository,
     fcoref_expected_resource_identity,
     nli_expected_resource_identity,
@@ -38,6 +40,7 @@ from kotekomi_domain import (
     AnalysisRunState,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
+    IngestionFailureCode,
     IngestionRunStatus,
 )
 from kotekomi_pipelines.cli import ingest_user_file, main
@@ -887,6 +890,85 @@ def test_user_ingest_syntax_failure_creates_no_run(
     assert error.value.code == 2
     assert not (tmp_path / "state" / "kotekomi.db").exists()
     assert "--url" in capsys.readouterr().err
+
+
+def test_user_ingest_records_failure_in_the_original_config_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = tmp_path / "original"
+    other = tmp_path / "other"
+    config_path = write_fixture_ingestion_config(original)
+    replacement = write_fixture_ingestion_config(other)
+    original_ledger = original / "state" / "kotekomi.db"
+    other_ledger = other / "state" / "kotekomi.db"
+    SQLiteLedgerInitializer(original_ledger).initialize()
+    SQLiteLedgerInitializer(other_ledger).initialize()
+    other_bytes = other_ledger.read_bytes()
+    load = tomllib.load
+    config_reads = 0
+
+    def replace_after_read(fp: BinaryIO) -> dict[str, object]:
+        nonlocal config_reads
+        parsed = load(fp)
+        if getattr(fp, "name", None) == str(config_path):
+            config_reads += 1
+            if config_reads == 1:
+                replacement.replace(config_path)
+        return parsed
+
+    monkeypatch.setattr(tomllib, "load", replace_after_read)
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "ingest",
+                str(tmp_path / "missing.txt"),
+                "--url",
+                SOURCE_URL,
+            ]
+        )
+        == 1
+    )
+    output = capsys.readouterr()
+    assert output.err == "The requested deposited file was not found.\n"
+    with sqlite_ledger_transaction(original_ledger) as repository:
+        (run,) = repository.list_ingestion_runs()
+    assert output.out == f"Ingestion run: {run.id}\n"
+    assert run.status is IngestionRunStatus.ERROR
+    assert run.failure_code is IngestionFailureCode.FILE_NOT_FOUND
+    assert config_reads == 1
+    assert other_ledger.read_bytes() == other_bytes
+    assert not (other / "state" / "archive").exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "diagnostic"),
+    [
+        (None, "No KoteKomi configuration found"),
+        ("[processing\n", "Invalid KoteKomi configuration"),
+        ('[processing]\nrepresentation_policy_version = ""\n', "must be a non-empty string"),
+    ],
+)
+def test_user_ingest_config_failure_creates_no_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: str | None,
+    diagnostic: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config_path = tmp_path / "operator.toml"
+    if content is not None:
+        config_path.write_text(content)
+
+    assert (
+        main(["--config", str(config_path), "ingest", str(FIXTURE_PATH), "--url", SOURCE_URL]) == 1
+    )
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert diagnostic in output.err
+    assert not (tmp_path / "data").exists()
 
 
 def test_user_ingest_records_unexpected_capture_failure_without_a_traceback(

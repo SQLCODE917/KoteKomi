@@ -24,6 +24,10 @@ from kotekomi_pipelines.config import (
     load_config,
 )
 
+from packages.pipelines.tests.support.operator_journey_fixtures import (
+    write_fixture_ingestion_config,
+)
+
 
 def _config(tmp_path: Path, *, adapter: str = "lm_studio") -> PipelineConfig:
     return PipelineConfig(
@@ -64,10 +68,6 @@ def _config_loader(config: PipelineConfig) -> Callable[..., PipelineConfig]:
         return config
 
     return load
-
-
-def _processing_loader(**_kwargs: object) -> object:
-    return object()
 
 
 def test_model_resource_status_is_typed_actionable_and_nonzero(
@@ -218,7 +218,12 @@ def test_ingestion_resource_preflight_precedes_storage_and_run_creation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config = _config(tmp_path)
+    config_path = write_fixture_ingestion_config(tmp_path)
+    config_path.write_text(
+        config_path.read_text().replace(
+            'runtime_profile = "fixture"', 'runtime_profile = "lm-studio"'
+        )
+    )
     storage_touched = False
 
     class ForbiddenInitializer:
@@ -226,10 +231,7 @@ def test_ingestion_resource_preflight_precedes_storage_and_run_creation(
             nonlocal storage_touched
             storage_touched = True
 
-    monkeypatch.setattr(cli, "load_processing_config", _processing_loader)
-    monkeypatch.setattr(cli, "load_config", _config_loader(config))
-
-    def inspect(_config: PipelineConfig) -> ModelResourceReadinessReport:
+    def inspect(config: PipelineConfig) -> ModelResourceReadinessReport:
         return _report(config, ready=False)
 
     monkeypatch.setattr(
@@ -240,15 +242,14 @@ def test_ingestion_resource_preflight_precedes_storage_and_run_creation(
     monkeypatch.setattr(cli, "SQLiteLedgerInitializer", ForbiddenInitializer)
 
     result = cli.ingest_user_file(
-        config_path=Path("user.toml"),
+        config_path=config_path,
         source_file_path=tmp_path / "source.pdf",
         source_url="https://example.test/source",
     )
 
     assert result == 1
     assert storage_touched is False
-    assert not config.ledger_path.exists()
-    assert not config.archive_path.exists()
+    assert not (tmp_path / "state").exists()
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith("model_resources_not_ready\n")
@@ -259,7 +260,7 @@ def test_fixture_ingestion_does_not_require_specialized_resources(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = _config(tmp_path, adapter="fixture")
+    config_path = write_fixture_ingestion_config(tmp_path)
     inspected = False
 
     def inspect(_config: PipelineConfig) -> ModelResourceReadinessReport:
@@ -274,14 +275,12 @@ def test_fixture_ingestion_does_not_require_specialized_resources(
         def initialize(self) -> None:
             raise OSError("stop after preflight")
 
-    monkeypatch.setattr(cli, "load_processing_config", _processing_loader)
-    monkeypatch.setattr(cli, "load_config", _config_loader(config))
     monkeypatch.setattr(cli, "inspect_configured_model_resources", inspect)
     monkeypatch.setattr(cli, "SQLiteLedgerInitializer", FailingInitializer)
 
     assert (
         cli.ingest_user_file(
-            config_path=None,
+            config_path=config_path,
             source_file_path=tmp_path / "source.pdf",
             source_url="https://example.test/source",
         )

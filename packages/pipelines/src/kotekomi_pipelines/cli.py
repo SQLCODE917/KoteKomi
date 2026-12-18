@@ -232,6 +232,7 @@ from kotekomi_pipelines.config import (
     ProcessingConfigurationError,
     initialize_user_processing_config,
     load_config,
+    load_ingestion_config,
     load_processing_config,
     load_processing_storage_config,
 )
@@ -2471,16 +2472,7 @@ def ingest_user_file(
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     try:
-        processing_config = load_processing_config(
-            config_path=config_path,
-            ledger_path_override=None,
-            archive_path_override=None,
-        )
-        config = load_config(
-            config_path=config_path,
-            ledger_path_override=None,
-            archive_path_override=None,
-        )
+        config, build_identity = load_ingestion_config(config_path=config_path)
         if config.model_execution.adapter != "fixture":
             resource_report = inspect_configured_model_resources(config)
             if not resource_report.ready:
@@ -2529,7 +2521,7 @@ def ingest_user_file(
         archive_store.initialize()
     except OSError:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.ARCHIVE,
@@ -2539,7 +2531,7 @@ def ingest_user_file(
 
     if source_file_path.suffix.lower() not in {".pdf", ".md", ".txt"}:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
@@ -2550,7 +2542,7 @@ def ingest_user_file(
         normalized_source_url = normalize_source_url(source_url)
     except ValueError:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
@@ -2561,7 +2553,7 @@ def ingest_user_file(
         raw_bytes = source_file_path.read_bytes()
     except FileNotFoundError:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
@@ -2571,7 +2563,7 @@ def ingest_user_file(
         )
     except OSError:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
@@ -2592,7 +2584,7 @@ def ingest_user_file(
                         raw_bytes=raw_bytes,
                         source_url=normalized_source_url,
                         ingested_at=datetime.now(UTC),
-                        build_identity=processing_config.build_identity,
+                        build_identity=build_identity,
                     ),
                     archive_store,
                     repository,
@@ -2606,7 +2598,7 @@ def ingest_user_file(
                         filename=display_filename,
                         raw_bytes=raw_bytes,
                         ingested_at=datetime.now(UTC),
-                        build_identity=processing_config.build_identity,
+                        build_identity=build_identity,
                         source_url=normalized_source_url,
                     ),
                     archive_store,
@@ -2615,7 +2607,7 @@ def ingest_user_file(
                 )
     except Exception:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
@@ -2628,7 +2620,7 @@ def ingest_user_file(
         pdf_capture_result.failed or pdf_capture_result.blocking_reasons
     ):
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
@@ -2655,7 +2647,7 @@ def ingest_user_file(
             or pdf_capture_result.provenance_activity_id is None
         ):
             return _record_user_ingestion_error(
-                config=processing_config,
+                ledger_path=config.ledger_path,
                 stderr=err,
                 run=run,
                 failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
@@ -2676,7 +2668,7 @@ def ingest_user_file(
         provenance_activity_id = text_capture_result.provenance_activity_id
     else:
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
@@ -2708,7 +2700,7 @@ def ingest_user_file(
         captured = extraction.closure.ingestion_run
     except (OSError, sqlite3.Error, ValueError):
         return _record_user_ingestion_error(
-            config=processing_config,
+            ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
@@ -3527,7 +3519,7 @@ def list_model_run_history(
 
 def _record_user_ingestion_error(
     *,
-    config: ProcessingConfig,
+    ledger_path: Path,
     stderr: TextIO | None = None,
     run: IngestionRun,
     failure_stage: IngestionFailureStage,
@@ -3540,7 +3532,7 @@ def _record_user_ingestion_error(
     provenance_activity_id: str | None = None,
 ) -> int:
     try:
-        with sqlite_ledger_transaction(config.storage.ledger_path) as repository:
+        with sqlite_ledger_transaction(ledger_path) as repository:
             complete_ingestion_run_as_error(
                 input=CompleteIngestionRunErrorInput(
                     ingestion_run_id=run.id,

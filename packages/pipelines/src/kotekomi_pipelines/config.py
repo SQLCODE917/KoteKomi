@@ -191,9 +191,10 @@ def load_processing_config(
         ledger_path_override=ledger_path_override,
         archive_path_override=archive_path_override,
     )
-    identity = derive_checkout_build_identity(processing.representation_policy_version)
-    identity.snapshot()
-    return ProcessingConfig(storage=processing.storage, build_identity=identity)
+    return ProcessingConfig(
+        storage=processing.storage,
+        build_identity=_validated_build_identity(processing.representation_policy_version),
+    )
 
 
 def load_processing_storage_config(
@@ -203,24 +204,50 @@ def load_processing_storage_config(
     archive_path_override: Path | None,
 ) -> ProcessingStorageConfig:
     """Load storage and policy settings without deriving a processing identity."""
+    selected_config_path, raw_config = _read_processing_config(config_path)
+    return _processing_storage_config(
+        selected_config_path, raw_config, ledger_path_override, archive_path_override
+    )
+
+
+def load_ingestion_config(*, config_path: Path | None) -> tuple[PipelineConfig, BuildIdentity]:
+    """Bind build identity, runtime settings and storage to one configuration read."""
+    selected_config_path, raw_config = _read_processing_config(config_path)
+    processing = _processing_storage_config(selected_config_path, raw_config)
+    identity = _validated_build_identity(processing.representation_policy_version)
+    config_base = selected_config_path.parent
+    model_runtime = _model_runtime_from_config(
+        raw_config, config_base, _runtime_profile_name(raw_config)
+    )
+    return _pipeline_config(raw_config, config_base, processing.storage, model_runtime), identity
+
+
+def _read_processing_config(config_path: Path | None) -> tuple[Path, dict[str, object]]:
     selected_config_path = select_config_path(config_path).expanduser()
-    if not selected_config_path.exists():
+    try:
+        with selected_config_path.open("rb") as config_file:
+            return selected_config_path, tomllib.load(config_file)
+    except FileNotFoundError as error:
         raise MissingProcessingConfigurationError(
             "No KoteKomi configuration found at "
             f"{selected_config_path}. Run 'kotekomi init' or pass --config PATH."
-        )
+        ) from error
+    except tomllib.TOMLDecodeError as error:
+        raise InvalidProcessingConfigurationError(
+            f"Invalid KoteKomi configuration at {selected_config_path}: {error}."
+        ) from error
+
+
+def _processing_storage_config(
+    config_path: Path,
+    raw_config: dict[str, object],
+    ledger_path_override: Path | None = None,
+    archive_path_override: Path | None = None,
+) -> ProcessingStorageConfig:
     try:
-        with selected_config_path.open("rb") as config_file:
-            raw_config = tomllib.load(config_file)
-        config_base = selected_config_path.parent
-        ledger_path = _path_from_config(raw_config, "ledger_path", DEFAULT_LEDGER_PATH, config_base)
-        archive_path = _path_from_config(
-            raw_config, "archive_path", DEFAULT_ARCHIVE_PATH, config_base
+        storage = _storage_config(
+            raw_config, config_path.parent, ledger_path_override, archive_path_override
         )
-        if ledger_path_override is not None:
-            ledger_path = ledger_path_override
-        if archive_path_override is not None:
-            archive_path = archive_path_override
         processing_value = raw_config.get("processing")
         if not isinstance(processing_value, dict):
             raise TypeError("Config processing must be a table.")
@@ -228,18 +255,17 @@ def load_processing_storage_config(
         if set(processing) != {"representation_policy_version"}:
             raise ValueError("Config processing requires only representation_policy_version.")
         policy_version = _string_value(processing, "representation_policy_version")
-    except tomllib.TOMLDecodeError as error:
-        raise InvalidProcessingConfigurationError(
-            f"Invalid KoteKomi configuration at {selected_config_path}: {error}."
-        ) from error
     except (TypeError, ValueError) as error:
         raise InvalidProcessingConfigurationError(
-            f"Invalid KoteKomi configuration at {selected_config_path}: {error}"
+            f"Invalid KoteKomi configuration at {config_path}: {error}"
         ) from error
-    return ProcessingStorageConfig(
-        storage=StorageConfig(ledger_path.resolve(), archive_path.resolve()),
-        representation_policy_version=policy_version,
-    )
+    return ProcessingStorageConfig(storage=storage, representation_policy_version=policy_version)
+
+
+def _validated_build_identity(representation_policy_version: str) -> BuildIdentity:
+    identity = derive_checkout_build_identity(representation_policy_version)
+    identity.snapshot()
+    return identity
 
 
 def derive_checkout_build_identity(representation_policy_version: str) -> BuildIdentity:
@@ -373,15 +399,10 @@ def load_config(
     elif config_path is not None:
         raise FileNotFoundError(f"Config file does not exist: {selected_config_path}")
 
-    ledger_path = _path_from_config(raw_config, "ledger_path", DEFAULT_LEDGER_PATH, config_base)
-    archive_path = _path_from_config(raw_config, "archive_path", DEFAULT_ARCHIVE_PATH, config_base)
+    storage = _storage_config(raw_config, config_base, ledger_path_override, archive_path_override)
     profile_name = runtime_profile_override or _runtime_profile_name(raw_config)
     model_runtime = _model_runtime_from_config(raw_config, config_base, profile_name)
 
-    if ledger_path_override is not None:
-        ledger_path = ledger_path_override
-    if archive_path_override is not None:
-        archive_path = archive_path_override
     model_runtime = _apply_model_runtime_overrides(
         model_runtime,
         adapter=model_runtime_adapter_override,
@@ -392,10 +413,33 @@ def load_config(
         max_output_tokens=model_max_output_tokens_override,
     )
 
+    return _pipeline_config(raw_config, config_base, storage, model_runtime)
+
+
+def _storage_config(
+    raw_config: dict[str, object],
+    config_base: Path,
+    ledger_path_override: Path | None,
+    archive_path_override: Path | None,
+) -> StorageConfig:
+    ledger_path = _path_from_config(raw_config, "ledger_path", DEFAULT_LEDGER_PATH, config_base)
+    archive_path = _path_from_config(raw_config, "archive_path", DEFAULT_ARCHIVE_PATH, config_base)
+    return StorageConfig(
+        ledger_path=(ledger_path_override or ledger_path).resolve(),
+        archive_path=(archive_path_override or archive_path).resolve(),
+    )
+
+
+def _pipeline_config(
+    raw_config: dict[str, object],
+    config_base: Path,
+    storage: StorageConfig,
+    model_runtime: ModelExecutionConfig,
+) -> PipelineConfig:
     embedding_profiles = _embedding_profiles(raw_config, config_base)
     return PipelineConfig(
-        ledger_path=ledger_path.resolve(),
-        archive_path=archive_path.resolve(),
+        ledger_path=storage.ledger_path,
+        archive_path=storage.archive_path,
         model_execution=model_runtime,
         embedding_profiles=embedding_profiles,
         document_retrieval_embedding_profile_id=_document_retrieval_embedding_profile_id(
