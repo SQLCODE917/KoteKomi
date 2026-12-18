@@ -112,14 +112,16 @@ class _EventReviewContext:
         return head.start, head.end
 
 
-def role_boundary_ranges(selection: SourceGroundedSelectionResult) -> dict[str, tuple[int, int]]:
-    """Return each realized role's complete selected boundary."""
-    ranges: dict[str, tuple[int, int]] = {}
+def role_boundary_ranges(
+    selection: SourceGroundedSelectionResult, source_text: str
+) -> dict[DecontextualizationRoleKind, SourceRange]:
+    """Bind each realized role's complete selected boundary to Source."""
+    ranges: dict[DecontextualizationRoleKind, SourceRange] = {}
     for role in selection.realized_roles:
-        starts = [conjunct.canonical_boundary.start for conjunct in role.conjuncts]
-        ends = [conjunct.canonical_boundary.end for conjunct in role.conjuncts]
-        if starts and ends:
-            ranges[role.role.value] = (min(starts), max(ends))
+        if role.conjuncts:
+            start = min(conjunct.canonical_boundary.start for conjunct in role.conjuncts)
+            end = max(conjunct.canonical_boundary.end for conjunct in role.conjuncts)
+            ranges[role.role] = SourceRange(start=start, end=end, text=source_text[start:end])
     return ranges
 
 
@@ -240,10 +242,9 @@ def _build_event_review_packet(
         trigger_head_end=end_head,
         tokens=artifact.tokens,
     )
-    role_ranges = role_boundary_ranges(selection)
-    subject_range = role_ranges.get("subject")
-    object_range = role_ranges.get("object")
-    subject_text = None if subject_range is None else paragraph.text[slice(*subject_range)]
+    role_ranges = role_boundary_ranges(selection, paragraph.text)
+    subject_range = role_ranges.get(DecontextualizationRoleKind.SUBJECT)
+    object_range = role_ranges.get(DecontextualizationRoleKind.OBJECT)
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
     try:
@@ -264,11 +265,7 @@ def _build_event_review_packet(
         partners = None
         time_qualifier = None
         time_hold = "unsupported_time_place"
-    time_range = (
-        None
-        if time_qualifier is None
-        else (time_qualifier.exact_range.start, time_qualifier.exact_range.end)
-    )
+    time_range = time_qualifier.exact_range if time_qualifier is not None else None
     object_completion = None
     complement_hold: str | None = None
     try:
@@ -279,7 +276,7 @@ def _build_event_review_packet(
         )
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
-            object_range = (phrase.start, phrase.end)
+            object_range = phrase
         elif object_range is not None and recipient is None and inventory.exact_arguments is None:
             # Recognized prepositional content already includes its complete subtree.
             object_completion = derive_object_content_completion(
@@ -287,25 +284,14 @@ def _build_event_review_packet(
                 source_text=paragraph.text,
                 tokens=artifact.tokens,
                 trigger_span=(start_head, end_head),
-                selected_object_range=SourceRange(
-                    start=object_range[0],
-                    end=object_range[1],
-                    text=paragraph.text[slice(*object_range)],
-                ),
+                selected_object_range=object_range,
             )
     except ObjectComplementUnsupported:
         complement_hold = "unsupported_object_complement"
-    if object_range is None:
-        completed_object_range: tuple[int, int] | None = None
-    elif object_completion is None:
-        completed_object_range = object_range
-    else:
-        completed_object_range = (
-            object_completion.completed_range.start,
-            object_completion.completed_range.end,
-        )
-    object_text = (
-        None if completed_object_range is None else paragraph.text[slice(*completed_object_range)]
+    if object_completion is not None:
+        object_range = object_completion.completed_range
+    represented_roles = tuple(
+        fragment for fragment in (subject_range, object_range) if fragment is not None
     )
     object_argument_head_id = next(
         (
@@ -321,20 +307,12 @@ def _build_event_review_packet(
     )
     governed_actions: tuple[SourceRange, ...] = ()
     if object_range is not None and selected_object_is_direct:
-        represented_role_ranges: list[SourceRange] = []
-        for fragment in (subject_range, completed_object_range):
-            if fragment is None:
-                continue
-            start, end = fragment
-            represented_role_ranges.append(
-                SourceRange(start=start, end=end, text=paragraph.text[start:end])
-            )
         governed_actions = derive_unrepresented_governed_actions(
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_head_start=start_head,
             trigger_head_end=end_head,
-            represented_ranges=tuple(represented_role_ranges),
+            represented_ranges=represented_roles,
         )
     preview_hold = (
         time_hold
@@ -355,9 +333,7 @@ def _build_event_review_packet(
         if subject.dependency_relation == "nsubj"
         for child in direct_dependents(subject, artifact.tokens)
     )
-    members = (
-        group.members if group and subject_range == (group.phrase.start, group.phrase.end) else ()
-    )
+    members = group.members if group and subject_range == group.phrase else ()
     if coordinated and not members:
         preview_hold = "unsupported_coordination"
     subject_spans: set[tuple[int, int]] = set()
@@ -366,12 +342,9 @@ def _build_event_review_packet(
         for member in members:
             subject_spans.add((member.phrase.start, member.phrase.end))
             subject_spans.add((member.name_start, member.phrase.end))
-    elif subject_range is not None and subject_text is not None:
-        subject_spans.add(subject_range)
-        name = name_after_honorific(
-            SourceRange(start=subject_range[0], end=subject_range[1], text=subject_text),
-            artifact.tokens,
-        )
+    elif subject_range is not None:
+        subject_spans.add((subject_range.start, subject_range.end))
+        name = name_after_honorific(subject_range, artifact.tokens)
         if name is not None:
             subject_spans.add((name.start, name.end))
     candidates = tuple(
@@ -422,13 +395,14 @@ def _build_event_review_packet(
         else (persisted_hold if persisted_hold is not None else preview_hold)
     )
     candidate_phrase = None
-    if head and completed_object_range and subject_range and preview_hold is None:
+    if head and object_range and subject_range and preview_hold is None:
+        object_bounds = (object_range.start, object_range.end)
         action = context.nominal_action
         if action is None:
             candidate_phrase = complete_action_candidate(
-                paragraph.text, head, artifact.tokens, completed_object_range
+                paragraph.text, head, artifact.tokens, object_bounds
             )
-        elif completed_object_range == action.object_range:
+        elif object_bounds == action.object_range:
             candidate_phrase = action.phrase
     required = _REQUIRED_DECISIONS
     if recipient:
@@ -437,6 +411,7 @@ def _build_event_review_packet(
             (c.start, c.end) == (recipient.name.start, recipient.name.end) for c in candidates
         ):
             hold_reason = "recipient_identity_unavailable"
+    statement_ranges = (*represented_roles, time_range) if time_range else represented_roles
     packet = EventReviewPacket(
         continued_quote=continued_quote,
         recipient_candidate=recipient,
@@ -460,27 +435,28 @@ def _build_event_review_packet(
             if inventory.exact_arguments is not None
             else event.trigger_label
         ),
-        subject_start=None if subject_range is None else subject_range[0],
-        subject_end=None if subject_range is None else subject_range[1],
-        subject_text=subject_text,
+        subject_start=subject_range.start if subject_range else None,
+        subject_end=subject_range.end if subject_range else None,
+        subject_text=subject_range.text if subject_range else None,
         subject_name_start=None if name is None else name.start,
         subject_members=members,
         unsupported_coordination=coordinated and not members,
-        object_start=(None if completed_object_range is None else completed_object_range[0]),
-        object_end=(None if completed_object_range is None else completed_object_range[1]),
-        object_text=object_text,
-        statement_start=_statement_start(event, subject_range, completed_object_range, time_range),
+        object_start=object_range.start if object_range else None,
+        object_end=object_range.end if object_range else None,
+        object_text=object_range.text if object_range else None,
+        statement_start=min((event.trigger_span.start, *(span.start for span in statement_ranges))),
         statement_end=max(
-            [
-                _statement_end(event, subject_range, completed_object_range, time_range),
+            (
+                event.trigger_span.end,
+                *(span.end for span in statement_ranges),
                 recipient.name.end if recipient else 0,
                 *(action.end for action in governed_actions),
-            ]
+            )
         ),
         object_completion=object_completion,
-        time_qualifier_start=None if time_range is None else time_range[0],
-        time_qualifier_end=None if time_range is None else time_range[1],
-        time_qualifier_text=None if time_range is None else paragraph.text[slice(*time_range)],
+        time_qualifier_start=time_range.start if time_range else None,
+        time_qualifier_end=time_range.end if time_range else None,
+        time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
         required_decisions=() if review is not None else required,
@@ -495,38 +471,6 @@ def _build_event_review_packet(
             quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
         )
     return packet
-
-
-def _statement_start(
-    event: IngestionEventInput,
-    subject_range: tuple[int, int] | None,
-    object_range: tuple[int, int] | None,
-    time_range: tuple[int, int] | None = None,
-) -> int:
-    starts = [event.trigger_span.start]
-    if subject_range is not None:
-        starts.append(subject_range[0])
-    if object_range is not None:
-        starts.append(object_range[0])
-    if time_range is not None:
-        starts.append(time_range[0])
-    return min(starts)
-
-
-def _statement_end(
-    event: IngestionEventInput,
-    subject_range: tuple[int, int] | None,
-    object_range: tuple[int, int] | None,
-    time_range: tuple[int, int] | None = None,
-) -> int:
-    ends = [event.trigger_span.end]
-    if subject_range is not None:
-        ends.append(subject_range[1])
-    if object_range is not None:
-        ends.append(object_range[1])
-    if time_range is not None:
-        ends.append(time_range[1])
-    return max(ends)
 
 
 def _outcome_for(ledger_path: Path, event_id: str) -> EventCompositionRecord | None:

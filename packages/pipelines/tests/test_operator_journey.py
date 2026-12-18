@@ -633,9 +633,11 @@ def test_role_boundaries_use_the_complete_selected_span() -> None:
         ),
     )
 
-    ranges = role_boundary_ranges(selection)
+    ranges = role_boundary_ranges(selection, "Mira Chen supports the agreement")
 
-    assert ranges["subject"] == (0, 9)
-    assert ranges["object"] == (19, 32)
-    text = "Mira Chen supports the agreement"
-    assert text[slice(*ranges["subject"])] == "Mira Chen"
+    assert ranges[DecontextualizationRoleKind.SUBJECT] == SourceRange(
+        start=0, end=9, text="Mira Chen"
+    )
+    assert ranges[DecontextualizationRoleKind.OBJECT] == SourceRange(
+        start=19, end=32, text="the agreement"
+    )
