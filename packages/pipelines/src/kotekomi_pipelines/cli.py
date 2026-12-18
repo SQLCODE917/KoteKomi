@@ -274,6 +274,7 @@ from kotekomi_pipelines.source_lineage import propose_verbatim_republication_rel
 
 if TYPE_CHECKING:
     from kotekomi_application import ReviewCandidateIdentity
+    from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_application.supplemental_candidates import CandidateSnapshot
 
 
@@ -2502,6 +2503,7 @@ def run_user_ingestion(
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
     inspection_ledger_path: Path | None = None,
+    prepare_inspection: Callable[[PipelineConfig, IngestionRun], InspectionSession] | None = None,
 ) -> UserIngestionResult:
     """Return the admitted Run and pass its configuration to Composition on success."""
     out = sys.stdout if stdout is None else stdout
@@ -2715,6 +2717,10 @@ def run_user_ingestion(
         )
 
     try:
+        if prepare_inspection is not None:
+            presenter = prepare_inspection(config, run)
+            stage_progress = presenter.on_stage_progress
+            paragraph_progress = presenter.on_paragraph_progress
         extraction = run_hybrid_document_ingestion(
             input=HybridDocumentIngestionInput(
                 ingestion_run_id=run.id,

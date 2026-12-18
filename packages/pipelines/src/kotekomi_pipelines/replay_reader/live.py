@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import TextIO
@@ -43,8 +44,10 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.ingestion_runs import UtcIngestionRunClock
 from kotekomi_application.inspection_session import InspectionSession
+from kotekomi_domain import IngestionRun
 
 from kotekomi_pipelines.config import PipelineConfig, load_config
+from kotekomi_pipelines.ingestion_run_inputs import inspection_archive_root
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
@@ -57,6 +60,7 @@ def _is_interactive(stream: TextIO) -> bool:
 def create_inspection_session(
     ledger_path: Path,
     *,
+    archive_path: Path | None = None,
     stream: TextIO | None = None,
     on_snapshot: Callable[[ParagraphSnapshot], None] | None = None,
     select_ordinal: int | None = None,
@@ -73,7 +77,11 @@ def create_inspection_session(
             if snapshot.error:
                 stream.write(snapshot.error + "\n")
 
-    archive = LocalArchiveStore(ledger_path.parent / "archive")
+    archive = LocalArchiveStore(archive_path or ledger_path.parent / "archive")
+    if context is not None:
+        context = replace(
+            context, archive_root=inspection_archive_root(ledger_path, archive.archive_root)
+        )
     composition_store = CompositionOutcomeStore(ledger_path.parent / "composition-outcomes")
 
     def composition_source(event_ids: tuple[str, ...]) -> tuple[CompositionAnnotation, ...]:
@@ -106,6 +114,37 @@ def create_inspection_session(
         artifacts_port=InspectionArtifactLoader(archive),
         composition_source=composition_source,
     )
+
+
+class LiveIngestionInspection:
+    """Build the live presenter from the configuration and Run used for extraction."""
+
+    def __init__(
+        self,
+        *,
+        on_snapshot: Callable[[ParagraphSnapshot], None],
+        select_ordinal: int | None,
+        stream: TextIO | None = None,
+    ) -> None:
+        self._on_snapshot = on_snapshot
+        self._select_ordinal = select_ordinal
+        self._stream = stream
+        self._session: InspectionSession | None = None
+
+    def prepare(self, config: PipelineConfig, run: IngestionRun) -> InspectionSession:
+        self._session = create_inspection_session(
+            config.ledger_path,
+            archive_path=config.archive_path,
+            stream=self._stream,
+            on_snapshot=self._on_snapshot,
+            select_ordinal=self._select_ordinal,
+            context=InspectionContext(run.id, str(config.ledger_path.parent)),
+        )
+        return self._session
+
+    def refresh_composition(self) -> None:
+        if self._session is not None:
+            self._session.refresh_composition()
 
 
 def finalize_stopped_ingestion(
@@ -323,8 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         def ingest(
             on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
         ) -> int:
-            presenter = create_inspection_session(
-                ledger_path,
+            inspection = LiveIngestionInspection(
                 stream=out if use_plain else None,
                 on_snapshot=on_snapshot,
                 select_ordinal=select_ordinal,
@@ -335,10 +373,9 @@ def main(argv: list[str] | None = None) -> int:
                 source_url=args.url,
                 stdout=out,
                 stderr=err,
-                stage_progress=presenter.on_stage_progress,
-                paragraph_progress=presenter.on_paragraph_progress,
                 inspection_ledger_path=ledger_path,
-                on_composed=lambda _records: presenter.refresh_composition(),
+                prepare_inspection=inspection.prepare,
+                on_composed=lambda _records: inspection.refresh_composition(),
             ).ingestion_code
 
         if use_plain:

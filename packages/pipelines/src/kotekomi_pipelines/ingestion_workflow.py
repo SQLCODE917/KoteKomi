@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from kotekomi_application import (
     EventCompositionRecord,
@@ -26,6 +26,12 @@ from kotekomi_application.ingestion_inspection import (
 from kotekomi_pipelines.hybrid_document_ingestion import build_linguistic_analyzer
 from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
 from kotekomi_pipelines.model_runtime import build_model_task_runtime
+
+if TYPE_CHECKING:
+    from kotekomi_application.inspection_session import InspectionSession
+    from kotekomi_domain import IngestionRun
+
+    from kotekomi_pipelines.config import PipelineConfig
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,7 @@ def run_ingestion_workflow(
     analyzer: LinguisticAnalyzer | None = None,
     on_composed: Callable[[tuple[EventCompositionRecord, ...]], None] | None = None,
     inspection_ledger_path: Path | None = None,
+    prepare_inspection: Callable[[PipelineConfig, IngestionRun], InspectionSession] | None = None,
 ) -> IngestionWorkflowResult:
     """Ingest the source, then derive composition bound to the assigned run.
 
@@ -69,6 +76,7 @@ def run_ingestion_workflow(
         stderr=stderr,
         ingestion_run_id_factory=ingestion_run_id_factory,
         inspection_ledger_path=inspection_ledger_path,
+        prepare_inspection=prepare_inspection,
     )
     identity = ingestion.run.id if ingestion.run is not None else None
     if ingestion.code != 0:

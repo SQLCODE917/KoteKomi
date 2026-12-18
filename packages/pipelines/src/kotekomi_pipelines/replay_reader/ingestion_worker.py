@@ -15,13 +15,13 @@ from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
 )
-from kotekomi_application.ingestion_inspection import InspectionContext, ParagraphSnapshot
+from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 
 
 def run_ingestion_worker(request: IngestionProcessRequest, connection: Connection) -> None:
     """Spawn entry point; owns all expensive runtime resources in its process group."""
     from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
-    from kotekomi_pipelines.replay_reader.live import create_inspection_session
+    from kotekomi_pipelines.replay_reader.live import LiveIngestionInspection
 
     if os.name == "posix":
         os.setsid()
@@ -35,11 +35,9 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
 
     try:
         ledger_path = Path(request.ledger_path).resolve()
-        presenter = create_inspection_session(
-            ledger_path,
+        inspection = LiveIngestionInspection(
             on_snapshot=publish,
             select_ordinal=request.paragraph_ordinal,
-            context=InspectionContext(request.ingestion_run_id, str(ledger_path.parent)),
         )
         with redirect_stdout(out), redirect_stderr(err):
             result = run_ingestion_workflow(
@@ -48,11 +46,10 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
                 source_url=request.source_url,
                 stdout=out,
                 stderr=err,
-                stage_progress=presenter.on_stage_progress,
-                paragraph_progress=presenter.on_paragraph_progress,
                 ingestion_run_id_factory=AssignedIngestionRunIdFactory(request.ingestion_run_id),
                 inspection_ledger_path=ledger_path,
-                on_composed=lambda _records: presenter.refresh_composition(),
+                prepare_inspection=inspection.prepare,
+                on_composed=lambda _records: inspection.refresh_composition(),
             )
             code = result.ingestion_code
             admission_refused = code != 0 and result.ingestion_run_id is None
@@ -69,7 +66,7 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
                 # Composition may persist outcomes before it raises. Read those
                 # back without letting a readback problem replace the diagnostic.
                 try:
-                    presenter.refresh_composition()
+                    inspection.refresh_composition()
                 except Exception as error:
                     out.write(f"Composition readback failed: {error}\n")
     except Exception as error:

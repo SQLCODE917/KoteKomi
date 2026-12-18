@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import signal
@@ -19,6 +20,7 @@ from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
+from kotekomi_application.hybrid_document_orchestration import HybridStageId
 from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
     FinishedEvent,
@@ -27,10 +29,18 @@ from kotekomi_application.ingestion_execution import (
     ParagraphEvent,
     TextEvent,
 )
-from kotekomi_application.ingestion_inspection import ParagraphInput, ParagraphSnapshot
+from kotekomi_application.ingestion_inspection import (
+    HybridParagraphStageProgress,
+    ParagraphInput,
+    ParagraphSnapshot,
+)
 from kotekomi_domain import IngestionFailureCode, IngestionFailureStage, IngestionRunStatus
 from kotekomi_pipelines.cli import ingest_user_file
-from kotekomi_pipelines.replay_reader.live import finalize_stopped_ingestion
+from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
+from kotekomi_pipelines.replay_reader.live import (
+    create_inspection_session,
+    finalize_stopped_ingestion,
+)
 from textual.pilot import Pilot
 
 from packages.pipelines.tests.support.replay_fixtures import example_profile
@@ -127,7 +137,9 @@ def process_root(fresh_process_root: Path) -> Path:
     return fresh_process_root
 
 
-def controller(root: Path, *, ledger_path: Path | None = None) -> IngestionProcess:
+def controller(
+    root: Path, *, ledger_path: Path | None = None, source_path: Path | None = None
+) -> IngestionProcess:
     from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 
     ledger_path = ledger_path or (root / "kotekomi.db")
@@ -137,7 +149,7 @@ def controller(root: Path, *, ledger_path: Path | None = None) -> IngestionProce
 
     process = IngestionProcess(
         config_path=str(root / "kotekomi.toml"),
-        source_path=str(root / "source.md"),
+        source_path=str(source_path or root / "source.md"),
         source_url="https://example.test/source",
         ledger_path=str(ledger_path),
         paragraph_ordinal=None,
@@ -171,6 +183,61 @@ def test_spawned_ingestion_finishes_with_assigned_run_identity(
     assert (fresh_process_root / "archive").is_dir()
     if symlink:
         assert not (expected.parent / "archive").exists()
+
+
+def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_root: Path) -> None:
+    root = fresh_process_root
+    ledger_path = root / "kotekomi.db"
+    archive_path = root / "configured-archive"
+    config_path = root / "kotekomi.toml"
+    config_path.write_text(
+        config_path.read_text().replace(
+            'archive_path = "archive"', 'archive_path = "configured-archive"'
+        )
+    )
+    source = Path(__file__).parent / "fixtures" / "source_files" / "took-charge.pdf"
+    process = controller(root, source_path=source)
+    snapshots: list[ParagraphSnapshot] = []
+    out, err = io.StringIO(), io.StringIO()
+
+    assert process.run(snapshots.append, out, err) == 0, err.getvalue()
+    assert not err.getvalue()
+    assert not (root / "archive").exists()
+    run_id = process.request.ingestion_run_id
+    (paragraph,) = load_ingestion_run_inputs(ledger_path, archive_path, ingestion_run_id=run_id)
+    snapshot = snapshots[-1]
+    assert snapshot.context is not None
+    assert snapshot.context.ingestion_run_id == run_id
+    assert snapshot.context.archive_root == str(archive_path)
+    assert snapshot.profile.text == paragraph.text
+    assert snapshot.profile.artifacts == paragraph.artifacts
+
+    # Leave the exact evidence in the sibling Archive, with the configured copy missing.
+    handle = next(a for a in paragraph.artifacts if a.stage == HybridStageId.HP1_MENTIONS.value)
+    authoritative = archive_path / handle.path.removeprefix("archive/")
+    legacy = root / handle.path
+    legacy.parent.mkdir(parents=True)
+    payload = authoritative.read_bytes()
+    assert hashlib.sha256(payload).hexdigest() == handle.sha256
+    legacy.write_bytes(payload)
+    authoritative.unlink()
+    presenter = create_inspection_session(
+        ledger_path, archive_path=archive_path, context=snapshot.context
+    )
+    with pytest.raises(FileNotFoundError) as missing:
+        presenter.on_stage_progress(
+            HybridParagraphStageProgress(
+                paragraph.ordinal,
+                1,
+                paragraph.representation_id,
+                paragraph.paragraph_node_id,
+                HybridStageId.HP1_MENTIONS,
+                paragraph.stage_outputs[handle.stage],
+                False,
+            )
+        )
+    assert missing.value.filename == str(authoritative)
+    assert legacy.read_bytes() == payload
 
 
 @pytest.mark.parametrize("existing_ledgers", [False, True], ids=["new", "existing"])
