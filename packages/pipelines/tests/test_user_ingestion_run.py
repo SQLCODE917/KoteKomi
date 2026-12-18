@@ -163,30 +163,24 @@ def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
 
 
 def test_user_ingest_accepts_project_pdf_and_text_files(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config_path = write_fixture_ingestion_config(tmp_path)
+    assert saved_pdf_checkpoint.result == 0, saved_pdf_checkpoint.stderr
+    assert "[CAPTURED]" in saved_pdf_checkpoint.stdout
+    config_path = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
     text_path = tmp_path / "deposited.txt"
     text_path.write_text("A deposited text fixture.\n", encoding="utf-8")
+    text_source_url = "https://example.test/articles/deposited-text"
+    ledger_path = tmp_path / "state" / "kotekomi.db"
 
-    assert (
-        main(
-            [
-                "--config",
-                str(config_path),
-                "ingest",
-                str(PDF_FIXTURE_PATH),
-                "--url",
-                "https://example.test/articles/community-health-plan",
-            ]
-        )
-        == 0
-    )
-    assert "[CAPTURED]" in capsys.readouterr().out
-    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as repository:
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        (pdf_run,) = repository.list_ingestion_runs()
+        assert pdf_run.representation_id is not None
         extraction_tasks = repository.list_extraction_tasks()
         context_manifests = repository.list_context_manifest_artifacts_for_representation(
-            repository.list_document_representations()[0].id
+            pdf_run.representation_id
         )
     assert extraction_tasks
     assert "paragraph_hypothesis_segment_v3" not in {task.prompt_id for task in extraction_tasks}
@@ -212,12 +206,18 @@ def test_user_ingest_accepts_project_pdf_and_text_files(
                 "ingest",
                 str(text_path),
                 "--url",
-                "https://example.test/articles/deposited-text",
+                text_source_url,
             ]
         )
         == 0
     )
     assert "[CAPTURED]" in capsys.readouterr().out
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        runs = repository.list_ingestion_runs()
+    (text_run,) = tuple(run for run in runs if run.id != pdf_run.id)
+    assert pdf_run in runs
+    assert text_run.status is IngestionRunStatus.CAPTURED
+    assert text_run.normalized_source_url == text_source_url
 
 
 def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
