@@ -98,7 +98,7 @@ class LiveIdentityReferenceProvider:
         source_text_sha256: str,
     ) -> LiveReferenceResolution:
         del event_id, source_text_sha256
-        grouped: dict[str, tuple[IdentityOccurrenceKind, list[SourceRange]]] = {}
+        grouped: dict[str, tuple[IdentityOccurrenceKind, str, list[SourceRange]]] = {}
         diagnostics: list[LiveReferenceDiagnostic] = []
         for occurrence in self._repository.list_identity_occurrences():
             target = self._repository.get_evidence_target(occurrence.evidence_target_id)
@@ -109,29 +109,29 @@ class LiveIdentityReferenceProvider:
                     f"{occurrence.evidence_target_id}.",
                 )
             kind = occurrence.identity_kind
-            name = self._identity_name(str(occurrence.identity_id), kind)
+            identity_id = str(occurrence.identity_id)
+            name = self._identity_name(identity_id, kind)
             if name is None:
                 raise LiveIdentityReferenceError(
                     LiveIdentityReferenceErrorReason.MISSING_IDENTITY,
-                    f"Occurrence {occurrence.id} references missing identity "
-                    f"{occurrence.identity_id}.",
+                    f"Occurrence {occurrence.id} references missing identity {identity_id}.",
                 )
             located = self._locate_occurrence(occurrence.id, target, source_text, diagnostics)
             if located is None:
                 continue
-            _, spans = grouped.setdefault(str(occurrence.identity_id), (kind, []))
+            _, _, spans = grouped.setdefault(identity_id, (kind, name, []))
             spans.append(located)
 
         entities = [
             DecontextualizationEntityRef(
                 entity_id=identity_id,
-                entity_kind=grouped[identity_id][0].value,
-                canonical_name=self._identity_name(identity_id, grouped[identity_id][0]) or "",
+                entity_kind=kind.value,
+                canonical_name=name,
                 accepted_source_occurrences=tuple(
-                    sorted(grouped[identity_id][1], key=lambda span: (span.start, span.end))
+                    sorted(spans, key=lambda span: (span.start, span.end))
                 ),
             )
-            for identity_id in sorted(grouped)
+            for identity_id, (kind, name, spans) in sorted(grouped.items())
         ]
         return LiveReferenceResolution(
             references=EventEntityReferences(

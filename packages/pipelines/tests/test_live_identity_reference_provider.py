@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
 from kotekomi_domain import (
     Actor,
@@ -15,7 +13,6 @@ from kotekomi_domain import (
 from kotekomi_pipelines.live_identity_reference_provider import (
     LiveIdentityReferenceError,
     LiveIdentityReferenceErrorReason,
-    LiveIdentityReferenceLedger,
     LiveIdentityReferenceProvider,
     LiveReferenceDiagnosticReason,
 )
@@ -71,36 +68,38 @@ class _Ledger:
         return self.organizations.get(record_id)
 
 
-def _provider(ledger: _Ledger) -> LiveIdentityReferenceProvider:
-    return LiveIdentityReferenceProvider(cast(LiveIdentityReferenceLedger, ledger))
-
-
 def _same_view_provider(ledger: _Ledger) -> LiveIdentityReferenceProvider:
     return LiveIdentityReferenceProvider(
-        cast(LiveIdentityReferenceLedger, ledger),
+        ledger,
         representation_id="rep_r20",
         text_view_id="tvw_r20",
     )
 
 
-def test_translates_accepted_occurrence_into_a_reference() -> None:
+def test_translates_accepted_occurrences_into_one_ordered_reference() -> None:
     ledger = _Ledger()
-    ledger.actors["act_alpha"] = Actor(id="act_alpha", name="Alpha")
-    ledger.targets["etg_alpha"] = _target("etg_alpha", "Alpha")
+    ledger.actors["act_alpha"] = Actor(id="act_alpha", name="Alpha Person")
+    ledger.targets["etg_first"] = _target("etg_first", "Alpha")
+    ledger.targets["etg_second"] = _target("etg_second", "Alpha").model_copy(
+        update={"start_char": 10, "end_char": 15}
+    )
     ledger.occurrences = (
-        _occurrence("ioc_alpha", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_alpha"),
+        _occurrence("ioc_second", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_second"),
+        _occurrence("ioc_first", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_first"),
     )
 
     references = _same_view_provider(ledger).resolve_references(
-        "AHE-001", "Alpha met Beta.", "b" * 64
+        "AHE-001", "Alpha met Alpha.", "b" * 64
     )
 
-    assert len(references.entities) == 1
-    entity = references.entities[0]
+    (entity,) = references.entities
     assert entity.entity_id == "act_alpha"
     assert entity.entity_kind == "actor"
-    assert entity.canonical_name == "Alpha"
-    assert [(span.start, span.end) for span in entity.accepted_source_occurrences] == [(0, 5)]
+    assert entity.canonical_name == "Alpha Person"
+    assert [(span.start, span.end, span.text) for span in entity.accepted_source_occurrences] == [
+        (0, 5, "Alpha"),
+        (10, 15, "Alpha"),
+    ]
 
 
 def test_cross_view_resolution_holds_without_lineage() -> None:
@@ -111,7 +110,7 @@ def test_cross_view_resolution_holds_without_lineage() -> None:
         _occurrence("ioc_alpha", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_alpha"),
     )
 
-    resolution = _provider(ledger).resolve_references_with_diagnostics(
+    resolution = LiveIdentityReferenceProvider(ledger).resolve_references_with_diagnostics(
         "AHE-001", "Alpha met Beta.", "b" * 64
     )
 
@@ -129,7 +128,9 @@ def test_missing_evidence_fails_fast() -> None:
     )
 
     with pytest.raises(LiveIdentityReferenceError) as error:
-        _provider(ledger).resolve_references("AHE-001", "Alpha met Beta.", "b" * 64)
+        LiveIdentityReferenceProvider(ledger).resolve_references(
+            "AHE-001", "Alpha met Beta.", "b" * 64
+        )
     assert error.value.reason is LiveIdentityReferenceErrorReason.MISSING_EVIDENCE
 
 
@@ -141,7 +142,9 @@ def test_missing_identity_fails_fast() -> None:
     )
 
     with pytest.raises(LiveIdentityReferenceError) as error:
-        _provider(ledger).resolve_references("AHE-001", "Alpha met Beta.", "b" * 64)
+        LiveIdentityReferenceProvider(ledger).resolve_references(
+            "AHE-001", "Alpha met Beta.", "b" * 64
+        )
     assert error.value.reason is LiveIdentityReferenceErrorReason.MISSING_IDENTITY
 
 
@@ -153,11 +156,7 @@ def test_prefers_accepted_coordinates_when_the_view_matches() -> None:
     ledger.occurrences = (
         _occurrence("ioc_alpha", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_alpha"),
     )
-    provider = LiveIdentityReferenceProvider(
-        cast(LiveIdentityReferenceLedger, ledger),
-        representation_id="rep_r20",
-        text_view_id="tvw_r20",
-    )
+    provider = _same_view_provider(ledger)
 
     references = provider.resolve_references("AHE-001", "Alpha met Alpha.", "b" * 64)
 
@@ -173,11 +172,7 @@ def test_coordinate_mismatch_fails_fast() -> None:
     ledger.occurrences = (
         _occurrence("ioc_alpha", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_alpha"),
     )
-    provider = LiveIdentityReferenceProvider(
-        cast(LiveIdentityReferenceLedger, ledger),
-        representation_id="rep_r20",
-        text_view_id="tvw_r20",
-    )
+    provider = _same_view_provider(ledger)
 
     with pytest.raises(LiveIdentityReferenceError) as error:
         provider.resolve_references("AHE-001", "Alpha met Alphx.", "b" * 64)
@@ -187,7 +182,9 @@ def test_coordinate_mismatch_fails_fast() -> None:
 def test_returns_no_reference_without_an_accepted_occurrence() -> None:
     ledger = _Ledger()
 
-    references = _provider(ledger).resolve_references("AHE-001", "Alpha met Beta.", "b" * 64)
+    references = LiveIdentityReferenceProvider(ledger).resolve_references(
+        "AHE-001", "Alpha met Beta.", "b" * 64
+    )
 
     assert references.entities == ()
     assert references.subject_value_authorizations == ()
@@ -209,6 +206,7 @@ def test_translates_an_organization_occurrence() -> None:
 
     assert references.entities[0].entity_id == "org_anthropic"
     assert references.entities[0].entity_kind == "organization"
+    assert references.entities[0].canonical_name == "Anthropic"
 
 
 def test_disjoint_occurrence_is_skipped_and_overlap_fails() -> None:
@@ -222,12 +220,7 @@ def test_disjoint_occurrence_is_skipped_and_overlap_fails() -> None:
     ledger.occurrences = (
         _occurrence("ioc_elsewhere", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_elsewhere"),
     )
-    provider = LiveIdentityReferenceProvider(
-        cast(LiveIdentityReferenceLedger, ledger),
-        representation_id="rep_r20",
-        text_view_id="tvw_r20",
-        node_start_char=0,
-    )
+    provider = _same_view_provider(ledger)
 
     resolution = provider.resolve_references_with_diagnostics(
         "AHE-001", "Alpha met Beta.", "b" * 64
@@ -241,11 +234,10 @@ def test_disjoint_occurrence_is_skipped_and_overlap_fails() -> None:
     ledger.occurrences = (
         _occurrence("ioc_overlap", "act_alpha", IdentityOccurrenceKind.ACTOR, "etg_overlap"),
     )
-    ledger.actors["act_alpha"] = Actor(id="act_alpha", name="Alpha")
 
     with pytest.raises(LiveIdentityReferenceError) as error:
         LiveIdentityReferenceProvider(
-            cast(LiveIdentityReferenceLedger, ledger),
+            ledger,
             representation_id="rep_r20",
             text_view_id="tvw_r20",
             node_start_char=2,
