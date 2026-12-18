@@ -6,7 +6,12 @@ import hashlib
 from dataclasses import replace
 from typing import Literal, Protocol, cast
 
-from kotekomi_domain import DocumentRepresentationBundle, IngestionChangeSet, IngestionRun
+from kotekomi_domain import (
+    DocumentRepresentationBundle,
+    IngestionChangeSet,
+    IngestionRun,
+    IngestionRunStatus,
+)
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -15,9 +20,12 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentLedger,
     HybridPipelinePolicyManifest,
     HybridStageId,
+    IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
     hybrid_document_coverage_report_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
+    load_hybrid_pipeline_policy_manifest,
     read_hybrid_stage_output,
     validate_hybrid_paragraph_receipt,
 )
@@ -46,6 +54,12 @@ from kotekomi_application.ingestion_observability import (
 class InspectionLedger(HybridDocumentLedger, IngestionLinkageLedger, Protocol):
     def get_ingestion_run(self, record_id: str) -> IngestionRun | None: ...
     def get_ingestion_change_set(self, record_id: str) -> IngestionChangeSet | None: ...
+
+
+class RunningInspectionLedger(InspectionLedger, Protocol):
+    def get_ingestion_paragraph_checkpoint(
+        self, ingestion_run_id: str, *, ordinal: int | None, paragraph_node_id: str | None
+    ) -> IngestionParagraphCheckpoint | None: ...
 
 
 class InspectParagraphInput(BaseModel):
@@ -208,6 +222,54 @@ def load_run_inspection_paragraphs(
     return tuple(paragraphs)
 
 
+def load_running_inspection_paragraph(
+    ingestion_run_id: str,
+    state_root: str,
+    ledger: RunningInspectionLedger,
+    archive: IngestionObservabilityArchive,
+    *,
+    ordinal: int | None,
+    paragraph_node_id: str | None,
+    archive_root: str | None,
+) -> tuple[ParagraphInput, int] | None:
+    """Read one committed paragraph from a running Run without claiming document closure."""
+    run = _require_inspection_run(ingestion_run_id, ledger)
+    if run.status is not IngestionRunStatus.RUNNING:
+        return None
+    if ordinal is None and paragraph_node_id is None:
+        raise ValueError("Running ingestion replay requires one selected paragraph.")
+    checkpoint = ledger.get_ingestion_paragraph_checkpoint(
+        run.id, ordinal=ordinal, paragraph_node_id=paragraph_node_id
+    )
+    if checkpoint is None:
+        raise ValueError(f"IngestionRun {run.id} has no committed receipt for that paragraph.")
+    if (
+        checkpoint.ingestion_run_id != run.id
+        or (ordinal is not None and checkpoint.ordinal != ordinal)
+        or (paragraph_node_id is not None and checkpoint.paragraph_node_id != paragraph_node_id)
+    ):
+        raise ValueError(
+            "Paragraph checkpoint does not match the selected IngestionRun and paragraph."
+        )
+    raw = archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+    if hashlib.sha256(raw).hexdigest() != checkpoint.receipt_sha256:
+        raise ValueError("Paragraph receipt digest does not match the Run checkpoint.")
+    receipt = hybrid_paragraph_receipt_from_bytes(raw)
+    if receipt.id != checkpoint.receipt_id:
+        raise ValueError("Paragraph receipt identity does not match the Run checkpoint.")
+    manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+    if not 0 <= checkpoint.ordinal < len(manifest.work_items):
+        raise ValueError("Paragraph checkpoint is outside the policy manifest.")
+    work = manifest.work_items[checkpoint.ordinal]
+    if work.paragraph_node_id != checkpoint.paragraph_node_id:
+        raise ValueError("Paragraph checkpoint does not match its manifest work.")
+    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    context = InspectionContext(
+        run.id, state_root, receipt.id, manifest.id, archive_root=archive_root
+    )
+    return _paragraph_input(validated, context, work.ordinal, archive), len(manifest.work_items)
+
+
 def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> IngestionRun:
     run = ledger.get_ingestion_run(ingestion_run_id)
     if run is None:
@@ -257,7 +319,11 @@ def _load_covered_paragraph(
     receipt = hybrid_paragraph_receipt_from_bytes(raw_receipt)
     if manifest is None:
         manifest = _read_inspection_policy(report, archive)
-    if receipt.id != coverage.receipt_id or receipt.status != coverage.status:
+    if (
+        receipt.id != coverage.receipt_id
+        or receipt.status != coverage.status
+        or manifest.representation_id != report.representation_id
+    ):
         raise ValueError("Coverage receipt or manifest identity mismatch.")
     work = next(
         (w for w in manifest.work_items if w.paragraph_node_id == input.paragraph_node_id), None
@@ -267,6 +333,19 @@ def _load_covered_paragraph(
     validated = validate_hybrid_paragraph_receipt(
         receipt, manifest, work, ledger, archive, source_bundle=source_bundle
     )
+    context = InspectionContext(
+        run.id, input.state_root, receipt.id, manifest.id, report.id, input.archive_root
+    )
+    return _paragraph_input(validated, context, coverage.ordinal, archive)
+
+
+def _paragraph_input(
+    validated: ValidatedHybridParagraphReceipt,
+    context: InspectionContext,
+    ordinal: int,
+    archive: IngestionObservabilityArchive,
+) -> ParagraphInput:
+    receipt = validated.receipt
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:
         if stage.output_id is None:
@@ -281,18 +360,16 @@ def _load_covered_paragraph(
             )
         )
     return ParagraphInput(
-        coverage.ordinal,
+        ordinal,
         validated.source_text,
-        report.representation_id,
+        receipt.representation_id,
         validated.node.id,
         validated.node.start_char,
         receipt.status.value,
         receipt.gap_reasons,
         {stage.value: output for stage, output in validated.stage_outputs.items()},
         validated.bundle,
-        InspectionContext(
-            run.id, input.state_root, receipt.id, manifest.id, report.id, input.archive_root
-        ),
+        context,
         tuple(artifacts),
         tuple((s.stage_id.value, s.terminal_status or "not run") for s in receipt.stages),
         tuple((s.stage_id.value, s.diagnostics) for s in receipt.stages),

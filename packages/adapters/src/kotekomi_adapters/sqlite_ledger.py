@@ -20,6 +20,7 @@ from kotekomi_application import (
     ProcessingTaskDisposition,
 )
 from kotekomi_application.grounded_candidates import GroundedCandidateBatchCommit
+from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
 from kotekomi_application.record_serialization import canonical_record_json
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
@@ -471,6 +472,7 @@ REQUIRED_LEDGER_TABLES = (
     "briefings",
     "ingestion_runs",
     "ingestion_change_sets",
+    "ingestion_paragraph_checkpoints",
 )
 
 _INGESTION_RUN_HISTORY_ORDER = "ORDER BY started_at DESC, id DESC"
@@ -738,6 +740,45 @@ class SQLiteLedgerRepository:
             "SELECT payload_json FROM ingestion_runs WHERE id = ?", (record_id,)
         ).fetchone()
         return IngestionRun.model_validate_json(str(row[0])) if row is not None else None
+
+    def save_ingestion_paragraph_checkpoint(
+        self, checkpoint: IngestionParagraphCheckpoint, *, representation_id: str
+    ) -> None:
+        cursor = self._connection.execute(
+            """
+            INSERT INTO ingestion_paragraph_checkpoints (
+              ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256
+            )
+            SELECT run.id, ?, node.id, ?, ?
+            FROM ingestion_runs AS run, document_nodes AS node
+            WHERE run.id = ? AND run.status = 'running'
+              AND node.id = ? AND node.representation_id = ?
+            """,
+            (
+                checkpoint.ordinal,
+                checkpoint.receipt_id,
+                checkpoint.receipt_sha256,
+                checkpoint.ingestion_run_id,
+                checkpoint.paragraph_node_id,
+                representation_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Cannot bind a paragraph receipt without its running Run and Source.")
+
+    def get_ingestion_paragraph_checkpoint(
+        self, ingestion_run_id: str, *, ordinal: int | None, paragraph_node_id: str | None
+    ) -> IngestionParagraphCheckpoint | None:
+        row = self._connection.execute(
+            """
+            SELECT ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256
+            FROM ingestion_paragraph_checkpoints
+            WHERE ingestion_run_id = ? AND (? IS NULL OR ordinal = ?)
+              AND (? IS NULL OR paragraph_node_id = ?)
+            """,
+            (ingestion_run_id, ordinal, ordinal, paragraph_node_id, paragraph_node_id),
+        ).fetchone()
+        return IngestionParagraphCheckpoint(*row) if row is not None else None
 
     def save_ingestion_change_set(self, record: IngestionChangeSet) -> None:
         if self.get_ingestion_run(record.ingestion_run_id) is None:

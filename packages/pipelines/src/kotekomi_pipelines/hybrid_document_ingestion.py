@@ -66,12 +66,13 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridPolicyPin,
     HybridStageDisposition,
     HybridStageId,
+    IngestionParagraphCheckpoint,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     close_hybrid_document_ingestion,
-    load_validated_hybrid_paragraph_receipt,
     plan_hybrid_document,
     publish_hybrid_paragraph_receipt,
+    read_validated_hybrid_paragraph_receipt,
 )
 from kotekomi_application.hybrid_document_references import HYBRID_REFERENCE_POLICY_ID
 from kotekomi_application.hybrid_entity_grounding import (
@@ -594,13 +595,15 @@ def run_hybrid_document_ingestion(
     try:
         for work in plan.manifest.work_items:
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
-                validated = load_validated_hybrid_paragraph_receipt(
+                checked = read_validated_hybrid_paragraph_receipt(
                     manifest=plan.manifest,
                     work=work,
                     ledger=ledger,
                     archive=archive,
                 )
-            if validated is None:
+            reused = checked is not None
+            published_digest = None
+            if not reused:
                 receipt = _run_paragraph(
                     config=config,
                     manifest=plan.manifest,
@@ -614,9 +617,29 @@ def run_hybrid_document_ingestion(
                     stage_progress=stage_progress,
                     total=total,
                 )
-                publish_hybrid_paragraph_receipt(receipt, archive)
-            else:
+                published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
+            with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                if checked is None:
+                    checked = read_validated_hybrid_paragraph_receipt(
+                        manifest=plan.manifest, work=work, ledger=ledger, archive=archive
+                    )
+                    if checked is None or checked[1] != published_digest:
+                        raise ValueError(
+                            "Published paragraph receipt changed before its Run binding."
+                        )
+                validated, receipt_digest = checked
                 receipt = validated.receipt
+                ledger.save_ingestion_paragraph_checkpoint(
+                    IngestionParagraphCheckpoint(
+                        input.ingestion_run_id,
+                        work.ordinal,
+                        work.paragraph_node_id,
+                        receipt.id,
+                        receipt_digest,
+                    ),
+                    representation_id=input.representation_id,
+                )
+            if reused:
                 reused_count += 1
                 _emit_stage_progress(
                     stage_progress,
@@ -652,7 +675,7 @@ def run_hybrid_document_ingestion(
                         ordinal=work.ordinal,
                         total=total,
                         status=receipt.status.value,
-                        receipt_reused=validated is not None,
+                        receipt_reused=reused,
                     )
                 )
         with sqlite_ledger_transaction(config.ledger_path) as ledger:

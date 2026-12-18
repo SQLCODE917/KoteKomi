@@ -26,12 +26,17 @@ from kotekomi_adapters.extraction_view.tui import (
     ReplayApp,
     SourcePane,
 )
+from kotekomi_application.hybrid_document_orchestration import (
+    canonical_hybrid_paragraph_receipt_bytes,
+    hybrid_paragraph_receipt_from_bytes,
+)
 from kotekomi_application.ingestion_debug_summary import DebugSummary
 from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
     ProcessEvent,
 )
+from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
 from kotekomi_application.mention_proposer import (
     MentionProposal,
     MentionProposalBatch,
@@ -161,9 +166,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     def reopen(*selection: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             (
-                sys.executable,
-                "-m",
-                "kotekomi_pipelines.replay_reader.live",
+                str(Path(sys.executable).with_name("kotekomi-live-replay")),
                 "--plain",
                 "--state-root",
                 str(tmp_path),
@@ -198,7 +201,15 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 with sqlite_ledger_transaction(ledger, create=False) as repository:
                     run = repository.get_ingestion_run(run_id)
                     assert run is not None and run.status is IngestionRunStatus.RUNNING
+                    assert run.ingestion_change_set_id is None
                     assert repository.list_assertions() == ()
+                    checkpoint = repository.get_ingestion_paragraph_checkpoint(
+                        run_id, ordinal=0, paragraph_node_id=first.profile.paragraph_node_id
+                    )
+                    assert checkpoint is not None
+                    other_id = Uuid4IngestionRunIdFactory().new_ingestion_run_id()
+                    repository.create_ingestion_run(run.model_copy(update={"id": other_id}))
+                active_ledger_bytes = ledger.read_bytes()
 
                 assert any(
                     r.stage == MENTIONS and r.spans[0].text == "Miss Pross"
@@ -238,11 +249,70 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 active_reopen = await asyncio.to_thread(
                     reopen, "--witness-summary", str(copied_summary)
                 )
-                assert active_reopen.returncode == 1
-                assert f"IngestionRun {run_id} has no completed Hybrid coverage report" in (
-                    active_reopen.stderr
+                assert active_reopen.returncode == 0, active_reopen.stderr
+                assert (
+                    "Saved paragraph only (Ledger recorded the Run as running)"
+                    in active_reopen.stdout
                 )
-                assert not active_reopen.stdout and not app.finished and not resume.is_set()
+                assert f'Witness {record.record_id} · {span.start}:{span.end} "{span.text}"' in (
+                    active_reopen.stdout
+                )
+                assert "paragraph 1/2 · complete" in active_reopen.stdout
+                assert second.profile.text not in active_reopen.stdout
+
+                by_number = await asyncio.to_thread(
+                    reopen, "--ingestion-run", run_id, "--paragraph", "1"
+                )
+                assert by_number.returncode == 0, by_number.stderr
+                assert (
+                    "Saved paragraph only (Ledger recorded the Run as running)" in by_number.stdout
+                )
+                assert first.profile.text in by_number.stdout
+
+                for rejected_run, ordinal in ((other_id, "1"), (run_id, "2")):
+                    refused = await asyncio.to_thread(
+                        reopen, "--ingestion-run", rejected_run, "--paragraph", ordinal
+                    )
+                    assert refused.returncode == 1 and not refused.stdout
+                    assert "has no committed receipt for that paragraph" in refused.stderr
+                full = await asyncio.to_thread(reopen, "--ingestion-run", run_id)
+                assert full.returncode == 1 and not full.stdout
+                assert "has no completed Hybrid coverage report" in full.stderr
+
+                receipt_path = (
+                    archive / "extraction" / "paragraph-receipts" / f"{checkpoint.receipt_id}.json"
+                )
+                raw_receipt = receipt_path.read_bytes()
+                assert hashlib.sha256(raw_receipt).hexdigest() == checkpoint.receipt_sha256
+                receipt = hybrid_paragraph_receipt_from_bytes(raw_receipt)
+                altered_stage = receipt.stages[0].model_copy(
+                    update={"diagnostics": ("altered after publication",)}
+                )
+                altered_receipt = receipt.model_copy(
+                    update={"stages": (altered_stage, *receipt.stages[1:])}
+                )
+                try:
+                    receipt_path.write_bytes(
+                        canonical_hybrid_paragraph_receipt_bytes(altered_receipt)
+                    )
+                    refused = await asyncio.to_thread(
+                        reopen, "--witness-summary", str(copied_summary)
+                    )
+                    assert refused.returncode == 1 and not refused.stdout
+                    assert (
+                        "Paragraph receipt digest does not match the Run checkpoint"
+                        in refused.stderr
+                    )
+                finally:
+                    receipt_path.write_bytes(raw_receipt)
+                assert process.process is not None and process.process.is_alive()
+                assert not app.finished and not resume.is_set()
+                with sqlite_ledger_transaction(ledger, create=False) as repository:
+                    assert len(repository.list_ingestion_runs()) == 2
+                    assert repository.get_ingestion_run(run_id) == run
+                    assert repository.list_assertions() == ()
+                assert ledger.read_bytes() == active_ledger_bytes
+                assert not tuple((archive / "extraction" / "document-coverage").glob("*.json"))
             finally:
                 resume.set()
             assert await asyncio.to_thread(completed.wait, 90)

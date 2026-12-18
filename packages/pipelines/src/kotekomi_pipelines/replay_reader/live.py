@@ -52,7 +52,10 @@ from kotekomi_application.inspection_session import InspectionSession
 from kotekomi_domain import IngestionRun
 
 from kotekomi_pipelines.config import PipelineConfig, load_config
-from kotekomi_pipelines.ingestion_run_inputs import inspection_archive_root
+from kotekomi_pipelines.ingestion_run_inputs import (
+    inspection_archive_root,
+    load_running_ingestion_paragraph,
+)
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import (
@@ -80,6 +83,7 @@ def create_inspection_session(
     on_snapshot: Callable[[ParagraphSnapshot], None] | None = None,
     select_ordinal: int | None = None,
     context: InspectionContext | None = None,
+    show_composition: bool = True,
 ) -> InspectionSession:
     def publish(snapshot: ParagraphSnapshot) -> None:
         if on_snapshot is not None:
@@ -122,7 +126,7 @@ def create_inspection_session(
         select_ordinal=select_ordinal,
         context=context,
         artifacts_port=InspectionArtifactLoader(archive),
-        composition_source=composition_source,
+        composition_source=composition_source if show_composition else None,
     )
 
 
@@ -192,6 +196,7 @@ def replay_paragraphs(
     ledger_path: Path,
     archive_path: Path | None = None,
     initial_witness: InspectionRecord | None = None,
+    running_document_total: int | None = None,
 ) -> int:
     stop = Event()
 
@@ -199,13 +204,21 @@ def replay_paragraphs(
         on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO | None = None
     ) -> int:
         presenter = create_inspection_session(
-            ledger_path, archive_path=archive_path, stream=out, on_snapshot=on_snapshot
+            ledger_path,
+            archive_path=archive_path,
+            stream=out,
+            on_snapshot=on_snapshot,
+            show_composition=running_document_total is None,
         )
-        presenter.replay_stored(paragraphs, select_ordinal, delay, stop)
+        presenter.replay_stored(
+            paragraphs, select_ordinal, delay, stop, document_total=running_document_total
+        )
         return 130 if stop.is_set() else (1 if presenter.presentation_failed else 0)
 
     if plain or not _is_interactive(sys.stdout):
         try:
+            if running_document_total is not None:
+                sys.stdout.write("Saved paragraph only (Ledger recorded the Run as running)\n")
             if initial_witness is not None:
                 span = initial_witness.spans[0]
                 sys.stdout.write(
@@ -221,6 +234,7 @@ def replay_paragraphs(
         mode="replay",
         cancel=stop.set,
         initial_witness=initial_witness,
+        running_checkpoint=running_document_total is not None,
     )
     result = app.run()
     return app.operation_code if result is None else result
@@ -266,6 +280,7 @@ def _toml(value: object) -> str:
 def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
     select_ordinal = None if args.paragraph is None else args.paragraph - 1
     witness = None
+    running_document_total = None
     try:
         storage = resolve_replay_storage(state_root, args.config)
         run_id = args.ingestion_run
@@ -277,9 +292,22 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             if run_id is not None and run_id != summary.context.ingestion_run_id:
                 raise ValueError("The copied witness belongs to a different IngestionRun.")
             run_id = summary.context.ingestion_run_id
-        paragraphs = load_paragraph_inputs(
-            storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
-        )
+        running = None
+        if run_id is not None and (select_ordinal is not None or summary is not None):
+            running = load_running_ingestion_paragraph(
+                storage.ledger_path,
+                storage.archive_path,
+                ingestion_run_id=run_id,
+                ordinal=select_ordinal,
+                paragraph_node_id=None if summary is None else summary.source.paragraph_node_id,
+            )
+        if running is None:
+            paragraphs = load_paragraph_inputs(
+                storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
+            )
+        else:
+            paragraph, running_document_total = running
+            paragraphs = (paragraph,)
         if summary is not None:
             ordinal, witness = resolve_copied_witness(summary, paragraphs)
             if select_ordinal is not None and select_ordinal != ordinal:
@@ -301,6 +329,7 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
         ledger_path=storage.ledger_path,
         archive_path=storage.archive_path,
         initial_witness=witness,
+        running_document_total=running_document_total,
     )
 
 

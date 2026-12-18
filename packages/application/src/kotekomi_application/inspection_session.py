@@ -204,7 +204,10 @@ class InspectionSession:
         select_ordinal: int | None,
         delay: float = 0.0,
         stop: Event | None = None,
+        *,
+        document_total: int | None = None,
     ) -> None:
+        total = len(paragraphs) if document_total is None else document_total
         for paragraph in paragraphs:
             if stop is not None and stop.is_set():
                 return
@@ -222,7 +225,7 @@ class InspectionSession:
             self._phase_states = paragraph.phase_states
             self._phase_diagnostics = paragraph.phase_diagnostics
             outputs: dict[str, object] = {}
-            self._publish(meta, outputs, paragraph.ordinal, len(paragraphs), "replaying")
+            self._publish(meta, outputs, paragraph.ordinal, total, "replaying")
             for stage in STAGE_ORDER:
                 if stop is not None and stop.is_set():
                     return
@@ -234,12 +237,12 @@ class InspectionSession:
                     elif stop.wait(delay):
                         return
                 outputs[stage] = paragraph.stage_outputs[stage]
-                self._publish(meta, outputs, paragraph.ordinal, len(paragraphs), "replaying")
+                self._publish(meta, outputs, paragraph.ordinal, total, "replaying")
             self._publish(
                 meta,
                 outputs,
                 paragraph.ordinal,
-                len(paragraphs),
+                total,
                 paragraph.status,
                 paragraph.gap_reasons,
             )

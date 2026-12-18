@@ -109,8 +109,11 @@ uv run kotekomi-live-replay --state-root <state-root>
 Without a matching configuration, replay uses the sibling `archive/`.
 A missing configured Archive is an error.
 
-`--ingestion-run <igr_...>` selects one stored run. Independent replay requires
-committed coverage for that run.
+`--ingestion-run <igr_...>` selects one stored run. Full replay requires committed document
+coverage. While the original worker is running, a second reader can open a paragraph that
+already has a Run-bound receipt with `--ingestion-run <igr_...> --paragraph <n>`.
+That read shows a saved paragraph from the active Run. The original terminal still owns
+its worker and quitting that terminal cancels unfinished ingestion.
 `--paragraph <n>` and `--delay <seconds>` behave as above.
 
 The live screen shows a `composition` section for every Event that realized a trigger.
@@ -135,7 +138,7 @@ The inspector shows the IngestionRun, exact TextView range, artifact identity, a
 Document completion still waits for coverage and closure.
 
 To reopen a stage witness, press **c** while it is selected and save the copied JSON to a file.
-After the Run commits coverage, reopen that witness with:
+After the Run commits that paragraph's receipt link, reopen the witness with:
 
 ```bash
 uv run kotekomi-live-replay --state-root <state-root> --witness-summary witness.json

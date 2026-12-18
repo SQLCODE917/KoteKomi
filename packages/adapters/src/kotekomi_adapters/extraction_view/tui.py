@@ -174,6 +174,7 @@ class ReplayApp(App[int]):
         cancel: InspectionControlPort,
         clipboard: InspectionClipboardPort | None = None,
         initial_witness: InspectionRecord | None = None,
+        running_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.operation = operation
@@ -182,6 +183,7 @@ class ReplayApp(App[int]):
             lambda text: self.call_from_thread(self.copy_to_clipboard, text)
         )
         self.mode: OperationMode = mode
+        self._running_checkpoint = running_checkpoint
         self.snapshots: dict[int, ParagraphSnapshot] = {}
         self.visible_stages = set(INSPECTION_LAYERS)
         self.selected_keys: dict[int, str | None] = {}
@@ -369,6 +371,8 @@ class ReplayApp(App[int]):
                 if self.finished
                 else operation_label + " running"
             )
+        if self._running_checkpoint:
+            terminal += " · Saved paragraph only (Ledger recorded the Run as running)"
         if self.finished:
             terminal += " · Browse intelligence or press q to exit"
         self.query_one("#status", Static).update(Text("\n".join([terminal, *self._status_lines])))

@@ -245,6 +245,17 @@ class HybridParagraphReceipt(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class IngestionParagraphCheckpoint:
+    """The Ledger link from one running ingestion to its validated Archive receipt."""
+
+    ingestion_run_id: str
+    ordinal: int
+    paragraph_node_id: str
+    receipt_id: str
+    receipt_sha256: str
+
+
 class HybridDocumentCoverageRecord(BaseModel):
     """One reconciled Paragraph Work result."""
 
@@ -594,19 +605,20 @@ def load_validated_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
 ) -> ValidatedHybridParagraphReceipt | None:
     """Load one reusable checkpoint with the Source and stages validated against it."""
-    loaded = _read_validated_hybrid_paragraph_receipt(
+    loaded = read_validated_hybrid_paragraph_receipt(
         manifest=manifest, work=work, ledger=ledger, archive=archive
     )
     return loaded[0] if loaded is not None else None
 
 
-def _read_validated_hybrid_paragraph_receipt(
+def read_validated_hybrid_paragraph_receipt(
     *,
     manifest: HybridPipelinePolicyManifest,
     work: HybridParagraphWork,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
 ) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
+    """Validate a receipt and return the digest of the exact bytes read."""
     try:
         payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
     except FileNotFoundError:
@@ -738,7 +750,7 @@ def _reconcile_hybrid_document_coverage_report(
     manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
     records: list[HybridDocumentCoverageRecord] = []
     for work in manifest.work_items:
-        loaded = _read_validated_hybrid_paragraph_receipt(
+        loaded = read_validated_hybrid_paragraph_receipt(
             manifest=manifest,
             work=work,
             ledger=ledger,
@@ -794,7 +806,7 @@ def close_hybrid_document_ingestion(
     receipts: list[HybridParagraphReceipt] = []
     model_runs_by_paragraph: list[tuple[tuple[HybridStageId, str], ...]] = []
     for work, record in zip(manifest.work_items, report.records, strict=True):
-        loaded = _read_validated_hybrid_paragraph_receipt(
+        loaded = read_validated_hybrid_paragraph_receipt(
             manifest=manifest, work=work, ledger=ledger, archive=archive
         )
         if loaded is None:
