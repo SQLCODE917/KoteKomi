@@ -221,6 +221,7 @@ class InspectionContext:
     receipt_id: str | None = None
     policy_manifest_id: str | None = None
     coverage_report_id: str | None = None
+    archive_root: str | None = None
 
 
 @dataclass(frozen=True)

@@ -90,6 +90,11 @@ the error stream and never changes the ingestion exit code.
 A composition outcome is either a hold with a hold reason or a composed Assertion with
 supporting spans.
 
+In a copied paragraph summary, an artifact handle uses the `archive/` namespace.
+If the summary includes `context.archive_root`, resolve the part after `archive/`
+under that configured Archive. Otherwise, resolve the full handle under
+`context.state_root`.
+
 ## 4. Saved replay
 
 Saved replay reads persisted state and starts no ingestion.

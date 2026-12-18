@@ -56,6 +56,7 @@ class InspectParagraphInput(BaseModel):
     trace_id: str | None = None
     artifact_id: str | None = None
     artifact_sha256: str | None = None
+    archive_root: str | None = None
 
     @model_validator(mode="after")
     def selectors(self) -> InspectParagraphInput:
@@ -159,6 +160,8 @@ def load_run_inspection_paragraphs(
     state_root: str,
     ledger: InspectionLedger,
     archive: IngestionObservabilityArchive,
+    *,
+    archive_root: str | None = None,
 ) -> tuple[ParagraphInput, ...]:
     """Use one verified coverage report to load the selected run's paragraphs in source order."""
     run = _require_inspection_run(ingestion_run_id, ledger)
@@ -173,6 +176,7 @@ def load_run_inspection_paragraphs(
                 ingestion_run_id=ingestion_run_id,
                 paragraph_node_id=record.paragraph_node_id,
                 state_root=state_root,
+                archive_root=archive_root,
             ),
             run,
             report,
@@ -264,7 +268,9 @@ def _load_covered_paragraph(
         receipt.gap_reasons,
         {stage.value: output for stage, output in validated.stage_outputs.items()},
         validated.bundle,
-        InspectionContext(run.id, input.state_root, receipt.id, manifest.id, report.id),
+        InspectionContext(
+            run.id, input.state_root, receipt.id, manifest.id, report.id, input.archive_root
+        ),
         tuple(artifacts),
         tuple((s.stage_id.value, s.terminal_status or "not run") for s in receipt.stages),
         tuple((s.stage_id.value, s.diagnostics) for s in receipt.stages),

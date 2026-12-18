@@ -124,7 +124,7 @@ class DebugSummary(SummaryRecord):
             ):
                 raise ValueError("Invalid stage artifact handle.")
             if not artifact.path.startswith("archive/") or ".." in artifact.path.split("/"):
-                raise ValueError("Artifact path must be relative to the state root.")
+                raise ValueError("Artifact path must stay in the archive/ namespace.")
         if self.selected_record_id is not None and self.selected_record_id not in {
             r.record_id for records in self.records.values() for r in records
         }:

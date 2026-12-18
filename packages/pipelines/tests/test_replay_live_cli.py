@@ -474,10 +474,10 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
     ]
 
 
-@pytest.fixture
+@pytest.fixture(params=["archive", "separate-archive"], ids=["default-archive", "custom-archive"])
 def paragraph_cli_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Path, ParagraphInput]:
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> tuple[Path, ParagraphInput, str | None]:
     from collections.abc import Generator
     from contextlib import contextmanager
     from typing import cast
@@ -493,6 +493,8 @@ def paragraph_cli_root(
     from packages.application.tests.test_ingestion_inspection import ScopedLedger, closed_fixture
 
     ledger, archive = closed_fixture()
+    directory = cast(str, request.param)
+    archive_path = tmp_path / directory
 
     @contextmanager
     def transaction(path: Path) -> Generator[ScopedLedger, None, None]:
@@ -500,13 +502,13 @@ def paragraph_cli_root(
         yield ledger
 
     def archive_store(path: Path) -> IngestionObservabilityArchive:
-        assert path == tmp_path / "archive"
+        assert path == archive_path
         return cast(IngestionObservabilityArchive, archive)
 
     monkeypatch.setattr(cli, "sqlite_ledger_transaction", transaction)
     monkeypatch.setattr(cli, "LocalArchiveStore", archive_store)
     (tmp_path / "kotekomi.toml").write_text(
-        f'ledger_path = "{tmp_path}/kotekomi.db"\narchive_path = "{tmp_path}/archive"\n'
+        f'ledger_path = "{tmp_path}/kotekomi.db"\narchive_path = "{archive_path}"\n'
         '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
     )
     paragraph = load_inspection_paragraph(
@@ -516,18 +518,19 @@ def paragraph_cli_root(
         cast(InspectionLedger, ledger),
         cast(IngestionObservabilityArchive, archive),
     )
-    return tmp_path, paragraph
+    archive_root = None if directory == "archive" else str(archive_path)
+    return tmp_path, paragraph, archive_root
 
 
 def test_paragraph_cli_returns_compact_summary_and_typed_phase(
-    paragraph_cli_root: tuple[Path, ParagraphInput], capsys: pytest.CaptureFixture[str]
+    paragraph_cli_root: tuple[Path, ParagraphInput, str | None], capsys: pytest.CaptureFixture[str]
 ) -> None:
     import json
 
     from kotekomi_application.ingestion_debug_summary import DebugSummary
     from kotekomi_pipelines.cli import main as cli_main
 
-    root, paragraph = paragraph_cli_root
+    root, paragraph, archive_root = paragraph_cli_root
     assert paragraph.context
     arguments = [
         "--config",
@@ -543,7 +546,13 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     assert cli_main(arguments) == 0
     output = capsys.readouterr()
     summary = DebugSummary.model_validate_json(output.out)
-    assert summary.source.text == paragraph.text and summary.context == paragraph.context
+    assert summary.source.text == paragraph.text
+    assert summary.context is not None
+    assert summary.context.ingestion_run_id == paragraph.context.ingestion_run_id
+    assert summary.context.state_root == paragraph.context.state_root
+    assert summary.context.receipt_id == paragraph.context.receipt_id
+    assert json.loads(output.out)["context"].get("archive_root") == archive_root
+    assert summary.artifacts == paragraph.artifacts
     assert output.err == ""
     assert cli_main(arguments + ["--phase", "hp1_mentions"]) == 0
     phase = json.loads(capsys.readouterr().out)
@@ -557,11 +566,11 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
 
 
 def test_paragraph_cli_rejects_unscoped_selector_cleanly(
-    paragraph_cli_root: tuple[Path, ParagraphInput], capsys: pytest.CaptureFixture[str]
+    paragraph_cli_root: tuple[Path, ParagraphInput, str | None], capsys: pytest.CaptureFixture[str]
 ) -> None:
     from kotekomi_pipelines.cli import main as cli_main
 
-    root, paragraph = paragraph_cli_root
+    root, paragraph, _ = paragraph_cli_root
     assert paragraph.context
     assert (
         cli_main(

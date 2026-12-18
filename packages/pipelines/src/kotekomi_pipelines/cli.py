@@ -250,6 +250,7 @@ from kotekomi_pipelines.ingestion_composition_inspection import (
     composition_inspection_to_json,
     inspect_composition_outcomes,
 )
+from kotekomi_pipelines.ingestion_run_inputs import inspection_archive_root
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.managed_llama_server import (
     ManagedLlamaServerConfig,
@@ -3203,6 +3204,9 @@ def show_ingestion_paragraph(args: argparse.Namespace) -> int:
             trace_id=args.trace_id,
             artifact_id=args.artifact_id,
             artifact_sha256=args.artifact_sha256,
+            archive_root=inspection_archive_root(
+                config.storage.ledger_path, config.storage.archive_path
+            ),
         )
         with sqlite_ledger_transaction(config.storage.ledger_path) as ledger:
             result = inspect_ingestion_paragraph(
