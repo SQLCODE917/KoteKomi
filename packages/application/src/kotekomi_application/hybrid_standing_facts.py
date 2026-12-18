@@ -598,7 +598,8 @@ def run_hybrid_standing_fact_plan(
     nli_runtime: NaturalLanguageInferencePort,
 ) -> HybridStandingFactResult:
     """Propose paragraph-local standing facts without writing accepted state."""
-    context = _load_context(command.parent_plan_id, ledger, archive)
+    parent = load_hybrid_proposal_plan(command.parent_plan_id, ledger, archive)
+    context = _load_context(parent, ledger, archive)
     candidates_by_segment = _eligible_candidates(context)
     source_value_subject_segments = frozenset(
         context.segment_ids[segment.label]
@@ -1009,7 +1010,7 @@ def load_standing_fact_plan(
         != plan.parent_plan_sha256
     ):
         raise ValueError("Standing Fact Plan parent digest is stale.")
-    context = _load_context(plan.parent_plan_id, ledger, archive)
+    context = _load_context(parent, ledger, archive)
     if (
         context.mentions.id != plan.mention_preview_id
         or hashlib.sha256(canonical_hybrid_extraction_preview_bytes(context.mentions)).hexdigest()
@@ -1038,11 +1039,10 @@ def standing_fact_plan_from_bytes(payload: bytes) -> StandingFactPlan:
 
 
 def _load_context(
-    parent_plan_id: str,
+    parent: HybridProposalPlan,
     ledger: HybridStandingFactLedger,
     archive: HybridStandingFactArchive,
 ) -> _SourceContext:
-    parent = load_hybrid_proposal_plan(parent_plan_id, ledger, archive)
     hp6 = load_hybrid_event_semantics_preview(parent.parent_preview_id, ledger, archive)
     hp4 = load_hybrid_event_trigger_preview(hp6.parent_preview_id, archive)
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
