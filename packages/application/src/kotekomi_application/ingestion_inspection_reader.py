@@ -37,6 +37,7 @@ from kotekomi_application.ingestion_inspection import (
 from kotekomi_application.ingestion_observability import (
     IngestionLinkageLedger,
     IngestionObservabilityArchive,
+    read_ingestion_coverage_bytes,
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
@@ -214,13 +215,11 @@ def _read_inspection_coverage(
 ) -> HybridDocumentCoverageReport:
     analysis = require_ingestion_analysis(run, ledger)
     change_set = require_ingestion_change_set(run, analysis, ledger)
-    report_id = archive.find_hybrid_document_coverage_report_by_sha256(
-        change_set.coverage_report_digest
-    )
-    if report_id is None:
+    coverage = read_ingestion_coverage_bytes(change_set, archive)
+    if coverage is None:
         raise ValueError(f"IngestionRun {run.id}: coverage report is missing from the Archive.")
-    raw = archive.read_hybrid_document_coverage_report(report_id)
-    if hashlib.sha256(raw).hexdigest() != change_set.coverage_report_digest:
+    report_id, raw, digest = coverage
+    if digest != change_set.coverage_report_digest:
         raise ValueError(f"Coverage report digest mismatch for IngestionRun {run.id}.")
     report = hybrid_document_coverage_report_from_bytes(raw)
     if report.id != report_id or report.representation_id != change_set.representation_id:

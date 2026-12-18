@@ -39,7 +39,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentLedger,
     HybridStageDisposition,
     hybrid_stage_model_runs,
-    load_hybrid_document_coverage_with_stages,
+    replay_hybrid_document_coverage_with_stages,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_application.ingestion_change_sets import validate_ingestion_change_set_digest
@@ -426,6 +426,19 @@ def require_ingestion_change_set(
     return change_set
 
 
+def read_ingestion_coverage_bytes(
+    change_set: IngestionChangeSet, archive: IngestionObservabilityArchive
+) -> tuple[str, bytes, str] | None:
+    """Return the Archive path identity, bytes, and digest from the same read."""
+    report_id = archive.find_hybrid_document_coverage_report_by_sha256(
+        change_set.coverage_report_digest
+    )
+    if report_id is None:
+        return None
+    payload = archive.read_hybrid_document_coverage_report(report_id)
+    return report_id, payload, hashlib.sha256(payload).hexdigest()
+
+
 def _load_hybrid_evidence(
     *,
     change_set: IngestionChangeSet,
@@ -437,14 +450,13 @@ def _load_hybrid_evidence(
     tuple[ExtractionStageTrace, ...],
     tuple[str, ...],
 ]:
-    report_id = archive.find_hybrid_document_coverage_report_by_sha256(
-        change_set.coverage_report_digest
-    )
-    if report_id is None:
+    coverage = read_ingestion_coverage_bytes(change_set, archive)
+    if coverage is None:
         raise ValueError("Ingestion coverage report is missing from the Archive.")
+    report_id, payload, report_sha256 = coverage
     hybrid_ledger = cast(HybridDocumentLedger, ledger)
-    report, replayed_stages, report_sha256 = load_hybrid_document_coverage_with_stages(
-        report_id, hybrid_ledger, archive
+    report, replayed_stages = replay_hybrid_document_coverage_with_stages(
+        report_id, payload, hybrid_ledger, archive
     )
     if report.representation_id != change_set.representation_id:
         raise ValueError("Ingestion coverage report uses the wrong representation.")

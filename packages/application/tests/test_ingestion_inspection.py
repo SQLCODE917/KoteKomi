@@ -611,6 +611,36 @@ def test_narrow_lookup_rejects_missing_and_tampered_evidence(failure: str) -> No
         )
 
 
+def test_paragraph_lookup_rejects_coverage_bytes_changed_after_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger, archive = closed_fixture()
+    find = archive.find_hybrid_document_coverage_report_by_sha256
+
+    def find_then_replace(expected_sha256: str) -> str:
+        report_id = find(expected_sha256)
+        assert report_id is not None
+        archive.reports[report_id] += b" "
+        return report_id
+
+    monkeypatch.setattr(
+        archive, "find_hybrid_document_coverage_report_by_sha256", find_then_replace
+    )
+    with pytest.raises(
+        ValueError, match=f"Coverage report digest mismatch for IngestionRun {ledger.run.id}"
+    ):
+        load_inspection_paragraph(
+            InspectParagraphInput(
+                ingestion_run_id=ledger.run.id,
+                paragraph_node_id="nod_first",
+                state_root="/local/state",
+            ),
+            cast(InspectionLedger, ledger),
+            cast(IngestionObservabilityArchive, archive),
+        )
+    assert not archive.receipt_reads
+
+
 def test_trump_jr_handoff_preserves_debugging_content_under_six_kib() -> None:
     from pathlib import Path
 
