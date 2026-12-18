@@ -130,6 +130,34 @@ def test_participial_complement_completes_the_object() -> None:
     assert completion.completed_range.text == "a post praising fraud"
 
 
+def test_participial_complement_holds_a_clause_before_its_governing_noun() -> None:
+    from kotekomi_application import SourceRange
+    from kotekomi_application.decontextualization_composition import ObjectComplementUnsupported
+
+    *prefix, object_noun = _simple_tokens()
+    text = SIMPLE_TEXT[: object_noun.start] + "documented fraud"
+    nested_clause = EventEntityLinguisticToken(
+        token_id="t6",
+        sentence_id="s1",
+        text="documented",
+        start=33,
+        end=43,
+        lemma="document",
+        part_of_speech="VERB",
+        dependency_relation="acl",
+        head_token_id="t7",
+    )
+    fraud = object_noun.model_copy(update={"token_id": "t7", "start": 44, "end": 49})
+
+    with pytest.raises(ObjectComplementUnsupported, match="governs a further clause"):
+        derive_object_content_completion(
+            event_id="sge_nested_complement",
+            source_text=text,
+            tokens=(*prefix, nested_clause, fraud),
+            selected_object_range=SourceRange(start=17, end=23, text="a post"),
+        )
+
+
 def test_blog_post_complement_is_unsupported_because_it_governs_a_clause() -> None:
     """The stored blog-post complement governs an advcl, so it is held, not truncated."""
     from kotekomi_application.decontextualization_composition import (

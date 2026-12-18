@@ -893,21 +893,8 @@ def derive_object_content_completion(
         for token in tokens
         if selected_object_range.start <= token.start and token.end <= selected_object_range.end
     ]
-    if not inside:
-        return None
-    head = next(
-        (
-            token
-            for token in inside
-            if token.head_token_id is None
-            or not (
-                selected_object_range.start <= token.start
-                and token.end <= selected_object_range.end
-                and any(other.token_id == token.head_token_id for other in inside)
-            )
-        ),
-        None,
-    )
+    inside_ids = {token.token_id for token in inside}
+    head = next((token for token in inside if token.head_token_id not in inside_ids), None)
     if head is None:
         return None
     complements = [
@@ -942,28 +929,29 @@ def derive_object_content_completion(
                 complement=complement,
             ),
         )
-    subtree = [complement]
-    changed = True
-    while changed:
-        changed = False
-        for token in tokens:
-            if token in subtree:
-                continue
-            governed_here = any(parent.token_id == token.head_token_id for parent in subtree)
-            if not governed_here:
+    children = children_by_head(tokens)
+    completed_end = complement.end
+    pending = [complement.token_id]
+    visited_heads: set[str] = set()
+    while pending:
+        parent_id = pending.pop()
+        if parent_id in visited_heads:
+            continue
+        visited_heads.add(parent_id)
+        for token in children.get(parent_id, ()):
+            if token.token_id == complement.token_id and token == complement:
                 continue
             if token.dependency_relation in _COMPLEMENT_CLAUSE_RELATIONS:
                 raise ObjectComplementUnsupported(
                     "The participial complement governs a further clause or coordination."
                 )
-            subtree.append(token)
-            changed = True
+            completed_end = max(completed_end, token.end)
+            pending.append(token.token_id)
     gap = source_text[selected_object_range.end : complement.start]
     if gap.strip():
         raise ObjectComplementUnsupported(
             "The participial complement is not contiguous with the object phrase."
         )
-    completed_end = max(token.end for token in subtree)
     while completed_end > selected_object_range.end and source_text[completed_end - 1] in ",;:":
         completed_end -= 1
     if completed_end <= selected_object_range.end:
