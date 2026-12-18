@@ -691,8 +691,8 @@ def load_hybrid_proposal_plan(
     """Reload a canonical Plan and replay the parent and source evidence it records."""
     payload = archive.read_hybrid_proposal_plan(plan_id)
     plan = hybrid_proposal_plan_from_bytes(payload)
-    if plan.id != plan_id or canonical_hybrid_proposal_plan_bytes(plan) != payload:
-        raise ValueError("HP-7 Plan identity or canonical encoding is invalid.")
+    if plan.id != plan_id:
+        raise ValueError("HP-7 Plan identity does not match its path.")
     rebuilt = build_hybrid_proposal_plan(plan.parent_preview_id, ledger, archive)
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")

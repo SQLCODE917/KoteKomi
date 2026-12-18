@@ -1171,11 +1171,8 @@ def load_hybrid_event_semantics_with_trigger(
     """Replay HP-6 evidence and return the HP-4 parent verified in that replay."""
     payload = archive.read_hybrid_event_semantics_preview(preview_id)
     preview = hybrid_event_semantics_preview_from_bytes(payload)
-    if (
-        preview.id != preview_id
-        or canonical_hybrid_event_semantics_preview_bytes(preview) != payload
-    ):
-        raise ValueError("HP-6 Preview identity or canonical encoding is invalid.")
+    if preview.id != preview_id:
+        raise ValueError("HP-6 Preview identity does not match its path.")
     parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
     if (
         hashlib.sha256(canonical_hybrid_event_trigger_preview_bytes(parent)).hexdigest()

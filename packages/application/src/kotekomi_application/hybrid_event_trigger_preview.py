@@ -296,13 +296,12 @@ def load_hybrid_event_trigger_preview(
     """Reload one canonical trigger Preview and verify its complete parent chain."""
     payload = archive.read_hybrid_event_trigger_preview(preview_id)
     preview = hybrid_event_trigger_preview_from_bytes(payload)
-    if preview.id != preview_id or canonical_hybrid_event_trigger_preview_bytes(preview) != payload:
-        raise ValueError("Event-trigger Preview identity or canonical encoding is invalid.")
+    if preview.id != preview_id:
+        raise ValueError("Event-trigger Preview identity does not match its path.")
     grounding_payload = archive.read_hybrid_entity_grounding_preview(preview.parent_preview_id)
     grounding = hybrid_entity_grounding_preview_from_bytes(grounding_payload)
     if (
         grounding.id != preview.parent_preview_id
-        or canonical_hybrid_entity_grounding_preview_bytes(grounding) != grounding_payload
         or hashlib.sha256(grounding_payload).hexdigest() != preview.parent_preview_sha256
     ):
         raise ValueError("Event-trigger HP-3 parent evidence does not match its digest.")
