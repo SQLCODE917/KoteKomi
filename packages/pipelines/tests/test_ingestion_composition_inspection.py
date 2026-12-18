@@ -245,15 +245,12 @@ def _add_gap_paragraph(journey: Journey, archive: LocalArchiveStore) -> None:
             gap_reasons=(reason,),
         ),
     )
-    report_data: dict[str, object] = report.model_dump(mode="json")
-    report_data["records"] = [item.model_dump(mode="json") for item in records]
-    report_data["required_paragraph_count"] = len(records)
-    report_data["complete_paragraph_count"] = 0
-    report_data["gap_paragraph_count"] = len(records)
-    report_data["status"] = "complete_with_gaps"
-    report_data.pop("id")
-    report_data["id"] = "hdc_" + hashlib.sha256(_canonical(report_data).encode()).hexdigest()[:24]
-    gap_report = HybridDocumentCoverageReport.model_validate_json(json.dumps(report_data))
+    gap_report = HybridDocumentCoverageReport.from_records(
+        policy_manifest_id=report.policy_manifest_id,
+        policy_manifest_sha256=report.policy_manifest_sha256,
+        representation_id=report.representation_id,
+        records=records,
+    )
     report_bytes = canonical_hybrid_document_coverage_report_bytes(gap_report)
     report_digest = hashlib.sha256(report_bytes).hexdigest()
     archive.put_hybrid_document_coverage_report(gap_report, report_bytes, report_digest)
