@@ -481,6 +481,7 @@ class ReplayApp(App[int]):
                 end = snapshot.profile.node_start_char + selected.span.end
                 inspector += (
                     f"\n\nArchive evidence · {artifact.output_id}\n"
+                    f"Binding: {'paragraph receipt' if context.receipt_id else 'live snapshot'}\n"
                     f"IngestionRun: {context.ingestion_run_id}\n"
                     f"Representation: {snapshot.profile.representation_id}\n"
                     f"Paragraph: {snapshot.profile.paragraph_node_id}\n"

@@ -3214,7 +3214,7 @@ def show_ingestion_paragraph(args: argparse.Namespace) -> int:
                 config.storage.ledger_path, config.storage.archive_path
             ),
         )
-        with sqlite_ledger_transaction(config.storage.ledger_path) as ledger:
+        with sqlite_ledger_transaction(config.storage.ledger_path, create=False) as ledger:
             result = inspect_ingestion_paragraph(
                 input, ledger, LocalArchiveStore(config.storage.archive_path)
             )

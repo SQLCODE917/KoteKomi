@@ -149,6 +149,15 @@ def load_inspection_paragraph(
     input: InspectParagraphInput, ledger: InspectionLedger, archive: IngestionObservabilityArchive
 ) -> ParagraphInput:
     run = _require_inspection_run(input.ingestion_run_id, ledger)
+    return _load_completed_paragraph(input, run, ledger, archive)
+
+
+def _load_completed_paragraph(
+    input: InspectParagraphInput,
+    run: IngestionRun,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+) -> ParagraphInput:
     if run.ingestion_change_set_id is None:
         raise ValueError(
             "No completed receipt yet; use --phase --artifact-id --sha256 from the copied handle."
@@ -306,11 +315,10 @@ def _read_inspection_policy(
 def inspect_ingestion_paragraph(
     input: InspectParagraphInput, ledger: InspectionLedger, archive: IngestionObservabilityArchive
 ) -> InspectParagraphResult:
-    if input.artifact_id is not None:
+    run = _require_inspection_run(input.ingestion_run_id, ledger)
+    if input.artifact_id is not None and run.ingestion_change_set_id is None:
+        # Without coverage this is an artifact diagnostic, not proof of Run membership.
         assert input.phase is not None
-        run = ledger.get_ingestion_run(input.ingestion_run_id)
-        if run is None:
-            raise ValueError("IngestionRun not found.")
         raw, output = read_hybrid_stage_output(input.phase, input.artifact_id, archive)
         if getattr(output, "id", None) != input.artifact_id:
             raise ValueError("Explicit artifact identity mismatch.")
@@ -336,7 +344,7 @@ def inspect_ingestion_paragraph(
             raise ValueError("Artifact authoritative source is missing.")
         binding = "explicit_artifact"
     else:
-        paragraph = load_inspection_paragraph(input, ledger, archive)
+        paragraph = _load_completed_paragraph(input, run, ledger, archive)
         if input.phase is None:
             profile = build_profile(
                 text=paragraph.text,
@@ -363,6 +371,14 @@ def inspect_ingestion_paragraph(
                     context=paragraph.context,
                 )
             )
+        if input.artifact_id is not None:
+            handle = next((a for a in paragraph.artifacts if a.stage == input.phase.value), None)
+            if handle is None or handle.output_id != input.artifact_id:
+                raise ValueError(
+                    "Explicit artifact is not in the selected Run's paragraph receipt."
+                )
+            if handle.sha256 != input.artifact_sha256:
+                raise ValueError("Explicit artifact digest does not match the paragraph receipt.")
         output = paragraph.stage_outputs.get(input.phase.value)
         if output is None:
             if input.record_id is not None or input.trace_id is not None:

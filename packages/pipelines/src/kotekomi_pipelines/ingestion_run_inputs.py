@@ -19,7 +19,7 @@ def load_ingestion_run_inputs(
 ) -> tuple[ParagraphInput, ...]:
     """Validate saved inputs for the requested Run or the latest Run in Ledger history."""
     archive = LocalArchiveStore(archive_path)
-    with sqlite_ledger_transaction(ledger_path) as ledger:
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
         if ingestion_run_id is None:
             ingestion_run_id = ledger.latest_ingestion_run_id()
             if ingestion_run_id is None:

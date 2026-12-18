@@ -182,6 +182,67 @@ def multiple_ingestion_root(tmp_path: Path, multiple_ingestion_capture: Path) ->
     return shutil.copytree(multiple_ingestion_capture, tmp_path / "state")
 
 
+@pytest.mark.parametrize("command", ["replay", "live-replay"])
+def test_reopen_uses_the_selected_ledgers_archive_without_sibling_fallback(
+    multiple_ingestion_root: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
+    from kotekomi_pipelines.replay_reader import live, transport
+
+    run = transport.main if command == "replay" else live.main
+    root = multiple_ingestion_root
+    ledger_path = root / "kotekomi.db"
+    sibling = root / "archive"
+    configured = root / "configured-archive"
+    shutil.copytree(sibling, configured)
+    config = root.parent / "reader.toml"
+    content = (
+        'ledger_path = "state/kotekomi.db"\narchive_path = "state/configured-archive"\n'
+        '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
+    )
+    config.write_text(content)
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        newest, older = ledger.list_ingestion_runs()
+        assert newest.ingestion_change_set_id is not None
+        change_set = ledger.get_ingestion_change_set(newest.ingestion_change_set_id)
+        assert change_set is not None
+
+    archive = LocalArchiveStore(configured)
+    report_id = archive.find_hybrid_document_coverage_report_by_sha256(
+        change_set.coverage_report_digest
+    )
+    assert report_id is not None
+    report = configured / "extraction" / "document-coverage" / f"{report_id}.json"
+    report.unlink()
+    assert (sibling / report.relative_to(configured)).is_file()
+
+    def state() -> dict[Path, bytes]:
+        return {
+            path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()
+        }
+
+    arguments = ["--state-root", str(root), "--plain"]
+    # A launch configuration for another Ledger does not override the state root.
+    foreign = root.parent / "foreign.toml"
+    foreign.write_text(content.replace("state/kotekomi.db", "other/kotekomi.db"))
+    before = state()
+    assert run([*arguments, "--config", str(foreign)]) == 0
+    assert run([*arguments, "--config", str(config), "--ingestion-run", older.id]) == 0
+
+    def refuses_missing_report(args: list[str]) -> None:
+        with pytest.raises(SystemExit) as failure:
+            run(args)
+        message = capsys.readouterr().err + str(failure.value)
+        assert f"{newest.id}: coverage report is missing from the Archive" in message
+        assert "Traceback" not in message
+
+    refuses_missing_report([*arguments, "--config", str(config)])
+    assert state() == before
+    (root / "kotekomi.toml").write_text(content.replace('"state/', '"'))
+    refuses_missing_report(arguments)
+
+
 @pytest.mark.parametrize("older", [False, True])
 def test_multiple_reports_resolve_through_selected_ingestion_run(
     multiple_ingestion_root: Path, monkeypatch: pytest.MonkeyPatch, older: bool
@@ -490,7 +551,8 @@ def paragraph_cli_root(
     archive_path = tmp_path / directory
 
     @contextmanager
-    def transaction(path: Path) -> Generator[ScopedLedger, None, None]:
+    def transaction(path: Path, *, create: bool) -> Generator[ScopedLedger, None, None]:
+        assert not create
         assert path == tmp_path / "kotekomi.db"
         yield ledger
 

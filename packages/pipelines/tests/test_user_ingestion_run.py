@@ -696,6 +696,39 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     assert len(runs) == 2
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
 
+    paragraph = report.records[0]
+    receipt = hybrid_paragraph_receipt_from_bytes(
+        (receipt_dir / f"{paragraph.receipt_id}.json").read_bytes()
+    )
+    stage = receipt.stages[0]
+    assert stage.output_id is not None and stage.output_sha256 is not None
+    for run in runs:
+        evidence_stdout = StringIO()
+        with redirect_stdout(evidence_stdout):
+            assert (
+                main(
+                    [
+                        "--config",
+                        str(config_path),
+                        "ingestions",
+                        "paragraph",
+                        run.id,
+                        "--node",
+                        paragraph.paragraph_node_id,
+                        "--phase",
+                        stage.stage_id.value,
+                        "--artifact-id",
+                        stage.output_id,
+                        "--sha256",
+                        stage.output_sha256,
+                    ]
+                )
+                == 0
+            )
+        evidence = json.loads(evidence_stdout.getvalue())
+        assert evidence["binding"] == "receipt"
+        assert evidence["evidence"]["id"] == stage.output_id
+
 
 def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
     saved_pdf_checkpoint: SavedPdfCheckpoint,

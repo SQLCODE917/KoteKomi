@@ -53,7 +53,10 @@ from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.ingestion_run_inputs import inspection_archive_root
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+from kotekomi_pipelines.replay_reader.transport import (
+    load_paragraph_inputs,
+    resolve_replay_storage,
+)
 
 
 def _is_interactive(stream: TextIO) -> bool:
@@ -93,7 +96,7 @@ def create_inspection_session(
         annotations = composition_store.annotations(event_ids)
         if not any(item.assertion is not None for item in annotations):
             return annotations
-        with sqlite_ledger_transaction(ledger_path) as repository:
+        with sqlite_ledger_transaction(ledger_path, create=False) as repository:
             proposals = repository.list_proposed_changes()
             enriched: list[CompositionAnnotation] = []
             for item in annotations:
@@ -185,13 +188,16 @@ def replay_paragraphs(
     plain: bool,
     delay: float,
     ledger_path: Path,
+    archive_path: Path | None = None,
 ) -> int:
     stop = Event()
 
     def operation(
         on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO | None = None
     ) -> int:
-        presenter = create_inspection_session(ledger_path, stream=out, on_snapshot=on_snapshot)
+        presenter = create_inspection_session(
+            ledger_path, archive_path=archive_path, stream=out, on_snapshot=on_snapshot
+        )
         presenter.replay_stored(paragraphs, select_ordinal, delay, stop)
         return 130 if stop.is_set() else (1 if presenter.presentation_failed else 0)
 
@@ -246,16 +252,10 @@ def _toml(value: object) -> str:
 
 
 def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
-    ledger_path = state_root / "kotekomi.db"
-    archive_path = state_root / "archive"
-    if not ledger_path.exists() or not archive_path.exists():
-        raise SystemExit(
-            f"state root {state_root} exists but is not replayable "
-            "(expected kotekomi.db and archive/)."
-        )
     try:
+        storage = resolve_replay_storage(state_root, args.config)
         paragraphs = load_paragraph_inputs(
-            ledger_path, archive_path, ingestion_run_id=args.ingestion_run
+            storage.ledger_path, storage.archive_path, ingestion_run_id=args.ingestion_run
         )
     except (OSError, ValueError, sqlite3.Error) as error:
         raise SystemExit(f"cannot replay existing state root {state_root}: {error}") from error
@@ -267,7 +267,12 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
         raise SystemExit(f"no paragraph with ordinal {select_ordinal}")
 
     return replay_paragraphs(
-        paragraphs, select_ordinal, plain=args.plain, delay=args.delay, ledger_path=ledger_path
+        paragraphs,
+        select_ordinal,
+        plain=args.plain,
+        delay=args.delay,
+        ledger_path=storage.ledger_path,
+        archive_path=storage.archive_path,
     )
 
 
@@ -284,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         "--config",
         type=Path,
         default=None,
-        help="pipeline config for ingestion; required unless replaying existing state",
+        help="pipeline config for ingestion or the Ledger and Archive in a saved state root",
     )
     parser.add_argument(
         "--source",
@@ -302,8 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help=(
-            "isolated Ledger and Archive directory; if it already holds kotekomi.db "
-            "and archive/, ingestion is skipped and persisted annotations are replayed"
+            "isolated Ledger directory; an existing kotekomi.db is replayed using "
+            "its configured Archive or the default archive/"
         ),
     )
     parser.add_argument(

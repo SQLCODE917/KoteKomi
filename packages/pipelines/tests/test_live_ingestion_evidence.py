@@ -7,6 +7,7 @@ import hashlib
 import multiprocessing
 import os
 import subprocess
+import sys
 from dataclasses import replace
 from functools import partial
 from multiprocessing.connection import Connection
@@ -154,6 +155,23 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     run_id = process.request.ingestion_run_id
     app = ObservedReplay(process.run, mode="ingestion", cancel=process.cancel)
 
+    def reopen() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            (
+                sys.executable,
+                "-m",
+                "kotekomi_pipelines.replay_reader.live",
+                "--plain",
+                "--state-root",
+                str(tmp_path),
+                "--ingestion-run",
+                run_id,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
     def inspector() -> str:
         value = app.query_one("#inspector", Static).content
         assert isinstance(value, Text)
@@ -210,6 +228,12 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     f"verified_snapshot_to_click_ns={monotonic_ns() - verified_at}\n"
                     f"artifact_mtime_to_click_ns={time_ns() - path.stat().st_mtime_ns}\n"
                 )
+                active_reopen = await asyncio.to_thread(reopen)
+                assert active_reopen.returncode == 1
+                assert f"IngestionRun {run_id} has no completed Hybrid coverage report" in (
+                    active_reopen.stderr
+                )
+                assert not active_reopen.stdout and not app.finished and not resume.is_set()
             finally:
                 resume.set()
             assert await asyncio.to_thread(completed.wait, 90)
@@ -225,3 +249,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
         asyncio.run(drive())
     finally:
         process.cancel()
+
+    reopened = reopen()
+    assert reopened.returncode == 0, reopened.stderr
+    assert "Miss Pross took charge." in reopened.stdout

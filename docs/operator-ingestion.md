@@ -104,7 +104,13 @@ Point it at an existing state root.
 uv run kotekomi-live-replay --state-root <state-root>
 ```
 
-`--ingestion-run <igr_...>` selects one stored run.
+`--state-root` selects that directory's `kotekomi.db`. Replay uses the Archive from
+`--config` or the state's `kotekomi.toml` when the configuration resolves to that Ledger.
+Without a matching configuration, replay uses the sibling `archive/`.
+A missing configured Archive is an error.
+
+`--ingestion-run <igr_...>` selects one stored run. Independent replay requires
+committed coverage for that run.
 `--paragraph <n>` and `--delay <seconds>` behave as above.
 
 The live screen shows a `composition` section for every Event that realized a trigger.

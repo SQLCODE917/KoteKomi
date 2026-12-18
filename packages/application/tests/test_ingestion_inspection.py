@@ -803,6 +803,48 @@ def test_explicit_artifact_lookup_before_run_closure(failure: str) -> None:
         )
 
 
+def test_explicit_artifact_for_a_completed_run_must_match_its_receipt() -> None:
+    scoped_ledger, scoped_archive = closed_fixture()
+    ledger = cast(InspectionLedger, scoped_ledger)
+    archive = cast(IngestionObservabilityArchive, scoped_archive)
+    request = InspectParagraphInput(
+        ingestion_run_id=scoped_ledger.run.id,
+        paragraph_node_id="nod_first",
+        state_root="/local/state",
+        phase=HybridStageId.HP1_MENTIONS,
+    )
+    first = load_inspection_paragraph(request, ledger, archive)
+    (artifact,) = first.artifacts
+    other = next(
+        paragraph
+        for paragraph in load_run_inspection_paragraphs(
+            scoped_ledger.run.id, request.state_root, ledger, archive
+        )
+        if paragraph.paragraph_node_id != first.paragraph_node_id
+    )
+    (other_artifact,) = other.artifacts
+    explicit = request.model_copy(
+        update={"artifact_id": artifact.output_id, "artifact_sha256": artifact.sha256}
+    )
+    result = inspect_ingestion_paragraph(explicit, ledger, archive)
+    assert result.binding == "receipt"
+    assert result.evidence and result.evidence["id"] == artifact.output_id
+
+    wrong_artifact = explicit.model_copy(
+        update={"artifact_id": other_artifact.output_id, "artifact_sha256": other_artifact.sha256}
+    )
+    with pytest.raises(ValueError, match="not in the selected Run's paragraph receipt"):
+        inspect_ingestion_paragraph(wrong_artifact, ledger, archive)
+
+    wrong_digest = explicit.model_copy(update={"artifact_sha256": other_artifact.sha256})
+    with pytest.raises(ValueError, match="Explicit artifact digest does not match"):
+        inspect_ingestion_paragraph(wrong_digest, ledger, archive)
+
+    scoped_archive.previews[artifact.output_id] = scoped_archive.previews[other_artifact.output_id]
+    with pytest.raises(ValueError, match="stage digest does not match Archive bytes"):
+        inspect_ingestion_paragraph(explicit, ledger, archive)
+
+
 def test_not_run_phase_lookup_returns_receipt_diagnostics_and_matches_replay() -> None:
     ledger, archive = closed_fixture()
     input = InspectParagraphInput(
