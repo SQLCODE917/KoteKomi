@@ -38,9 +38,11 @@ Keep a short plan with the work:
    While waiting, continue disjoint safe work such as reading fixtures or testing an isolated copy.
    Keep competing writes blocked.
 4. Check the branch and remote base again after local verification.
-   Make one atomic commit per slice and push normally to the assigned branch only.
-   Confirm the remote SHA and record it with the checks and next action.
-   A local commit alone leaves the checkpoint pending.
+   Make one atomic local commit per verified slice.
+   When the task and repository policies allow grouping, push locally verified commits together.
+   Use normal pushes to the assigned branch only.
+   Before releasing custody, confirm the remote checkpoint SHA and record its checks and next action.
+   Identify intermediate SHAs that did not run hosted CI.
 
 At a handoff, Ferro tells the operator who acts next and what will trigger the next update.
 Say explicitly when the operator need not act.
@@ -67,6 +69,7 @@ The operator decides meaning, UAT acceptance and merge.
 ## Closeout
 
 Use the existing handoff to compare one consequential decision with the evidence available at the time.
+When evaluating grouped pushes, compare push count, hosted jobs or runner time, and the delay from local verification to a recoverable remote checkpoint.
 If the task taught nothing reusable, close it without changing guidance.
 Treat a justified departure from the suggested sequence as evidence, not a failure.
 Preserve authorization, provenance and release gates.
