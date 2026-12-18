@@ -1042,6 +1042,17 @@ def _cluster_proposed_json(
     )
 
 
+def _reference_rewrites(
+    reference_ids: Iterable[str], record_mapping: Mapping[str, str]
+) -> dict[str, str]:
+    """Record the actual identity changes for the references in one proposal."""
+    return {
+        record_id: record_mapping[record_id]
+        for record_id in reference_ids
+        if record_id in record_mapping and record_mapping[record_id] != record_id
+    }
+
+
 def _rewrite_non_entity_proposal(
     change: PlannedProposedChange,
     record_mapping: dict[str, str],
@@ -1052,22 +1063,17 @@ def _rewrite_non_entity_proposal(
     record = proposed.get("record")
     if not isinstance(record, dict):
         raise ValueError("HP-9 non-entity proposal is missing its record body.")
-    applied_mapping: dict[str, str] = {}
     if record_type == "Event":
         event = Event.model_validate_json(_canonical_json(record))
         referenced_ids = (*event.participant_actor_ids, *event.participant_organization_ids)
-        applied_mapping = {
-            item: record_mapping[item]
-            for item in referenced_ids
-            if item in record_mapping and record_mapping[item] != item
-        }
+        applied_mapping = _reference_rewrites(referenced_ids, record_mapping)
         event = event.model_copy(
             update={
                 "participant_actor_ids": _reconciled_reference_ids(
-                    event.participant_actor_ids, record_mapping
+                    event.participant_actor_ids, applied_mapping
                 ),
                 "participant_organization_ids": _reconciled_reference_ids(
-                    event.participant_organization_ids, record_mapping
+                    event.participant_organization_ids, applied_mapping
                 ),
             }
         )
@@ -1077,22 +1083,19 @@ def _rewrite_non_entity_proposal(
     elif record_type == "Assertion":
         assertion = ProposedAssertion.model_validate_json(_canonical_json(record))
         referenced_ids = (
-            *((assertion.subject_entity_id,) if assertion.subject_entity_id is not None else ()),
-            *((assertion.object_entity_id,) if assertion.object_entity_id is not None else ()),
+            record_id
+            for record_id in (assertion.subject_entity_id, assertion.object_entity_id)
+            if record_id is not None
         )
-        applied_mapping = {
-            item: record_mapping[item]
-            for item in referenced_ids
-            if item in record_mapping and record_mapping[item] != item
-        }
+        applied_mapping = _reference_rewrites(referenced_ids, record_mapping)
         update: dict[str, object] = {
             "subject_entity_id": (
-                record_mapping.get(assertion.subject_entity_id, assertion.subject_entity_id)
+                applied_mapping.get(assertion.subject_entity_id, assertion.subject_entity_id)
                 if assertion.subject_entity_id is not None
                 else None
             ),
             "object_entity_id": (
-                record_mapping.get(assertion.object_entity_id, assertion.object_entity_id)
+                applied_mapping.get(assertion.object_entity_id, assertion.object_entity_id)
                 if assertion.object_entity_id is not None
                 else None
             ),

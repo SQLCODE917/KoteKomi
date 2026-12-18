@@ -161,8 +161,60 @@ def test_exact_document_mentions_reconcile_and_rewrite_references() -> None:
         if item.proposed_json["record_type"] == "Assertion"
     )
     assertion = ProposedAssertion.model_validate_json(_canonical_json(assertion_json["record"]))
+    assert assertion.subject_entity_id == event.id
     assert assertion.object_entity_id == cluster.record_id
     assert assertion.id != "ast_" + "1" * 24
+    assertion_reconciliation = cast(dict[str, JsonValue], assertion_json["identity_reconciliation"])
+    assert assertion_reconciliation["rewritten_record_ids"] == {first_id: cluster.record_id}
+
+
+def test_rewrite_audit_records_changed_references_and_keeps_noop_assertion_id() -> None:
+    original_id = "org_" + "1" * 24
+    fake = _Ledger()
+    ledger = cast(HybridProposalLedger, fake)
+    original = _plan(1, (_organization_change(original_id, 0, "Anthropic", "company"),))
+    (cluster,) = build_document_entity_reconciliation_preview((original,), ledger).clusters
+    canonical_id = cluster.record_id
+
+    event_change = _event_change((original_id, canonical_id))
+    assertion_change = _assertion_change(canonical_id)
+    parents = (
+        _plan(
+            1,
+            (
+                _organization_change(canonical_id, 0, "Anthropic", "company", ordinal=1),
+                event_change,
+                assertion_change,
+            ),
+        ),
+        _plan(
+            2,
+            (
+                _organization_change(
+                    original_id, TEXT.rindex("Anthropic"), "Anthropic", "company", ordinal=2
+                ),
+            ),
+        ),
+    )
+    preview = build_document_entity_reconciliation_preview(parents, ledger)
+    plan = build_reconciled_document_proposal_plan(preview, parents, ledger)
+    proposals = {
+        item.proposed_json["record_type"]: item.proposed_json for item in plan.proposed_changes
+    }
+
+    event = Event.model_validate_json(_canonical_json(proposals["Event"]["record"]))
+    assert event.id == event_change.proposed_json["stable_label"]
+    assert event.participant_organization_ids == (canonical_id,)
+    event_audit = cast(dict[str, JsonValue], proposals["Event"]["identity_reconciliation"])
+    assert event_audit["rewritten_record_ids"] == {original_id: canonical_id}
+
+    assertion = proposals["Assertion"]
+    assert assertion["record"] == assertion_change.proposed_json["record"]
+    assert assertion["stable_label"] == assertion_change.proposed_json["stable_label"]
+    assert assertion["evidence_links"] == assertion_change.proposed_json["evidence_links"]
+    assertion_audit = cast(dict[str, JsonValue], assertion["identity_reconciliation"])
+    assert assertion_audit["rewritten_record_ids"] == {}
+    assert not fake.proposed_changes and not fake.provenance_activities
 
 
 def test_reconciliation_is_order_independent_and_conservative() -> None:
