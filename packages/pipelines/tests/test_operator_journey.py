@@ -152,9 +152,8 @@ def journey(tmp_path: Path, terminal_journey: Journey) -> Journey:
     return runner
 
 
-def test_normal_ingestion_persists_event_candidate_and_hold(tmp_path: Path) -> None:
+def test_normal_ingestion_persists_event_candidate_and_hold(journey: Journey) -> None:
     """IRA-01-B/C: prerequisites and the visible hold precede any review."""
-    journey = _ingest_journey(tmp_path)
     packet = journey.packet()
 
     assert packet.paragraph_node_id.endswith("_0012")
