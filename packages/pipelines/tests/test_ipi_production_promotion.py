@@ -273,6 +273,20 @@ def test_captured_input_packet_to_replay(
             "In the Biden administration, Anthropic had reached an agreement "
             "with the AI Safety Institute"
         )
+        # A second leading oblique makes the time ambiguous without changing the selected parties.
+        artifact = journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
+        original = artifact.read_bytes()
+        try:
+            _overlay_capture_token(
+                journey, token_id="t42", dependency_relation="obl", head_token_id="t45"
+            )
+            blocked = journey.packet()
+        finally:
+            artifact.write_bytes(original)
+        assert blocked.hold_reason == "unsupported_time_place"
+        assert blocked.time_qualifier_text is None
+        assert (blocked.subject_start, blocked.subject_end) == (262, 271)
+        assert (blocked.object_start, blocked.object_end) == (297, 325)
     if predicate == "participated":
         assert packet.hold_reason is None
         assert (packet.subject_start, packet.subject_end) == (262, 271)
