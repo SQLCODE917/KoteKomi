@@ -973,20 +973,21 @@ def load_hybrid_document_coverage_report(
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
 ) -> HybridDocumentCoverageReport:
-    return _load_hybrid_document_coverage_report(report_id, ledger, archive)
+    report, _ = _load_hybrid_document_coverage_report(report_id, ledger, archive)
+    return report
 
 
 def load_hybrid_document_coverage_with_stages(
     report_id: str,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
-) -> tuple[HybridDocumentCoverageReport, tuple[ReplayedParagraphStages, ...]]:
-    """Return stored coverage and the receipts and stages checked in its replay."""
+) -> tuple[HybridDocumentCoverageReport, tuple[ReplayedParagraphStages, ...], str]:
+    """Return replayed coverage, its checked stages, and the digest of its checked bytes."""
     replayed_stages: list[ReplayedParagraphStages] = []
-    report = _load_hybrid_document_coverage_report(
+    report, payload = _load_hybrid_document_coverage_report(
         report_id, ledger, archive, replayed_stages=replayed_stages
     )
-    return report, tuple(replayed_stages)
+    return report, tuple(replayed_stages), hashlib.sha256(payload).hexdigest()
 
 
 def _load_hybrid_document_coverage_report(
@@ -995,7 +996,7 @@ def _load_hybrid_document_coverage_report(
     archive: HybridDocumentArchive,
     *,
     replayed_stages: list[ReplayedParagraphStages] | None = None,
-) -> HybridDocumentCoverageReport:
+) -> tuple[HybridDocumentCoverageReport, bytes]:
     payload = archive.read_hybrid_document_coverage_report(report_id)
     report = hybrid_document_coverage_report_from_bytes(payload)
     if report.id != report_id:
@@ -1009,7 +1010,7 @@ def _load_hybrid_document_coverage_report(
     )
     if rebuilt != report:
         raise ValueError("Stored Hybrid coverage no longer matches its Paragraph Receipts.")
-    return report
+    return report, payload
 
 
 def canonical_hybrid_pipeline_policy_manifest_bytes(

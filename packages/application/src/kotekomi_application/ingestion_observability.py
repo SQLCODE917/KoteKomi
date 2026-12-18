@@ -460,18 +460,19 @@ def _load_hybrid_evidence(
     if report_id is None:
         raise ValueError("Ingestion coverage report is missing from the Archive.")
     hybrid_ledger = cast(HybridDocumentLedger, ledger)
-    report, replayed_stages = load_hybrid_document_coverage_with_stages(
+    report, replayed_stages, report_sha256 = load_hybrid_document_coverage_with_stages(
         report_id, hybrid_ledger, archive
     )
     if report.representation_id != change_set.representation_id:
         raise ValueError("Ingestion coverage report uses the wrong representation.")
-    report_bytes = archive.read_hybrid_document_coverage_report(report.id)
+    if report_sha256 != change_set.coverage_report_digest:
+        raise ValueError("Ingestion coverage report does not match its digest.")
     evidence = [
         IngestionEvidenceEntry(
             "derived",
             "HybridDocumentCoverageReport",
             report.id,
-            hashlib.sha256(report_bytes).hexdigest(),
+            report_sha256,
             archive.ingestion_evidence_path("HybridDocumentCoverageReport", report.id),
         )
     ]
