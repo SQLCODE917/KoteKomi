@@ -2457,6 +2457,15 @@ def add_source_file(
     return 0
 
 
+@dataclass(frozen=True)
+class UserIngestionResult:
+    """The admitted Run and the configuration used for a successful capture."""
+
+    code: int
+    run: IngestionRun | None = None
+    config: PipelineConfig | None = None
+
+
 def ingest_user_file(
     *,
     config_path: Path | None,
@@ -2468,7 +2477,31 @@ def ingest_user_file(
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
 ) -> int:
-    """Run user ingestion while exposing only its durable operation identity."""
+    """Run user ingestion and return its command exit code."""
+    return run_user_ingestion(
+        config_path=config_path,
+        source_file_path=source_file_path,
+        source_url=source_url,
+        stage_progress=stage_progress,
+        paragraph_progress=paragraph_progress,
+        stdout=stdout,
+        stderr=stderr,
+        ingestion_run_id_factory=ingestion_run_id_factory,
+    ).code
+
+
+def run_user_ingestion(
+    *,
+    config_path: Path | None,
+    source_file_path: Path,
+    source_url: str,
+    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
+    paragraph_progress: Callable[[HybridParagraphProgress], None] | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    ingestion_run_id_factory: IngestionRunIdFactory | None = None,
+) -> UserIngestionResult:
+    """Return the admitted Run and pass its configuration to Composition on success."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     try:
@@ -2481,19 +2514,19 @@ def ingest_user_file(
                     model_resource_report_text(resource_report, config_path=config_path),
                     file=err,
                 )
-                return 1
+                return UserIngestionResult(1)
         SQLiteLedgerInitializer(config.ledger_path).initialize()
     except ProcessingConfigurationError as error:
         print(str(error), file=err)
-        return 1
+        return UserIngestionResult(1)
     except (OSError, sqlite3.Error) as error:
         print(f"Unable to open KoteKomi storage: {error}", file=err)
-        return 1
+        return UserIngestionResult(1)
 
     display_filename = source_file_path.name
     if not display_filename:
         print("The requested path must identify a file.", file=err)
-        return 2
+        return UserIngestionResult(2)
 
     try:
         with sqlite_ledger_transaction(config.ledger_path) as repository:
@@ -2513,7 +2546,7 @@ def ingest_user_file(
             )
     except (OSError, ValueError):
         print("Unable to start the ingestion run.", file=err)
-        return 1
+        return UserIngestionResult(1)
     print(f"Ingestion run: {run.id}", file=out)
 
     archive_store = LocalArchiveStore(config.archive_path)
@@ -2725,7 +2758,7 @@ def ingest_user_file(
         f"proposal plan {extraction.closure.document_proposal_plan.id}",
         file=out,
     )
-    return 0
+    return UserIngestionResult(0, run=captured, config=config)
 
 
 def _print_hybrid_paragraph_progress(
@@ -3530,10 +3563,10 @@ def _record_user_ingestion_error(
     document_id: str | None = None,
     representation_id: str | None = None,
     provenance_activity_id: str | None = None,
-) -> int:
+) -> UserIngestionResult:
     try:
         with sqlite_ledger_transaction(ledger_path) as repository:
-            complete_ingestion_run_as_error(
+            persisted = complete_ingestion_run_as_error(
                 input=CompleteIngestionRunErrorInput(
                     ingestion_run_id=run.id,
                     failure_stage=failure_stage,
@@ -3553,9 +3586,9 @@ def _record_user_ingestion_error(
             "Unable to persist the ingestion failure.",
             file=sys.stderr if stderr is None else stderr,
         )
-        return 1
+        return UserIngestionResult(1, run=run)
     print(safe_failure_message, file=sys.stderr if stderr is None else stderr)
-    return 1
+    return UserIngestionResult(1, run=persisted)
 
 
 def _user_ingestion_row(run: IngestionRun) -> str:

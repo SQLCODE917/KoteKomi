@@ -22,7 +22,6 @@ from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
 )
-from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
 
 from kotekomi_pipelines.hybrid_document_ingestion import build_linguistic_analyzer
 from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
@@ -37,19 +36,6 @@ class IngestionWorkflowResult:
     ingestion_run_id: str | None
     composition_records: tuple[EventCompositionRecord, ...]
     composition_error: str | None
-
-
-class _RecordingRunIdFactory:
-    """Return the wrapped factory's identity once and remember it."""
-
-    def __init__(self, wrapped: IngestionRunIdFactory) -> None:
-        self._wrapped = wrapped
-        self.identity: str | None = None
-
-    def new_ingestion_run_id(self) -> str:
-        identity = self._wrapped.new_ingestion_run_id()
-        self.identity = identity
-        return identity
 
 
 def run_ingestion_workflow(
@@ -70,10 +56,9 @@ def run_ingestion_workflow(
     The derived pass never changes the ingestion exit code. A derived failure
     reports one diagnostic line on the caller's error stream.
     """
-    from kotekomi_pipelines.cli import ingest_user_file
+    from kotekomi_pipelines.cli import run_user_ingestion
 
-    recorder = _RecordingRunIdFactory(ingestion_run_id_factory or Uuid4IngestionRunIdFactory())
-    code = ingest_user_file(
+    ingestion = run_user_ingestion(
         config_path=config_path,
         source_file_path=source_file_path,
         source_url=source_url,
@@ -81,45 +66,27 @@ def run_ingestion_workflow(
         paragraph_progress=paragraph_progress,
         stdout=stdout,
         stderr=stderr,
-        ingestion_run_id_factory=recorder,
+        ingestion_run_id_factory=ingestion_run_id_factory,
     )
-    identity = recorder.identity
-    if code != 0:
-        # A failure before admission legitimately has no assigned IngestionRun.
-        return IngestionWorkflowResult(code, identity, (), None)
-    if identity is None:
-        raise RuntimeError("Ingestion reported success without assigning an identity.")
+    identity = ingestion.run.id if ingestion.run is not None else None
+    if ingestion.code != 0:
+        return IngestionWorkflowResult(ingestion.code, identity, (), None)
+    config = ingestion.config
+    if identity is None or config is None:
+        raise RuntimeError("Successful ingestion requires a captured Run and its configuration.")
     try:
-        records = _compose_assigned_run(
-            config_path=config_path, ingestion_run_id=identity, analyzer=analyzer
+        configured_analyzer = analyzer or build_linguistic_analyzer(
+            config, build_model_task_runtime(config.model_execution)
+        )
+        records = compose_ingested_run(
+            ledger_path=config.ledger_path,
+            archive_path=config.archive_path,
+            analyzer=configured_analyzer,
+            ingestion_run_id=identity,
         )
     except Exception as error:
         stderr.write(f"Composition pass failed: {error}\n")
-        return IngestionWorkflowResult(code, identity, (), str(error))
+        return IngestionWorkflowResult(ingestion.code, identity, (), str(error))
     if on_composed is not None:
         on_composed(records)
-    return IngestionWorkflowResult(code, identity, records, None)
-
-
-def _compose_assigned_run(
-    *,
-    config_path: Path | None,
-    ingestion_run_id: str,
-    analyzer: LinguisticAnalyzer | None,
-) -> tuple[EventCompositionRecord, ...]:
-    from kotekomi_pipelines.config import load_config
-
-    config = load_config(
-        config_path=config_path,
-        ledger_path_override=None,
-        archive_path_override=None,
-    )
-    configured_analyzer = analyzer or build_linguistic_analyzer(
-        config, build_model_task_runtime(config.model_execution)
-    )
-    return compose_ingested_run(
-        ledger_path=config.ledger_path,
-        archive_path=config.archive_path,
-        analyzer=configured_analyzer,
-        ingestion_run_id=ingestion_run_id,
-    )
+    return IngestionWorkflowResult(ingestion.code, identity, records, None)

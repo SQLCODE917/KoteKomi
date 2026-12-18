@@ -892,8 +892,12 @@ def test_user_ingest_syntax_failure_creates_no_run(
     assert "--url" in capsys.readouterr().err
 
 
-def test_user_ingest_records_failure_in_the_original_config_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("source_exists", [False, True], ids=["missing", "captured"])
+def test_user_ingest_uses_the_original_config_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source_exists: bool,
 ) -> None:
     original = tmp_path / "original"
     other = tmp_path / "other"
@@ -901,6 +905,9 @@ def test_user_ingest_records_failure_in_the_original_config_snapshot(
     replacement = write_fixture_ingestion_config(other)
     original_ledger = original / "state" / "kotekomi.db"
     other_ledger = other / "state" / "kotekomi.db"
+    source = tmp_path / "synthetic.txt"
+    if source_exists:
+        source.write_text("Synthetic text for the ingestion configuration test.\n")
     SQLiteLedgerInitializer(original_ledger).initialize()
     SQLiteLedgerInitializer(other_ledger).initialize()
     other_bytes = other_ledger.read_bytes()
@@ -917,26 +924,28 @@ def test_user_ingest_records_failure_in_the_original_config_snapshot(
         return parsed
 
     monkeypatch.setattr(tomllib, "load", replace_after_read)
-    assert (
-        main(
-            [
-                "--config",
-                str(config_path),
-                "ingest",
-                str(tmp_path / "missing.txt"),
-                "--url",
-                SOURCE_URL,
-            ]
-        )
-        == 1
-    )
+    assert main(
+        [
+            "--config",
+            str(config_path),
+            "ingest",
+            str(source),
+            "--url",
+            SOURCE_URL,
+        ]
+    ) == (0 if source_exists else 1)
     output = capsys.readouterr()
-    assert output.err == "The requested deposited file was not found.\n"
     with sqlite_ledger_transaction(original_ledger) as repository:
         (run,) = repository.list_ingestion_runs()
-    assert output.out == f"Ingestion run: {run.id}\n"
-    assert run.status is IngestionRunStatus.ERROR
-    assert run.failure_code is IngestionFailureCode.FILE_NOT_FOUND
+    assert output.out.splitlines()[0] == f"Ingestion run: {run.id}"
+    if source_exists:
+        assert output.err == ""
+        assert run.status is IngestionRunStatus.CAPTURED
+        assert run.ingestion_change_set_id is not None
+    else:
+        assert output.err == "The requested deposited file was not found.\n"
+        assert run.status is IngestionRunStatus.ERROR
+        assert run.failure_code is IngestionFailureCode.FILE_NOT_FOUND
     assert config_reads == 1
     assert other_ledger.read_bytes() == other_bytes
     assert not (other / "state" / "archive").exists()
