@@ -16,7 +16,11 @@ from typing import Any
 import pytest
 from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
-from kotekomi_application import EventCompositionStatus, EventConstructionDecisionInput
+from kotekomi_application import (
+    EventCompositionStatus,
+    EventConstructionDecisionInput,
+    EventReviewPacket,
+)
 from kotekomi_application.composition_inspection import composition_inspection_records
 from kotekomi_application.evidence_targets import validate_evidence_target_record
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot, build_profile
@@ -27,6 +31,7 @@ from kotekomi_domain import (
     AttributionBasis,
     Document,
     DocumentRepresentationBundle,
+    EventConstructionReview,
     EvidenceTarget,
     EvidenceValidationAttempt,
     IdentityOccurrenceKind,
@@ -199,10 +204,9 @@ def _journey(tmp_path: Path, trigger: str) -> Journey:
     return journey
 
 
-def _decide(journey: Journey, predicate: str):
+def _decide(journey: Journey, predicate: str, packet: EventReviewPacket) -> EventConstructionReview:
     from kotekomi_pipelines.event_review_workflow import record_review_decision
 
-    packet = journey.packet()
     candidate_text = {
         "announced": "Anthropic",
         "partnered": "Anthropic",
@@ -321,8 +325,8 @@ def test_captured_input_packet_to_replay(
         assert packet.source_text[packet.time_qualifier_start : packet.time_qualifier_end] == time
         assert packet.statement_start <= packet.time_qualifier_start
         assert packet.time_qualifier_end <= packet.statement_end
-    review = _decide(journey, predicate)
-    assert _decide(journey, predicate).id == review.id
+    review = _decide(journey, predicate, packet)
+    assert _decide(journey, predicate, packet).id == review.id
     first = journey.recompose()
     assert first.status is EventCompositionStatus.COMPOSED
     assertion = first.assertion
@@ -475,8 +479,8 @@ def test_disconnected_authorization_holds_to_saved_replay(tmp_path: Path) -> Non
     assert statement.endswith("until  May  2025")
     assert "[8]" not in statement and "[9]" not in statement
 
-    review = _decide(journey, "authorized")
-    assert _decide(journey, "authorized").id == review.id
+    review = _decide(journey, "authorized", packet)
+    assert _decide(journey, "authorized", packet).id == review.id
 
     first = journey.recompose()
     assert first.status is EventCompositionStatus.HELD
@@ -548,7 +552,7 @@ def test_mixed_blocker_keeps_the_earlier_hold_authoritative(tmp_path: Path) -> N
     assert "to  use  commercial  artificial  intelligence  systems" in statement
     assert statement.endswith("until  May  2025")
 
-    review = _decide(journey, "authorized")
+    review = _decide(journey, "authorized", packet)
     assert review.identity_occurrence_id
     assert review.statement_evidence_target_id
 
@@ -609,7 +613,7 @@ def test_indirect_object_selection_does_not_activate_the_governed_action_hold(
     assert packet.time_qualifier_text is None
     assert packet.statement_end == 457
 
-    _decide(journey, "authorized")
+    _decide(journey, "authorized", packet)
     record = journey.recompose()
     assert record.status is EventCompositionStatus.COMPOSED
     assert record.assertion is not None
@@ -635,6 +639,7 @@ def test_captured_time_journey_preserves_transaction_failures(
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         target_count = len(ledger.list_evidence_targets())
         proposal_ids = {p.id for p in ledger.list_proposed_changes()}
+    packet = journey.packet()
 
     if failure_stage == "decision":
 
@@ -644,7 +649,7 @@ def test_captured_time_journey_preserves_transaction_failures(
         with monkeypatch.context() as patch:
             patch.setattr(SQLiteLedgerRepository, "save_event_construction_review", fail_review)
             with pytest.raises(OSError, match="injected review failure"):
-                _decide(journey, "established")
+                _decide(journey, "established", packet)
         with sqlite_ledger_transaction(journey.ledger) as ledger:
             assert ledger.list_identity_occurrences() == ()
             assert ledger.list_event_construction_reviews() == ()
@@ -652,7 +657,7 @@ def test_captured_time_journey_preserves_transaction_failures(
             assert {p.id for p in ledger.list_proposed_changes()} == proposal_ids
         return
 
-    _decide(journey, "established")
+    _decide(journey, "established", packet)
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         validation_count = len(ledger.list_evidence_validation_attempts())
     if failure_stage == "proposal":
@@ -854,7 +859,7 @@ def test_announcement_requires_reviewed_evidence_for_the_full_clause(
             return TriggerArguments()
 
         old.setattr(event_review_workflow, "derive_trigger_arguments", old_arguments)
-        review = _decide(journey, "announced")
+        review = _decide(journey, "announced", journey.packet())
 
     with pytest.raises(EventConstructionReviewError, match="reviewed statement evidence"):
         journey.recompose()
