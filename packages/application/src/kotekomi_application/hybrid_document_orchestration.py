@@ -538,6 +538,33 @@ def publish_hybrid_paragraph_receipt(
     return digest, f"extraction/paragraph-receipts/{receipt.id}.json"
 
 
+@dataclass(frozen=True)
+class ValidatedHybridParagraphReceipt:
+    """A Paragraph Receipt and the exact Source and stages it validates."""
+
+    receipt: HybridParagraphReceipt
+    bundle: DocumentRepresentationBundle
+    node: DocumentNode
+    source_text: str
+    stage_outputs: Mapping[HybridStageId, object]
+
+
+def load_validated_hybrid_paragraph_receipt(
+    *,
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> ValidatedHybridParagraphReceipt | None:
+    """Load one reusable checkpoint with the Source and stages validated against it."""
+    try:
+        payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
+    except FileNotFoundError:
+        return None
+    receipt = hybrid_paragraph_receipt_from_bytes(payload)
+    return validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+
+
 def load_reusable_hybrid_paragraph_receipt(
     *,
     manifest: HybridPipelinePolicyManifest,
@@ -546,23 +573,10 @@ def load_reusable_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
 ) -> HybridParagraphReceipt | None:
     """Return a fully replayed checkpoint or report that no checkpoint exists."""
-    try:
-        payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
-    except FileNotFoundError:
-        return None
-    receipt = hybrid_paragraph_receipt_from_bytes(payload)
-    validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
-    return receipt
-
-
-@dataclass(frozen=True)
-class ValidatedHybridParagraphReceipt:
-    """The Source and stage outputs that passed one Paragraph Receipt's checks."""
-
-    bundle: DocumentRepresentationBundle
-    node: DocumentNode
-    source_text: str
-    stage_outputs: Mapping[HybridStageId, object]
+    validated = load_validated_hybrid_paragraph_receipt(
+        manifest=manifest, work=work, ledger=ledger, archive=archive
+    )
+    return validated.receipt if validated is not None else None
 
 
 def validate_hybrid_paragraph_receipt(
@@ -633,7 +647,7 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
-    return ValidatedHybridParagraphReceipt(bundle, node, source_text, outputs)
+    return ValidatedHybridParagraphReceipt(receipt, bundle, node, source_text, outputs)
 
 
 def build_hybrid_document_coverage_report(

@@ -517,14 +517,18 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     assert stderr.getvalue() == ""
     assert stdout.getvalue().count("(reused)") == report.required_paragraph_count
     assert f"{report.required_paragraph_count} reused" in stdout.getvalue()
-    assert any(event.stage_output is not None for event in stage_events)
-    for ordinal in range(report.required_paragraph_count):
-        phases = tuple(
-            event.stage_id
-            for event in stage_events
-            if event.ordinal == ordinal and event.stage_id is not None
+    receipt_dir = archive_root / "extraction" / "paragraph-receipts"
+    for record in report.records:
+        receipt = hybrid_paragraph_receipt_from_bytes(
+            (receipt_dir / f"{record.receipt_id}.json").read_bytes()
         )
-        assert phases == HYBRID_STAGE_ORDER
+        phases = tuple(
+            (event.stage_id, getattr(event.stage_output, "id", None))
+            for event in stage_events
+            if event.ordinal == record.ordinal and event.stage_id is not None
+        )
+        assert phases == tuple((stage.stage_id, stage.output_id) for stage in receipt.stages)
+        assert all(output_id is not None for _, output_id in phases)
 
     with sqlite_ledger_transaction(ledger_path) as repository:
         assert tuple(item.id for item in repository.list_extraction_tasks()) == first_task_ids

@@ -69,10 +69,9 @@ from kotekomi_application.hybrid_document_orchestration import (
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     close_hybrid_document_ingestion,
-    load_reusable_hybrid_paragraph_receipt,
+    load_validated_hybrid_paragraph_receipt,
     plan_hybrid_document,
     publish_hybrid_paragraph_receipt,
-    read_hybrid_stage_output,
 )
 from kotekomi_application.hybrid_document_references import HYBRID_REFERENCE_POLICY_ID
 from kotekomi_application.hybrid_entity_grounding import (
@@ -581,14 +580,13 @@ def run_hybrid_document_ingestion(
     try:
         for work in plan.manifest.work_items:
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
-                receipt = load_reusable_hybrid_paragraph_receipt(
+                validated = load_validated_hybrid_paragraph_receipt(
                     manifest=plan.manifest,
                     work=work,
                     ledger=ledger,
                     archive=archive,
                 )
-            reused = receipt is not None
-            if receipt is None:
+            if validated is None:
                 receipt = _run_paragraph(
                     config=config,
                     manifest=plan.manifest,
@@ -601,6 +599,7 @@ def run_hybrid_document_ingestion(
                     total=total,
                 )
             else:
+                receipt = validated.receipt
                 reused_count += 1
                 _emit_stage_progress(
                     stage_progress,
@@ -610,20 +609,16 @@ def run_hybrid_document_ingestion(
                     paragraph_node_id=work.paragraph_node_id,
                 )
                 if stage_progress is not None:
-                    for stage in receipt.stages:
-                        if stage.output_id is not None:
-                            _, output = read_hybrid_stage_output(
-                                stage.stage_id, stage.output_id, archive
-                            )
-                            _emit_stage_progress(
-                                stage_progress,
-                                ordinal=work.ordinal,
-                                total=total,
-                                representation_id=plan.manifest.representation_id,
-                                paragraph_node_id=work.paragraph_node_id,
-                                stage_id=stage.stage_id,
-                                stage_output=output,
-                            )
+                    for stage_id, output in validated.stage_outputs.items():
+                        _emit_stage_progress(
+                            stage_progress,
+                            ordinal=work.ordinal,
+                            total=total,
+                            representation_id=plan.manifest.representation_id,
+                            paragraph_node_id=work.paragraph_node_id,
+                            stage_id=stage_id,
+                            stage_output=output,
+                        )
                 _emit_stage_progress(
                     stage_progress,
                     ordinal=work.ordinal,
@@ -639,7 +634,7 @@ def run_hybrid_document_ingestion(
                         ordinal=work.ordinal,
                         total=len(plan.manifest.work_items),
                         status=receipt.status.value,
-                        receipt_reused=reused,
+                        receipt_reused=validated is not None,
                     )
                 )
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
