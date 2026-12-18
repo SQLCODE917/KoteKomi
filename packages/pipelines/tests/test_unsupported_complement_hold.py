@@ -1,169 +1,98 @@
-"""An unsupported object complement stays a persisted hold end to end.
+"""A source-bound unsupported complement stays held through review and replay."""
 
-The packet reports the hold, review still records the accepted identity, and
-explicit recomposition persists the hold without proposing an Assertion.
-The derivation is made unsupported deterministically; the hold behaviour under
-test is the production path.
-"""
-
-# pyright: reportUnknownParameterType=false, reportMissingParameterType=false
-# pyright: reportUnknownArgumentType=false, reportUnknownVariableType=false
-# pyright: reportUnknownMemberType=false, reportArgumentType=false
-
-from __future__ import annotations
-
-import io
-from datetime import UTC, datetime
 from pathlib import Path
 
-import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionStatus,
     EventConstructionDecisionInput,
-    ObjectComplementUnsupported,
+    IngestionTokenArtifact,
 )
 from kotekomi_domain import AssertionType, AttributionBasis, IdentityOccurrenceKind, SourceAuthority
-from kotekomi_pipelines import event_review_workflow
-from kotekomi_pipelines.event_review_workflow import (
-    build_event_review_packet,
-    recompose_reviewed_event,
-    record_review_decision,
+from kotekomi_pipelines.event_review_workflow import record_review_decision
+
+from packages.application.tests.test_announcement_completion import EVENT
+from packages.pipelines.tests.test_announcement_review import FIXTURE
+from packages.pipelines.tests.test_ipi_production_promotion import (
+    RUN,
+    _seed_capture,  # pyright: ignore[reportPrivateUsage]
 )
-from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
-
-from packages.pipelines.tests.support.operator_journey_fixtures import (
-    PDF_FIXTURE,
-    install_ingestion_fixtures,
-)
-
-NOW = datetime(2026, 1, 1, tzinfo=UTC)
-SOURCE_URL = "https://example.test/pdf"
+from packages.pipelines.tests.test_operator_journey import NOW, Journey
 
 
-@pytest.fixture
-def ingested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    install_ingestion_fixtures(monkeypatch)
-    state = tmp_path / "state"
-    config = tmp_path / "kotekomi.toml"
-    config.write_text(
-        f'ledger_path = "{(state / "kotekomi.db").as_posix()}"\n'
-        f'archive_path = "{(state / "archive").as_posix()}"\n'
-        'runtime_profile = "fixture"\n[processing]\n'
-        'representation_policy_version = "deposited-source-v1"\n',
-        encoding="utf-8",
+def test_unsupported_complement_holds_through_the_pipeline(tmp_path: Path) -> None:
+    journey = Journey(tmp_path)
+    _seed_capture(journey, overlay=FIXTURE)
+    journey.run_id = RUN
+    journey.event_id = EVENT
+
+    (captured_artifact,) = (FIXTURE / "token-artifacts").glob("*.json")
+    path = journey.state / "token-artifacts" / captured_artifact.name
+    artifact = IngestionTokenArtifact.model_validate_json(path.read_bytes())
+    platform = next(t for t in artifact.tokens if t.text == "platform")
+    assert platform.dependency_relation == "appos"
+    # A second appositive on GenAI.mil makes the completion ambiguous.
+    tokens = tuple(
+        token.model_copy(
+            update={"head_token_id": platform.head_token_id, "dependency_relation": "appos"}
+        )
+        if token.text == "Department" and token.head_token_id == platform.token_id
+        else token
+        for token in artifact.tokens
     )
-    result = run_ingestion_workflow(
-        config_path=config,
-        source_file_path=PDF_FIXTURE,
-        source_url=SOURCE_URL,
-        stdout=io.StringIO(),
-        stderr=io.StringIO(),
-    )
-    assert result.ingestion_code == 0
-    assert result.composition_records
+    path.write_text(artifact.model_copy(update={"tokens": tokens}).model_dump_json())
 
-    def unsupported(**_kwargs: object) -> None:
-        raise ObjectComplementUnsupported("simulated governed clause")
-
-    # Both call sites must see the same unsupported construction: the packet
-    # derives it, and the retained composer re-derives it at its own boundary.
-    monkeypatch.setattr(event_review_workflow, "derive_object_content_completion", unsupported)
-    monkeypatch.setattr(
-        "kotekomi_application.decontextualization_composition.derive_object_content_completion",
-        unsupported,
-    )
-    return {
-        "state": state,
-        "ledger": state / "kotekomi.db",
-        "archive": state / "archive",
-        "run_id": result.ingestion_run_id,
-        "event_id": result.composition_records[0].event_id,
-    }
-
-
-def _decision(packet) -> EventConstructionDecisionInput:
-    candidate = packet.candidates[0]
-    return EventConstructionDecisionInput(
-        candidate_start=candidate.start,
-        candidate_end=candidate.end,
-        exact_text=candidate.exact_text,
-        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
-        identity_decision="new_identity",
-        identity_name=candidate.identity_name,
-        existing_identity_id=None,
-        predicate="shared",
-        assertion_type=AssertionType.REPORTED_OBSERVATION,
-        source_authority=SourceAuthority.SECONDARY,
-        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
-        reviewer="operator",
-    )
-
-
-def test_unsupported_complement_holds_through_the_pipeline(ingested) -> None:
-    ledger, archive = ingested["ledger"], ingested["archive"]
-    run_id, event_id = ingested["run_id"], ingested["event_id"]
-
-    packet = build_event_review_packet(
-        ledger_path=ledger,
-        archive_path=archive,
-        ingestion_run_id=run_id,
-        event_id=event_id,
-    )
+    packet = journey.packet()
     assert packet.hold_reason == "unsupported_object_complement"
     assert packet.object_completion is None
+    assert packet.object_text == "GenAI.mil"
+    assert packet.time_qualifier_text == "In  December  2025"
+    candidate = next(c for c in packet.candidates if c.exact_text == "Pete  Hegseth")
 
     review = record_review_decision(
-        ledger_path=ledger,
-        archive_path=archive,
-        ingestion_run_id=run_id,
-        event_id=event_id,
-        decision=_decision(packet),
+        ledger_path=journey.ledger,
+        archive_path=journey.archive,
+        ingestion_run_id=RUN,
+        event_id=EVENT,
         now=NOW,
+        decision=EventConstructionDecisionInput(
+            candidate_start=candidate.start,
+            candidate_end=candidate.end,
+            exact_text=candidate.exact_text,
+            identity_kind=IdentityOccurrenceKind.ACTOR,
+            identity_decision="new_identity",
+            existing_identity_id=None,
+            identity_name="Pete Hegseth",
+            predicate="announced",
+            assertion_type=AssertionType.REPORTED_OBSERVATION,
+            source_authority=SourceAuthority.SECONDARY,
+            attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+            reviewer="operator",
+        ),
     )
-    assert review.evidence_target_id
+    assert review.identity_occurrence_id is not None
+    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    for _ in range(2):
+        result = journey.recompose()
+        assert result.status is EventCompositionStatus.HELD
+        assert result.hold_reason == "unsupported_object_complement"
+        assert result.assertion is None
+        assert result.object_text is None
+        assert store.load(EVENT) == result
+        (annotation,) = store.annotations((EVENT,))
+        assert annotation.status == "held"
+        assert annotation.hold_reason == "unsupported_object_complement"
 
-    first = recompose_reviewed_event(
-        ledger_path=ledger,
-        archive_path=archive,
-        ingestion_run_id=run_id,
-        event_id=event_id,
-        now=NOW,
-    )
-    assert first.status is EventCompositionStatus.HELD
-    assert first.hold_reason == "unsupported_object_complement"
-    assert first.assertion is None
-    assert first.object_text is None
-
-    stored = CompositionOutcomeStore(ingested["state"] / "composition-outcomes").load(event_id)
-    assert stored.hold_reason == "unsupported_object_complement"
-    annotations = CompositionOutcomeStore(ingested["state"] / "composition-outcomes").annotations(
-        (event_id,)
-    )
-    assert [item.status for item in annotations] == ["held"]
-
-    with sqlite_ledger_transaction(ledger) as repository:
-        assertion_proposals = [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ]
-    assert assertion_proposals == []
-
-    second = recompose_reviewed_event(
-        ledger_path=ledger,
-        archive_path=archive,
-        ingestion_run_id=run_id,
-        event_id=event_id,
-        now=NOW,
-    )
-    assert second.status is EventCompositionStatus.HELD
-    assert second.hold_reason == "unsupported_object_complement"
-    assert second.assertion is None
-    with sqlite_ledger_transaction(ledger) as repository:
-        assert [
-            change
-            for change in repository.list_proposed_changes()
-            if change.proposed_json.get("record_type") == "Assertion"
-        ] == []
+        with sqlite_ledger_transaction(journey.ledger) as ledger:
+            occurrence = ledger.get_identity_occurrence(review.identity_occurrence_id)
+            assert (
+                occurrence is not None
+                and occurrence.evidence_target_id == review.evidence_target_id
+            )
+            assert ledger.get_event_construction_review_for_event(EVENT) == review
+            assert ledger.list_assertions() == ()
+            assert not any(
+                change.proposed_json.get("record_type") == "Assertion"
+                for change in ledger.list_proposed_changes()
+            )
