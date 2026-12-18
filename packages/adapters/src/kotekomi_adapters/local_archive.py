@@ -733,10 +733,7 @@ class LocalArchiveStore:
         relative_path = HYBRID_DOCUMENT_COVERAGE_DIR / (f"{_validate_archive_id(report_id)}.json")
         payload = self._absolute_path(relative_path).read_bytes()
         report = hybrid_document_coverage_report_from_bytes(payload)
-        if (
-            report.id != report_id
-            or canonical_hybrid_document_coverage_report_bytes(report) != payload
-        ):
+        if report.id != report_id:
             raise ValueError("Stored Hybrid coverage report failed canonical validation.")
         return payload
 
@@ -814,8 +811,6 @@ class LocalArchiveStore:
             report = hybrid_document_coverage_report_from_bytes(payload)
             if path.stem != report.id:
                 raise ValueError("Stored Hybrid coverage report path has the wrong identity.")
-            if canonical_hybrid_document_coverage_report_bytes(report) != payload:
-                raise ValueError("Stored Hybrid coverage report failed canonical validation.")
             matches.append(report.id)
         if len(matches) > 1:
             raise ValueError("Hybrid coverage digest matches multiple Archive records.")

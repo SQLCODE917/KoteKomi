@@ -113,13 +113,17 @@ def test_put_reuse_restart_and_corruption_rejection_for_hybrid_document_evidence
     assert restarted.find_hybrid_document_coverage_report_by_sha256("0" * 64) is None
 
     report_path = tmp_path / "extraction" / "document-coverage" / f"{report.id}.json"
-    report_path.write_bytes(b"{}\n")
-    with pytest.raises(ValueError, match="contract validation"):
-        restarted.read_hybrid_document_coverage_report(report.id)
-    with pytest.raises(ValueError, match="contract validation"):
-        restarted.find_hybrid_document_coverage_report_by_sha256(
-            hashlib.sha256(b"{}\n").hexdigest()
-        )
+    for payload, error in (
+        (b"{}\n", "contract validation"),
+        (b" " + report_bytes, "does not use canonical encoding"),
+    ):
+        report_path.write_bytes(payload)
+        with pytest.raises(ValueError, match=error):
+            restarted.read_hybrid_document_coverage_report(report.id)
+        with pytest.raises(ValueError, match=error):
+            restarted.find_hybrid_document_coverage_report_by_sha256(
+                hashlib.sha256(payload).hexdigest()
+            )
 
 
 def test_ingestion_evidence_paths_are_adapter_owned() -> None:
