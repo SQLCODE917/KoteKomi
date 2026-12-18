@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import SQLiteLedgerRepository, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     ConstituentCandidateInventory,
@@ -97,11 +98,21 @@ _REQUIRED_DECISIONS = (
     "source_authority",
     "attribution_basis",
 )
+type ReviewDecision = EventConstructionDecisionInput | QuotedSubjectDecision
+
+
+@dataclass(frozen=True)
+class _EventReviewEvidence:
+    paragraph: ParagraphInput
+    events: tuple[IngestionEventInput, ...]
+    event: IngestionEventInput
+    artifact: IngestionTokenArtifact
+    view: TextView
 
 
 @dataclass(frozen=True)
 class _EventReviewContext:
-    """Validated ingestion inputs owned by one review command."""
+    """Validated ingress and its derived review recommendations."""
 
     paragraph: ParagraphInput
     event: IngestionEventInput
@@ -157,12 +168,13 @@ def build_event_review_packet(
     include_saved_hold: bool = True,
 ) -> EventReviewPacket:
     """Assemble one Event's review packet from stored ingestion records."""
-    context = _load_event_review_context(
+    evidence = _load_event_review_evidence(
         ledger_path=ledger_path,
         archive_path=archive_path,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
     )
+    context = _build_event_review_context(evidence)
     saved_hold = (
         _read_saved_hold(
             ledger_path,
@@ -179,17 +191,18 @@ def build_event_review_packet(
     )
 
 
-def _load_event_review_context(
+def _load_event_review_evidence(
     *,
     ledger_path: Path,
     archive_path: Path,
     ingestion_run_id: str,
     event_id: str,
-) -> _EventReviewContext:
-    """Load each ingestion input once through its existing boundary validators."""
+    ledger: SQLiteLedgerRepository | None = None,
+) -> _EventReviewEvidence:
+    """Resolve the Event and Source without deriving any review recommendations."""
     try:
         paragraphs = load_ingestion_run_inputs(
-            ledger_path, archive_path, ingestion_run_id=ingestion_run_id
+            ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
         )
     except (OSError, ValueError, sqlite3.Error) as error:
         raise EventConstructionReviewError(
@@ -220,13 +233,19 @@ def _load_event_review_context(
             "The token artifact does not match the selected paragraph's source binding."
         )
     view = next(view for view in bundle.text_views if view.id == event.text_view_id)
+    return _EventReviewEvidence(paragraph, events, event, artifact, view)
+
+
+def _build_event_review_context(evidence: _EventReviewEvidence) -> _EventReviewContext:
+    paragraph, event, artifact = evidence.paragraph, evidence.event, evidence.artifact
+    events = evidence.events
     event_spans = frozenset((item.trigger_span.start, item.trigger_span.end) for item in events)
     trigger = (event.trigger_span.start, event.trigger_span.end)
     nominal_action = nominal_action_candidate(paragraph.text, trigger, artifact.tokens, event_spans)
     head = nominal_action.verb if nominal_action else event.trigger_span
     inventory = build_constituent_candidate_inventory(
         source_text=paragraph.text,
-        event_id=event_id,
+        event_id=event.event_id,
         tokens=artifact.tokens,
         event_expression_start=head.start,
         event_expression_end=head.end,
@@ -241,7 +260,7 @@ def _load_event_review_context(
         event,
         artifact,
         inventory,
-        view,
+        evidence.view,
         trigger in covered,
         nominal_action,
     )
@@ -253,6 +272,7 @@ def _build_event_review_packet(
     ingestion_run_id: str,
     context: _EventReviewContext,
     saved_hold: str | None = None,
+    ledger: SQLiteLedgerRepository | None = None,
 ) -> EventReviewPacket:
     """Build a packet without reloading the command's validated ingestion inputs."""
     paragraph = context.paragraph
@@ -400,7 +420,11 @@ def _build_event_review_packet(
         if inventory.exact_arguments is not None and preview_hold is None
         else None
     )
-    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+    with (
+        nullcontext(ledger)
+        if ledger is not None
+        else sqlite_ledger_transaction(ledger_path, create=False)
+    ) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
         occurrences = repository.list_identity_occurrences()
         accepted = tuple(occurrence.identity_id for occurrence in occurrences)
@@ -523,18 +547,46 @@ def record_review_decision(
     archive_path: Path,
     ingestion_run_id: str,
     event_id: str,
-    decision: EventConstructionDecisionInput | QuotedSubjectDecision,
+    decision: ReviewDecision | Callable[[EventReviewPacket], ReviewDecision],
     now: datetime,
 ) -> EventConstructionReview:
     """Record one reviewed decision and commit its accepted prerequisites."""
-    packet = build_event_review_packet(
-        ledger_path=ledger_path,
-        archive_path=archive_path,
-        ingestion_run_id=ingestion_run_id,
-        event_id=event_id,
-        include_saved_hold=False,
-    )
-    with sqlite_ledger_transaction(ledger_path) as repository:
+
+    def load_evidence(ledger: SQLiteLedgerRepository | None = None) -> _EventReviewEvidence:
+        return _load_event_review_evidence(
+            ledger_path=ledger_path,
+            archive_path=archive_path,
+            ingestion_run_id=ingestion_run_id,
+            event_id=event_id,
+            ledger=ledger,
+        )
+
+    observed = None
+    packet = None
+    if callable(decision):
+        observed = load_evidence()
+        packet = _build_event_review_packet(
+            ledger_path=ledger_path,
+            ingestion_run_id=ingestion_run_id,
+            context=_build_event_review_context(observed),
+        )
+        decision = decision(packet)
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+        current = load_evidence(repository)
+        if packet is None:
+            packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=ingestion_run_id,
+                context=_build_event_review_context(current),
+                ledger=repository,
+            )
+        else:
+            document = repository.get_document(packet.document_id)
+            if observed != current or document is None or document.source_id != packet.source_id:
+                raise EventConstructionReviewError(
+                    "Event review evidence changed while preparing the decision. Reload the packet."
+                )
         if isinstance(decision, QuotedSubjectDecision):
             return record_quoted_subject_decision(packet, decision, repository, now=now)
         return record_event_construction_decision(packet, decision, repository, now=now)
@@ -549,12 +601,13 @@ def recompose_reviewed_event(
     now: datetime,
 ) -> EventCompositionRecord:
     """Recompose one reviewed Event and expose its pending Assertion proposal."""
-    context = _load_event_review_context(
+    evidence = _load_event_review_evidence(
         ledger_path=ledger_path,
         archive_path=archive_path,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
     )
+    context = _build_event_review_context(evidence)
     packet = _build_event_review_packet(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
     )

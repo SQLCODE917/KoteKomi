@@ -273,9 +273,11 @@ from kotekomi_pipelines.model_runtime import (
 from kotekomi_pipelines.source_lineage import propose_verbatim_republication_relation
 
 if TYPE_CHECKING:
-    from kotekomi_application import ReviewCandidateIdentity
+    from kotekomi_application import EventReviewPacket, ReviewCandidateIdentity
     from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_application.supplemental_candidates import CandidateSnapshot
+
+    from kotekomi_pipelines.event_review_workflow import ReviewDecision
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5031,41 +5033,22 @@ def _review_event_packet(args: argparse.Namespace) -> int:
     return 0
 
 
-def _review_decide(args: argparse.Namespace) -> int:
-    """Record one reviewed construction decision for an ingested Event."""
-    from datetime import UTC, datetime
+def _choose_event_review_decision(
+    args: argparse.Namespace, packet: EventReviewPacket
+) -> ReviewDecision:
+    from dataclasses import asdict
 
     from kotekomi_application import EventConstructionDecisionInput
+    from kotekomi_application.event_construction_review import (
+        EventConstructionReviewError,
+        ParticipantDecision,
+    )
     from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
     from kotekomi_domain import (
         AssertionType,
         AttributionBasis,
         IdentityOccurrenceKind,
         SourceAuthority,
-    )
-
-    from kotekomi_pipelines.event_review_workflow import (
-        build_event_review_packet,
-        record_review_decision,
-    )
-
-    config = load_config(
-        config_path=args.config,
-        ledger_path_override=None,
-        archive_path_override=None,
-    )
-    packet = build_event_review_packet(
-        ledger_path=config.ledger_path,
-        archive_path=config.archive_path,
-        ingestion_run_id=args.ingestion_run_id,
-        event_id=args.event_id,
-        include_saved_hold=False,
-    )
-    from dataclasses import asdict
-
-    from kotekomi_application.event_construction_review import (
-        EventConstructionReviewError,
-        ParticipantDecision,
     )
 
     if args.reporter_occurrence is not None:
@@ -5081,23 +5064,14 @@ def _review_decide(args: argparse.Namespace) -> int:
                 "Quoted subject review requires its exact start and text, an accepted reporter, "
                 "and quoted_statement attribution, without a subject identity."
             )
-        quoted = record_review_decision(
-            ledger_path=config.ledger_path,
-            archive_path=config.archive_path,
-            ingestion_run_id=args.ingestion_run_id,
-            event_id=args.event_id,
-            decision=QuotedSubjectDecision(
-                text=args.candidate_text,
-                start=args.candidate_start,
-                reporter_occurrence_id=args.reporter_occurrence,
-                predicate=args.predicate,
-                source_authority=SourceAuthority(args.source_authority),
-                reviewer=args.reviewer,
-            ),
-            now=datetime.now(UTC),
+        return QuotedSubjectDecision(
+            text=args.candidate_text,
+            start=args.candidate_start,
+            reporter_occurrence_id=args.reporter_occurrence,
+            predicate=args.predicate,
+            source_authority=SourceAuthority(args.source_authority),
+            reviewer=args.reviewer,
         )
-        print(quoted.model_dump_json(indent=2))
-        return 0
 
     if not args.identity or not args.identity_kind or args.attribution_basis != "direct_document":
         raise EventConstructionReviewError(
@@ -5136,7 +5110,7 @@ def _review_decide(args: argparse.Namespace) -> int:
     if len(args.recipient) > 1:
         raise EventConstructionReviewError("Choose a single recipient.")
     additional = [participant(fields) for fields in args.also_subject]
-    decision = EventConstructionDecisionInput(
+    return EventConstructionDecisionInput(
         **asdict(first),
         additional_subjects=tuple(additional),
         recipient=participant(args.recipient[0]) if args.recipient else None,
@@ -5146,14 +5120,28 @@ def _review_decide(args: argparse.Namespace) -> int:
         attribution_basis=AttributionBasis(args.attribution_basis),
         reviewer=args.reviewer,
     )
+
+
+def _review_decide(args: argparse.Namespace) -> int:
+    """Record one reviewed construction decision for an ingested Event."""
+    from kotekomi_pipelines.event_review_workflow import record_review_decision
+
+    config = load_config(
+        config_path=args.config,
+        ledger_path_override=None,
+        archive_path_override=None,
+    )
     review = record_review_decision(
         ledger_path=config.ledger_path,
         archive_path=config.archive_path,
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
-        decision=decision,
+        decision=lambda packet: _choose_event_review_decision(args, packet),
         now=datetime.now(UTC),
     )
+    if args.reporter_occurrence is not None:
+        print(review.model_dump_json(indent=2))
+        return 0
     print(
         json.dumps(
             {
@@ -5161,7 +5149,7 @@ def _review_decide(args: argparse.Namespace) -> int:
                 "event_id": review.event_id,
                 **(
                     {"subjects": [s.model_dump(mode="json") for s in review.subjects]}
-                    if decision.additional_subjects
+                    if args.also_subject
                     else {
                         "subject_identity_id": review.subject_identity_id,
                         "evidence_target_id": review.evidence_target_id,

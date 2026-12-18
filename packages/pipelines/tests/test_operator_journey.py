@@ -80,16 +80,16 @@ class Journey:
             event_id=self.event_id,
         )
 
-    def decide(
-        self,
+    @staticmethod
+    def decision(
         packet: EventReviewPacket,
         *,
         predicate: str = "shared",
         reviewer: str = "operator",
         identity_kind: IdentityOccurrenceKind = IdentityOccurrenceKind.ORGANIZATION,
-    ):
+    ) -> EventConstructionDecisionInput:
         candidate = packet.candidates[0]
-        decision = EventConstructionDecisionInput(
+        return EventConstructionDecisionInput(
             candidate_start=candidate.start,
             candidate_end=candidate.end,
             exact_text=candidate.exact_text,
@@ -103,12 +103,23 @@ class Journey:
             attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
             reviewer=reviewer,
         )
+
+    def decide(
+        self,
+        packet: EventReviewPacket,
+        *,
+        predicate: str = "shared",
+        reviewer: str = "operator",
+        identity_kind: IdentityOccurrenceKind = IdentityOccurrenceKind.ORGANIZATION,
+    ):
         return record_review_decision(
             ledger_path=self.ledger,
             archive_path=self.archive,
             ingestion_run_id=self.run_id,
             event_id=self.event_id,
-            decision=decision,
+            decision=self.decision(
+                packet, predicate=predicate, reviewer=reviewer, identity_kind=identity_kind
+            ),
             now=NOW,
         )
 
@@ -252,6 +263,33 @@ def test_packet_refuses_a_misbound_saved_hold(
 
     assert journey.ledger.read_bytes() == original_ledger
     assert path.read_bytes() == original_record
+
+
+def test_decision_refuses_token_evidence_changed_after_candidate_selection(
+    journey: Journey,
+) -> None:
+    before = journey.ledger.read_bytes()
+
+    def choose(packet: EventReviewPacket) -> EventConstructionDecisionInput:
+        decision = journey.decision(packet)
+        path = journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
+        artifact = json.loads(path.read_bytes())
+        subject = next(t for t in artifact["tokens"] if t["start"] == decision.candidate_start)
+        assert subject["dependency_relation"] == "nsubj"
+        subject["dependency_relation"] = "obl"
+        path.write_text(json.dumps(artifact), encoding="utf-8")
+        return decision
+
+    with pytest.raises(EventConstructionReviewError, match="evidence changed while preparing"):
+        record_review_decision(
+            ledger_path=journey.ledger,
+            archive_path=journey.archive,
+            ingestion_run_id=journey.run_id,
+            event_id=journey.event_id,
+            decision=choose,
+            now=NOW,
+        )
+    assert journey.ledger.read_bytes() == before
 
 
 def test_decision_accepts_prerequisites_and_is_idempotent(journey: Journey) -> None:

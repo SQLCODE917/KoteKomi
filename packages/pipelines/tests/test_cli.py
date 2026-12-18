@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -311,14 +311,11 @@ def test_review_decide_requires_one_matching_occurrence(
     def fake_config(**_: object) -> PipelineConfig:
         return _review_decide_config(tmp_path)
 
-    def fake_packet(**_: object) -> EventReviewPacket:
-        return repeated
-
-    def reject_record(**_: object) -> None:
+    def reject_record(*, decision: Callable[[EventReviewPacket], object], **_: object) -> None:
+        decision(repeated)
         pytest.fail("invalid selection reached storage")
 
     monkeypatch.setattr(cli, "load_config", fake_config)
-    monkeypatch.setattr(event_review_workflow, "build_event_review_packet", fake_packet)
     monkeypatch.setattr(event_review_workflow, "record_review_decision", reject_record)
     assert repeated.select_candidate("Amodei", 0) == first
     assert repeated.select_candidate("Amodei", start) == second
@@ -374,22 +371,11 @@ def test_review_decide_classification_rejects_unsupported_values_before_access(
         accessed.append("config")
         raise AssertionError("configuration accessed before argument validation")
 
-    def reject_packet(
-        *,
-        ledger_path: Path,
-        archive_path: Path,
-        ingestion_run_id: str,
-        event_id: str,
-    ) -> EventReviewPacket:
-        accessed.append("packet")
-        raise AssertionError("review packet accessed before argument validation")
-
     def reject_record(**_: object) -> EventConstructionReview:
         accessed.append("record")
         raise AssertionError("review storage accessed before argument validation")
 
     monkeypatch.setattr(cli, "load_config", reject_config)
-    monkeypatch.setattr(event_review_workflow, "build_event_review_packet", reject_packet)
     monkeypatch.setattr(event_review_workflow, "record_review_decision", reject_record)
 
     for flag, value in (
@@ -421,17 +407,19 @@ def test_review_decide_classification_preserves_valid_command_arguments(
         archive_path: Path,
         ingestion_run_id: str,
         event_id: str,
-        decision: EventConstructionDecisionInput,
+        decision: Callable[[EventReviewPacket], event_review_workflow.ReviewDecision],
         now: datetime,
     ) -> EventConstructionReview:
-        captured.append((ingestion_run_id, event_id, decision))
+        selected = decision(_review_decide_packet())
+        assert isinstance(selected, EventConstructionDecisionInput)
+        captured.append((ingestion_run_id, event_id, selected))
         return cast(
             EventConstructionReview,
             SimpleNamespace(
                 id="ecr_fixture",
                 event_id=event_id,
                 subject_identity_id="act_fixture",
-                predicate=decision.predicate,
+                predicate=selected.predicate,
                 predicate_phrase=None,
                 recipient=None,
                 evidence_target_id="evt_fixture",
@@ -441,11 +429,7 @@ def test_review_decide_classification_preserves_valid_command_arguments(
     def fake_config(**_: object) -> PipelineConfig:
         return _review_decide_config(tmp_path)
 
-    def fake_packet(**_: object) -> EventReviewPacket:
-        return _review_decide_packet()
-
     monkeypatch.setattr(cli, "load_config", fake_config)
-    monkeypatch.setattr(event_review_workflow, "build_event_review_packet", fake_packet)
     monkeypatch.setattr(event_review_workflow, "record_review_decision", capture_decision)
 
     assert main(_review_decide_arguments()) == 0
