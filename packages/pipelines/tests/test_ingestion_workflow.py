@@ -283,16 +283,29 @@ def test_live_session_receives_final_composition_outcomes(
     assert statuses <= {"held", "composed"}
 
 
-def test_post_capture_composition_failure_is_a_typed_terminal_fact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Composition exception after capture preserves the run and the exit code."""
+@pytest.fixture(scope="module")
+def post_capture_failure(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, _RecordingConnection]:
+    """Capture the real worker state when Composition raises after intake."""
     from kotekomi_pipelines import ingestion_workflow
 
-    _install_fixtures(monkeypatch)
-    monkeypatch.setattr(ingestion_workflow, "compose_ingested_run", _raise_composition_outage)
-    connection = _run_worker(tmp_path / "worker", monkeypatch)
-    state = tmp_path / "worker" / "state"
+    root = tmp_path_factory.mktemp("post-capture-failure")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _install_fixtures(monkeypatch)
+        monkeypatch.setattr(ingestion_workflow, "compose_ingested_run", _raise_composition_outage)
+        connection = _run_worker(root, monkeypatch)
+    return root / "state", connection
+
+
+def test_post_capture_composition_failure_is_a_typed_terminal_fact(
+    tmp_path: Path,
+    post_capture_failure: tuple[Path, _RecordingConnection],
+) -> None:
+    """A Composition exception after capture preserves the run and the exit code."""
+    retained_state, connection = post_capture_failure
+    worker = tmp_path / "worker"
+    state = shutil.copytree(retained_state, worker / "state")
     paragraphs = load_paragraph_inputs(state / "kotekomi.db", state / "archive")
     terminal = json.loads(connection.frames[-1])
 
@@ -308,13 +321,13 @@ def test_post_capture_composition_failure_is_a_typed_terminal_fact(
         "composition_diagnostic": connection.error_text(),
         "ingestion_run_ids": _ingestion_run_ids(state / "kotekomi.db"),
         "captured_paragraphs": [(item.ordinal, item.status) for item in paragraphs],
-        "composition_outcomes": _composition_outcomes(tmp_path / "worker"),
+        "composition_outcomes": _composition_outcomes(worker),
     }
     assert connection.code() == 0
     assert "Composition pass failed: fixture composition outage" in connection.error_text()
     assert _ingestion_run_ids(state / "kotekomi.db") == ["igr_isc01_worker"]
     assert paragraphs and all(item.status == "complete" for item in paragraphs)
-    assert _composition_outcomes(tmp_path / "worker") == []
+    assert _composition_outcomes(worker) == []
 
 
 def test_persisted_composition_outcome_survives_the_token_write_failure(
@@ -510,23 +523,19 @@ def test_reused_event_reports_the_newer_saved_outcome(
     ]
 
 
-def test_composition_inspection_reopens_a_failed_run_without_writes(tmp_path: Path) -> None:
+def test_composition_inspection_reopens_a_failed_run_without_writes(
+    tmp_path: Path,
+    post_capture_failure: tuple[Path, _RecordingConnection],
+) -> None:
     """A retained post-capture failure is inspectable with no analyzer or writes."""
-    from kotekomi_pipelines import ingestion_workflow
     from kotekomi_pipelines.ingestion_composition_inspection import (
         InspectCompositionOutcomesInput,
         inspect_composition_outcomes,
     )
 
-    worker_patch = pytest.MonkeyPatch()
-    try:
-        _install_fixtures(worker_patch)
-        worker_patch.setattr(ingestion_workflow, "compose_ingested_run", _raise_composition_outage)
-        connection = _run_worker(tmp_path / "worker", worker_patch)
-    finally:
-        worker_patch.undo()
-
-    state = tmp_path / "worker" / "state"
+    retained_state, connection = post_capture_failure
+    worker = tmp_path / "worker"
+    state = shutil.copytree(retained_state, worker / "state")
     assert json.loads(connection.frames[-1])["composition_failure"]["diagnostic"] == (
         "fixture composition outage"
     )
@@ -540,7 +549,7 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(tmp_path: Pa
     run_ids_before = _ingestion_run_ids(state / "kotekomi.db")
     archive_before = _archive_hashes(state / "archive")
     ledger_before = hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest()
-    outcomes_before = _composition_outcomes(tmp_path / "worker")
+    outcomes_before = _composition_outcomes(worker)
     assert outcomes_before == []
 
     out, err = io.StringIO(), io.StringIO()
@@ -548,7 +557,7 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(tmp_path: Pa
         code = cli.main(
             [
                 "--config",
-                str(_config(tmp_path / "worker")),
+                str(_config(worker)),
                 "ingestions",
                 "composition",
                 "igr_isc01_worker",
@@ -579,4 +588,4 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(tmp_path: Pa
     assert _ingestion_run_ids(state / "kotekomi.db") == run_ids_before
     assert _archive_hashes(state / "archive") == archive_before
     assert hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest() == ledger_before
-    assert _composition_outcomes(tmp_path / "worker") == outcomes_before
+    assert _composition_outcomes(worker) == outcomes_before
