@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any, cast
 
@@ -284,38 +285,40 @@ def _profile(paragraph: Any) -> Any:
     )
 
 
-def test_ingestion_extraction_is_interface_independent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Characterization: extraction outcomes already match across interfaces."""
-    _install_fixtures(monkeypatch)
-    roots = {name: tmp_path / name for name in ("cli", "plain", "worker")}
+@pytest.fixture(scope="module")
+def fresh_interface_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("fresh-interface-parity")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _install_fixtures(monkeypatch)
+        assert _run_cli(root / "cli") == 0, "batch CLI ingestion failed"
+        assert _run_plain_live(root / "plain") == 0, "plain live ingestion failed"
+        assert _run_worker(root / "worker", monkeypatch).code() == 0, "Textual worker failed"
+    return root
 
-    assert _run_cli(roots["cli"]) == 0
-    assert _run_plain_live(roots["plain"]) == 0
-    assert _run_worker(roots["worker"], monkeypatch).code() == 0
 
-    baseline = _extraction_outcomes(roots["cli"])
-    assert baseline
-    assert _extraction_outcomes(roots["plain"]) == baseline
-    assert _extraction_outcomes(roots["worker"]) == baseline
+@pytest.fixture
+def fresh_interface_root(tmp_path: Path, fresh_interface_states: Path) -> Path:
+    """Give each comparison its own Ledger and Archive from the three fresh runs."""
+    for name in ("cli", "plain", "worker"):
+        shutil.copytree(fresh_interface_states / name / "state", tmp_path / name / "state")
+    return tmp_path
+
+
+def test_ingestion_extraction_is_interface_independent(fresh_interface_root: Path) -> None:
+    baseline = _extraction_outcomes(fresh_interface_root / "cli")
+    assert any(labels for _, labels in baseline), "batch CLI must realize an Event"
+    for name in ("plain", "worker"):
+        assert _extraction_outcomes(fresh_interface_root / name) == baseline, name
 
 
 def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_interface_root: Path,
 ) -> None:
     """ISC-01-A/B: presentation mode must not change persisted composition."""
-    _install_fixtures(monkeypatch)
-    roots = {name: tmp_path / name for name in ("cli", "plain", "worker")}
-
-    assert _run_cli(roots["cli"]) == 0
-    assert _run_plain_live(roots["plain"]) == 0
-    assert _run_worker(roots["worker"], monkeypatch).code() == 0
-
-    baseline = _composition_outcomes(roots["worker"])
+    baseline = _composition_outcomes(fresh_interface_root / "worker")
     assert baseline, "the Textual worker already persists composition outcomes"
-    assert _composition_outcomes(roots["cli"]) == baseline
-    assert _composition_outcomes(roots["plain"]) == baseline
+    for name in ("cli", "plain"):
+        assert _composition_outcomes(fresh_interface_root / name) == baseline, name
 
 
 def test_live_session_receives_final_composition_outcomes(
