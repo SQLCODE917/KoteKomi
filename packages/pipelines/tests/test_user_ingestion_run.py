@@ -370,50 +370,25 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config_path = saved_pdf_checkpoint.root / "kotekomi.toml"
+    config_args = ["--config", str(saved_pdf_checkpoint.root / "kotekomi.toml")]
     archive_root = saved_pdf_checkpoint.root / "state" / "archive"
     coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
     report = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
     ledger_path = saved_pdf_checkpoint.root / "state" / "kotekomi.db"
     with sqlite_ledger_transaction(ledger_path) as repository:
-        ingestion = repository.list_ingestion_runs()[0]
-        model_run_ids = tuple(item.id for item in repository.list_model_runs())
+        (ingestion,) = repository.list_ingestion_runs()
+        model_run_count = len(repository.list_model_runs())
+    run_args = ["--ingestion-run", ingestion.id]
 
-    assert (
-        main(
-            [
-                "--config",
-                str(config_path),
-                "ingestions",
-                "show",
-                ingestion.id,
-                "--format",
-                "json",
-            ]
-        )
-        == 0
-    )
+    assert main([*config_args, "ingestions", "show", ingestion.id, "--format", "json"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["ingestion_run_id"] == ingestion.id
     assert summary["analysis_state"] == "complete"
     assert summary["required_paragraph_count"] == report.required_paragraph_count
-    assert summary["model_run_count"] == len(model_run_ids)
+    assert summary["model_run_count"] == model_run_count
     assert "source_text" not in summary
 
-    assert (
-        main(
-            [
-                "--config",
-                str(config_path),
-                "ingestions",
-                "artifacts",
-                ingestion.id,
-                "--format",
-                "jsonl",
-            ]
-        )
-        == 0
-    )
+    assert main([*config_args, "ingestions", "artifacts", ingestion.id, "--format", "jsonl"]) == 0
     evidence = tuple(json.loads(line) for line in capsys.readouterr().out.splitlines() if line)
     assert any(item["record_type"] == "HybridDocumentCoverageReport" for item in evidence)
     assert any(item["record_type"] == "ModelRunOutput" for item in evidence)
@@ -421,14 +396,12 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
     assert (
         main(
             [
-                "--config",
-                str(config_path),
+                *config_args,
                 "model",
                 "runs",
-                "--ingestion-run",
-                ingestion.id,
+                *run_args,
                 "--limit",
-                str(len(model_run_ids)),
+                str(model_run_count),
                 "--format",
                 "json",
             ]
@@ -436,23 +409,9 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
         == 0
     )
     model_history = json.loads(capsys.readouterr().out)
-    assert len(model_history["model_runs"]) == len(model_run_ids)
+    assert len(model_history["model_runs"]) == model_run_count
 
-    assert (
-        main(
-            [
-                "--config",
-                str(config_path),
-                "extraction",
-                "traces",
-                "--ingestion-run",
-                ingestion.id,
-                "--format",
-                "jsonl",
-            ]
-        )
-        == 0
-    )
+    assert main([*config_args, "extraction", "traces", *run_args, "--format", "jsonl"]) == 0
     traces = tuple(json.loads(line) for line in capsys.readouterr().out.splitlines() if line)
     assert traces
     assert all(item["authority"] == "derived_diagnostic" for item in traces)
