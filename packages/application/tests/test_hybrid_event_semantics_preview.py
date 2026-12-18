@@ -50,6 +50,7 @@ from kotekomi_application import (
     canonical_hybrid_event_semantics_preview_bytes,
     canonical_hybrid_event_trigger_preview_bytes,
     generation_parameters_digest,
+    load_hybrid_proposal_plan,
     model_identity_snapshot_digest,
     run_hybrid_event_semantics_preview,
     run_hybrid_event_trigger_preview,
@@ -73,6 +74,7 @@ from kotekomi_application.hybrid_event_triggers import (
 )
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_mention_preview import HybridMentionArchive, HybridMentionLedger
+from kotekomi_application.hybrid_proposed_changes import publish_hybrid_proposal_plan
 from kotekomi_application.hybrid_reference_preview import (
     HybridReferenceArchive,
     HybridReferenceLedger,
@@ -974,6 +976,44 @@ def test_source_bound_event_reaches_review_without_accepted_state() -> None:
     assert not ledger.actors
     assert not ledger.organizations
     assert not ledger.events
+
+
+def test_proposal_replay_uses_the_trigger_checked_by_hp6(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "Events\nHegseth has publicly rebuked Amodei."
+    mentions = (("Hegseth", "person"), ("Amodei", "person"))
+    runtime = _Runtime(
+        mentions=mentions, trigger_output=b"event: o4 | public_rebuke\n", semantic_output=b""
+    )
+    ledger, archive, hp4 = _run_to_triggers(
+        text,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"rebuked": UniversalPartOfSpeech.VERB}),
+    )
+    hp6 = _run_source_grounding(ledger, archive, hp4, runtime)
+    assert hp6.preview.source_grounded_events
+    plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+    publish_hybrid_proposal_plan(plan, archive)
+
+    trigger_fields = {
+        name: getattr(hp4.preview, name)
+        for name in HybridEventTriggerPreview.model_fields
+        if name != "id"
+    }
+    trigger_fields["diagnostics"] = ("fixture_changed_after_read",)
+    wrong_trigger = build_hybrid_event_trigger_preview(**trigger_fields)
+    replacement = canonical_hybrid_event_trigger_preview_bytes(wrong_trigger)
+    read = archive.read_hybrid_event_trigger_preview
+
+    def read_then_replace(preview_id: str) -> bytes:
+        payload = read(preview_id)
+        archive.trigger_previews[preview_id] = replacement
+        return payload
+
+    monkeypatch.setattr(archive, "read_hybrid_event_trigger_preview", read_then_replace)
+    assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+    with pytest.raises(ValueError, match="Event-trigger Preview identity"):
+        load_hybrid_proposal_plan(plan.id, ledger, archive)
 
 
 def test_trigger_head_is_source_mapped_from_one_target_bound_answer() -> None:

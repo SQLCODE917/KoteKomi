@@ -1159,6 +1159,16 @@ def load_hybrid_event_semantics_preview(
     archive: HybridEventSemanticsArchive,
 ) -> HybridEventSemanticsPreview:
     """Reload canonical HP-6 evidence and replay every source selector."""
+    preview, _ = load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive)
+    return preview
+
+
+def load_hybrid_event_semantics_with_trigger(
+    preview_id: str,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+) -> tuple[HybridEventSemanticsPreview, HybridEventTriggerPreview]:
+    """Replay HP-6 evidence and return the HP-4 parent verified in that replay."""
     payload = archive.read_hybrid_event_semantics_preview(preview_id)
     preview = hybrid_event_semantics_preview_from_bytes(payload)
     if (
@@ -1209,7 +1219,7 @@ def load_hybrid_event_semantics_preview(
             build_source_grounded_event(source_event),
             evidence_by_id,
         )
-    return preview
+    return preview, parent
 
 
 def _load_context(

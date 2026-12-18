@@ -51,9 +51,8 @@ from kotekomi_application.hybrid_event_semantics import (
 )
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
-    load_hybrid_event_semantics_preview,
+    load_hybrid_event_semantics_with_trigger,
 )
-from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
@@ -705,8 +704,7 @@ def _load_lineage(
     ledger: HybridProposalLedger,
     archive: HybridProposalArchive,
 ) -> _Lineage:
-    preview = load_hybrid_event_semantics_preview(preview_id, ledger, archive)
-    hp4 = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
+    preview, hp4 = load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive)
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
     mentions = hybrid_extraction_preview_from_bytes(mention_payload)
     if (
