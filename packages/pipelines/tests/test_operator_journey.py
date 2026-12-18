@@ -8,6 +8,7 @@ Nothing here seeds composition outcomes or accepted identity occurrences.
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -121,12 +122,12 @@ class Journey:
         )
 
 
-@pytest.fixture
-def journey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Journey:
-    install_ingestion_fixtures(monkeypatch)
-    runner = Journey(tmp_path)
+def _ingest_journey(root: Path) -> Journey:
+    runner = Journey(root)
     runner.prepare()
-    result = runner.ingest()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        install_ingestion_fixtures(monkeypatch)
+        result = runner.ingest()
     assert result.ingestion_code == 0
     assert result.ingestion_run_id is not None
     runner.run_id = result.ingestion_run_id
@@ -135,8 +136,25 @@ def journey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Journey:
     return runner
 
 
-def test_normal_ingestion_persists_event_candidate_and_hold(journey: Journey) -> None:
+@pytest.fixture(scope="module")
+def terminal_journey(tmp_path_factory: pytest.TempPathFactory) -> Journey:
+    return _ingest_journey(tmp_path_factory.mktemp("terminal-operator-journey"))
+
+
+@pytest.fixture
+def journey(tmp_path: Path, terminal_journey: Journey) -> Journey:
+    """Start each review with its own copy of the same completed ingestion."""
+    runner = Journey(tmp_path)
+    runner.prepare()
+    shutil.copytree(terminal_journey.state, runner.state)
+    runner.run_id = terminal_journey.run_id
+    runner.event_id = terminal_journey.event_id
+    return runner
+
+
+def test_normal_ingestion_persists_event_candidate_and_hold(tmp_path: Path) -> None:
     """IRA-01-B/C: prerequisites and the visible hold precede any review."""
+    journey = _ingest_journey(tmp_path)
     packet = journey.packet()
 
     assert packet.paragraph_node_id.endswith("_0012")
@@ -487,7 +505,7 @@ def test_decision_rollback_on_a_write_failure(
         raise OSError("simulated review write failure")
 
     monkeypatch.setattr(SQLiteLedgerRepository, "save_event_construction_review", fail_review)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="simulated review write failure"):
         record_review_decision(
             ledger_path=journey.ledger,
             archive_path=journey.archive,
@@ -523,7 +541,7 @@ def test_proposal_storage_failure_keeps_the_event_held(
         return original(self, record)
 
     monkeypatch.setattr(SQLiteLedgerRepository, "save_proposed_change", fail_assertion_proposal)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="simulated proposal write failure"):
         journey.recompose()
 
     stored = CompositionOutcomeStore(journey.state / "composition-outcomes").load(journey.event_id)
@@ -552,7 +570,7 @@ def test_outcome_write_failure_recovers_with_one_proposal(
         return original(self, record)
 
     monkeypatch.setattr(CompositionOutcomeStore, "save", fail_first)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="simulated outcome write failure"):
         journey.recompose()
 
     with sqlite_ledger_transaction(journey.ledger) as repository:
