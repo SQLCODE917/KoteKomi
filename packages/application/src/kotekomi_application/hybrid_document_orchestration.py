@@ -803,7 +803,7 @@ def close_hybrid_document_ingestion(
         if receipt_sha256 != record.receipt_sha256:
             raise ValueError("HP-8 closure Paragraph Receipt does not match its coverage digest.")
         receipts.append(validated.receipt)
-        model_runs_by_paragraph.append(_stage_model_runs(validated.stage_outputs))
+        model_runs_by_paragraph.append(hybrid_stage_model_runs(validated.stage_outputs))
     run_id = _content_id("arn", {"coverage_report_id": report.id})
     existing_run = ledger.get_analysis_run(run_id)
     existing_items = (
@@ -1117,9 +1117,10 @@ def read_hybrid_stage_output(
     return raw, parsed
 
 
-def _stage_model_runs(
+def hybrid_stage_model_runs(
     outputs: Mapping[HybridStageId, object],
 ) -> tuple[tuple[HybridStageId, str], ...]:
+    """Read ModelRun memberships from parsed stage outputs."""
     references: list[tuple[HybridStageId, str]] = []
     for stage_id, output in outputs.items():
         raw_model_run_ids = getattr(output, "model_run_ids", ())

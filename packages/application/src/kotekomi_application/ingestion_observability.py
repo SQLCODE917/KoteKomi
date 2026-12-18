@@ -39,6 +39,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentCoverageReport,
     HybridDocumentLedger,
     HybridStageDisposition,
+    hybrid_stage_model_runs,
     load_hybrid_document_coverage_with_stages,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
@@ -525,13 +526,9 @@ def _load_hybrid_evidence(
             traces.extend(output_traces)
             if isinstance(output, StandingFactPlan):
                 proposal_plans.append(output)
-            raw_model_run_ids = getattr(output, "model_run_ids", ())
-            if not isinstance(raw_model_run_ids, tuple):
-                raise ValueError("Hybrid stage output ModelRun IDs are invalid.")
-            candidate_model_run_ids = cast(tuple[object, ...], raw_model_run_ids)
-            if not all(isinstance(item, str) for item in candidate_model_run_ids):
-                raise ValueError("Hybrid stage output ModelRun IDs are invalid.")
-            model_run_ids.update(cast(tuple[str, ...], candidate_model_run_ids))
+        model_run_ids.update(
+            model_run_id for _, model_run_id in hybrid_stage_model_runs(stage_outputs)
+        )
     # Coverage replay and the receipt digests bind these Plans to the selected run.
     plans = tuple(proposal_plans)
     reconciliation = build_document_entity_reconciliation_preview(
