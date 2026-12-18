@@ -123,6 +123,22 @@ def _receipt_with_altered_diagnostics(payload: bytes) -> bytes:
     )
 
 
+async def _expect_receipt_refusal(
+    terminal: int, path: Path, diagnostic: str, *, noncanonical: bool = False
+) -> bytes:
+    original = path.read_bytes()
+    damaged = original + b"\n" if noncanonical else _receipt_with_altered_diagnostics(original)
+    try:
+        path.write_bytes(damaged)
+        os.write(terminal, b"r")
+        await asyncio.to_thread(
+            _expect_terminal, terminal, "Saved evidence unavailable", diagnostic
+        )
+    finally:
+        path.write_bytes(original)
+    return original
+
+
 def _pause_before_later_paragraphs(
     gates: tuple[tuple[ProcessGate, ProcessGate], ...],
     request: IngestionProcessRequest,
@@ -385,23 +401,16 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 receipt_path = (
                     archive / "extraction" / "paragraph-receipts" / f"{checkpoint.receipt_id}.json"
                 )
-                raw_receipt = receipt_path.read_bytes()
+                raw_receipt = await _expect_receipt_refusal(
+                    terminal,
+                    receipt_path,
+                    "Paragraph receipt digest does not match the Run checkpoint",
+                )
                 assert hashlib.sha256(raw_receipt).hexdigest() == checkpoint.receipt_sha256
-                try:
-                    receipt_path.write_bytes(_receipt_with_altered_diagnostics(raw_receipt))
-                    os.write(terminal, b"r")
-                    await asyncio.to_thread(
-                        _expect_terminal,
-                        terminal,
-                        "Saved evidence unavailable",
-                        "Paragraph receipt digest does not match the Run checkpoint",
-                    )
-                    os.write(terminal, b"c")
-                    await asyncio.to_thread(
-                        _expect_terminal, terminal, "No verified paragraph is available to copy."
-                    )
-                finally:
-                    receipt_path.write_bytes(raw_receipt)
+                os.write(terminal, b"c")
+                await asyncio.to_thread(
+                    _expect_terminal, terminal, "No verified paragraph is available to copy."
+                )
                 assert process.process is not None and process.process.is_alive()
                 assert not app.finished and not resume.is_set()
                 with sqlite_ledger_transaction(ledger, create=False) as repository:
@@ -432,18 +441,12 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 )
                 await asyncio.to_thread(_browse_two_paragraphs, terminal, *witness)
                 active_sibling = receipt_path.with_name(f"{second_link.receipt_id}.json")
-                active_sibling_bytes = active_sibling.read_bytes()
-                try:
-                    active_sibling.write_bytes(active_sibling_bytes + b"\n")
-                    os.write(terminal, b"r")
-                    await asyncio.to_thread(
-                        _expect_terminal,
-                        terminal,
-                        "Saved evidence unavailable",
-                        "Paragraph Receipt does not use canonical encoding",
-                    )
-                finally:
-                    active_sibling.write_bytes(active_sibling_bytes)
+                active_sibling_bytes = await _expect_receipt_refusal(
+                    terminal,
+                    active_sibling,
+                    "Paragraph Receipt does not use canonical encoding",
+                    noncanonical=True,
+                )
                 os.write(terminal, b"r")
                 await asyncio.to_thread(
                     _expect_terminal, terminal, "Ledger recorded the Run as running", *witness
@@ -487,20 +490,12 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             assert retained[0].text == first.profile.text and artifact in retained[0].artifacts
             settled_ledger_bytes = ledger.read_bytes()
             sibling_context = retained[1].context
-            assert sibling_context is not None and sibling_context.receipt_id is not None
-            sibling_receipt = receipt_path.with_name(f"{sibling_context.receipt_id}.json")
-            sibling_bytes = sibling_receipt.read_bytes()
-            try:
-                sibling_receipt.write_bytes(_receipt_with_altered_diagnostics(sibling_bytes))
-                os.write(terminal, b"r")
-                await asyncio.to_thread(
-                    _expect_terminal,
-                    terminal,
-                    "Saved evidence unavailable",
-                    "Paragraph receipt digest does not match coverage",
-                )
-            finally:
-                sibling_receipt.write_bytes(sibling_bytes)
+            assert (
+                sibling_context is not None and sibling_context.receipt_id == second_link.receipt_id
+            )
+            await _expect_receipt_refusal(
+                terminal, active_sibling, "Paragraph receipt digest does not match coverage"
+            )
             os.write(terminal, b"r")
             await asyncio.to_thread(
                 _expect_terminal, terminal, "Run settled", "Paragraph 2/3", *second_witness
