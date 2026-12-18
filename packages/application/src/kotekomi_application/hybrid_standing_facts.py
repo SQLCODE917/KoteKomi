@@ -68,10 +68,7 @@ from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
 )
-from kotekomi_application.hybrid_event_semantics_preview import (
-    HybridEventSemanticsLedger,
-    load_hybrid_event_semantics_preview,
-)
+from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
 from kotekomi_application.hybrid_event_trigger_preview import (
     load_hybrid_event_trigger_preview,
     source_occurrences,
@@ -1046,8 +1043,7 @@ def _load_context(
     archive: HybridStandingFactArchive,
 ) -> _SourceContext:
     parent = load_hybrid_proposal_plan(parent_plan_id, ledger, archive)
-    replay_ledger = cast(HybridEventSemanticsLedger, ledger)
-    hp6 = load_hybrid_event_semantics_preview(parent.parent_preview_id, replay_ledger, archive)
+    hp6 = load_hybrid_event_semantics_preview(parent.parent_preview_id, ledger, archive)
     hp4 = load_hybrid_event_trigger_preview(hp6.parent_preview_id, archive)
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
     mentions = hybrid_extraction_preview_from_bytes(mention_payload)

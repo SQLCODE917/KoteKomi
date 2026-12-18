@@ -44,6 +44,7 @@ from kotekomi_application.context_planning import (
     verify_context_manifest,
 )
 from kotekomi_application.evidence_targets import (
+    EvidenceTargetReplayLedger,
     validate_evidence_target_record,
     verify_evidence_target,
 )
@@ -1154,7 +1155,7 @@ def publish_hybrid_event_semantics_preview(
 
 def load_hybrid_event_semantics_preview(
     preview_id: str,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
 ) -> HybridEventSemanticsPreview:
     """Reload canonical HP-6 evidence and replay every source selector."""
