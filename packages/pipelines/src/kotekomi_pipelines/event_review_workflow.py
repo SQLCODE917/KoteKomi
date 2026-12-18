@@ -109,10 +109,6 @@ class _EventReviewContext:
         return head.start, head.end
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
 def role_boundary_ranges(selection: SourceGroundedSelectionResult) -> dict[str, tuple[int, int]]:
     """Return each realized role's complete selected boundary."""
     ranges: dict[str, tuple[int, int]] = {}
@@ -445,7 +441,7 @@ def _build_event_review_packet(
         representation_id=paragraph.representation_id,
         text_view_id=view.id,
         text_view_digest=view.content_digest,
-        source_text_sha256=_sha256(paragraph.text),
+        source_text_sha256=artifact.source_text_sha256,
         source_id=source_id,
         document_id=bundle.representation.document_id,
         node_start_char=paragraph.node_start_char,
