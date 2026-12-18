@@ -198,6 +198,7 @@ from kotekomi_application.semantic_references import (
 )
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_application.staged_model_extraction import (
+    ExecutionSetting,
     HybridMentionBoundaryAdjudicationTaskSchemaRegistry,
     HybridMentionInterpretationTaskSchemaRegistry,
     HybridMentionProposalTaskSchemaRegistry,
@@ -567,9 +568,23 @@ def run_hybrid_document_ingestion(
     """Run or replay every paragraph route before document reconciliation."""
     prompts = _prompt_bytes()
     runtime = build_model_task_runtime(config.model_execution)
+    profile = ContextModelProfile(
+        config.model_execution.profile_name or "lm-studio",
+        config.model_execution.context_tokens,
+        config.model_execution.max_output_tokens,
+        256,
+    )
+    generation = generation_parameters(config.model_execution)
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         plan = plan_hybrid_document(
-            _policy_input(input.representation_id, config, runtime, prompts),
+            _policy_input(
+                input.representation_id,
+                config,
+                runtime,
+                prompts,
+                profile=profile,
+                generation=generation,
+            ),
             ledger,
             archive,
         )
@@ -595,6 +610,8 @@ def run_hybrid_document_ingestion(
                     resources=resources,
                     model_run_id_factory=model_run_id_factory,
                     prompts=prompts,
+                    profile=profile,
+                    generation=generation,
                     stage_progress=stage_progress,
                     total=total,
                 )
@@ -702,6 +719,8 @@ def _run_paragraph(
     resources: _RuntimeResources,
     model_run_id_factory: ModelRunIdFactory,
     prompts: dict[str, bytes],
+    profile: ContextModelProfile,
+    generation: tuple[ExecutionSetting, ...],
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     total: int = 1,
 ) -> HybridParagraphReceipt:
@@ -713,13 +732,6 @@ def _run_paragraph(
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
     )
-    profile = ContextModelProfile(
-        config.model_execution.profile_name or "lm-studio",
-        config.model_execution.context_tokens,
-        config.model_execution.max_output_tokens,
-        256,
-    )
-    generation = generation_parameters(config.model_execution)
     stages: list[HybridParagraphStageRecord] = []
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp1 = run_hybrid_mention_preview(
@@ -1001,6 +1013,9 @@ def _policy_input(
     config: PipelineConfig,
     runtime: ModelTaskRuntime,
     prompts: dict[str, bytes],
+    *,
+    profile: ContextModelProfile,
+    generation: tuple[ExecutionSetting, ...],
 ) -> HybridPolicyManifestInput:
     identity = runtime.configured_identity
     pins = [
@@ -1101,9 +1116,9 @@ def _policy_input(
         "weights_digest": identity.weights_digest,
         "runtime": identity.runtime,
         "tokenizer_id": identity.tokenizer_id,
-        "context_tokens": config.model_execution.context_tokens,
-        "reserved_output_tokens": config.model_execution.max_output_tokens,
-        "safety_margin_tokens": 256,
+        "context_tokens": profile.model_context_limit,
+        "reserved_output_tokens": profile.reserved_output_tokens,
+        "safety_margin_tokens": profile.safety_margin_tokens,
         "timeout_seconds": config.model_execution.timeout_seconds,
     }
     proposer_identity: dict[str, JsonValue]
@@ -1134,7 +1149,7 @@ def _policy_input(
         model_identity=model_identity,
         generation_parameters=cast(
             dict[str, JsonValue],
-            {item.key: item.value for item in generation_parameters(config.model_execution)},
+            {item.key: item.value for item in generation},
         ),
         mention_proposer_identity=proposer_identity,
         entity_linker_identity=linker_identity,
