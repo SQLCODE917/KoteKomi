@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+from kotekomi_application.composition_inspection import verify_composition_event_id
 from kotekomi_application.ingestion_inspection import CompositionAnnotation
 from kotekomi_application.source_grounded_reference_composition import (
     EventCompositionRecord,
@@ -95,8 +96,7 @@ class CompositionOutcomeStore:
             except FileNotFoundError:
                 continue
             record = EventCompositionRecord.model_validate_json(raw)
-            if record.event_id != event_id:
-                raise ValueError("Composition outcome filename and Event ID disagree.")
+            verify_composition_event_id(event_id, record.event_id)
             annotations.append(
                 replace(
                     composition_annotation(record),

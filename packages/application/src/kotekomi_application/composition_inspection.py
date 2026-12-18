@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
 from kotekomi_domain import Actor, Organization, ProposedChange
@@ -24,6 +24,34 @@ INSPECTION_LAYERS = (*STAGE_ORDER, COMPOSITION_LAYER)
 
 class CompositionSourceDigestMismatchError(ValueError):
     """A saved Composition outcome belongs to different paragraph text."""
+
+
+class CompositionEventMismatchError(ValueError):
+    """A saved Composition outcome names an Event other than its file's Event."""
+
+
+def verify_composition_event_id(expected: str, actual: str) -> None:
+    if expected != actual:
+        raise CompositionEventMismatchError("Composition outcome filename and Event ID disagree.")
+
+
+def verify_composition_source_digest(expected: str, actual: str) -> None:
+    if expected != actual:
+        raise CompositionSourceDigestMismatchError(
+            "Composition inspection source digest differs from the paragraph."
+        )
+
+
+@dataclass(frozen=True)
+class EventCompositionBinding:
+    """Expected Event and exact paragraph text for a saved outcome read."""
+
+    event_id: str
+    source_text_sha256: str
+
+    def verify(self, *, event_id: str, source_text_sha256: str) -> None:
+        verify_composition_event_id(self.event_id, event_id)
+        verify_composition_source_digest(self.source_text_sha256, source_text_sha256)
 
 
 def validate_composition_outcome_handle(path: str, sha256: str) -> None:
@@ -80,10 +108,7 @@ def composition_inspection_records(
     for item in sorted(
         profile.composition, key=lambda item: (item.status != "composed", item.event_id)
     ):
-        if item.source_text_sha256 != digest:
-            raise CompositionSourceDigestMismatchError(
-                "Composition inspection source digest differs from the paragraph."
-            )
+        verify_composition_source_digest(digest, item.source_text_sha256)
         event = events.get(item.event_id)
         if event is None:
             raise ValueError("Composition inspection Event is missing from the paragraph.")

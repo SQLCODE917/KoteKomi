@@ -4897,6 +4897,7 @@ def _supplemental_fields(
 def _review_event_packet(args: argparse.Namespace) -> int:
     """Print one ingested Event's review packet."""
     from kotekomi_adapters.wikidata_candidates import read_wikidata_snapshot
+    from kotekomi_application import EventConstructionReviewError
 
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 
@@ -4905,12 +4906,16 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         ledger_path_override=None,
         archive_path_override=None,
     )
-    packet = build_event_review_packet(
-        ledger_path=config.ledger_path,
-        archive_path=config.archive_path,
-        ingestion_run_id=args.ingestion_run_id,
-        event_id=args.event_id,
-    )
+    try:
+        packet = build_event_review_packet(
+            ledger_path=config.ledger_path,
+            archive_path=config.archive_path,
+            ingestion_run_id=args.ingestion_run_id,
+            event_id=args.event_id,
+        )
+    except EventConstructionReviewError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     try:
         snapshot = (
             read_wikidata_snapshot(args.wikidata_snapshot) if args.wikidata_snapshot else None
@@ -5054,6 +5059,7 @@ def _review_decide(args: argparse.Namespace) -> int:
         archive_path=config.archive_path,
         ingestion_run_id=args.ingestion_run_id,
         event_id=args.event_id,
+        include_saved_hold=False,
     )
     from dataclasses import asdict
 

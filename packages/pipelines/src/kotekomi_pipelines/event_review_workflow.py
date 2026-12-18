@@ -38,6 +38,11 @@ from kotekomi_application import (
     validate_packet_bindings,
 )
 from kotekomi_application.clause_content import derive_clause_content
+from kotekomi_application.composition_inspection import (
+    CompositionEventMismatchError,
+    CompositionSourceDigestMismatchError,
+    EventCompositionBinding,
+)
 from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
@@ -149,6 +154,7 @@ def build_event_review_packet(
     archive_path: Path,
     ingestion_run_id: str,
     event_id: str,
+    include_saved_hold: bool = True,
 ) -> EventReviewPacket:
     """Assemble one Event's review packet from stored ingestion records."""
     context = _load_event_review_context(
@@ -157,8 +163,19 @@ def build_event_review_packet(
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
     )
+    saved_hold = (
+        _read_saved_hold(
+            ledger_path,
+            EventCompositionBinding(context.event.event_id, context.artifact.source_text_sha256),
+        )
+        if include_saved_hold
+        else None
+    )
     return _build_event_review_packet(
-        ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
+        ledger_path=ledger_path,
+        ingestion_run_id=ingestion_run_id,
+        context=context,
+        saved_hold=saved_hold,
     )
 
 
@@ -231,7 +248,11 @@ def _load_event_review_context(
 
 
 def _build_event_review_packet(
-    *, ledger_path: Path, ingestion_run_id: str, context: _EventReviewContext
+    *,
+    ledger_path: Path,
+    ingestion_run_id: str,
+    context: _EventReviewContext,
+    saved_hold: str | None = None,
 ) -> EventReviewPacket:
     """Build a packet without reloading the command's validated ingestion inputs."""
     paragraph = context.paragraph
@@ -379,8 +400,7 @@ def _build_event_review_packet(
         if inventory.exact_arguments is not None and preview_hold is None
         else None
     )
-    outcome = _outcome_for(ledger_path, event_id)
-    with sqlite_ledger_transaction(ledger_path) as repository:
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
         occurrences = repository.list_identity_occurrences()
         accepted = tuple(occurrence.identity_id for occurrence in occurrences)
@@ -396,13 +416,12 @@ def _build_event_review_packet(
         if document is None:
             raise EventConstructionReviewError("The selected Event has no archived Document.")
         source_id = document.source_id
-    persisted_hold = None if outcome is None else outcome.hold_reason
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
     hold_reason = (
         preview_hold
         if review is None and preview_hold is not None
-        else (persisted_hold if persisted_hold is not None else preview_hold)
+        else (saved_hold if saved_hold is not None else preview_hold)
     )
     candidate_phrase = None
     if head and object_range and subject_range and preview_hold is None:
@@ -483,12 +502,19 @@ def _build_event_review_packet(
     return packet
 
 
-def _outcome_for(ledger_path: Path, event_id: str) -> EventCompositionRecord | None:
+def _read_saved_hold(ledger_path: Path, binding: EventCompositionBinding) -> str | None:
     store = CompositionOutcomeStore(ledger_path.parent / "composition-outcomes")
     try:
-        return store.load(event_id)
+        outcome = store.load(binding.event_id)
     except FileNotFoundError:
         return None
+    try:
+        binding.verify(event_id=outcome.event_id, source_text_sha256=outcome.source_text_sha256)
+    except (CompositionEventMismatchError, CompositionSourceDigestMismatchError) as error:
+        raise EventConstructionReviewError(
+            f"Saved composition outcome for {binding.event_id}: {error}"
+        ) from error
+    return outcome.hold_reason
 
 
 def record_review_decision(
@@ -506,6 +532,7 @@ def record_review_decision(
         archive_path=archive_path,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
+        include_saved_hold=False,
     )
     with sqlite_ledger_transaction(ledger_path) as repository:
         if isinstance(decision, QuotedSubjectDecision):

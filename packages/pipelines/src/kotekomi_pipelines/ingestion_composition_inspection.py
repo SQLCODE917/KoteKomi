@@ -15,6 +15,11 @@ from typing import Literal
 
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import EventCompositionRecord, EventCompositionStatus
+from kotekomi_application.composition_inspection import (
+    CompositionEventMismatchError,
+    CompositionSourceDigestMismatchError,
+    EventCompositionBinding,
+)
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from pydantic import ValidationError
 
@@ -123,9 +128,12 @@ def _resolve_outcome(
         return _invalid(event_id, paragraphs, "outcome is unreadable")
     except ValidationError:
         return _invalid(event_id, paragraphs, "outcome is malformed")
-    if record.event_id != event_id:
+    binding = EventCompositionBinding(event_id, evidence[0][1])
+    try:
+        binding.verify(event_id=record.event_id, source_text_sha256=record.source_text_sha256)
+    except CompositionEventMismatchError:
         return _invalid(event_id, paragraphs, "Event ID differs from its file name")
-    if record.source_text_sha256 != evidence[0][1]:
+    except CompositionSourceDigestMismatchError:
         return _invalid(event_id, paragraphs, "source text digest differs from the paragraph")
     if record.status is EventCompositionStatus.HELD:
         assert record.hold_reason is not None

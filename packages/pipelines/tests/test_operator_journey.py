@@ -17,6 +17,7 @@ import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
+    EventCompositionRecord,
     EventCompositionStatus,
     EventConstructionDecisionInput,
     EventConstructionReviewConflict,
@@ -228,6 +229,31 @@ def test_packet_rejects_a_changed_source_text(journey: Journey) -> None:
         validate_packet_bindings(changed)
 
 
+@pytest.mark.parametrize(
+    ("changes", "diagnostic"),
+    (
+        ({"event_id": "sge_other_saved_event"}, "filename and Event ID disagree"),
+        ({"source_text_sha256": "0" * 64}, "source digest differs from the paragraph"),
+    ),
+    ids=("wrong-event", "stale-source"),
+)
+def test_packet_refuses_a_misbound_saved_hold(
+    journey: Journey, changes: dict[str, str], diagnostic: str
+) -> None:
+    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    saved = store.load(journey.event_id)
+    assert saved.hold_reason == journey.packet().hold_reason == "assertion_inputs_unavailable"
+    path = store.root / f"{journey.event_id}.json"
+    store.save_at(path, EventCompositionRecord.model_validate(saved.model_dump() | changes))
+    original_ledger, original_record = journey.ledger.read_bytes(), path.read_bytes()
+
+    with pytest.raises(EventConstructionReviewError, match=diagnostic):
+        journey.packet()
+
+    assert journey.ledger.read_bytes() == original_ledger
+    assert path.read_bytes() == original_record
+
+
 def test_decision_accepts_prerequisites_and_is_idempotent(journey: Journey) -> None:
     """IRA-03-A/B/D: one decision, one occurrence, one review on retry."""
     packet = journey.packet()
@@ -348,16 +374,25 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
 
 
 def test_recomposition_retry_keeps_one_proposal(journey: Journey) -> None:
-    """IRA-04-E: retry keeps the proposal and creates no duplicate."""
+    """Explicit recomposition restores stale readback and keeps one pending proposal."""
     packet = journey.packet()
     journey.decide(packet)
     first = journey.recompose()
+    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    store.save(first.model_copy(update={"source_text_sha256": "0" * 64}))
+    with pytest.raises(
+        EventConstructionReviewError, match="source digest differs from the paragraph"
+    ):
+        journey.packet()
     second = journey.recompose()
 
     assert first.assertion is not None and second.assertion is not None
-    assert first.assertion.id == second.assertion.id
-    proposals = journey.assertion_proposals()
-    assert len(proposals) == 1
+    assert first == second == store.load(journey.event_id)
+    (proposal,) = journey.assertion_proposals()
+    assert proposal.review_status.value == "pending"
+    assert proposal.proposed_json["stable_label"] == first.assertion.id
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        assert repository.list_assertions() == ()
 
 
 def test_recomposition_without_a_review_keeps_the_hold(journey: Journey) -> None:
