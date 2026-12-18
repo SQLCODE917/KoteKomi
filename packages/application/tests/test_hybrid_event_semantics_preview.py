@@ -79,7 +79,12 @@ from kotekomi_application.hybrid_event_triggers import (
 )
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_mention_preview import HybridMentionArchive, HybridMentionLedger
-from kotekomi_application.hybrid_proposed_changes import publish_hybrid_proposal_plan
+from kotekomi_application.hybrid_proposed_changes import (
+    _canonical_candidate_id,  # pyright: ignore[reportPrivateUsage]
+    _load_lineage,  # pyright: ignore[reportPrivateUsage]
+    _TypedTarget,  # pyright: ignore[reportPrivateUsage]
+    publish_hybrid_proposal_plan,
+)
 from kotekomi_application.hybrid_reference_preview import (
     HybridReferenceArchive,
     HybridReferenceLedger,
@@ -2352,6 +2357,26 @@ def test_proposal_replay_keeps_the_exact_witness_for_repeated_document_aliases()
         assert len(plan.decisions) == 1
         assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
         assert not ledger.accepted_state_called
+        if status is ReferenceStatus.RESOLVED:
+            # Exercise witness ranking when typing has assigned both spellings to one record.
+            typed_lineage = _load_lineage(hp6.preview.id, ledger, archive)
+            alias = next(item for item in typed_lineage.mentions.candidates if item.text == "NYT")
+            literal = next(
+                item for item in typed_lineage.mentions.candidates if item.text == "New York Times"
+            )
+            assert (
+                alias.source_segment_id == literal.source_segment_id and alias.start < literal.start
+            )
+            target = _TypedTarget("Organization", "org_fixture", {"name": literal.text}, False)
+            typed: dict[str, _TypedTarget | None] = {
+                item.id: None for item in typed_lineage.mentions.candidates
+            }
+            typed[alias.id] = target
+            typed[literal.id] = replace(target, matches_canonical_spelling=True)
+            assert (
+                _canonical_candidate_id(typed_lineage, target.record_id, typed_candidates=typed)
+                == literal.id
+            )
 
 
 def _run_to_triggers(
