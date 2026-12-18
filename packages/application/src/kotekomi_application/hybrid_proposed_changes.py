@@ -357,18 +357,23 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
         candidate.id: _typed_candidate(lineage, candidate.id, source_names)
         for candidate in lineage.mentions.candidates
     }
+    entity_changes_by_segment: dict[str, tuple[PlannedProposedChange, ...]] = {}
     for source_event in preview.source_grounded_events:
         trigger = trigger_by_id[source_event.trigger_id]
-        entity_changes = _build_source_named_entity_changes(
-            lineage=lineage,
-            source_segment_ids={source_event.source_segment_id},
-            provenance_activity_id=provenance_id,
-            source_names=source_names,
-            selected_candidate_ids=selected_candidate_ids,
-            typed_candidates=typed_candidates,
-        )
-        for entity_change in entity_changes:
-            planned_by_id[entity_change.id] = entity_change
+        segment_id = source_event.source_segment_id
+        entity_changes = entity_changes_by_segment.get(segment_id)
+        if entity_changes is None:
+            entity_changes = _build_source_named_entity_changes(
+                lineage=lineage,
+                source_segment_id=segment_id,
+                provenance_activity_id=provenance_id,
+                source_names=source_names,
+                selected_candidate_ids=selected_candidate_ids,
+                typed_candidates=typed_candidates,
+            )
+            entity_changes_by_segment[segment_id] = entity_changes
+            for entity_change in entity_changes:
+                planned_by_id[entity_change.id] = entity_change
         event_change = _build_source_grounded_event_change(
             lineage=lineage,
             source_event=source_event,
@@ -832,7 +837,7 @@ def _build_source_grounded_event_change(
 def _build_source_named_entity_changes(
     *,
     lineage: _Lineage,
-    source_segment_ids: set[str],
+    source_segment_id: str,
     provenance_activity_id: str,
     source_names: _SourceNameContext,
     selected_candidate_ids: set[str],
@@ -841,7 +846,7 @@ def _build_source_named_entity_changes(
     typed_by_id: dict[str, _TypedTarget] = {}
     for candidate in lineage.mentions.candidates:
         if (
-            candidate.source_segment_id not in source_segment_ids
+            candidate.source_segment_id != source_segment_id
             or candidate.id not in selected_candidate_ids
         ):
             continue

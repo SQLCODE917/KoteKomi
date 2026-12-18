@@ -1933,6 +1933,59 @@ def test_two_governed_events_in_one_source_segment_retain_distinct_semantics() -
         item.id for item in hp6.preview.statements if item.kind.value == "complete_proposition"
     }
 
+    target_text = {target.id: target.text for target in hp6.preview.targets}
+    role_text = {
+        assignment.frame_role_id: target_text[assignment.target_id]
+        for assignment in hp6.preview.assignments
+    }
+    assert role_text["causation.cause"] == "dispute"
+    assert role_text["investment_abandonment.disinvestor"] == "1789 Capital"
+    assert role_text["investment_abandonment.investee"] == "Anthropic"
+
+    plan = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+    changes = {change.id: change for change in plan.proposed_changes}
+    entity_ids = {
+        change.id for change in changes.values() if change.proposed_json["record_type"] != "Event"
+    }
+    assert {"Donald Trump Jr.", "1789 Capital", "Anthropic"} <= {
+        cast(str, cast(JsonObject, changes[change_id].proposed_json["record"])["name"])
+        for change_id in entity_ids
+    }
+    assert len({trace.source_segment_id for trace in plan.traces}) == 1
+    for source_event, decision, trace in zip(
+        hp6.preview.source_grounded_events, plan.decisions, plan.traces, strict=True
+    ):
+        assert trace.input_record_ids == (decision.source_grounded_event_id,) == (source_event.id,)
+        assert trace.output["decision"] == decision.model_dump(mode="json")
+        trace_changes = cast(list[JsonObject], trace.output["proposed_changes"])
+        assert {cast(str, item["id"]) for item in trace_changes} == set(
+            decision.proposed_change_ids
+        )
+        (event_change_id,) = set(decision.proposed_change_ids) - entity_ids
+        assert set(decision.proposed_change_ids) - {event_change_id} == entity_ids
+        event = changes[event_change_id].proposed_json
+        assert event["record_type"] == "Event"
+        event_record = cast(JsonObject, event["record"])
+        assert (
+            event_record["participant_actor_ids"]
+            == event_record["participant_organization_ids"]
+            == []
+        )
+        mention = cast(JsonObject, event["event_mention_evidence"])
+        expression = cast(JsonObject, mention["expression"])
+        location = cast(JsonObject, expression["location"])
+        assert expression["exact_text"] == source_event.expression_text
+        assert location["start_char"] == text.index(source_event.expression_text)
+
+    first_trace, second_trace = plan.traces
+    second_output = second_trace.model_dump(mode="json")["output"]
+    first_changes = cast(list[JsonObject], first_trace.output["proposed_changes"])
+    first_payload = cast(JsonObject, first_changes[-1]["proposed_json"])
+    first_payload.clear()
+    assert second_trace.output == second_output
+    assert all(change.proposed_json for change in plan.proposed_changes)
+    assert not ledger.accepted_state_called
+
 
 def test_composite_source_target_excludes_a_partially_contained_entity() -> None:
     text = "Events\n1789 Capital abandoned an Anthropic investment."
