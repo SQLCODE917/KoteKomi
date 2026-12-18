@@ -233,23 +233,35 @@ def test_conflicting_alias_lineage_remains_a_reviewable_singleton() -> None:
 
 
 def test_actor_and_organization_with_same_label_remain_separate() -> None:
-    plan = _plan(
-        ordinal=1,
-        changes=(
-            _actor_change("act_" + "1" * 24, 0, "Anthropic"),
-            _organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),
-        ),
+    originals = {
+        "Actor": _actor_change("act_" + "2" * 24, TEXT.rindex("Anthropic"), "Anthropic", ordinal=2),
+        "Organization": _organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),
+    }
+    parents = (
+        _plan(ordinal=1, changes=(originals["Organization"],)),
+        _plan(ordinal=2, changes=(originals["Actor"],)),
     )
+    ledger = cast(HybridProposalLedger, _Ledger())
 
-    preview = build_document_entity_reconciliation_preview(
-        (plan,), cast(HybridProposalLedger, _Ledger())
-    )
+    preview = build_document_entity_reconciliation_preview(parents, ledger)
+    plan = build_reconciled_document_proposal_plan(preview, parents, ledger)
 
     assert {(item.record_type, item.preferred_name) for item in preview.clusters} == {
         ("Actor", "Anthropic"),
         ("Organization", "Anthropic"),
     }
     assert preview.diagnostics == ("entity_type_conflict:anthropic:Actor,Organization",)
+    assert len(plan.proposed_changes) == 2
+    for change in plan.proposed_changes:
+        original = originals[cast(str, change.proposed_json["record_type"])]
+        reconciliation = cast(dict[str, JsonValue], change.proposed_json["identity_reconciliation"])
+        assert reconciliation["mention_evidence"] == [original.proposed_json["evidence"]]
+        assert reconciliation["member_hybrid_lineage"] == [
+            {
+                "proposed_change_id": original.id,
+                "hybrid_lineage": original.proposed_json["hybrid_lineage"],
+            }
+        ]
 
 
 def test_unique_document_local_actor_suffix_reconciles_with_a_full_name() -> None:

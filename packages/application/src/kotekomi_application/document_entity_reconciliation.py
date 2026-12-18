@@ -577,6 +577,7 @@ def build_reconciled_document_proposal_plan(
     ):
         raise ValueError("HP-9 Preview does not match its parent Plans.")
     raw_changes = _unique_raw_changes(plans)
+    justification_by_id = {item.id: item for item in preview.justifications}
     cluster_by_member = {
         proposed_change_id: cluster
         for cluster in preview.clusters
@@ -593,7 +594,9 @@ def build_reconciled_document_proposal_plan(
     final_changes: list[PlannedProposedChange] = []
     for cluster in preview.clusters:
         members = tuple(raw_changes[item] for item in cluster.member_proposed_change_ids)
-        proposed_json = _cluster_proposed_json(cluster, members, preview, record_mapping)
+        proposed_json = _cluster_proposed_json(
+            cluster, members, justification_by_id[cluster.justification_id], preview, record_mapping
+        )
         final_changes.append(_planned_change(provenance_id, members[0], proposed_json))
     for change in raw_changes.values():
         record_type = change.proposed_json.get("record_type")
@@ -975,17 +978,13 @@ def _decision_trace(
 def _cluster_proposed_json(
     cluster: EntityIdentityCluster,
     members: tuple[PlannedProposedChange, ...],
+    justification: IdentityMatchJustification,
     preview: DocumentEntityReconciliationPreview,
     record_mapping: dict[str, str],
 ) -> dict[str, JsonValue]:
-    evidence_by_proposal = {
-        item.proposed_change_id: item.evidence
-        for justification in preview.justifications
-        for item in justification.evidence
-    }
     member_evidence = tuple(
         sorted(
-            (evidence_by_proposal[item.id] for item in members),
+            (item.evidence for item in justification.evidence),
             key=lambda item: (
                 item.location.text_view_id,
                 item.location.start_char,
@@ -1034,13 +1033,6 @@ def _cluster_proposed_json(
         dict[str, JsonValue], record.model_dump(mode="json", exclude={"created_at", "updated_at"})
     )
     decisions = tuple(item for item in preview.decisions if item.cluster_id == cluster.id)
-    lineages = tuple(
-        {
-            "proposed_change_id": item.id,
-            "hybrid_lineage": cast(dict[str, JsonValue], item.proposed_json["hybrid_lineage"]),
-        }
-        for item in members
-    )
     return cast(
         dict[str, JsonValue],
         {
@@ -1058,7 +1050,13 @@ def _cluster_proposed_json(
                 "mention_evidence": [
                     cast(JsonValue, item.model_dump(mode="json")) for item in member_evidence
                 ],
-                "member_hybrid_lineage": list(lineages),
+                "member_hybrid_lineage": [
+                    {
+                        "proposed_change_id": item.proposed_change_id,
+                        "hybrid_lineage": item.hybrid_lineage,
+                    }
+                    for item in justification.evidence
+                ],
                 "observed_names": list(cluster.observed_names),
                 "observed_organization_types": list(cluster.observed_organization_types),
             },
