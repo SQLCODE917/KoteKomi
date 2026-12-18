@@ -47,6 +47,12 @@ An unrelated timeout must not satisfy a provider-failure assertion, and a fresh 
 Inspect which path and failure the assertion reaches; use a focused negative control when reading leaves that uncertain.
 This reasoning belongs beside the existing criterion or test, not in another report or mandatory mutation framework.
 
+When touching a feature or adding a regression, map the tests that reach the changed behavior if their overlap could affect what you keep.
+Identify a realistic fault each test would catch and keep the least costly test that proves each behavior.
+Keep tests for distinct boundary guarantees even when they execute the same code.
+Explain any net growth or retirement in the existing handoff.
+Use test line counts, fixture and mock dependencies, meaningful runtime measurements, and the files a future change would touch.
+
 Reuse existing regressions for preserved behavior and independently established expected values.
 Stop adding tests when the changed contracts have discriminating evidence and affected regressions pass.
 Broaden or repeat checks only for subsequent changes, failures, or a concrete uncovered risk; required final checks still apply.

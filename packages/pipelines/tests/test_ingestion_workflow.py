@@ -431,23 +431,22 @@ def test_composition_readback_failure_keeps_the_original_diagnostic(
     )
 
 
-def test_stored_replay_starts_no_ingestion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stored_replay_starts_no_ingestion(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """ISC-01-D: stored replay stays read-only and starts no ingestion."""
-    _install_fixtures(monkeypatch)
-    root = tmp_path / "plain"
-    assert _run_plain_live(root) == 0
-    state = root / "state"
-    before = sorted(path.name for path in state.iterdir())
-    run_count = _ingestion_run_count(state / "kotekomi.db")
+    from packages.pipelines.tests.test_ipi_production_promotion import _seed_capture
+    from packages.pipelines.tests.test_operator_journey import Journey
 
-    assert live.main(["--state-root", str(state), "--plain"]) == 0
+    journey = Journey(tmp_path)
+    _seed_capture(journey)
+    before = sorted(journey.state.rglob("*"))
 
-    assert sorted(path.name for path in state.iterdir()) == before
-    assert _ingestion_run_count(state / "kotekomi.db") == run_count
+    assert live.main(["--state-root", str(journey.state), "--plain"]) == 0
 
-
-def _ingestion_run_count(ledger_path: Path) -> int:
-    return len(_ingestion_run_ids(ledger_path))
+    assert "└─ Mention" in capsys.readouterr().out
+    assert sorted(journey.state.rglob("*")) == before
+    assert _ingestion_run_ids(journey.ledger) == [journey.run_id]
 
 
 def _ingestion_run_ids(ledger_path: Path) -> list[str]:
