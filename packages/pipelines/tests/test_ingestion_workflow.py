@@ -14,19 +14,28 @@ import io
 import json
 import os
 import shutil
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
+from kotekomi_adapters.extraction_view.execution import send_event
+from kotekomi_adapters.extraction_view.render import render_live_block
 from kotekomi_application import (
     EventCompositionRecord,
     EventCompositionStatus,
 )
-from kotekomi_application.ingestion_execution import IngestionProcessRequest
+from kotekomi_application.ingestion_execution import (
+    IngestionProcessRequest,
+    ParagraphEvent,
+    ProcessEvent,
+)
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
+from kotekomi_domain import IngestionRunStatus
 from kotekomi_pipelines import cli
-from kotekomi_pipelines.replay_reader import live
+from kotekomi_pipelines.replay_reader import ingestion_worker, live
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
@@ -268,6 +277,47 @@ def test_live_session_receives_final_composition_outcomes(
     assert statuses <= {"held", "composed"}
 
 
+@pytest.mark.parametrize("interface", ["plain", "worker"])
+def test_snapshot_delivery_error_leaves_ingestion_captured(
+    interface: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_fixtures(monkeypatch)
+    if interface == "plain":
+
+        def fail_render(*_args: object) -> str:
+            monkeypatch.setattr(live, "render_live_block", render_live_block)
+            raise ValueError("fixture paragraph render failure")
+
+        monkeypatch.setattr(live, "render_live_block", fail_render)
+        assert _run_plain_live(tmp_path) == 0
+        output = capsys.readouterr()
+        assert output.err == "Presentation error: fixture paragraph render failure\n"
+        assert "[CAPTURED]" in output.out
+    else:
+
+        def fail_paragraph_frame(connection: Connection, event: ProcessEvent) -> None:
+            if isinstance(event, ParagraphEvent):
+                monkeypatch.setattr(ingestion_worker, "send_event", send_event)
+                raise OSError("fixture paragraph delivery failure")
+            send_event(connection, event)
+
+        monkeypatch.setattr(ingestion_worker, "send_event", fail_paragraph_frame)
+        result = _run_worker(tmp_path, monkeypatch)
+        assert result.code() == 0
+        assert result.error_text() == "Presentation error: fixture paragraph delivery failure"
+        assert any(snapshot.profile.composition for snapshot in result.snapshots())
+
+    state = tmp_path / "state"
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as repository:
+        (run,) = repository.list_ingestion_runs()
+    assert run.status is IngestionRunStatus.CAPTURED
+    assert any(events for _, events in _extraction_outcomes(tmp_path))
+    assert _composition_outcomes(tmp_path)
+
+
 @pytest.fixture(scope="module")
 def post_capture_failure(
     tmp_path_factory: pytest.TempPathFactory,
@@ -396,8 +446,6 @@ def test_stored_replay_starts_no_ingestion(
 
 
 def _ingestion_run_ids(ledger_path: Path) -> list[str]:
-    from kotekomi_adapters import sqlite_ledger_transaction
-
     with sqlite_ledger_transaction(ledger_path) as repository:
         return sorted(run.id for run in repository.list_ingestion_runs())
 

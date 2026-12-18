@@ -57,6 +57,13 @@ def _is_interactive(stream: TextIO) -> bool:
     return stream.isatty() and os.environ.get("TERM") != "dumb"
 
 
+def _write_plain_snapshot(snapshot: ParagraphSnapshot, stream: TextIO) -> None:
+    stream.write(f"paragraph {snapshot.ordinal + 1}/{snapshot.total} · {snapshot.status}\n")
+    stream.write(render_live_block(snapshot.profile, snapshot.profile.present_stages) + "\n")
+    if snapshot.error:
+        stream.write(snapshot.error + "\n")
+
+
 def create_inspection_session(
     ledger_path: Path,
     *,
@@ -70,12 +77,7 @@ def create_inspection_session(
         if on_snapshot is not None:
             on_snapshot(snapshot)
         if stream is not None:
-            stream.write(f"paragraph {snapshot.ordinal + 1}/{snapshot.total} · {snapshot.status}\n")
-            stream.write(
-                render_live_block(snapshot.profile, snapshot.profile.present_stages) + "\n"
-            )
-            if snapshot.error:
-                stream.write(snapshot.error + "\n")
+            _write_plain_snapshot(snapshot, stream)
 
     archive = LocalArchiveStore(archive_path or ledger_path.parent / "archive")
     if context is not None:
@@ -124,23 +126,29 @@ class LiveIngestionInspection:
         *,
         on_snapshot: Callable[[ParagraphSnapshot], None],
         select_ordinal: int | None,
-        stream: TextIO | None = None,
+        stderr: TextIO,
     ) -> None:
         self._on_snapshot = on_snapshot
         self._select_ordinal = select_ordinal
-        self._stream = stream
+        self._stderr = stderr
         self._session: InspectionSession | None = None
 
     def prepare(self, config: PipelineConfig, run: IngestionRun) -> InspectionSession:
         self._session = create_inspection_session(
             config.ledger_path,
             archive_path=config.archive_path,
-            stream=self._stream,
-            on_snapshot=self._on_snapshot,
+            on_snapshot=self._publish,
             select_ordinal=self._select_ordinal,
             context=InspectionContext(run.id, str(config.ledger_path.parent)),
         )
         return self._session
+
+    def _publish(self, snapshot: ParagraphSnapshot) -> None:
+        # The session has already loaded the evidence. This boundary only delivers the view.
+        try:
+            self._on_snapshot(snapshot)
+        except Exception as error:
+            self._stderr.write(f"Presentation error: {error}\n")
 
     def refresh_composition(self) -> None:
         if self._session is not None:
@@ -357,15 +365,12 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
         select_ordinal = None if args.paragraph is None else args.paragraph - 1
-        use_plain = args.plain or not _is_interactive(sys.stdout)
-
-        def ingest(
-            on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
-        ) -> int:
+        if args.plain or not _is_interactive(sys.stdout):
+            out, err = sys.stdout, sys.stderr
             inspection = LiveIngestionInspection(
-                stream=out if use_plain else None,
-                on_snapshot=on_snapshot,
+                on_snapshot=lambda snapshot: _write_plain_snapshot(snapshot, out),
                 select_ordinal=select_ordinal,
+                stderr=err,
             )
             return run_ingestion_workflow(
                 config_path=config_path,
@@ -377,9 +382,6 @@ def main(argv: list[str] | None = None) -> int:
                 prepare_inspection=inspection.prepare,
                 on_composed=lambda _records: inspection.refresh_composition(),
             ).ingestion_code
-
-        if use_plain:
-            return ingest(lambda snapshot: None, sys.stdout, sys.stderr)
 
         def stopped(record_id: str, interrupted: bool) -> None:
             finalize_stopped_ingestion(ledger_path, record_id, interrupted)

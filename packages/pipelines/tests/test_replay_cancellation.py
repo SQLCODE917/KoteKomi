@@ -36,9 +36,10 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_domain import IngestionFailureCode, IngestionFailureStage, IngestionRunStatus
 from kotekomi_pipelines.cli import ingest_user_file
+from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 from kotekomi_pipelines.replay_reader.live import (
-    create_inspection_session,
+    LiveIngestionInspection,
     finalize_stopped_ingestion,
 )
 from textual.pilot import Pilot
@@ -221,9 +222,16 @@ def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_
     assert hashlib.sha256(payload).hexdigest() == handle.sha256
     legacy.write_bytes(payload)
     authoritative.unlink()
-    presenter = create_inspection_session(
-        ledger_path, archive_path=archive_path, context=snapshot.context
+    config = load_config(
+        config_path=config_path, ledger_path_override=None, archive_path_override=None
     )
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        run = ledger.get_ingestion_run(run_id)
+    assert run is not None and run.status is IngestionRunStatus.CAPTURED
+    inspection = LiveIngestionInspection(
+        on_snapshot=snapshots.append, select_ordinal=None, stderr=err
+    )
+    presenter = inspection.prepare(config, run)
     with pytest.raises(FileNotFoundError) as missing:
         presenter.on_stage_progress(
             HybridParagraphStageProgress(
@@ -237,6 +245,7 @@ def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_
             )
         )
     assert missing.value.filename == str(authoritative)
+    assert not err.getvalue()
     assert legacy.read_bytes() == payload
 
 

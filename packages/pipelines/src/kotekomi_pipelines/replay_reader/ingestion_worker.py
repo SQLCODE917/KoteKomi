@@ -38,6 +38,7 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
         inspection = LiveIngestionInspection(
             on_snapshot=publish,
             select_ordinal=request.paragraph_ordinal,
+            stderr=err,
         )
         with redirect_stdout(out), redirect_stderr(err):
             result = run_ingestion_workflow(
