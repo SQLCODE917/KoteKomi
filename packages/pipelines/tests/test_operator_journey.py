@@ -482,37 +482,15 @@ def test_decision_rollback_on_a_write_failure(
     from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 
     packet = journey.packet()
-    candidate = packet.candidates[0]
     with sqlite_ledger_transaction(journey.ledger) as repository:
         target_count_before = len(repository.list_evidence_targets())
-    decision = EventConstructionDecisionInput(
-        candidate_start=candidate.start,
-        candidate_end=candidate.end,
-        exact_text=candidate.exact_text,
-        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
-        identity_decision="new_identity",
-        identity_name=candidate.identity_name,
-        existing_identity_id=None,
-        predicate="shared",
-        assertion_type=AssertionType.REPORTED_OBSERVATION,
-        source_authority=SourceAuthority.SECONDARY,
-        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
-        reviewer="operator",
-    )
 
     def fail_review(self: Any, record: Any) -> None:
         raise OSError("simulated review write failure")
 
     monkeypatch.setattr(SQLiteLedgerRepository, "save_event_construction_review", fail_review)
     with pytest.raises(OSError, match="simulated review write failure"):
-        record_review_decision(
-            ledger_path=journey.ledger,
-            archive_path=journey.archive,
-            ingestion_run_id=journey.run_id,
-            event_id=journey.event_id,
-            decision=decision,
-            now=NOW,
-        )
+        journey.decide(packet)
 
     with sqlite_ledger_transaction(journey.ledger) as repository:
         assert repository.list_identity_occurrences() == ()
