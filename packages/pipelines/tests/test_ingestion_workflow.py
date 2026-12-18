@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+from collections.abc import Callable
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, cast
@@ -36,7 +37,7 @@ from kotekomi_application.ingestion_execution import (
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_domain import IngestionRunStatus
 from kotekomi_pipelines import cli
-from kotekomi_pipelines.replay_reader import ingestion_worker, live
+from kotekomi_pipelines.replay_reader import ingestion_worker, live, transport
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
@@ -459,6 +460,34 @@ def test_stored_replay_starts_no_ingestion(
     assert not output.err
     assert "└─ Mention" in output.out
     assert _ingestion_run_ids(state / "kotekomi.db") == ["igr_isc01_worker"]
+    assert _state_snapshot(state) == before
+
+
+@pytest.mark.parametrize("command", [live.main, transport.main], ids=["live-replay", "replay"])
+def test_plain_replay_reports_stale_composition_source_digest(
+    command: Callable[[list[str]], int],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
+) -> None:
+    retained_state, _ = fresh_worker_capture
+    state = shutil.copytree(retained_state, tmp_path / "state")
+    store = CompositionOutcomeStore(state / "composition-outcomes")
+    (outcome,) = store.load_all()
+    store.save(
+        EventCompositionRecord.model_validate(
+            outcome.model_dump() | {"source_text_sha256": "0" * 64}
+        )
+    )
+    before = _state_snapshot(state)
+
+    assert command(["--state-root", str(state), "--plain"]) == 1
+
+    output = capsys.readouterr()
+    assert output.err == (
+        "Presentation error: Composition inspection source digest differs from the paragraph.\n"
+    )
+    assert "Composition held" not in output.out
     assert _state_snapshot(state) == before
 
 

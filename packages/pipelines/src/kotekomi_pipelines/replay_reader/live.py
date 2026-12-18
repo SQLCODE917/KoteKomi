@@ -30,7 +30,10 @@ from kotekomi_adapters.extraction_view.source import (
 )
 from kotekomi_adapters.extraction_view.tui import ReplayApp
 from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
-from kotekomi_application.composition_inspection import enrich_composition_annotation
+from kotekomi_application.composition_inspection import (
+    CompositionSourceDigestMismatchError,
+    enrich_composition_annotation,
+)
 from kotekomi_application.ingestion_execution import (
     StoppedExecutionInput,
     StoppedExecutionResult,
@@ -193,7 +196,11 @@ def replay_paragraphs(
         return 130 if stop.is_set() else (1 if presenter.presentation_failed else 0)
 
     if plain or not _is_interactive(sys.stdout):
-        return operation(lambda snapshot: None, sys.stdout)
+        try:
+            return operation(lambda snapshot: None, sys.stdout)
+        except CompositionSourceDigestMismatchError as error:
+            sys.stderr.write(f"Presentation error: {error}\n")
+            return 1
     app = ReplayApp(
         lambda on_snapshot, out, err: operation(on_snapshot), mode="replay", cancel=stop.set
     )

@@ -22,6 +22,10 @@ COMPOSITION_LAYER = "composition"
 INSPECTION_LAYERS = (*STAGE_ORDER, COMPOSITION_LAYER)
 
 
+class CompositionSourceDigestMismatchError(ValueError):
+    """A saved Composition outcome belongs to different paragraph text."""
+
+
 def validate_composition_outcome_handle(path: str, sha256: str) -> None:
     """Validate the same relative file handle in inspection and copied summaries."""
     parsed = PurePosixPath(path)
@@ -77,7 +81,9 @@ def composition_inspection_records(
         profile.composition, key=lambda item: (item.status != "composed", item.event_id)
     ):
         if item.source_text_sha256 != digest:
-            raise ValueError("Composition inspection source digest differs from the paragraph.")
+            raise CompositionSourceDigestMismatchError(
+                "Composition inspection source digest differs from the paragraph."
+            )
         event = events.get(item.event_id)
         if event is None:
             raise ValueError("Composition inspection Event is missing from the paragraph.")
