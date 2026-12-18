@@ -559,8 +559,8 @@ def validate_hybrid_paragraph_receipt(
     work: HybridParagraphWork,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
-) -> None:
-    """Replay one receipt against policy, stage bytes, and authoritative source state."""
+) -> dict[HybridStageId, object]:
+    """Validate one receipt against its evidence and return the validated stage outputs."""
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
     if (
         hybrid_pipeline_policy_manifest_from_bytes(manifest_payload) != manifest
@@ -619,6 +619,7 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
+    return outputs
 
 
 def build_hybrid_document_coverage_report(

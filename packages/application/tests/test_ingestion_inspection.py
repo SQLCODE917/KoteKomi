@@ -34,6 +34,7 @@ from kotekomi_application.ingestion_inspection_reader import (
     InspectionLedger,
     InspectParagraphInput,
     inspect_ingestion_paragraph,
+    load_inspection_paragraph,
 )
 from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
 from kotekomi_application.inspection_session import InspectionSession
@@ -376,6 +377,43 @@ def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() ->
     assert result.summary.context and result.summary.context.receipt_id == archive.receipt_reads[0]
 
 
+@pytest.mark.parametrize("first_read_is_valid", [True, False], ids=["late-swap", "wrong-digest"])
+def test_paragraph_lookup_returns_stage_evidence_bound_to_receipt(
+    monkeypatch: pytest.MonkeyPatch, first_read_is_valid: bool
+) -> None:
+    ledger, archive = closed_fixture()
+    previews = tuple(hybrid_extraction_preview_from_bytes(raw) for raw in archive.previews.values())
+    selected = next(preview for preview in previews if preview.paragraph_node_id == "nod_first")
+    original = archive.previews[selected.id]
+    replacement = next(
+        raw for preview_id, raw in archive.previews.items() if preview_id != selected.id
+    )
+    request = InspectParagraphInput(
+        ingestion_run_id=ledger.run.id, paragraph_node_id="nod_first", state_root="/local/state"
+    )
+
+    def read(preview_id: str) -> bytes:
+        payload = archive.previews[preview_id]
+        archive.previews[preview_id] = replacement
+        return payload if first_read_is_valid else replacement
+
+    monkeypatch.setattr(archive, "read_hybrid_extraction_preview", read)
+    if not first_read_is_valid:
+        with pytest.raises(ValueError, match="stage digest does not match Archive bytes"):
+            load_inspection_paragraph(
+                request,
+                cast(InspectionLedger, ledger),
+                cast(IngestionObservabilityArchive, archive),
+            )
+        return
+
+    paragraph = load_inspection_paragraph(
+        request, cast(InspectionLedger, ledger), cast(IngestionObservabilityArchive, archive)
+    )
+    assert paragraph.stage_outputs["hp1_mentions"] == selected
+    assert paragraph.artifacts[0].sha256 == hashlib.sha256(original).hexdigest()
+
+
 @pytest.mark.parametrize("failure", ["run", "node", "digest", "receipt"])
 def test_narrow_lookup_rejects_missing_and_tampered_evidence(failure: str) -> None:
     ledger, archive = closed_fixture()
@@ -548,8 +586,6 @@ def test_not_run_phase_lookup_returns_receipt_diagnostics_and_matches_replay() -
     )
     assert result.evidence and result.evidence["disposition"] == "not_run"
     assert result.evidence["diagnostics"] == ["fixture_blocked"]
-    from kotekomi_application.ingestion_inspection_reader import load_inspection_paragraph
-
     paragraph = load_inspection_paragraph(
         input, cast(InspectionLedger, ledger), cast(IngestionObservabilityArchive, archive)
     )

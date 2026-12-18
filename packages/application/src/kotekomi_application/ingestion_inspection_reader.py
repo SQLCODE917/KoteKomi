@@ -188,25 +188,23 @@ def load_inspection_paragraph(
     )
     if work is None:
         raise ValueError("Paragraph does not belong to the policy manifest.")
-    validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    outputs = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
     bundle = ledger.get_document_representation_bundle(report.representation_id)
     if bundle is None:
         raise ValueError("Missing source representation.")
     node = next(n for n in bundle.nodes if n.id == input.paragraph_node_id)
     view = next(v for v in bundle.text_views if v.id == node.text_view_id)
-    outputs: dict[str, object] = {}
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:
         if stage.output_id is None:
             continue
-        payload, parsed = read_hybrid_stage_output(stage.stage_id, stage.output_id, archive)
-        outputs[stage.stage_id.value] = parsed
+        assert stage.output_sha256 is not None
         artifacts.append(
             ArtifactHandle(
                 stage.stage_id.value,
                 stage.output_id,
                 "archive/" + archive.ingestion_evidence_path(stage.stage_id.value, stage.output_id),
-                hashlib.sha256(payload).hexdigest(),
+                stage.output_sha256,
             )
         )
     return ParagraphInput(
@@ -217,7 +215,7 @@ def load_inspection_paragraph(
         node.start_char,
         receipt.status.value,
         receipt.gap_reasons,
-        outputs,
+        {stage.value: output for stage, output in outputs.items()},
         bundle,
         InspectionContext(run.id, input.state_root, receipt.id, manifest.id, report.id),
         tuple(artifacts),
