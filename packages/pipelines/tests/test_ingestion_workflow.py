@@ -27,6 +27,8 @@ from kotekomi_application import (
     EventCompositionStatus,
 )
 from kotekomi_application.ingestion_execution import (
+    CompositionFailure,
+    FinishedEvent,
     IngestionProcessRequest,
     ParagraphEvent,
     ProcessEvent,
@@ -405,27 +407,40 @@ def test_composition_readback_failure_keeps_the_original_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A readback problem cannot replace the Composition diagnostic or exit code."""
-    from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_pipelines import ingestion_workflow
+    from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
 
-    def fail_refresh(_session: InspectionSession) -> None:
-        raise ValueError("fixture readback failure")
+    def fail_after_misbinding_outcome(*, ledger_path: Path, **arguments: Any) -> None:
+        (outcome,) = compose_ingested_run(ledger_path=ledger_path, **arguments)
+        store = CompositionOutcomeStore(ledger_path.parent / "composition-outcomes")
+        misbound = EventCompositionRecord.model_validate(
+            outcome.model_dump() | {"event_id": "sge_fixture_other_event"}
+        )
+        store.save_at(store.root / f"{outcome.event_id}.json", misbound)
+        _raise_composition_outage()
 
     _install_fixtures(monkeypatch)
-    monkeypatch.setattr(ingestion_workflow, "compose_ingested_run", _raise_composition_outage)
-    monkeypatch.setattr(InspectionSession, "refresh_composition", fail_refresh)
+    monkeypatch.setattr(ingestion_workflow, "compose_ingested_run", fail_after_misbinding_outcome)
     connection = _run_worker(tmp_path / "worker", monkeypatch)
-    terminal = json.loads(connection.frames[-1])
 
-    assert terminal["code"] == 0
-    assert terminal["composition_failure"]["diagnostic"] == "fixture composition outage"
+    assert FinishedEvent.model_validate_json(connection.frames[-1]) == FinishedEvent(
+        code=0,
+        composition_failure=CompositionFailure(
+            ingestion_run_id="igr_isc01_worker", diagnostic="fixture composition outage"
+        ),
+    )
     assert "Composition pass failed: fixture composition outage" in connection.error_text()
-    assert "fixture readback failure" not in connection.error_text()
+    mismatch = "Composition outcome filename and Event ID disagree."
+    assert mismatch not in connection.error_text()
     assert any(
-        "Composition readback failed: fixture readback failure" in text
+        text.startswith("Composition readback failed") and mismatch in text
         for text, is_error in connection.text_events()
         if not is_error
     )
+    event_snapshots = [snapshot for snapshot in connection.snapshots() if snapshot.profile.events]
+    assert event_snapshots
+    assert event_snapshots[-1].error is None
+    assert event_snapshots[-1].profile.composition == ()
 
 
 def test_stored_replay_starts_no_ingestion(
@@ -486,8 +501,6 @@ def test_failed_admission_reports_the_original_failure(tmp_path: Path) -> None:
 
 
 def test_composition_failure_requires_the_captured_exit_code() -> None:
-    from kotekomi_application.ingestion_execution import CompositionFailure, FinishedEvent
-
     with pytest.raises(ValueError):
         FinishedEvent(
             code=1,
