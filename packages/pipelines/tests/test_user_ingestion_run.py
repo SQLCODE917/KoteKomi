@@ -22,6 +22,7 @@ from kotekomi_application import (
     HYBRID_STAGE_ORDER,
     ModelTaskRequest,
     ModelTaskResponse,
+    canonical_hybrid_paragraph_receipt_bytes,
     hybrid_document_coverage_report_from_bytes,
     hybrid_event_semantics_preview_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
@@ -499,6 +500,54 @@ def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
         assert code == 1
         assert not output.out
         assert output.err == expected_error
+
+
+def test_artifact_inspection_reports_the_receipt_it_replayed(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    state = tmp_path / "state"
+    extraction = state / "archive" / "extraction"
+    (report_path,) = (extraction / "document-coverage").glob("*.json")
+    report = hybrid_document_coverage_report_from_bytes(report_path.read_bytes())
+    record = report.records[0]
+    receipt_path = extraction / "paragraph-receipts" / f"{record.receipt_id}.json"
+    original = receipt_path.read_bytes()
+    receipt = hybrid_paragraph_receipt_from_bytes(original)
+    first, *rest = receipt.stages
+    changed = first.model_copy(update={"diagnostics": ("changed_after_read",)})
+    replacement = canonical_hybrid_paragraph_receipt_bytes(
+        receipt.model_copy(update={"stages": (changed, *rest)})
+    )
+    assert replacement != original
+    with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
+        (run,) = repository.list_ingestion_runs()
+    command = ["--config", str(config), "ingestions", "artifacts", run.id, "--format", "jsonl"]
+    read = LocalArchiveStore.read_hybrid_paragraph_receipt
+
+    def swap_after_read(archive: LocalArchiveStore, receipt_id: str) -> bytes:
+        payload = read(archive, receipt_id)
+        if receipt_id == record.receipt_id:
+            receipt_path.write_bytes(replacement)
+        return payload
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalArchiveStore, "read_hybrid_paragraph_receipt", swap_after_read)
+        assert main(command) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    rows = (json.loads(line) for line in output.out.splitlines())
+    (row,) = (item for item in rows if item["record_id"] == record.receipt_id)
+    assert row["sha256"] == record.receipt_sha256
+    assert receipt_path.read_bytes() == replacement
+
+    assert main(command) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert output.err == "Stored Hybrid coverage no longer matches its Paragraph Receipts.\n"
 
 
 def test_saved_pdf_checkpoint_replays_every_hybrid_stage(

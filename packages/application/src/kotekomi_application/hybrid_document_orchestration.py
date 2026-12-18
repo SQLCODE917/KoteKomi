@@ -592,6 +592,9 @@ class ValidatedHybridParagraphReceipt:
     stage_outputs: Mapping[HybridStageId, object]
 
 
+type ReplayedParagraphStages = tuple[HybridParagraphReceipt, Mapping[HybridStageId, object]]
+
+
 def load_validated_hybrid_paragraph_receipt(
     *,
     manifest: HybridPipelinePolicyManifest,
@@ -730,6 +733,7 @@ def _reconcile_hybrid_document_coverage_report(
     manifest: HybridPipelinePolicyManifest,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
+    replayed_stages: list[ReplayedParagraphStages] | None = None,
 ) -> HybridDocumentCoverageReport:
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
     if hybrid_pipeline_policy_manifest_from_bytes(manifest_payload) != manifest:
@@ -747,6 +751,8 @@ def _reconcile_hybrid_document_coverage_report(
             raise ValueError(f"Hybrid document coverage is missing paragraph {work.ordinal}.")
         validated, receipt_sha256 = loaded
         receipt = validated.receipt
+        if replayed_stages is not None:
+            replayed_stages.append((receipt, validated.stage_outputs))
         records.append(
             HybridDocumentCoverageRecord(
                 ordinal=work.ordinal,
@@ -967,6 +973,29 @@ def load_hybrid_document_coverage_report(
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
 ) -> HybridDocumentCoverageReport:
+    return _load_hybrid_document_coverage_report(report_id, ledger, archive)
+
+
+def load_hybrid_document_coverage_with_stages(
+    report_id: str,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> tuple[HybridDocumentCoverageReport, tuple[ReplayedParagraphStages, ...]]:
+    """Return stored coverage and the receipts and stages checked in its replay."""
+    replayed_stages: list[ReplayedParagraphStages] = []
+    report = _load_hybrid_document_coverage_report(
+        report_id, ledger, archive, replayed_stages=replayed_stages
+    )
+    return report, tuple(replayed_stages)
+
+
+def _load_hybrid_document_coverage_report(
+    report_id: str,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    *,
+    replayed_stages: list[ReplayedParagraphStages] | None = None,
+) -> HybridDocumentCoverageReport:
     payload = archive.read_hybrid_document_coverage_report(report_id)
     report = hybrid_document_coverage_report_from_bytes(payload)
     if report.id != report_id:
@@ -976,6 +1005,7 @@ def load_hybrid_document_coverage_report(
         manifest=manifest,
         ledger=ledger,
         archive=archive,
+        replayed_stages=replayed_stages,
     )
     if rebuilt != report:
         raise ValueError("Stored Hybrid coverage no longer matches its Paragraph Receipts.")

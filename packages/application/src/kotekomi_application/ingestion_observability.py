@@ -39,9 +39,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentCoverageReport,
     HybridDocumentLedger,
     HybridStageDisposition,
-    hybrid_paragraph_receipt_from_bytes,
-    load_hybrid_document_coverage_report,
-    read_hybrid_stage_output,
+    load_hybrid_document_coverage_with_stages,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_application.model_run_logging import (
@@ -461,7 +459,9 @@ def _load_hybrid_evidence(
     if report_id is None:
         raise ValueError("Ingestion coverage report is missing from the Archive.")
     hybrid_ledger = cast(HybridDocumentLedger, ledger)
-    report = load_hybrid_document_coverage_report(report_id, hybrid_ledger, archive)
+    report, replayed_stages = load_hybrid_document_coverage_with_stages(
+        report_id, hybrid_ledger, archive
+    )
     if report.representation_id != change_set.representation_id:
         raise ValueError("Ingestion coverage report uses the wrong representation.")
     report_bytes = archive.read_hybrid_document_coverage_report(report.id)
@@ -491,11 +491,7 @@ def _load_hybrid_evidence(
     traces: list[ExtractionStageTrace] = []
     model_run_ids: set[str] = set()
     proposal_plans: list[StandingFactPlan] = []
-    for record in report.records:
-        receipt_bytes = archive.read_hybrid_paragraph_receipt(record.receipt_id)
-        if hashlib.sha256(receipt_bytes).hexdigest() != record.receipt_sha256:
-            raise ValueError("Hybrid Paragraph Receipt does not match its digest.")
-        receipt = hybrid_paragraph_receipt_from_bytes(receipt_bytes)
+    for record, (receipt, stage_outputs) in zip(report.records, replayed_stages, strict=True):
         evidence.append(
             IngestionEvidenceEntry(
                 "derived",
@@ -509,9 +505,7 @@ def _load_hybrid_evidence(
             if stage.disposition is HybridStageDisposition.NOT_RUN:
                 continue
             assert stage.output_id is not None and stage.output_sha256 is not None
-            raw, output = read_hybrid_stage_output(stage.stage_id, stage.output_id, archive)
-            if hashlib.sha256(raw).hexdigest() != stage.output_sha256:
-                raise ValueError("Hybrid stage output does not match its digest.")
+            output = stage_outputs[stage.stage_id]
             evidence.append(
                 IngestionEvidenceEntry(
                     "derived",
