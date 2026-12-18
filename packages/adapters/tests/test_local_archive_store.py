@@ -36,7 +36,6 @@ from kotekomi_application import (
     canonical_standing_fact_plan_bytes,
     hybrid_entity_grounding_preview_sha256,
     hybrid_event_semantics_preview_sha256,
-    hybrid_event_trigger_preview_sha256,
     hybrid_extraction_preview_sha256,
     hybrid_reference_preview_sha256,
 )
@@ -310,68 +309,60 @@ def test_put_reuse_and_restart_hybrid_entity_grounding_preview(tmp_path: Path) -
     assert reopened.read_hybrid_entity_grounding_preview(preview.id) == payload
 
 
-def test_put_reuse_and_restart_hybrid_event_trigger_preview(tmp_path: Path) -> None:
+def test_hybrid_event_trigger_archive_validates_and_preserves_immutable_bytes(
+    tmp_path: Path,
+) -> None:
     store = LocalArchiveStore(tmp_path)
     store.initialize()
-    preview = build_hybrid_event_trigger_preview(
-        parent_preview_id="hgp_" + "1" * 24,
-        parent_preview_sha256="a" * 64,
-        reference_preview_id="hrp_" + "2" * 24,
-        reference_preview_sha256="b" * 64,
-        mention_preview_id="hxp_" + "3" * 24,
-        mention_preview_sha256="c" * 64,
-        representation_id="rep_fixture",
-        paragraph_node_id="nod_fixture",
-        context_manifest_ids=("ctx_trigger",),
-        terminal_status=HybridEventTriggerStatus.COMPLETE,
-    )
+    inputs = {
+        "parent_preview_id": "hgp_" + "1" * 24,
+        "parent_preview_sha256": "a" * 64,
+        "reference_preview_id": "hrp_" + "2" * 24,
+        "reference_preview_sha256": "b" * 64,
+        "mention_preview_id": "hxp_" + "3" * 24,
+        "mention_preview_sha256": "c" * 64,
+        "representation_id": "rep_fixture",
+        "context_manifest_ids": ("ctx_trigger",),
+        "terminal_status": HybridEventTriggerStatus.COMPLETE,
+    }
+    preview = build_hybrid_event_trigger_preview(**inputs, paragraph_node_id="nod_fixture")
+    other = build_hybrid_event_trigger_preview(**inputs, paragraph_node_id="nod_other")
     payload = canonical_hybrid_event_trigger_preview_bytes(preview)
-    digest = hybrid_event_trigger_preview_sha256(preview)
+    other_payload = canonical_hybrid_event_trigger_preview_bytes(other)
+    digest = hashlib.sha256(payload).hexdigest()
+    expected_path = f"extraction/event-trigger-previews/{preview.id}.json"
+    stored = tmp_path / expected_path
+
+    for invalid, error in (
+        (b" " + payload, "HybridEventTriggerPreview does not use canonical encoding"),
+        (other_payload, "HybridEventTriggerPreview payload is not its canonical DTO encoding"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            store.put_hybrid_event_trigger_preview(
+                preview, invalid, hashlib.sha256(invalid).hexdigest()
+            )
+        assert not stored.exists()
 
     created = store.put_hybrid_event_trigger_preview(preview, payload, digest)
     reused = store.put_hybrid_event_trigger_preview(preview, payload, digest)
     reopened = LocalArchiveStore(tmp_path)
 
     assert created.disposition is ArchivePutDisposition.CREATED
-    expected_path = f"extraction/event-trigger-previews/{preview.id}.json"
     assert created.object.relative_path == expected_path
     assert store.ingestion_evidence_path("hp4_event_triggers", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
     assert reopened.read_hybrid_event_trigger_preview(preview.id) == payload
 
-
-def test_hybrid_event_trigger_preview_rejects_tampered_stored_bytes(tmp_path: Path) -> None:
-    store = LocalArchiveStore(tmp_path)
-    store.initialize()
-    preview = build_hybrid_event_trigger_preview(
-        parent_preview_id="hgp_" + "1" * 24,
-        parent_preview_sha256="a" * 64,
-        reference_preview_id="hrp_" + "2" * 24,
-        reference_preview_sha256="b" * 64,
-        mention_preview_id="hxp_" + "3" * 24,
-        mention_preview_sha256="c" * 64,
-        representation_id="rep_fixture",
-        paragraph_node_id="nod_fixture",
-        context_manifest_ids=("ctx_trigger",),
-        terminal_status=HybridEventTriggerStatus.COMPLETE,
-    )
-    payload = canonical_hybrid_event_trigger_preview_bytes(preview)
-    store.put_hybrid_event_trigger_preview(
-        preview,
-        payload,
-        hybrid_event_trigger_preview_sha256(preview),
-    )
-    stored = tmp_path / "extraction" / "event-trigger-previews" / f"{preview.id}.json"
-    stored.write_bytes(b"different bytes")
-
-    with pytest.raises(ValueError, match="conflicts with its immutable identity"):
-        store.put_hybrid_event_trigger_preview(
-            preview,
-            payload,
-            hybrid_event_trigger_preview_sha256(preview),
-        )
-    with pytest.raises(ValueError):
-        store.read_hybrid_event_trigger_preview(preview.id)
+    for conflicting, read_error in (
+        (other_payload, "Stored HybridEventTriggerPreview failed canonical validation"),
+        (b"different bytes", "HybridEventTriggerPreview is not valid JSON"),
+    ):
+        stored.write_bytes(conflicting)
+        with pytest.raises(ValueError, match="conflicts with its immutable identity"):
+            store.put_hybrid_event_trigger_preview(preview, payload, digest)
+        assert stored.read_bytes() == conflicting
+        with pytest.raises(ValueError, match=read_error):
+            reopened.read_hybrid_event_trigger_preview(preview.id)
 
 
 def test_put_reuse_and_restart_hybrid_event_semantics_preview(tmp_path: Path) -> None:

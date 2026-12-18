@@ -55,17 +55,14 @@ from kotekomi_application.hybrid_document_references import (
 )
 from kotekomi_application.hybrid_entity_grounding import (
     HybridEntityGroundingPreview,
-    canonical_hybrid_entity_grounding_preview_bytes,
     hybrid_entity_grounding_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
     HybridEventSemanticsPreview,
-    canonical_hybrid_event_semantics_preview_bytes,
     hybrid_event_semantics_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
-    canonical_hybrid_event_trigger_preview_bytes,
     hybrid_event_trigger_preview_from_bytes,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
@@ -75,12 +72,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
-    canonical_hybrid_proposal_plan_bytes,
     hybrid_proposal_plan_from_bytes,
 )
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
-    canonical_standing_fact_plan_bytes,
     standing_fact_plan_from_bytes,
 )
 
@@ -358,7 +353,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_entity_grounding_preview_from_bytes(payload)
-        if parsed != preview or canonical_hybrid_entity_grounding_preview_bytes(parsed) != payload:
+        if parsed != preview:
             raise ValueError(
                 "HybridEntityGroundingPreview payload is not its canonical DTO encoding."
             )
@@ -385,7 +380,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_event_trigger_preview_from_bytes(payload)
-        if parsed != preview or canonical_hybrid_event_trigger_preview_bytes(parsed) != payload:
+        if parsed != preview:
             raise ValueError("HybridEventTriggerPreview payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP4_EVENT_TRIGGERS],
@@ -410,7 +405,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_event_semantics_preview_from_bytes(payload)
-        if parsed != preview or canonical_hybrid_event_semantics_preview_bytes(parsed) != payload:
+        if parsed != preview:
             raise ValueError(
                 "HybridEventSemanticsPreview payload is not its canonical DTO encoding."
             )
@@ -437,7 +432,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = hybrid_proposal_plan_from_bytes(payload)
-        if parsed != plan or canonical_hybrid_proposal_plan_bytes(parsed) != payload:
+        if parsed != plan:
             raise ValueError("HybridProposalPlan payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP7_PROPOSAL_PLAN],
@@ -462,7 +457,7 @@ class LocalArchiveStore:
         expected_sha256: str,
     ) -> ArchivePutOutcome:
         parsed = standing_fact_plan_from_bytes(payload)
-        if parsed != plan or canonical_standing_fact_plan_bytes(parsed) != payload:
+        if parsed != plan:
             raise ValueError("Standing Fact Plan payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
             _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP10_STANDING_FACTS],
