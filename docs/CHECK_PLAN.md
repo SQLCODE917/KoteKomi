@@ -33,8 +33,12 @@ that the `journeys` shard selects: `test_operator_journey.py`,
 The smoke selection overlaps the shards on purpose. Each shard installs Poppler
 and qpdf only when its plan entry declares `needs_pdf_tools=true`.
 
-CI runs three jobs. `fast` runs `./scripts/verify.sh fast`. `shard` runs the
-matrix `[core, pipelines, journeys]` through `./scripts/verify.sh shard`. `verify`
+CI runs three jobs. `fast` runs `typecheck` in the **Check Intelligence Viewer compatibility
+and repository types** step. It runs schema checks, Ruff and the smoke selection with
+`fast-smoke`. Together these run the same checks as the local `fast` command.
+`shard` runs the matrix `[core, pipelines, journeys]` through `./scripts/verify.sh shard`.
+The `pipelines` shard exercises the installed terminal Viewer and its live evidence.
+`verify`
 is the single stable aggregate result: it runs with `if: always()`, needs every
 other job, and fails when a required job is red, cancelled, skipped, missing, or
 unknown to the gate.

@@ -16,6 +16,10 @@
 #         Static checks plus the smoke selection. The smoke selection runs no
 #         PDF tooling and no live inference, so this mode needs no APT step and
 #         returns the first useful signal.
+#     ./scripts/verify.sh typecheck
+#         Repository-wide Pyright, including the Intelligence Viewer consumer.
+#     ./scripts/verify.sh fast-smoke
+#         Schema drift, Ruff and smoke. CI runs typecheck in a separate step.
 #
 #     ./scripts/verify.sh shard <name>
 #         One full-suite shard from the shard plan.
@@ -88,7 +92,7 @@ shard_selection() {
   done
 }
 
-run_static_checks() {
+run_schema_and_style_checks() {
   step "generate JSON Schemas"
   uv run python scripts/generate_schemas.py
 
@@ -100,13 +104,21 @@ run_static_checks() {
 
   step "ruff check"
   uv run ruff check
+}
 
-  step "pyright"
+run_typecheck() {
+  step "pyright (Intelligence Viewer and repository types)"
   uv run pyright
 }
 
+run_smoke() {
+  step "pytest smoke selection"
+  uv run pytest "${pytest_prefix[@]}" "${smoke_paths[@]}"
+}
+
 run_full() {
-  run_static_checks
+  run_schema_and_style_checks
+  run_typecheck
 
   step "pytest"
   uv run pytest --durations=30 "$@"
@@ -118,10 +130,9 @@ run_fast() {
     exit 2
   fi
 
-  run_static_checks
-
-  step "pytest smoke selection"
-  uv run pytest "${pytest_prefix[@]}" "${smoke_paths[@]}"
+  run_schema_and_style_checks
+  run_typecheck
+  run_smoke
 }
 
 shard_index() {
@@ -262,6 +273,13 @@ case "$mode" in
     ;;
   fast)
     run_fast "$@"
+    ;;
+  typecheck)
+    run_typecheck
+    ;;
+  fast-smoke)
+    run_schema_and_style_checks
+    run_smoke
     ;;
   shard)
     run_shard "$@"

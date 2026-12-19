@@ -301,7 +301,11 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     )
 
     fast_job = _job_block(workflow, "fast")
-    assert "./scripts/verify.sh fast" in fast_job
+    assert (
+        "- name: Check Intelligence Viewer compatibility and repository types\n"
+        "        run: ./scripts/verify.sh typecheck" in fast_job
+    )
+    assert "run: ./scripts/verify.sh fast-smoke" in fast_job
     assert "apt-get" not in fast_job, "the fast job must not install PDF tools"
 
     shard_job = _job_block(workflow, "shard")
@@ -357,13 +361,18 @@ def test_pytest_arguments_pass_through_to_the_full_gate(tmp_path: Path) -> None:
     assert _pytest_call("--durations=30", "--junitxml=report.xml") in calls
 
 
-def test_fast_mode_runs_the_smoke_selection(tmp_path: Path) -> None:
+def test_fast_mode_and_split_ci_steps_run_the_same_checks_once(tmp_path: Path) -> None:
     plan = _shard_plan()
     smoke_arguments = _string_list(_plan_entry(plan, "smoke"), "pytest_arguments")
     calls = _dispatch_calls(tmp_path, "fast")
 
     assert _pytest_call(*smoke_arguments) in calls
     assert _pytest_call("--durations=30") not in calls
+    assert calls.count("uv run pyright") == 1
+    assert _dispatch_calls(tmp_path / "typecheck", "typecheck") == ["uv run pyright"]
+    assert _dispatch_calls(tmp_path / "smoke", "fast-smoke") == [
+        call for call in calls if call != "uv run pyright"
+    ]
 
 
 def test_shard_mode_runs_the_planned_selection(tmp_path: Path) -> None:

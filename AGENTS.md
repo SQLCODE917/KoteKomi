@@ -137,6 +137,10 @@ Pipelines compose Application Layer use cases.
 
 Domain Core records and Application Layer DTOs are the source of truth for boundary shape.
 
+The Intelligence Viewer is an in-repository downstream client of KoteKomi's typed inspection DTOs.
+KoteKomi owns those DTOs and their semantic decisions.
+Check the real Viewer when changing a DTO it consumes, and update both sides in the same change for an intentional break.
+
 At every Port, Adapter, and Pipeline boundary, parse inbound structured values through the declared Domain Core record or Application Layer DTO.
 
 Serialize outbound structured values from the declared Domain Core record or Application Layer DTO.

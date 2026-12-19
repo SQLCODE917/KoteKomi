@@ -14,8 +14,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Run static checks and the smoke selection
-        run: ./scripts/verify.sh fast
+      - name: Check Intelligence Viewer compatibility and repository types
+        run: ./scripts/verify.sh typecheck
+      - name: Run schema checks, Ruff and the smoke selection
+        run: ./scripts/verify.sh fast-smoke
 
   shard:
     name: shard ${{ matrix.shard }}
