@@ -159,23 +159,29 @@ def capture_source(
             return CaptureOutcome(
                 source, raw_blob, existing_capture, resolution, document, relation, False
             )
-        if (
-            source is not None
-            and raw_blob is not None
-            and existing_document is not None
-            and _is_idempotent_retry(
-                request=request,
-                source=source,
-                raw_blob=raw_blob,
-                capture=existing_capture,
-                document=existing_document,
-                relation=_requested_relation(request, identity),
-                ledger_repository=ledger_repository,
-                identity_policy=identity_policy,
-            )
-            and ledger_repository.get_capture_document_resolution(identity.document_resolution_id)
-            is None
+        if source is None or raw_blob is None or existing_document is None:
+            raise ValueError("Capture idempotency conflict.")
+        requested_relation = _requested_relation(request, identity)
+        existing_relation = (
+            ledger_repository.get_document_revision_relation(requested_relation.id)
+            if requested_relation is not None
+            else None
+        )
+        if not _is_idempotent_retry(
+            request=request,
+            source=source,
+            raw_blob=raw_blob,
+            capture=existing_capture,
+            document=existing_document,
+            requested_relation=requested_relation,
+            existing_relation=existing_relation,
+            identity_policy=identity_policy,
         ):
+            raise ValueError("Capture idempotency conflict.")
+        resolution = ledger_repository.get_capture_document_resolution(
+            identity.document_resolution_id
+        )
+        if resolution is None:
             resolution = CaptureDocumentResolution(
                 id=identity.document_resolution_id,
                 capture_id=existing_capture.id,
@@ -184,39 +190,28 @@ def capture_source(
                 resolution_basis="source_identity_and_content_digest",
                 created_at=request.transaction_time,
             )
-            relation = _requested_relation(request, identity)
             ledger_repository.save_capture_document_resolution(resolution)
-            if (
-                relation is not None
-                and ledger_repository.get_document_revision_relation(relation.id) is None
-            ):
-                ledger_repository.save_document_revision_relation(relation)
             return CaptureOutcome(
-                source, raw_blob, existing_capture, resolution, existing_document, relation, False
+                source,
+                raw_blob,
+                existing_capture,
+                resolution,
+                existing_document,
+                requested_relation,
+                False,
             )
         if (
-            source is None
-            or raw_blob is None
-            or existing_document is None
-            or not _is_idempotent_retry(
-                request=request,
-                source=source,
-                raw_blob=raw_blob,
-                capture=existing_capture,
-                document=existing_document,
-                relation=_requested_relation(request, identity),
-                ledger_repository=ledger_repository,
-                identity_policy=identity_policy,
-            )
+            resolution.capture_id != identity.source_capture_id
+            or resolution.document_id != identity.document_id
         ):
             raise ValueError("Capture idempotency conflict.")
         return CaptureOutcome(
             source,
             raw_blob,
             existing_capture,
-            _require_document_resolution(identity, ledger_repository),
+            resolution,
             existing_document,
-            _find_requested_relation(request, identity, ledger_repository),
+            existing_relation,
             False,
         )
     _validate_revision_request(request, identity)
@@ -389,32 +384,6 @@ def _requested_relation(
     )
 
 
-def _find_requested_relation(
-    request: CaptureRequest,
-    identity: CaptureIdentity,
-    ledger_repository: CaptureLedger,
-) -> DocumentRevisionRelation | None:
-    relation = _requested_relation(request, identity)
-    if relation is None:
-        return None
-    return ledger_repository.get_document_revision_relation(relation.id)
-
-
-def _require_document_resolution(
-    identity: CaptureIdentity,
-    ledger_repository: CaptureLedger,
-) -> CaptureDocumentResolution:
-    resolution = ledger_repository.get_capture_document_resolution(identity.document_resolution_id)
-    if resolution is None:
-        raise ValueError("Capture idempotency conflict.")
-    if (
-        resolution.capture_id != identity.source_capture_id
-        or resolution.document_id != identity.document_id
-    ):
-        raise ValueError("Capture idempotency conflict.")
-    return resolution
-
-
 def _is_idempotent_retry(
     *,
     request: CaptureRequest,
@@ -422,11 +391,10 @@ def _is_idempotent_retry(
     raw_blob: RawBlob,
     capture: SourceCapture,
     document: Document,
-    relation: DocumentRevisionRelation | None,
-    ledger_repository: CaptureLedger,
+    requested_relation: DocumentRevisionRelation | None,
+    existing_relation: DocumentRevisionRelation | None,
     identity_policy: SourceIdentityPolicy,
 ) -> bool:
-    expected_relation = _find_requested_relation_from_relation(relation, ledger_repository)
     return (
         source.source_type == request.identity_hint.source_type
         and source.identity_policy_id == identity_policy.policy_id
@@ -454,17 +422,8 @@ def _is_idempotent_retry(
         and document.publication_time == request.publication_time
         and document.provider_update_time == request.provider_update_time
         and document.version_kind == request.version_kind
-        and _same_revision_relation(expected_relation, relation)
+        and _same_revision_relation(existing_relation, requested_relation)
     )
-
-
-def _find_requested_relation_from_relation(
-    relation: DocumentRevisionRelation | None,
-    ledger_repository: CaptureLedger,
-) -> DocumentRevisionRelation | None:
-    if relation is None:
-        return None
-    return ledger_repository.get_document_revision_relation(relation.id)
 
 
 def _same_revision_relation(

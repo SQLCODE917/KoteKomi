@@ -233,10 +233,20 @@ def test_capture_repairs_missing_document_closure_on_retry() -> None:
     assert tuple(ledger.captures.values()) == (first.source_capture,)
 
 
-def test_capture_repairs_missing_resolution_on_retry() -> None:
+@pytest.mark.parametrize("updated", [False, True], ids=["original", "update"])
+def test_capture_repairs_missing_resolution_on_retry(updated: bool) -> None:
     ledger = FakeCaptureLedger()
     policy = StableSourceIdentityPolicy()
     capture_request = request(b"fixture bytes", "repair-resolution")
+    if updated:
+        original = capture_source(request(b"first version", "v1"), ledger, policy)
+        capture_request = request(
+            b"fixture bytes",
+            "repair-resolution",
+            version_kind=DocumentVersionKind.UPDATE,
+            revision_of_document_id=original.document.id,
+            revision_type=DocumentRevisionType.UPDATES,
+        )
     first = capture_source(capture_request, ledger, policy)
     ledger.resolutions.pop(first.document_resolution.id)
 
@@ -244,6 +254,7 @@ def test_capture_repairs_missing_resolution_on_retry() -> None:
 
     assert repaired.document == first.document
     assert repaired.document_resolution == first.document_resolution
+    assert repaired.revision_relation == first.revision_relation
     assert repaired.created is False
 
 
