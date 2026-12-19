@@ -271,6 +271,7 @@ def main() -> None:
     budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
     # This one-shot run is separately approved for no more than $0.19.
     budget.limit = min(budget.limit, 19_000_000)
+    outcome = "evaluation_failed"
     try:
         models = Path(os.environ["RELEASE_MODELS"]).resolve()
         # Keep the accepted #50 parser instructions and exercise the production
@@ -281,18 +282,31 @@ def main() -> None:
         ):
             emit(arm="quoted_reporting_arguments")
             evaluate(Path(temp), models, budget)
+            if budget.completed:
+                outcome = "complete"
     finally:
+        failure = budget.provider_failure
+        if failure is not None:
+            outcome = "provider_failed"
+        elif budget.stopped:
+            outcome = "budget_stopped"
         emit(
+            record="paid_smoke_evidence",
+            status=outcome,
             model=OPENAI_MODEL,
             document=DIGEST,
+            arm="quoted_reporting_arguments",
+            provider_phase=None if failure is None else failure.phase,
+            provider_category=None if failure is None else failure.category,
             completed=budget.completed,
             inputs=budget.input_tokens,
             outputs=budget.output_tokens,
             stopped=budget.stopped,
-            failure=budget.failure,
             outstanding=budget.reserved / ONE_DOLLAR,
             usd_bound=budget.committed / ONE_DOLLAR,
+            prior_usd_bound=prior / ONE_DOLLAR,
             total_usd_bound=(prior + budget.committed) / ONE_DOLLAR,
+            actual_billed_usd=None,
         )
 
 

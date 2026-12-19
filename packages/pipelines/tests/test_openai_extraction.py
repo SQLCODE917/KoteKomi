@@ -27,6 +27,7 @@ from kotekomi_pipelines.model_runtime import (
 )
 
 from scripts.check_openai_extraction import main, smoke_config, synthetic_task
+from scripts.evaluate_release import main as release_main
 
 
 def _completed() -> dict[str, object]:
@@ -242,59 +243,129 @@ def test_shared_experiment_budget_blocks_second_request_before_generation(
 
 
 @pytest.mark.parametrize(
-    ("phase", "http_status", "message"),
+    ("phase", "http_status", "category", "message"),
     [
-        ("readiness", 401, "OpenAI returned HTTP 401 during readiness."),
-        ("readiness", 403, "OpenAI returned HTTP 403 during readiness."),
-        ("readiness", 404, "OpenAI returned HTTP 404 during readiness."),
-        ("count", 401, "OpenAI returned HTTP 401 during token counting."),
-        ("count", 200, "Invalid or incomplete OpenAI response during token counting."),
-        ("generation", 200, "Invalid or incomplete OpenAI response during generation."),
+        ("readiness", 401, "http_401", "OpenAI returned HTTP 401 during readiness."),
+        ("readiness", 403, "http_403", "OpenAI returned HTTP 403 during readiness."),
+        ("readiness", 404, "http_404", "OpenAI returned HTTP 404 during readiness."),
+        ("token counting", 401, "http_401", "OpenAI returned HTTP 401 during token counting."),
+        (
+            "token counting",
+            200,
+            "invalid_response",
+            "Invalid or incomplete OpenAI response during token counting.",
+        ),
+        (
+            "generation",
+            200,
+            "invalid_response",
+            "Invalid or incomplete OpenAI response during generation.",
+        ),
+        ("generation", 200, None, None),
     ],
+    ids=(
+        "readiness-401",
+        "readiness-403",
+        "readiness-404",
+        "count-401",
+        "count-invalid",
+        "generation-invalid",
+        "generation-complete",
+    ),
 )
-def test_budgeted_provider_failure_stops_with_only_generation_reserved(
-    requests: list[httpx.Request],
+def test_evaluator_handoff_preserves_provider_phase_and_reservation(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     phase: str,
     http_status: int,
-    message: str,
+    category: str | None,
+    message: str | None,
 ) -> None:
     config = smoke_config()
-    budget = OpenAIExperimentBudget()
-    runtime = OpenAIModelRuntime(
-        endpoint=config.endpoint,
-        model=config.model,
-        timeout_seconds=config.timeout_seconds,
-        context_tokens=config.context_tokens,
-        max_output_tokens=config.max_output_tokens,
-        budget=budget,
-    )
-    task = synthetic_task(runtime, config) if phase == "generation" else None
-
-    async def fail(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(http_status, json={"status": "incomplete", "message": "test-only"})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
-    if phase == "readiness":
-        status = runtime.check_readiness()
-        assert status.reachable and not status.ready and status.error_message == message
-    else:
-        with pytest.raises(ModelRuntimeResponseError) as raised:
-            if task is None:
-                synthetic_task(runtime, config)
-            else:
-                runtime.run_model_task(task)
-        assert str(raised.value) == message
-    assert budget.stopped and budget.completed == budget.input_tokens == budget.output_tokens == 0
-    assert budget.failure == message
-    maximum = config.context_tokens * 75 + config.max_output_tokens * 450
-    assert budget.committed == budget.reserved == (maximum if task is not None else 0)
-    with pytest.raises(ModelRuntimeResponseError, match="stopped"):
-        runtime.count_tokens(b"different")
+    routes: list[str] = []
     count_route = "/v1/responses/input_tokens"
-    assert [request.url.path for request in requests] == {
-        "readiness": ["/v1/models/" + OPENAI_MODEL],
-        "count": [count_route],
-        "generation": [count_route, "/v1/responses"],
-    }[phase]
+    maximum = config.context_tokens * 75 + config.max_output_tokens * 450
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        routes.append(request.url.path)
+        if request.url.path == count_route and phase == "generation":
+            return httpx.Response(
+                200, json={"object": "response.input_tokens", "input_tokens": 100}
+            )
+        if category is None:
+            return httpx.Response(200, json=_completed())
+        return httpx.Response(
+            http_status, json={"status": "incomplete", "message": "test-only-body"}
+        )
+
+    def exercise(_root: Path, _models: Path, budget: OpenAIExperimentBudget) -> None:
+        runtime = OpenAIModelRuntime(
+            endpoint=config.endpoint,
+            model=config.model,
+            timeout_seconds=config.timeout_seconds,
+            context_tokens=config.context_tokens,
+            max_output_tokens=config.max_output_tokens,
+            budget=budget,
+            transport=httpx.MockTransport(respond),
+        )
+        if phase == "readiness":
+            status = runtime.check_readiness()
+            assert status.reachable and not status.ready and status.error_message == message
+        elif category is None:
+            assert runtime.run_model_task(synthetic_task(runtime, config)).raw_output == b"E"
+            return
+        else:
+            with pytest.raises(ModelRuntimeResponseError) as raised:
+                runtime.run_model_task(synthetic_task(runtime, config))
+            assert str(raised.value) == message
+        assert budget.stopped and budget.failure == message
+        with pytest.raises(ModelRuntimeResponseError, match="stopped"):
+            runtime.count_tokens(b"different")
+        raise RuntimeError("Mock evaluation failed.")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-key")
+    monkeypatch.setenv("PRIOR_COST_UNITS", "80857725")
+    monkeypatch.setenv("RELEASE_MODELS", ".")
+    monkeypatch.setattr("scripts.evaluate_release.evaluate", exercise)
+
+    if category is None:
+        release_main()
+    else:
+        with pytest.raises(RuntimeError, match="Mock evaluation failed"):
+            release_main()
+
+    captured = capsys.readouterr().out
+    evidence = json.loads(captured.splitlines()[-1])
+    assert evidence["record"] == "paid_smoke_evidence"
+    assert evidence["status"] == ("complete" if category is None else "provider_failed")
+    assert evidence["provider_phase"] == (None if category is None else phase)
+    assert evidence["provider_category"] == category
+    assert (evidence["completed"], evidence["inputs"], evidence["outputs"]) == (
+        (1, 101, 1) if category is None else (0, 0, 0)
+    )
+    outstanding = maximum / 100_000_000 if phase == "generation" and category is not None else 0
+    committed = (101 * 75 + 450) if category is None else maximum if outstanding else 0
+    assert evidence["outstanding"] == outstanding
+    assert evidence["usd_bound"] == committed / 100_000_000
+    assert evidence["prior_usd_bound"] == 0.80857725
+    assert evidence["total_usd_bound"] == (80_857_725 + committed) / 100_000_000
+    assert evidence["actual_billed_usd"] is None
+    assert "test-only" not in captured
+    assert (
+        routes
+        == {
+            "readiness": ["/v1/models/" + OPENAI_MODEL],
+            "token counting": [count_route],
+            "generation": [count_route, "/v1/responses"],
+        }[phase]
+    )
+
+
+def test_evaluator_rejects_exhausted_admission_before_first_provider_request(
+    requests: list[httpx.Request],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PRIOR_COST_UNITS", "250000000")
+    with pytest.raises(ValueError, match="positive budget"):
+        release_main()
+    assert not requests

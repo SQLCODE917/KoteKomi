@@ -1,10 +1,18 @@
 """Per-experiment GPT-5.4 mini standard-rate accounting in hundredths of a microdollar."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 from kotekomi_application import ModelRuntimeResponseError
 
 ONE_DOLLAR = 100_000_000
+type OpenAIProviderPhase = Literal["readiness", "token counting", "generation"]
+
+
+@dataclass(frozen=True)
+class OpenAIProviderFailure:
+    phase: OpenAIProviderPhase
+    category: str
 
 
 def _price(inputs: int, outputs: int) -> int:
@@ -23,6 +31,7 @@ class OpenAIExperimentBudget:
     reserved: int = 0
     stopped: bool = False
     failure: str | None = None
+    provider_failure: OpenAIProviderFailure | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.limit <= ONE_DOLLAR:

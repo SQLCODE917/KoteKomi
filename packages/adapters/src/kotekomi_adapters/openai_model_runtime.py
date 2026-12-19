@@ -28,14 +28,14 @@ from kotekomi_application import (
 from kotekomi_domain import ModelInputAdmissionStatus
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .openai_budget import OpenAIExperimentBudget
+from .openai_budget import OpenAIExperimentBudget, OpenAIProviderFailure, OpenAIProviderPhase
 
 OPENAI_ENDPOINT = "https://api.openai.com/v1"
 OPENAI_MODEL = "gpt-5.4-mini-2026-03-17"
 OPENAI_SHORT_ANSWER_LIMIT = 16
 _CONTEXT_LIMIT = 400_000
 _TEMPLATE = "openai_responses_string_input_v1"
-_OPERATIONS = {
+_OPERATIONS: dict[str, OpenAIProviderPhase] = {
     f"/models/{OPENAI_MODEL}": "readiness",
     "/responses/input_tokens": "token counting",
     "/responses": "generation",
@@ -163,7 +163,12 @@ class OpenAIModelRuntime:
     async def _send(self, route: str, payload: dict[str, object] | None) -> httpx.Response:
         key = os.environ.get("OPENAI_API_KEY", "")
         if not key or not key.isascii() or not key.isprintable() or " " in key:
-            raise ModelRuntimeUnavailableError("Set OPENAI_API_KEY for the OpenAI profile.")
+            raise self._provider_error(
+                _OPERATIONS[route],
+                "credential_unavailable",
+                "Set OPENAI_API_KEY for the OpenAI profile.",
+                ModelRuntimeUnavailableError,
+            )
         async with (
             asyncio.timeout(self._timeout),
             httpx.AsyncClient(
@@ -200,44 +205,79 @@ class OpenAIModelRuntime:
             status = response.status_code
             if status == 429:
                 reason = _limit_reason(response.content)
-                raise ModelRuntimeResponseError(
-                    f"OpenAI returned HTTP 429 during {operation} ({reason})."
+                raise self._provider_error(
+                    operation,
+                    f"http_429:{reason}",
+                    f"OpenAI returned HTTP 429 during {operation} ({reason}).",
                 )
             if status in {401, 403, 404}:
-                raise ModelRuntimeResponseError(
-                    f"OpenAI returned HTTP {status} during {operation}."
+                raise self._provider_error(
+                    operation,
+                    f"http_{status}",
+                    f"OpenAI returned HTTP {status} during {operation}.",
                 )
             if status != 200:
-                raise ModelRuntimeResponseError(
-                    f"OpenAI returned an unexpected HTTP status during {operation}."
+                raise self._provider_error(
+                    operation,
+                    "http_503" if status == 503 else "unexpected_http_status",
+                    f"OpenAI returned an unexpected HTTP status during {operation}.",
                 )
             return envelope.model_validate_json(response.content)
         except TimeoutError:
-            raise ModelRuntimeDeadlineExceeded(
-                f"OpenAI request exceeded its deadline during {operation}."
+            raise self._provider_error(
+                operation,
+                "deadline",
+                f"OpenAI request exceeded its deadline during {operation}.",
+                ModelRuntimeDeadlineExceeded,
             ) from None
         except httpx.TimeoutException:
-            raise ModelRuntimeUnavailableError(
-                f"OpenAI request timed out during {operation}."
+            raise self._provider_error(
+                operation,
+                "timeout",
+                f"OpenAI request timed out during {operation}.",
+                ModelRuntimeUnavailableError,
             ) from None
         except httpx.TransportError:
-            raise ModelRuntimeUnavailableError(
-                f"OpenAI connection failed during {operation}."
+            raise self._provider_error(
+                operation,
+                "connection",
+                f"OpenAI connection failed during {operation}.",
+                ModelRuntimeUnavailableError,
             ) from None
         except httpx.HTTPError:
-            raise ModelRuntimeUnavailableError(
-                f"OpenAI request failed during {operation}."
+            raise self._provider_error(
+                operation,
+                "http_transport",
+                f"OpenAI request failed during {operation}.",
+                ModelRuntimeUnavailableError,
             ) from None
         except ValidationError:
-            raise ModelRuntimeResponseError(
-                f"Invalid or incomplete OpenAI response during {operation}."
+            raise self._provider_error(
+                operation,
+                "invalid_response",
+                f"Invalid or incomplete OpenAI response during {operation}.",
             ) from None
+
+    def _provider_error(
+        self,
+        phase: OpenAIProviderPhase,
+        category: str,
+        message: str,
+        error_type: type[ModelRuntimeError] = ModelRuntimeResponseError,
+    ) -> ModelRuntimeError:
+        if self._budget:
+            self._budget.provider_failure = OpenAIProviderFailure(phase, category)
+        return error_type(message)
 
     def check_readiness(self) -> ModelRuntimeStatus:
         try:
             model = self._request(f"/models/{OPENAI_MODEL}", _Model)
             if model.id != OPENAI_MODEL:
-                raise ModelRuntimeResponseError("OpenAI model identity mismatch during readiness.")
+                raise self._provider_error(
+                    "readiness",
+                    "model_identity_mismatch",
+                    "OpenAI model identity mismatch during readiness.",
+                )
         except ModelRuntimeError as error:
             return ModelRuntimeStatus(
                 adapter="openai",
@@ -355,8 +395,10 @@ class OpenAIModelRuntime:
         if response.model != OPENAI_MODEL or response.usage.output_tokens > limit:
             if self._budget:
                 self._budget.stopped = True
-            raise ModelRuntimeResponseError(
-                "OpenAI response violated model or token limits during generation."
+            raise self._provider_error(
+                "generation",
+                "response_limits",
+                "OpenAI response violated model or token limits during generation.",
             )
         if self._budget:
             self._budget.settle(response.usage.input_tokens, response.usage.output_tokens)
