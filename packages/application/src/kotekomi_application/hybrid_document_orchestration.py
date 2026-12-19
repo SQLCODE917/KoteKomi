@@ -608,20 +608,6 @@ def read_validated_hybrid_paragraph_receipt(
     return validated, hashlib.sha256(payload).hexdigest()
 
 
-def load_reusable_hybrid_paragraph_receipt(
-    *,
-    manifest: HybridPipelinePolicyManifest,
-    work: HybridParagraphWork,
-    ledger: HybridDocumentLedger,
-    archive: HybridDocumentArchive,
-) -> HybridParagraphReceipt | None:
-    """Return a fully replayed checkpoint or report that no checkpoint exists."""
-    loaded = read_validated_hybrid_paragraph_receipt(
-        manifest=manifest, work=work, ledger=ledger, archive=archive
-    )
-    return loaded[0].receipt if loaded is not None else None
-
-
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
