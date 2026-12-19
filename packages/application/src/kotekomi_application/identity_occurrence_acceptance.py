@@ -32,6 +32,7 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
 from kotekomi_application.evidence_targets import EvidenceTargetStore, ensure_evidence_target
 from kotekomi_application.hybrid_entity_grounding import (
     EntityGroundingEligibilityStatus,
@@ -150,7 +151,6 @@ def ingested_grounding_candidates(
     paragraph occurrence. A candidate is never accepted here; review decides.
     """
     from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
-    from kotekomi_application.ingestion_inspection import paragraph_segments
 
     preview = stage_outputs.get("hp3_grounding")
     if preview is None:
@@ -164,7 +164,7 @@ def ingested_grounding_candidates(
     }
     segments = {
         hybrid_source_segment_id(representation_id, paragraph_node_id, segment): segment
-        for segment in paragraph_segments(text, representation_id, paragraph_node_id)
+        for segment in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
     }
     candidates: list[IngestedGroundingCandidate] = []
     for link in preview.link_evidence:

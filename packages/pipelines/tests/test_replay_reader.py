@@ -13,19 +13,15 @@ from kotekomi_adapters.extraction_view.render import (
     source_lines,
 )
 from kotekomi_application import (
-    PARAGRAPH_SEGMENT_V2,
     SourceSegment,
     build_hybrid_reference_preview,
     hybrid_extraction_preview_sha256,
-    hybrid_source_segment_id,
-    paragraph_source_segments,
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ingestion_inspection import (
     MentionAnnotation,
     Span,
     build_profile,
-    build_segments,
     normalize_segment_span,
     normalize_text_view_span,
 )
@@ -37,17 +33,6 @@ from packages.application.tests.test_hybrid_document_references import (
     _parent_preview,  # pyright: ignore[reportPrivateUsage]
 )
 from packages.pipelines.tests.support.replay_fixtures import example_profile
-
-
-def test_build_segments_propagates_offsets_and_ids() -> None:
-    text = "First sentence ends here. Second sentence follows."
-    sources = paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
-    segments = build_segments(text, "rep_1", "node_1")
-    assert [s.start for s in segments] == [s.start_char for s in sources]
-    assert [s.end for s in segments] == [s.end_char for s in sources]
-    assert [s.text for s in segments] == [s.exact_text for s in sources]
-    for segment, source in zip(segments, sources, strict=True):
-        assert segment.segment_id == hybrid_source_segment_id("rep_1", "node_1", source)
 
 
 def test_normalize_segment_span_to_global() -> None:

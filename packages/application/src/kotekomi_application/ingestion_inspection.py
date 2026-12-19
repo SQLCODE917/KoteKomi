@@ -277,10 +277,6 @@ class InspectionClipboardPort(Protocol):
     def copy(self, text: str) -> str: ...
 
 
-def _source_segments(text: str) -> tuple[SourceSegment, ...]:
-    return paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
-
-
 def _to_segment(segment_id: str, segment: SourceSegment) -> Segment:
     return Segment(
         segment_id=segment_id,
@@ -288,21 +284,6 @@ def _to_segment(segment_id: str, segment: SourceSegment) -> Segment:
         end=segment.end_char,
         text=segment.exact_text,
     )
-
-
-def build_segments(text: str, representation_id: str, node_id: str) -> tuple[Segment, ...]:
-    """Rebuild the authoritative SourceSegments with their HP-1 identities."""
-    return tuple(
-        _to_segment(hybrid_source_segment_id(representation_id, node_id, segment), segment)
-        for segment in _source_segments(text)
-    )
-
-
-def paragraph_segments(
-    text: str, representation_id: str, node_id: str
-) -> tuple[SourceSegment, ...]:
-    """Return one paragraph's authoritative SourceSegments in source order."""
-    return _source_segments(text)
 
 
 def normalize_segment_span(*, segment: SourceSegment, start: int, end: int) -> Span:
@@ -593,7 +574,7 @@ def build_profile(
     """Build source annotations and prefer committed stage records for status and diagnostics."""
     identified_segments = tuple(
         (hybrid_source_segment_id(representation_id, paragraph_node_id, segment), segment)
-        for segment in _source_segments(text)
+        for segment in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
     )
     by_id = dict(identified_segments)
     if set(stage_outputs) - set(STAGE_ORDER):
