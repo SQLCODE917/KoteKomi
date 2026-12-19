@@ -22,7 +22,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event as ProcessGate
 from pathlib import Path
 from threading import Event
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
@@ -145,12 +145,8 @@ def _pause_before_later_paragraphs(
     connection: Connection,
 ) -> None:
     fixture_propose = _FixtureMentionProposer.propose
-    first_evidence = Path(request.config_path).parent / "first-evidence-ns"
 
     def publish(channel: Connection, event: ProcessEvent) -> None:
-        if isinstance(event, ParagraphEvent) and event.snapshot.ordinal == 0:
-            if event.snapshot.profile.artifacts and not first_evidence.exists():
-                first_evidence.write_text(str(monotonic_ns()))
         send_event(channel, event)
         if isinstance(event, ParagraphEvent):
             snapshot = event.snapshot
@@ -342,11 +338,6 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 assert f"TextView: {first.profile.text_view_id} · {start}:{end}" in early
                 assert f"SHA-256: {artifact.sha256}" in early
                 assert not resume.is_set() and not app.finished
-                verified_at = int((tmp_path / "first-evidence-ns").read_text())
-                (tmp_path / "evidence-timing.txt").write_text(
-                    f"verified_snapshot_to_click_ns={monotonic_ns() - verified_at}\n"
-                    f"artifact_mtime_to_click_ns={time_ns() - path.stat().st_mtime_ns}\n"
-                )
                 await pilot.press("c")
                 assert DebugSummary.model_validate_json(app.clipboard).selected_record_id == (
                     record.record_id
