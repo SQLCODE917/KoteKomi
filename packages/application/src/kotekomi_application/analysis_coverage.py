@@ -291,10 +291,14 @@ def freeze_analysis_plan(
 def load_frozen_analysis_plan(
     plan_id: str,
     ledger_repository: AnalysisCoverageLedger,
+    *,
+    expected_sha256: str | None = None,
 ) -> FrozenAnalysisPlan:
     artifact = ledger_repository.get_analysis_plan_artifact(plan_id)
     if artifact is None:
         raise ValueError(f"Frozen AnalysisPlan is not persisted: {plan_id}")
+    if artifact.id != plan_id:
+        raise ValueError("Frozen AnalysisPlan does not match its requested identity.")
     payload = artifact.payload
     try:
         representation_id = _required_string(payload, "representation_id")
@@ -315,6 +319,8 @@ def load_frozen_analysis_plan(
         or payload != expected_payload
     ):
         raise ValueError("Frozen AnalysisPlan artifact is corrupted.")
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("Frozen AnalysisPlan digest does not match its pin.")
     return FrozenAnalysisPlan(artifact.id, representation_id, policy_id, digest, units)
 
 

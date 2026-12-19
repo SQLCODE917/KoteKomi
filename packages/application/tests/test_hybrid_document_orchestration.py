@@ -36,6 +36,10 @@ from kotekomi_application import (
     publish_hybrid_paragraph_receipt,
     validate_hybrid_paragraph_receipt,
 )
+from kotekomi_application.analysis_coverage import (
+    AnalysisCoverageLedger,
+    load_frozen_analysis_plan,
+)
 from kotekomi_domain import (
     AnalysisPlanArtifact,
     AnalysisUnitArtifact,
@@ -158,6 +162,20 @@ def test_hybrid_document_plan_selects_every_paragraph_in_reading_order() -> None
         hybrid_pipeline_policy_manifest_from_bytes(archive.manifests[result.manifest.id])
         == result.manifest
     )
+    manifest = result.manifest
+    planning_ledger = cast(AnalysisCoverageLedger, ledger)
+    frozen = load_frozen_analysis_plan(
+        manifest.frozen_analysis_plan_id,
+        planning_ledger,
+        expected_sha256=manifest.frozen_analysis_plan_sha256,
+    )
+    assert tuple(unit.id for unit in frozen.units) == tuple(
+        item.analysis_unit_id for item in manifest.work_items
+    )
+    with pytest.raises(ValueError, match="Frozen AnalysisPlan digest does not match its pin"):
+        load_frozen_analysis_plan(
+            manifest.frozen_analysis_plan_id, planning_ledger, expected_sha256="0" * 64
+        )
 
 
 def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None:

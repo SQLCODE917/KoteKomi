@@ -797,7 +797,11 @@ def close_hybrid_document_ingestion(
     ingestion_run = ledger.get_ingestion_run(input.ingestion_run_id)
     if ingestion_run is None:
         raise ValueError("HP-8 closure references a missing IngestionRun.")
-    frozen = load_frozen_analysis_plan(manifest.frozen_analysis_plan_id, ledger)
+    frozen = load_frozen_analysis_plan(
+        manifest.frozen_analysis_plan_id,
+        ledger,
+        expected_sha256=manifest.frozen_analysis_plan_sha256,
+    )
     receipts: list[HybridParagraphReceipt] = []
     model_runs_by_paragraph: list[tuple[tuple[HybridStageId, str], ...]] = []
     for work, record in zip(manifest.work_items, report.records, strict=True):
@@ -811,10 +815,10 @@ def close_hybrid_document_ingestion(
             raise ValueError("HP-8 closure Paragraph Receipt does not match its coverage digest.")
         receipts.append(validated.receipt)
         model_runs_by_paragraph.append(hybrid_stage_model_runs(validated.stage_outputs))
-    run_id = _content_id("arn", {"coverage_report_id": report.id})
-    existing_run = ledger.get_analysis_run(run_id)
+    analysis_run_id = _content_id("arn", {"coverage_report_id": report.id})
+    existing_run = ledger.get_analysis_run(analysis_run_id)
     existing_items = (
-        tuple(ledger.list_planned_items_for_analysis_run(run_id))
+        tuple(ledger.list_planned_items_for_analysis_run(analysis_run_id))
         if existing_run is not None
         else ()
     )
@@ -823,6 +827,7 @@ def close_hybrid_document_ingestion(
         report=report,
         manifest=manifest,
         ingestion_run=ingestion_run,
+        analysis_run_id=analysis_run_id,
         frozen_analysis_plan_id=frozen.id,
         receipts=tuple(receipts),
         existing_run=existing_run,
@@ -903,20 +908,20 @@ def _build_hybrid_document_closure_plan(
     report: HybridDocumentCoverageReport,
     manifest: HybridPipelinePolicyManifest,
     ingestion_run: IngestionRun,
+    analysis_run_id: str,
     frozen_analysis_plan_id: str,
     receipts: tuple[HybridParagraphReceipt, ...],
     existing_run: AnalysisRun | None,
     existing_items: tuple[PlannedAnalysisItem, ...],
 ) -> _HybridDocumentClosurePlan:
     """Resolve deterministic closure state before applying ledger effects."""
-    run_id = _content_id("arn", {"coverage_report_id": report.id})
     state = (
         AnalysisRunState.COMPLETE_WITH_GAPS
         if report.status is HybridDocumentCoverageStatus.COMPLETE_WITH_GAPS
         else AnalysisRunState.COMPLETE
     )
     expected_run = AnalysisRun(
-        id=run_id,
+        id=analysis_run_id,
         document_id=input.document_id,
         representation_id=input.representation_id,
         frozen_analysis_plan_id=frozen_analysis_plan_id,
@@ -930,11 +935,11 @@ def _build_hybrid_document_closure_plan(
             id=_content_id(
                 "pai",
                 {
-                    "analysis_run_id": run_id,
+                    "analysis_run_id": analysis_run_id,
                     "analysis_unit_id": work.analysis_unit_id,
                 },
             ),
-            analysis_run_id=run_id,
+            analysis_run_id=analysis_run_id,
             analysis_unit_id=work.analysis_unit_id,
             task_type=HYBRID_DOCUMENT_TASK_TYPE,
             required=True,

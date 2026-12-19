@@ -7,6 +7,12 @@ from dataclasses import replace
 from typing import cast
 
 import pytest
+from kotekomi_application.analysis_coverage import (
+    AnalysisCoverageLedger,
+    freeze_analysis_plan,
+    load_frozen_analysis_plan,
+)
+from kotekomi_application.context_planning import AnalysisPlan
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
     HybridDocumentArchive,
@@ -449,33 +455,50 @@ def test_coverage_binds_digest_to_the_receipt_it_validated(monkeypatch: pytest.M
         )
 
 
-def test_closure_rejects_a_receipt_swapped_after_coverage_validation(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("fault", ("receipt", "plan"))
+def test_closure_refuses_changed_receipt_or_wrong_plan_before_writing(
+    monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     ledger, archive = closed_fixture()
     (raw_report,) = archive.reports.values()
     report = hybrid_document_coverage_report_from_bytes(raw_report)
-    record = report.records[0]
-    receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[record.receipt_id])
-    first, *rest = receipt.stages
-    changed = first.model_copy(update={"diagnostics": ("changed_after_coverage",)})
-    read = ledger.get_analysis_plan_artifact
-
-    def swap_at_closure(record_id: str) -> AnalysisPlanArtifact | None:
-        archive.receipts[record.receipt_id] = canonical_hybrid_paragraph_receipt_bytes(
-            receipt.model_copy(update={"stages": (changed, *rest)})
+    if fault == "plan":
+        manifest = hybrid_pipeline_policy_manifest_from_bytes(
+            archive.manifests[report.policy_manifest_id]
         )
-        return read(record_id)
+        planning_ledger = cast(AnalysisCoverageLedger, ledger)
+        frozen = load_frozen_analysis_plan(manifest.frozen_analysis_plan_id, planning_ledger)
+        reordered = freeze_analysis_plan(
+            AnalysisPlan(frozen.representation_id, frozen.policy_id, frozen.units[::-1]),
+            planning_ledger,
+        )
+        assert reordered.id != frozen.id
+        ledger.analysis_plans[frozen.id] = ledger.analysis_plans[reordered.id]
+        diagnostic = "Frozen AnalysisPlan does not match its requested identity"
+    else:
+        record = report.records[0]
+        receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[record.receipt_id])
+        first, *rest = receipt.stages
+        changed = first.model_copy(update={"diagnostics": ("changed_after_coverage",)})
+        read = ledger.get_analysis_plan_artifact
+
+        def swap_at_closure(record_id: str) -> AnalysisPlanArtifact | None:
+            archive.receipts[record.receipt_id] = canonical_hybrid_paragraph_receipt_bytes(
+                receipt.model_copy(update={"stages": (changed, *rest)})
+            )
+            return read(record_id)
+
+        monkeypatch.setattr(ledger, "get_analysis_plan_artifact", swap_at_closure)
+        diagnostic = "does not match its coverage digest"
 
     def reject_write(**_kwargs: object) -> None:
-        pytest.fail("Closure attempted a Ledger write after its Paragraph Receipt changed.")
+        pytest.fail("Closure attempted a Ledger write with invalid planned evidence.")
 
-    monkeypatch.setattr(ledger, "get_analysis_plan_artifact", swap_at_closure)
     monkeypatch.setattr(ledger, "commit_analysis_run_scope", reject_write, raising=False)
     run = ledger.run
     assert run.source_id and run.document_id and run.provenance_activity_id
     assert run.completed_at and run.normalized_source_url
-    with pytest.raises(ValueError, match="does not match its coverage digest"):
+    with pytest.raises(ValueError, match=diagnostic):
         close_hybrid_document_ingestion(
             HybridDocumentClosureInput(
                 ingestion_run_id=run.id,
