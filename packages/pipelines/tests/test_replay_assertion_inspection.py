@@ -90,7 +90,7 @@ def composed_profile() -> ParagraphAnnotationProfile:
         references=(),
         groundings=(),
         triggers=(),
-        events=(EventAnnotation(EVENT, Span(7, 14, "started"), "start", "started", "started"),),
+        events=(EventAnnotation(EVENT, Span(7, 14, "started"), "start", "started"),),
         standing_facts=(),
         present_stages=frozenset({"hp6_event_semantics"}),
         composition=(composition_annotation(outcome),),
@@ -382,9 +382,7 @@ def test_reviewed_predicate_replay_highlights_whole_action_without_object(
         profile,
         text=text,
         events=(
-            EventAnnotation(
-                EVENT, Span(start, start + len(trigger), trigger), lemma, trigger, trigger
-            ),
+            EventAnnotation(EVENT, Span(start, start + len(trigger), trigger), lemma, trigger),
         ),
         composition=(item,),
     )

@@ -78,6 +78,21 @@ def test_overlapping_layers_are_independent() -> None:
     assert "Proposal" not in block
 
 
+def test_event_label_uses_the_full_trigger_span_and_keeps_its_head() -> None:
+    profile = example_profile()
+    trigger = Span(5, 16, "took charge")
+    profile = replace(
+        profile,
+        text="Maya took charge.",
+        events=(replace(profile.events[0], trigger_span=trigger, head_text="took"),),
+        present_stages=frozenset({"hp6_event_semantics"}),
+    )
+    (annotation,) = profile_annotations(profile)
+    assert annotation.span == trigger
+    assert annotation.label == "Event · took charge"
+    assert 'Head: "took"' in annotation.details
+
+
 def test_repeated_expression_proposals_use_recorded_offsets() -> None:
     profile = example_profile()
     text = "acquired then acquired"

@@ -46,9 +46,7 @@ def _profile(composition: tuple[CompositionAnnotation, ...]) -> ParagraphAnnotat
         references=(),
         groundings=(),
         triggers=(),
-        events=(
-            EventAnnotation("AHE-001", Span(6, 14, "supports"), "support", "supports", "supports"),
-        ),
+        events=(EventAnnotation("AHE-001", Span(6, 14, "supports"), "support", "supports"),),
         standing_facts=(),
         present_stages=frozenset({"hp6_event_semantics"}),
         composition=composition,

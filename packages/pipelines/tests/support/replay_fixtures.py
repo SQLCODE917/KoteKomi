@@ -74,9 +74,7 @@ def example_profile() -> ParagraphAnnotationProfile:
         ),
         groundings=(GroundingAnnotation(mention, "Q42", "Acme Corporation", 0.998),),
         triggers=(TriggerAnnotation("trigger_1", trigger, trigger, "BUSINESS_ACQUISITION"),),
-        events=(
-            EventAnnotation("event_1", trigger, "BUSINESS_ACQUISITION", "acquired", "acquired"),
-        ),
+        events=(EventAnnotation("event_1", trigger, "BUSINESS_ACQUISITION", "acquired"),),
         standing_facts=(
             StandingFactAnnotation(
                 mention, trigger, target, "Acme Corp", "acquired", "Widget Co", "proposed"
@@ -96,7 +94,6 @@ def example_profile() -> ParagraphAnnotationProfile:
         proposal_plan=(
             ProposalPlanAnnotation(
                 "event_1",
-                "acquired",
                 trigger,
                 (
                     ProposedChangeAnnotation("change_1", "Organization", "org_1", "Widget Co"),

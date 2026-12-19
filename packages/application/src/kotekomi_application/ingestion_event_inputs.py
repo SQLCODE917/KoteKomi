@@ -40,10 +40,6 @@ class IngestionEventInput(BaseModel):
     def head_text(self) -> str:
         return self.trigger_head.text
 
-    @property
-    def expression_text(self) -> str:
-        return self.trigger.text
-
 
 def ingestion_event_inputs(
     *,

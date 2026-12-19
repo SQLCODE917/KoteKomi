@@ -133,7 +133,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
         entries["hp6_event_semantics"].append(
             (
                 item.trigger_span,
-                f"Event · {item.expression_text}",
+                f"Event · {item.trigger_span.text}",
                 f'Proposed Event: {item.event_id}\nHead: "{item.head_text}"\n'
                 f"Type: {item.trigger_label}",
                 (),

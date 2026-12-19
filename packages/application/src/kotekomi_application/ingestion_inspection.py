@@ -121,7 +121,6 @@ class EventAnnotation:
     trigger_span: Span
     trigger_label: str
     head_text: str
-    expression_text: str
 
 
 @dataclass(frozen=True)
@@ -150,7 +149,6 @@ class ProposalPlanAnnotation:
     """One HP-7 proposal decision binding a source event to its changes."""
 
     event_id: str
-    event_text: str
     trigger_span: Span
     proposed_changes: tuple[ProposedChangeAnnotation, ...]
 
@@ -471,7 +469,6 @@ def _events(inputs: tuple[IngestionEventInput, ...]) -> tuple[EventAnnotation, .
             trigger_span=Span(item.trigger.start, item.trigger.end, item.trigger.text),
             trigger_label=item.trigger_label,
             head_text=item.trigger_head.text,
-            expression_text=item.trigger.text,
         )
         for item in inputs
     )
@@ -544,7 +541,6 @@ def _proposals(
         proposals.append(
             ProposalPlanAnnotation(
                 event_id=decision.source_grounded_event_id,
-                event_text=event.expression_text,
                 trigger_span=event.trigger_span,
                 proposed_changes=tuple(
                     change_by_id[change_id] for change_id in decision.proposed_change_ids
