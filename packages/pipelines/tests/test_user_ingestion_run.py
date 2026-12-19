@@ -1058,8 +1058,18 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    save_change_set = SQLiteLedgerRepository.save_ingestion_change_set
+    staged_scope: list[tuple[bool, int, bool]] = []
+
     def fail_change_set(self: SQLiteLedgerRepository, record: IngestionChangeSet) -> None:
-        del self, record
+        save_change_set(self, record)
+        staged_scope.append(
+            (
+                self.get_analysis_run(record.analysis_run_id) is not None,
+                len(self.list_planned_items_for_analysis_run(record.analysis_run_id)),
+                self.get_ingestion_change_set(record.id) == record,
+            )
+        )
         raise sqlite3.OperationalError("fixture closure fault")
 
     monkeypatch.setattr(SQLiteLedgerRepository, "save_ingestion_change_set", fail_change_set)
@@ -1072,7 +1082,7 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
                 "--config",
                 str(config_path),
                 "ingest",
-                str(PDF_FIXTURE_PATH),
+                str(FIXTURE_PATH.with_name("took-charge.pdf")),
                 "--url",
                 "https://example.test/articles/hybrid-rollback",
             ]
@@ -1081,6 +1091,7 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
     )
     output = capsys.readouterr()
     assert output.err == "Automatic extraction could not complete.\n"
+    assert staged_scope == [(True, 1, True)]
     with sqlite3.connect(ledger_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM analysis_runs").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM planned_analysis_items").fetchone() == (0,)
