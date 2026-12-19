@@ -110,12 +110,18 @@ uv run kotekomi-live-replay --state-root <state-root>
 Without a matching configuration, replay uses the sibling `archive/`.
 A missing configured Archive is an error.
 
-`--ingestion-run <igr_...>` selects one stored run. Full replay requires committed document
-coverage. While the original worker is running, a second reader can open a paragraph that
-already has a Run-bound receipt with `--ingestion-run <igr_...> --paragraph <n>`.
+`--ingestion-run <igr_...>` selects one stored Run. Full replay requires committed document
+coverage. While the original worker is running, reopen one paragraph with
+`--ingestion-run <igr_...> --paragraph <n>` after the Archive publishes its receipt and the
+Ledger commits the Run's receipt link.
 That read opens the verified paragraph directly. A positive `--delay` plays its saved
 phases in sequence. The original terminal still owns its worker and quitting that
 terminal cancels unfinished ingestion.
+
+After document closure, `kotekomi ingestions paragraph <igr_...> --node <nod_...>` verifies
+Run membership through the paragraph receipt. Before closure, add
+`--phase <phase> --artifact-id <id> --sha256 <digest>` from the copied handle.
+The `explicit_artifact` result verifies only the artifact's identity, digest, and paragraph.
 
 The live screen shows a `composition` section for every Event that realized a trigger.
 Press `w` to switch between the annotated body and the scrollable output pane.
