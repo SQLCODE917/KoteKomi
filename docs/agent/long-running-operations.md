@@ -20,6 +20,11 @@ Keep private inputs within approved environments and credentials out of logs and
 Obtain missing authorization before spending money, disclosing inputs externally or changing accepted records in the operator’s Ledger.
 Access to a secret grants no additional authority.
 
+Before activating a paid GitHub Actions harness, run `actionlint` on the exact rendered workflow.
+Resolve each external action's full commit pin in its intended repository.
+Pass the planned smoke without credentials using the same checkout, inputs, and pinned assets as the paid run.
+Gate the credentialed step on the successful no-key preflight.
+
 ## Start, wait and recover
 
 1. Choose a bounded deadline and define success before starting.
