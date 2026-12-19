@@ -63,7 +63,10 @@ Exhaust authorized execution paths before asking the operator to run a command.
 If only the operator can access a machine or input, isolate that step.
 Supply the exact command, expected paths, success criteria and a bounded status check.
 Request only the missing result or access, then resume verification yourself.
+For a paid probe, record the tested SHA, scope, sanitized result, spend bound, and next decision in the handoff.
+For extraction probes, identify the last verified outcome, such as a fresh unreviewed packet or a pending ProposedChange for an Assertion from [recomposition after review](../operator-ingestion.md#6-explicit-recomposition).
 Keep secrets and private Source text out of the handoff.
+Link the GitHub Actions run as supporting evidence.
 
 ## Retrospective
 
