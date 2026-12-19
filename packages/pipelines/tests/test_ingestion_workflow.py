@@ -236,33 +236,30 @@ def fresh_cli_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
-@pytest.fixture
-def fresh_interface_root(
+def test_ingestion_extraction_is_interface_independent(
     tmp_path: Path, fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
-) -> Path:
-    """Give each comparison its own Ledger and Archive from the three fresh runs."""
+) -> None:
+    # Replay opens a Ledger transaction, so give it test-local copies.
     for name in ("cli", "plain"):
         shutil.copytree(fresh_cli_states / name / "state", tmp_path / name / "state")
     state, _ = fresh_worker_capture
     shutil.copytree(state, tmp_path / "worker" / "state")
-    return tmp_path
 
-
-def test_ingestion_extraction_is_interface_independent(fresh_interface_root: Path) -> None:
-    baseline = _extraction_outcomes(fresh_interface_root / "cli")
+    baseline = _extraction_outcomes(tmp_path / "cli")
     assert any(labels for _, labels in baseline), "batch CLI must realize an Event"
     for name in ("plain", "worker"):
-        assert _extraction_outcomes(fresh_interface_root / name) == baseline, name
+        assert _extraction_outcomes(tmp_path / name) == baseline, name
 
 
 def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
-    fresh_interface_root: Path,
+    fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:
     """ISC-01-A/B: presentation mode must not change persisted composition."""
-    baseline = _composition_outcomes(fresh_interface_root / "worker")
+    state, _ = fresh_worker_capture
+    baseline = _composition_outcomes(state.parent)
     assert baseline, "the Textual worker already persists composition outcomes"
     for name in ("cli", "plain"):
-        assert _composition_outcomes(fresh_interface_root / name) == baseline, name
+        assert _composition_outcomes(fresh_cli_states / name) == baseline, name
 
 
 def test_live_session_receives_final_composition_outcomes(
