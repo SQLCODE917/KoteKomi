@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
@@ -466,6 +467,7 @@ def ingest_pdf(
             document=document,
             raw_blob=raw_blob,
             parse_result=unavailable_result,
+            covered_page_paths={},
             extraction_policy=extraction_policy,
             transformation_blobs=(),
             failure_reason="processor_failed_before_page_inventory",
@@ -500,6 +502,7 @@ def ingest_pdf(
             document=document,
             raw_blob=raw_blob,
             parse_result=failed_parse_result,
+            covered_page_paths={},
             extraction_policy=extraction_policy,
             transformation_blobs=(),
             failure_reason="transformation_archive_failed",
@@ -527,6 +530,7 @@ def ingest_pdf(
             document=document,
             raw_blob=raw_blob,
             parse_result=parse_result,
+            covered_page_paths={},
             extraction_policy=extraction_policy,
             transformation_blobs=transformation_blobs,
         )
@@ -586,7 +590,7 @@ def ingest_pdf(
             preflight_report_id=page_accounting.preflight_report.id,
         )
     try:
-        validate_representation_for_processing_task(
+        covered_page_paths = validate_representation_for_processing_task(
             task=task,
             processor=processor,
             document=document,
@@ -599,6 +603,7 @@ def ingest_pdf(
             document=document,
             raw_blob=raw_blob,
             parse_result=parse_result,
+            covered_page_paths=covered_page_paths,
             extraction_policy=extraction_policy,
             transformation_blobs=transformation_blobs,
         )
@@ -610,6 +615,7 @@ def ingest_pdf(
             document=document,
             raw_blob=raw_blob,
             parse_result=parse_result,
+            covered_page_paths={},
             extraction_policy=extraction_policy,
             transformation_blobs=transformation_blobs,
             failure_reason="representation_validation_failed",
@@ -786,11 +792,11 @@ def validate_representation_for_processing_task(
     document: Document,
     input_digest: str,
     parse_result: PdfParseResult,
-) -> None:
-    """Fail closed when parser output is not bound to this exact processing task."""
+) -> Mapping[int, PdfExtractionPath]:
+    """Validate task-bound parser output and return its covered pages' extraction paths."""
     bundle = parse_result.representation_bundle
     if bundle is None:
-        return
+        return {}
     representation = bundle.representation
     expected_representation_id = deterministic_representation_id(task.id)
     _require_equal(representation.id, expected_representation_id, "representation ID")
@@ -819,7 +825,9 @@ def validate_representation_for_processing_task(
     validated_bundle = DocumentRepresentationBundle.model_validate(bundle.model_dump())
     _validate_pdf_region_geometry(parse_result.preflight, validated_bundle)
     _validate_pdf_text_views_and_reading_order(validated_bundle)
-    _validate_pdf_extraction_provenance(parse_result, validated_bundle)
+    return _validate_pdf_extraction_provenance(
+        parse_result, validated_bundle, PdfExtractionPolicy(task.policy_id)
+    )
 
 
 def _build_pdf_page_accounting(
@@ -829,6 +837,7 @@ def _build_pdf_page_accounting(
     document: Document,
     raw_blob: RawBlob,
     parse_result: PdfParseResult,
+    covered_page_paths: Mapping[int, PdfExtractionPath],
     extraction_policy: PdfExtractionPolicy,
     transformation_blobs: tuple[RawBlob, ...],
     failure_reason: str | None = None,
@@ -923,9 +932,6 @@ def _build_pdf_page_accounting(
         for page_id, page in zip(page_inventory_ids, parse_result.preflight.pages, strict=True)
     )
     bundle = parse_result.representation_bundle
-    covered_pages: set[int] = (
-        {region.page_number for region in bundle.source_regions} if bundle is not None else set()
-    )
     extracted_characters_by_page = {page.page_index: 0 for page in parse_result.preflight.pages}
     if bundle is not None:
         text_views = {view.id: view for view in bundle.text_views}
@@ -943,8 +949,7 @@ def _build_pdf_page_accounting(
         parse_result.preflight.pages,
         strict=True,
     ):
-        page_has_output = page.page_index in covered_pages
-        selected_path = extraction_policy.select_extraction_path(page)
+        selected_path = covered_page_paths.get(page.page_index)
         page_transformations = tuple(
             artifact
             for artifact in transformation_artifacts
@@ -975,7 +980,7 @@ def _build_pdf_page_accounting(
                 if bundle is None and parse_result.blocking_reasons
                 else extraction_policy.select_page_outcome(
                     page=page,
-                    page_has_output=page_has_output,
+                    page_has_output=selected_path is not None,
                     representation_analyzability=(
                         bundle.quality_report.analyzability if bundle is not None else None
                     ),
@@ -1237,15 +1242,17 @@ def _validate_pdf_text_views_and_reading_order(
 def _validate_pdf_extraction_provenance(
     parse_result: PdfParseResult,
     bundle: DocumentRepresentationBundle,
-) -> None:
-    policy = PdfExtractionPolicy(parse_result.preflight.parser_name)
-    selected_ocr_pages = {
-        page.page_index
-        for page in parse_result.preflight.pages
-        if policy.select_extraction_path(page) is PdfExtractionPath.OCR
-    }
+    policy: PdfExtractionPolicy,
+) -> Mapping[int, PdfExtractionPath]:
     covered_pages = {region.page_number for region in bundle.source_regions}
-    expected_transformed_pages = selected_ocr_pages & covered_pages
+    covered_page_paths = {
+        page.page_index: policy.select_extraction_path(page)
+        for page in parse_result.preflight.pages
+        if page.page_index in covered_pages
+    }
+    expected_transformed_pages = {
+        page for page, path in covered_page_paths.items() if path is PdfExtractionPath.OCR
+    }
     ocr_payload_pages = {
         page
         for payload in parse_result.transformation_payloads
@@ -1268,13 +1275,14 @@ def _validate_pdf_extraction_provenance(
             continue
         expected_path = (
             PdfExtractionPath.OCR
-            if any(page in selected_ocr_pages for page in node.source_page_numbers)
+            if any(page in expected_transformed_pages for page in node.source_page_numbers)
             else PdfExtractionPath.EMBEDDED
         )
         if node.extraction_path is not expected_path:
             raise ValueError("PDF node extraction provenance disagrees with page selection.")
         if expected_path is PdfExtractionPath.OCR and node.parser_confidence is None:
             raise ValueError("OCR-derived PDF nodes require parser confidence.")
+    return covered_page_paths
 
 
 def deterministic_pdf_ingest_activity_id(
