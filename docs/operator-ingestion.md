@@ -71,7 +71,8 @@ uv run kotekomi-live-replay --config <kotekomi.toml> --source <source-file> \
 ```
 
 Add `--plain` for ANSI-free output. Without a terminal, the command selects plain output.
-`--paragraph <n>` limits the run to one one-based paragraph ordinal.
+`--paragraph <n>` selects the displayed paragraph by its one-based ordinal.
+Fresh ingestion processes the whole Source.
 `--delay <seconds>` sets the pause between stored phase results.
 
 All three interfaces persist the same semantic outcome: extraction, the coverage report,

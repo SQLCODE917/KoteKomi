@@ -692,8 +692,7 @@ def validate_hybrid_paragraph_receipt(
         parsed_id = getattr(parsed, "id", None)
         if parsed_id != stage.output_id:
             raise ValueError("Paragraph Receipt stage identity does not match Archive bytes.")
-        parsed_status = getattr(parsed, "terminal_status", "complete")
-        if getattr(parsed_status, "value", parsed_status) != stage.terminal_status:
+        if hybrid_stage_output_status(parsed) != stage.terminal_status:
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
@@ -1061,6 +1060,12 @@ class _FixedClock:
 
     def now(self) -> datetime:
         return self.value
+
+
+def hybrid_stage_output_status(output: object) -> str:
+    """Return the terminal status of an executed output, including plans with no status field."""
+    terminal = getattr(output, "terminal_status", "complete")
+    return cast(str, getattr(terminal, "value", terminal))
 
 
 def read_hybrid_stage_output(

@@ -30,6 +30,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageDisposition,
     HybridStageId,
     IngestionParagraphCheckpoint,
+    hybrid_stage_output_status,
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
@@ -610,15 +611,16 @@ def build_profile(
     )
     standing_facts_plan = _stage(stage_outputs, HybridStageId.HP10_STANDING_FACTS, StandingFactPlan)
     proposal_plan = _stage(stage_outputs, HybridStageId.HP7_PROPOSAL_PLAN, HybridProposalPlan)
-    for preview in (
-        mentions_preview,
-        references_preview,
-        grounding_preview,
-        triggers_preview,
-        semantics_preview,
-        standing_facts_plan,
-        proposal_plan,
-    ):
+    phase_outputs = (
+        (HybridStageId.HP1_MENTIONS, mentions_preview),
+        (HybridStageId.HP2_REFERENCES, references_preview),
+        (HybridStageId.HP3_GROUNDING, grounding_preview),
+        (HybridStageId.HP4_EVENT_TRIGGERS, triggers_preview),
+        (HybridStageId.HP6_EVENT_SEMANTICS, semantics_preview),
+        (HybridStageId.HP10_STANDING_FACTS, standing_facts_plan),
+        (HybridStageId.HP7_PROPOSAL_PLAN, proposal_plan),
+    )
+    for _, preview in phase_outputs:
         if preview is not None and preview.representation_id != representation_id:
             raise ValueError("stage output belongs to another representation.")
 
@@ -689,18 +691,10 @@ def build_profile(
         present_stages=frozenset(stage_outputs),
         proposal_plan=proposals,
         stage_statuses=tuple(
-            (stage, str(preview.terminal_status))
-            for stage, preview in (
-                ("hp1_mentions", mentions_preview),
-                ("hp2_references", references_preview),
-                ("hp3_grounding", grounding_preview),
-                ("hp4_event_triggers", triggers_preview),
-                ("hp6_event_semantics", semantics_preview),
-                ("hp10_standing_facts", standing_facts_plan),
-            )
+            (stage.value, hybrid_stage_output_status(preview))
+            for stage, preview in phase_outputs
             if preview is not None
-        )
-        + ((("hp7_proposal_plan", "complete"),) if proposal_plan is not None else ()),
+        ),
     )
 
     return replace(

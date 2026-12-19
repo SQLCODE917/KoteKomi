@@ -67,6 +67,10 @@ Use `ExtractionStageTrace` for exact extraction stage input and output.
 
 Use Hybrid Pipeline receipts and coverage reports for document closeout.
 
+Hybrid phase IDs, ordering, and executed-output status are defined with the Application Layer's receipt model. [Hybrid document orchestration](../../packages/application/src/kotekomi_application/hybrid_document_orchestration.py)
+
+After a paragraph receipt is bound to its Run, live and saved inspection both show the receipt's recorded phase status and diagnostics. [Inspection profile](../../packages/application/src/kotekomi_application/ingestion_inspection.py)
+
 The Ledger stores typed status, identity, digest, and reference fields.
 
 The Archive stores raw model output, stage evidence, receipts, and coverage reports.

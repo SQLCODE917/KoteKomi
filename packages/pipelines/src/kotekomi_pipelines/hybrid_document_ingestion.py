@@ -70,6 +70,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     close_hybrid_document_ingestion,
+    hybrid_stage_output_status,
     plan_hybrid_document,
     publish_hybrid_paragraph_receipt,
     read_validated_hybrid_paragraph_receipt,
@@ -918,7 +919,7 @@ def _run_paragraph(
             disposition=HybridStageDisposition.CREATED,
             output_id=hp7.id,
             output_sha256=hp7_sha256,
-            terminal_status="complete",
+            terminal_status=hybrid_stage_output_status(hp7),
             diagnostics=hp7.diagnostics,
         )
     )
@@ -963,7 +964,7 @@ def _run_paragraph(
             disposition=HybridStageDisposition.CREATED,
             output_id=hp10.plan.id,
             output_sha256=hp10.sha256,
-            terminal_status=hp10.plan.terminal_status.value,
+            terminal_status=hybrid_stage_output_status(hp10.plan),
             diagnostics=hp10_diagnostics,
         )
     )
@@ -987,13 +988,12 @@ def _run_paragraph(
 
 def _stage(stage_id: HybridStageId, result: _StageResult) -> HybridParagraphStageRecord:
     preview = result.preview
-    terminal = getattr(preview, "terminal_status", "complete")
     return HybridParagraphStageRecord(
         stage_id=stage_id,
         disposition=HybridStageDisposition.CREATED,
         output_id=preview.id,
         output_sha256=result.sha256,
-        terminal_status=cast(str, getattr(terminal, "value", terminal)),
+        terminal_status=hybrid_stage_output_status(preview),
         diagnostics=tuple(cast(tuple[str, ...], getattr(preview, "diagnostics", ()))),
     )
 
