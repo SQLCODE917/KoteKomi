@@ -57,7 +57,6 @@ from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
     HybridDocumentClosureInput,
     HybridDocumentClosureResult,
-    HybridDocumentCoverageReport,
     HybridDocumentPlan,
     HybridParagraphReceipt,
     HybridParagraphStageRecord,
@@ -266,8 +265,6 @@ class HybridDocumentIngestionInput:
 @dataclass(frozen=True)
 class HybridDocumentIngestionResult:
     closure: HybridDocumentClosureResult
-    plan: HybridDocumentPlan
-    coverage_report: HybridDocumentCoverageReport
     reused_paragraph_count: int
 
 
@@ -706,7 +703,7 @@ def run_hybrid_document_ingestion(
             )
     finally:
         resources.close()
-    return HybridDocumentIngestionResult(closure, plan, report, reused_count)
+    return HybridDocumentIngestionResult(closure, reused_count)
 
 
 def _emit_stage_progress(

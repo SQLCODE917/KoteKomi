@@ -2764,7 +2764,7 @@ def run_user_ingestion(
             provenance_activity_id=provenance_activity_id,
         )
     print(_user_ingestion_row(captured), file=out)
-    report = extraction.coverage_report
+    report = extraction.closure.report
     print(
         "Extraction: "
         f"{len(extraction.closure.change_set.proposed_change_ids)} proposed changes; "
