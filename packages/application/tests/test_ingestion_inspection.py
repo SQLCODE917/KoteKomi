@@ -423,13 +423,29 @@ def test_run_lookup_refuses_coverage_outside_the_pinned_policy_scope(
 
 def test_run_lookup_preserves_a_retained_subset_of_the_policy_scope() -> None:
     ledger, archive = closed_fixture(coverage_order=(1,))
-    (paragraph,) = load_run_inspection_paragraphs(
-        ledger.run.id,
-        "/local/state",
-        cast(InspectionLedger, ledger),
-        cast(IngestionObservabilityArchive, archive),
-    )
+
+    def load() -> tuple[ParagraphInput, ...]:
+        return load_run_inspection_paragraphs(
+            ledger.run.id,
+            "/local/state",
+            cast(InspectionLedger, ledger),
+            cast(IngestionObservabilityArchive, archive),
+        )
+
+    (paragraph,) = load()
     assert (paragraph.ordinal, paragraph.paragraph_node_id) == (0, "nod_second")
+    assert paragraph.context is not None
+    report_id = paragraph.context.coverage_report_id
+    assert report_id is not None
+
+    with pytest.raises(ValueError, match="no longer matches its Paragraph Receipts"):
+        load_hybrid_document_coverage_report(
+            report_id, cast(HybridDocumentLedger, ledger), cast(HybridDocumentArchive, archive)
+        )
+
+    del archive.reports[report_id]
+    with pytest.raises(ValueError, match="coverage report is missing from the Archive"):
+        load()
 
 
 def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() -> None:
