@@ -1,5 +1,5 @@
 # Inert template. Install as a workflow only through a separately reviewed activation.
-name: One-shot public PDF baseline
+name: Corrected one-shot public PDF baseline
 on:
   push:
     branches: [refactor/ingestion-2026-12-19-daytime]
@@ -12,14 +12,12 @@ jobs:
       github.repository == 'SQLCODE917/KoteKomi' &&
       github.ref == 'refs/heads/refactor/ingestion-2026-12-19-daytime' &&
       github.run_attempt == 1 &&
-      github.event.before == 'c570040d5124c6414efde57e9325817f4a05647d' &&
+      github.event.before == '90011c84093b771fea97c82ff8bf4ef8cc4e1c99' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      PRIOR_BOUND_UNITS: '0'
-      HF_HOME: ${{ runner.temp }}/hf
-      RELEASE_MODELS: ${{ runner.temp }}/release-models
+      PRIOR_BOUND_UNITS: '100000000'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -39,10 +37,14 @@ jobs:
           REVIEWED_PARENT: ${{ github.event.before }}
           BASELINE_ROOT: ${{ github.workspace }}/baseline
         run: python3 experiments/daytime-baseline/guard.py
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3d0fcb86
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
         with:
           python-version: '3.12'
           enable-cache: false
+      - name: Set runner paths without a key
+        run: |
+          set -euo pipefail
+          printf 'HF_HOME=%s\nRELEASE_MODELS=%s\n' "$RUNNER_TEMP/hf" "$RUNNER_TEMP/release-models" >> "$GITHUB_ENV"
       - name: Provision and rehearse without a key
         working-directory: baseline
         env:
@@ -51,6 +53,8 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=2 update --error-on=any
           sudo apt-get -o Acquire::Retries=2 install --yes poppler-utils qpdf
+          qpdf --version
+          pdftotext -v
           uv sync --frozen
           .venv/bin/python -m pytest -q packages/pipelines/tests/test_openai_extraction.py \
             packages/pipelines/tests/test_release_experiment.py \
@@ -66,6 +70,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -m 700 "$RUNNER_TEMP/paid-baseline"
+          .venv/bin/python -I -B - "$GITHUB_WORKSPACE/baseline/scripts/evaluate_release.py" <<'PY'
+          import importlib.util
+          import os
+          import sys
+
+          if "OPENAI_API_KEY" in os.environ:
+              raise SystemExit("Unexpected credential in preflight.")
+          spec = importlib.util.spec_from_file_location("trusted_release", sys.argv[1])
+          release = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(release)
+          if not callable(release.evaluate) or not callable(release.inspect_run):
+              raise SystemExit("Pinned evaluator entry points are missing.")
+          PY
           .venv/bin/python -B "$GITHUB_WORKSPACE/carrier/experiments/daytime-baseline/export_evidence.py" --preflight
       - name: Measure the public PDF with the standard prompt once
         id: measure
@@ -106,7 +123,9 @@ jobs:
               def reserve(self, inputs, maximum_outputs):
                   super().reserve(max(inputs, 400_000), maximum_outputs)
 
-          budget = Budget(limit=ONE_DOLLAR)
+          if os.environ.get("PRIOR_BOUND_UNITS") != str(ONE_DOLLAR):
+              raise SystemExit(2)
+          budget = Budget(limit=ONE_DOLLAR // 2)
           run_id = None
           status = "setup_failed"
           provider_reason = None
