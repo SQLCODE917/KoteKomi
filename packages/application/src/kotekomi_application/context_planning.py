@@ -1340,6 +1340,20 @@ def load_context_manifest(
     artifact = ledger_repository.get_context_manifest_artifact(manifest_id)
     if artifact is None:
         raise ValueError(f"ContextManifest is not persisted: {manifest_id}")
+    if artifact.id != manifest_id:
+        raise ValueError("ContextManifest artifact does not match the requested ID.")
+    return context_manifest_from_artifact(
+        artifact, ledger_repository, verified_bundle=verified_bundle
+    )
+
+
+def context_manifest_from_artifact(
+    artifact: ContextManifestArtifact,
+    ledger_repository: ContextPlanningLedger,
+    *,
+    verified_bundle: DocumentRepresentationBundle | None = None,
+) -> ContextManifest:
+    """Decode and validate one ContextManifest artifact from the caller's Ledger snapshot."""
     integrity = artifact.payload.get("integrity")
     rendered = artifact.payload.get("rendered_input_base64")
     if not isinstance(integrity, dict) or not isinstance(rendered, str):
@@ -1396,7 +1410,9 @@ def load_context_manifest(
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("ContextManifest persisted artifact is malformed.") from exc
-    validate_context_manifest(manifest, ledger_repository, verified_bundle=verified_bundle)
+    _validate_context_manifest_artifact(
+        manifest, artifact, ledger_repository, verified_bundle=verified_bundle
+    )
     return manifest
 
 
@@ -1468,17 +1484,15 @@ def verify_context_manifest(
     return VerifiedContextManifest(manifest)
 
 
-def validate_context_manifest(
+def _validate_context_manifest_artifact(
     manifest: ContextManifest,
+    artifact: ContextManifestArtifact,
     ledger_repository: ContextPlanningLedger,
     *,
     verified_bundle: DocumentRepresentationBundle | None = None,
 ) -> None:
     """Verify the persisted manifest and every rendered source segment before use."""
     validate_context_manifest_identity(manifest)
-    artifact = ledger_repository.get_context_manifest_artifact(manifest.id)
-    if artifact is None:
-        raise ValueError(f"ContextManifest is not persisted: {manifest.id}")
     if (
         artifact.analysis_unit_id != manifest.analysis_unit_id
         or artifact.representation_id != manifest.representation_id

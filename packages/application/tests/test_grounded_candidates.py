@@ -2691,6 +2691,49 @@ def test_coverage_reports_unexpected_manifest_as_integrity_failure() -> None:
     )
 
 
+def test_coverage_distinguishes_missing_manifest_from_another_focus_unit() -> None:
+    ledger, run, manifest, _ = _complete_coverage_fixture()
+    del ledger.manifests[manifest.id]
+    missing = build_coverage_report(run.id, ledger)
+    assert missing.state is AnalysisCoverageState.FAILED
+    assert missing.integrity_failure_reasons == (CoverageIntegrityFailureReason.MISSING_MANIFEST,)
+    assert missing.coverage_records[0].blocking_reason == "missing_manifest"
+
+    other_unit = plan_analysis_units(
+        AnalysisUnitPlanningInput(
+            manifest.representation_id,
+            "fixture_integrity_policy_v1",
+            "claim_extraction",
+            focus_node_types=("document",),
+        ),
+        ledger,
+    ).units[0]
+    other_manifest = build_context_manifest(
+        ContextManifestInput(
+            analysis_unit=other_unit,
+            model_profile=ContextModelProfile("fixture-model", 512, 8, 4),
+            prompt_id=manifest.prompt_id,
+            prompt_bytes=manifest.prompt_bytes,
+            schema_id=manifest.schema_id,
+            schema_bytes=manifest.schema_bytes,
+            renderer_version=manifest.renderer_version,
+            evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+        ),
+        ledger,
+        FixtureTokenizer(),
+    ).manifest
+    (item,) = ledger.list_planned_items_for_analysis_run(run.id)
+    ledger.planned_analysis_items[item.id] = item.model_copy(
+        update={"expected_manifest_id": other_manifest.id}
+    )
+
+    wrong = build_coverage_report(run.id, ledger)
+    assert wrong.state is AnalysisCoverageState.FAILED
+    assert wrong.integrity_failure_reasons == (CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST,)
+    assert wrong.coverage_records[0].blocking_reason == "unexpected_manifest"
+    assert wrong.coverage_records[0].selected_proposal_ids == ()
+
+
 def test_coverage_reports_missing_selected_run_as_integrity_failure() -> None:
     ledger, run, _, model_run = _complete_coverage_fixture()
     del ledger.model_runs[model_run.id]

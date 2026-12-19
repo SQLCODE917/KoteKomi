@@ -42,6 +42,7 @@ from kotekomi_application.context_planning import (
     AnalysisUnit,
     ContextManifestStatus,
     ContextPlanningLedger,
+    context_manifest_from_artifact,
     load_analysis_unit,
     load_context_manifest,
     validate_analysis_unit_identity,
@@ -602,8 +603,8 @@ def build_coverage_report(
                 CoverageIntegrityFailureReason.MISSING_MANIFEST.value,
             )
         try:
-            manifest = load_context_manifest(
-                artifact.id,
+            manifest = context_manifest_from_artifact(
+                artifact,
                 ledger_repository,
                 verified_bundle=bundle,
             )
@@ -618,29 +619,10 @@ def build_coverage_report(
                 (),
                 CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST.value,
             )
-        if manifest.analysis_unit_id != item.analysis_unit_id:
-            integrity_failures.add(CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST)
-            return _store(
-                item,
-                CoverageTerminalStatus.UNREPORTED,
-                artifact.id,
-                None,
-                None,
-                (),
-                CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST.value,
-            )
-        if manifest.representation_id != run.representation_id:
-            integrity_failures.add(CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST)
-            return _store(
-                item,
-                CoverageTerminalStatus.UNREPORTED,
-                artifact.id,
-                None,
-                None,
-                (),
-                CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST.value,
-            )
-        if manifest.manifest_digest != artifact.manifest_digest:
+        if (
+            manifest.analysis_unit_id != item.analysis_unit_id
+            or manifest.representation_id != run.representation_id
+        ):
             integrity_failures.add(CoverageIntegrityFailureReason.UNEXPECTED_MANIFEST)
             return _store(
                 item,
