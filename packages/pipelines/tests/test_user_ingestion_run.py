@@ -130,21 +130,32 @@ def test_user_ingest_auto_initializes_storage_and_records_history(
     assert history.out.count("\t") == 3
 
 
+@pytest.mark.parametrize("relocated", [False, True], ids=["same-path", "relocated"])
 def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], relocated: bool
 ) -> None:
     config_path = write_fixture_ingestion_config(tmp_path)
-    command = ["--config", str(config_path), "ingest", str(FIXTURE_PATH), "--url", SOURCE_URL]
+    command = ["--config", str(config_path), "ingest"]
 
-    assert main(command) == 0
+    assert main([*command, str(FIXTURE_PATH), "--url", SOURCE_URL]) == 0
     capsys.readouterr()
-    assert main(command) == 0
+    retry_path = FIXTURE_PATH
+    if relocated:
+        retry_path = tmp_path / "moved.md"
+        shutil.copyfile(FIXTURE_PATH, retry_path)
+    assert main([*command, str(retry_path), "--url", SOURCE_URL]) == 0
     capsys.readouterr()
     ledger_path = tmp_path / "state" / "kotekomi.db"
     with sqlite_ledger_transaction(ledger_path) as repository:
         runs = repository.list_ingestion_runs()
         sources = repository.list_sources()
         documents = repository.list_documents()
+        (capture,) = repository.list_source_captures()
+        (capture_provenance,) = (
+            activity
+            for activity in repository.list_provenance_activities()
+            if activity.activity_type == "deposited_source_capture"
+        )
         change_set_ids = tuple(run.ingestion_change_set_id for run in runs)
         assert all(change_set_id is not None for change_set_id in change_set_ids)
         change_sets = tuple(
@@ -155,8 +166,16 @@ def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
 
     assert len(runs) == 2
     assert all(run.status is IngestionRunStatus.CAPTURED for run in runs)
+    assert {run.requested_path for run in runs} == {str(FIXTURE_PATH), str(retry_path)}
+    assert capture.request_metadata == {
+        "local_file_path": str(FIXTURE_PATH),
+        "filename": FIXTURE_PATH.name,
+    }
+    assert capture_provenance.input_ids == (SOURCE_URL, str(FIXTURE_PATH))
     assert runs[0].source_id == runs[1].source_id
     assert runs[0].document_id == runs[1].document_id
+    assert runs[0].representation_id == runs[1].representation_id
+    assert runs[0].provenance_activity_id == runs[1].provenance_activity_id
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
     assert len(change_sets) == len(runs)
     assert all(change_set is not None for change_set in change_sets)

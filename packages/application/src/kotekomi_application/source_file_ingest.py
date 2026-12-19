@@ -16,6 +16,8 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     DocumentRevisionType,
     DocumentVersionKind,
+    IngestionRun,
+    IngestionRunStatus,
     OutputDisposition,
     ParseQualityReport,
     ProcessingArtifactKind,
@@ -156,6 +158,8 @@ def commit_authoritative_capture(
     ledger_repository: SourceFileLedger,
     attempt_id_factory: ProcessingAttemptIdFactory | None = None,
     clock: ProcessingClock | None = None,
+    *,
+    ingestion_run: IngestionRun | None = None,
 ) -> AuthoritativeCaptureOutcome:
     suffix = Path(ingest_input.filename).suffix.lower()
     if suffix not in SUPPORTED_TEXT_SUFFIXES:
@@ -265,14 +269,41 @@ def commit_authoritative_capture(
         and existing_document is not None
         and existing_representation is not None
     ):
-        outcome = capture_source(request, ledger_repository, identity_policy)
-        ledger_repository.save_provenance_activity(
-            _capture_provenance_activity(
-                capture=outcome,
-                local_file_path=canonical_local_file_path,
-                source_url=source_url,
+        capture_request = request
+        capture_path = canonical_local_file_path
+        if (
+            ingestion_run is not None
+            and source_url is not None
+            and ingest_input.idempotency_key is None
+            and request.request_metadata != existing_capture.request_metadata
+        ):
+            # The admitted Run records this input location. The capture retains its original one.
+            original_path = existing_capture.request_metadata.get("local_file_path")
+            original_filename = existing_capture.request_metadata.get("filename")
+            if (
+                ingestion_run.status is not IngestionRunStatus.RUNNING
+                or ingestion_run.requested_path != ingest_input.local_file_path
+                or ingestion_run.display_filename != ingest_input.filename
+                or normalize_source_url(ingestion_run.requested_source_url) != source_url
+                or not isinstance(original_path, str)
+                or not Path(original_path).is_absolute()
+                or not isinstance(original_filename, str)
+                or not original_filename
+            ):
+                raise ValueError("Capture idempotency conflict.")
+            capture_path = original_path
+            capture_request = replace(
+                request,
+                request_metadata={"local_file_path": capture_path, "filename": original_filename},
             )
+        outcome = capture_source(capture_request, ledger_repository, identity_policy)
+        capture_provenance = _capture_provenance_activity(
+            capture=outcome, local_file_path=capture_path, source_url=source_url
         )
+        if capture_request is request:
+            ledger_repository.save_provenance_activity(capture_provenance)
+        elif ledger_repository.get_provenance_activity(capture_provenance.id) != capture_provenance:
+            raise ValueError("INCOMPLETE_CLOSURE: original capture provenance disagrees.")
         attempt, _ = execute_processing_task(
             task=task,
             ledger=ledger_repository,

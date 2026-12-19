@@ -2650,6 +2650,7 @@ def run_user_ingestion(
                     archive_store,
                     repository,
                     Uuid4ProcessingAttemptIdFactory(),
+                    ingestion_run=run,
                 )
     except Exception:
         return _record_user_ingestion_error(
