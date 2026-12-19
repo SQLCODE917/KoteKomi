@@ -35,6 +35,11 @@ OPENAI_MODEL = "gpt-5.4-mini-2026-03-17"
 OPENAI_SHORT_ANSWER_LIMIT = 16
 _CONTEXT_LIMIT = 400_000
 _TEMPLATE = "openai_responses_string_input_v1"
+_OPERATIONS = {
+    f"/models/{OPENAI_MODEL}": "readiness",
+    "/responses/input_tokens": "token counting",
+    "/responses": "generation",
+}
 
 
 class _Envelope(BaseModel):
@@ -65,24 +70,16 @@ _LIMIT_REASONS = frozenset(
 )
 
 
-def _limit_diagnostic(route: str, body: bytes) -> str:
-    operation = {
-        "/responses/input_tokens": "token counting",
-        "/responses": "generation",
-        f"/models/{OPENAI_MODEL}": "model lookup",
-    }[route]
+def _limit_reason(body: bytes) -> str:
     # A specific billing code can accompany the broader insufficient_quota type.
-    reason = "unknown"
     try:
         error = _ErrorResponse.model_validate_json(body).error
     except ValidationError:
-        pass
-    else:
-        for value in (error.code, error.type):
-            if value in _LIMIT_REASONS:
-                reason = value
-                break
-    return f"OpenAI returned HTTP 429 during {operation} ({reason})."
+        return "unknown"
+    for value in (error.code, error.type):
+        if value is not None and value in _LIMIT_REASONS:
+            return value
+    return "unknown"
 
 
 class _Model(_Envelope):
@@ -163,7 +160,7 @@ class OpenAIModelRuntime:
     def task_deadline_seconds(self) -> float:
         return self._timeout
 
-    async def _send(self, route: str, payload: dict[str, object] | None) -> bytes:
+    async def _send(self, route: str, payload: dict[str, object] | None) -> httpx.Response:
         key = os.environ.get("OPENAI_API_KEY", "")
         if not key or not key.isascii() or not key.isprintable() or " " in key:
             raise ModelRuntimeUnavailableError("Set OPENAI_API_KEY for the OpenAI profile.")
@@ -173,17 +170,12 @@ class OpenAIModelRuntime:
                 transport=self._transport, timeout=None, follow_redirects=False, trust_env=False
             ) as client,
         ):
-            response = await client.request(
+            return await client.request(
                 "GET" if payload is None else "POST",
                 OPENAI_ENDPOINT + route,
                 headers={"Authorization": "Bearer " + key},
                 json=payload,
             )
-            if response.status_code == 429:
-                raise ModelRuntimeResponseError(_limit_diagnostic(route, response.content))
-            if response.status_code != 200:
-                raise ModelRuntimeResponseError(f"OpenAI returned HTTP {response.status_code}.")
-            return response.content
 
     def _request[T: _Envelope](
         self, route: str, envelope: type[T], payload: dict[str, object] | None = None
@@ -202,20 +194,50 @@ class OpenAIModelRuntime:
         self, route: str, envelope: type[T], payload: dict[str, object] | None
     ) -> T:
         # Never propagate provider error bodies, request headers or Pydantic input previews.
+        operation = _OPERATIONS[route]
         try:
-            return envelope.model_validate_json(asyncio.run(self._send(route, payload)))
+            response = asyncio.run(self._send(route, payload))
+            status = response.status_code
+            if status == 429:
+                reason = _limit_reason(response.content)
+                raise ModelRuntimeResponseError(
+                    f"OpenAI returned HTTP 429 during {operation} ({reason})."
+                )
+            if status in {401, 403, 404}:
+                raise ModelRuntimeResponseError(
+                    f"OpenAI returned HTTP {status} during {operation}."
+                )
+            if status != 200:
+                raise ModelRuntimeResponseError(
+                    f"OpenAI returned an unexpected HTTP status during {operation}."
+                )
+            return envelope.model_validate_json(response.content)
         except TimeoutError:
-            raise ModelRuntimeDeadlineExceeded("OpenAI request exceeded its deadline.") from None
+            raise ModelRuntimeDeadlineExceeded(
+                f"OpenAI request exceeded its deadline during {operation}."
+            ) from None
+        except httpx.TimeoutException:
+            raise ModelRuntimeUnavailableError(
+                f"OpenAI request timed out during {operation}."
+            ) from None
+        except httpx.TransportError:
+            raise ModelRuntimeUnavailableError(
+                f"OpenAI connection failed during {operation}."
+            ) from None
         except httpx.HTTPError:
-            raise ModelRuntimeUnavailableError("OpenAI connection failed.") from None
+            raise ModelRuntimeUnavailableError(
+                f"OpenAI request failed during {operation}."
+            ) from None
         except ValidationError:
-            raise ModelRuntimeResponseError("Invalid or incomplete OpenAI response.") from None
+            raise ModelRuntimeResponseError(
+                f"Invalid or incomplete OpenAI response during {operation}."
+            ) from None
 
     def check_readiness(self) -> ModelRuntimeStatus:
         try:
             model = self._request(f"/models/{OPENAI_MODEL}", _Model)
             if model.id != OPENAI_MODEL:
-                raise ModelRuntimeResponseError("OpenAI model identity mismatch.")
+                raise ModelRuntimeResponseError("OpenAI model identity mismatch during readiness.")
         except ModelRuntimeError as error:
             return ModelRuntimeStatus(
                 adapter="openai",
@@ -333,7 +355,9 @@ class OpenAIModelRuntime:
         if response.model != OPENAI_MODEL or response.usage.output_tokens > limit:
             if self._budget:
                 self._budget.stopped = True
-            raise ModelRuntimeResponseError("OpenAI response violated model or token limits.")
+            raise ModelRuntimeResponseError(
+                "OpenAI response violated model or token limits during generation."
+            )
         if self._budget:
             self._budget.settle(response.usage.input_tokens, response.usage.output_tokens)
         return ModelTaskResponse(

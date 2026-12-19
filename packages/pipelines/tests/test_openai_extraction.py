@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from pathlib import Path
+from traceback import format_exception
 
 import httpx
 import pytest
@@ -163,10 +164,22 @@ def test_no_key_or_untrusted_endpoint_never_sends(
 
 
 @pytest.mark.parametrize(
-    "failure", ["model", "status", "output", "usage", "redirect", "rate", "timeout"]
+    ("failure", "message"),
+    [
+        ("model", "OpenAI response violated model or token limits during generation."),
+        ("status", "Invalid or incomplete OpenAI response during generation."),
+        ("output", "Invalid or incomplete OpenAI response during generation."),
+        ("usage", "Invalid or incomplete OpenAI response during generation."),
+        ("redirect", "OpenAI returned an unexpected HTTP status during generation."),
+        ("rate", "OpenAI returned HTTP 429 during generation (unknown)."),
+        ("timeout", "OpenAI request exceeded its deadline during generation."),
+        ("transport-timeout", "OpenAI request timed out during generation."),
+        ("connection", "OpenAI connection failed during generation."),
+        ("other", "OpenAI request failed during generation."),
+    ],
 )
 def test_no_retry_or_unsafe_provider_diagnostics(
-    requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch, failure: str
+    requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch, failure: str, message: str
 ) -> None:
     cfg = smoke_config()
     runtime = build_model_task_runtime(cfg)
@@ -175,7 +188,13 @@ def test_no_retry_or_unsafe_provider_diagnostics(
     async def fail(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if failure == "timeout":
-            raise TimeoutError()
+            raise TimeoutError("test-only")
+        if failure == "transport-timeout":
+            raise httpx.ReadTimeout("test-only", request=request)
+        if failure == "connection":
+            raise httpx.ConnectError("test-only", request=request)
+        if failure == "other":
+            raise httpx.HTTPError("test-only")
         if failure in {"rate", "redirect"}:
             return httpx.Response(
                 429 if failure == "rate" else 307,
@@ -185,12 +204,16 @@ def test_no_retry_or_unsafe_provider_diagnostics(
         return httpx.Response(200, json={**_completed(), failure: "test-only"})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
-    error = ModelRuntimeDeadlineExceeded if failure == "timeout" else ModelRuntimeResponseError
+    if failure == "timeout":
+        error = ModelRuntimeDeadlineExceeded
+    elif failure in {"transport-timeout", "connection", "other"}:
+        error = ModelRuntimeUnavailableError
+    else:
+        error = ModelRuntimeResponseError
     with pytest.raises(error) as raised:
         runtime.run_model_task(task)
-    if failure == "rate":
-        assert str(raised.value) == "OpenAI returned HTTP 429 during generation (unknown)."
-    assert "test-only" not in str(raised.value)
+    assert str(raised.value) == message
+    assert "test-only" not in "".join(format_exception(raised.value))
     assert len(requests) == 2
 
 
@@ -218,8 +241,23 @@ def test_shared_experiment_budget_blocks_second_request_before_generation(
     assert len(requests) == 2
 
 
-def test_incomplete_generation_retains_reservation_and_stops_even_on_new_input(
-    requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("phase", "http_status", "message"),
+    [
+        ("readiness", 401, "OpenAI returned HTTP 401 during readiness."),
+        ("readiness", 403, "OpenAI returned HTTP 403 during readiness."),
+        ("readiness", 404, "OpenAI returned HTTP 404 during readiness."),
+        ("count", 401, "OpenAI returned HTTP 401 during token counting."),
+        ("count", 200, "Invalid or incomplete OpenAI response during token counting."),
+        ("generation", 200, "Invalid or incomplete OpenAI response during generation."),
+    ],
+)
+def test_budgeted_provider_failure_stops_with_only_generation_reserved(
+    requests: list[httpx.Request],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    http_status: int,
+    message: str,
 ) -> None:
     config = smoke_config()
     budget = OpenAIExperimentBudget()
@@ -231,17 +269,32 @@ def test_incomplete_generation_retains_reservation_and_stops_even_on_new_input(
         max_output_tokens=config.max_output_tokens,
         budget=budget,
     )
-    task = synthetic_task(runtime, config)
+    task = synthetic_task(runtime, config) if phase == "generation" else None
 
-    async def incomplete(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def fail(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"status": "incomplete"})
+        return httpx.Response(http_status, json={"status": "incomplete", "message": "test-only"})
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", incomplete)
-    with pytest.raises(ModelRuntimeResponseError, match="Invalid"):
-        runtime.run_model_task(task)
-    assert budget.stopped and budget.completed == 0
-    assert budget.committed == config.context_tokens * 75 + config.max_output_tokens * 450
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail)
+    if phase == "readiness":
+        status = runtime.check_readiness()
+        assert status.reachable and not status.ready and status.error_message == message
+    else:
+        with pytest.raises(ModelRuntimeResponseError) as raised:
+            if task is None:
+                synthetic_task(runtime, config)
+            else:
+                runtime.run_model_task(task)
+        assert str(raised.value) == message
+    assert budget.stopped and budget.completed == budget.input_tokens == budget.output_tokens == 0
+    assert budget.failure == message
+    maximum = config.context_tokens * 75 + config.max_output_tokens * 450
+    assert budget.committed == budget.reserved == (maximum if task is not None else 0)
     with pytest.raises(ModelRuntimeResponseError, match="stopped"):
         runtime.count_tokens(b"different")
-    assert len(requests) == 2
+    count_route = "/v1/responses/input_tokens"
+    assert [request.url.path for request in requests] == {
+        "readiness": ["/v1/models/" + OPENAI_MODEL],
+        "count": [count_route],
+        "generation": [count_route, "/v1/responses"],
+    }[phase]
