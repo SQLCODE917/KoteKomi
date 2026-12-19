@@ -48,7 +48,10 @@ from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
-from kotekomi_application.event_participants import bind_event_participants
+from kotekomi_application.event_participants import (
+    bind_event_participants,
+    validate_reviewed_subject_occurrence,
+)
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     EvidenceValidationInput,
@@ -675,6 +678,10 @@ def recompose_reviewed_event(
                 )
             if review.additional_subjects or review.recipient:
                 bind_event_participants(packet, review, record.assertion, repository, now)
+            elif review.subject_identity_id is not None:
+                validate_reviewed_subject_occurrence(
+                    packet, review.subjects[0], record.supporting_subject_span, repository
+                )
             _upsert_assertion_proposal(record.assertion, review, repository, now)
     # The transaction commits the canonical proposal before the derived outcome.
     CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)

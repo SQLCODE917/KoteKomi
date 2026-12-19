@@ -8,11 +8,12 @@ from kotekomi_domain import (
     Assertion,
     Event,
     EventConstructionReview,
+    EvidenceTarget,
     IdentityOccurrence,
     ProposedChange,
     ReviewStatus,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import JsonValue, ReviewedEventParticipant
 
 from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
@@ -23,6 +24,7 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target_record,
 )
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
+from kotekomi_application.source_ranges import SourceRange
 
 
 @runtime_checkable
@@ -94,6 +96,50 @@ def matches_reviewed_event(
     )
 
 
+def _reviewed_participant_evidence(
+    packet: EventReviewPacket, participant: ReviewedEventParticipant, ledger: ParticipantLedger
+) -> EvidenceTarget:
+    occurrence = ledger.get_identity_occurrence(participant.occurrence_id)
+    evidence = ledger.get_evidence_target(participant.evidence_target_id)
+    if (
+        occurrence is None
+        or occurrence.id != participant.occurrence_id
+        or occurrence.identity_id != participant.identity_id
+        or occurrence.evidence_target_id != participant.evidence_target_id
+        or evidence is None
+        or evidence.id != participant.evidence_target_id
+        or evidence.representation_id != packet.representation_id
+        or evidence.text_view_id != packet.text_view_id
+        or evidence.source_id != packet.source_id
+        or evidence.document_id != packet.document_id
+        or evidence.node_ids != (packet.paragraph_node_id,)
+    ):
+        raise EventConstructionReviewError(
+            "The reviewed occurrence no longer matches this participant."
+        )
+    return evidence
+
+
+def validate_reviewed_subject_occurrence(
+    packet: EventReviewPacket,
+    participant: ReviewedEventParticipant,
+    subject_span: SourceRange | None,
+    ledger: ParticipantLedger,
+) -> None:
+    """Require the approved occurrence inside the composed subject before proposing it."""
+    evidence = _reviewed_participant_evidence(packet, participant, ledger)
+    if subject_span is None or not (
+        packet.node_start_char + subject_span.start
+        <= evidence.start_char
+        < evidence.end_char
+        <= packet.node_start_char + subject_span.end
+    ):
+        raise EventConstructionReviewError(
+            "The reviewed occurrence does not match the composed subject."
+        )
+    validate_evidence_target_record(evidence, ledger)
+
+
 def bind_event_participants(
     packet: EventReviewPacket,
     review: EventConstructionReview,
@@ -130,18 +176,9 @@ def bind_event_participants(
             )
         spans = [((m.phrase.start, m.name_start), m.phrase.end) for m in packet.subject_members]
     for (starts, end), ref in zip(spans, review.participants, strict=True):
-        occurrence = ledger.get_identity_occurrence(ref.occurrence_id)
-        evidence = ledger.get_evidence_target(ref.evidence_target_id)
+        evidence = _reviewed_participant_evidence(packet, ref, ledger)
         if (
-            occurrence is None
-            or occurrence.identity_id != ref.identity_id
-            or occurrence.evidence_target_id != ref.evidence_target_id
-            or evidence is None
-            or evidence.text_view_id != packet.text_view_id
-            or evidence.source_id != packet.source_id
-            or evidence.document_id != packet.document_id
-            or evidence.node_ids != (packet.paragraph_node_id,)
-            or evidence.start_char - packet.node_start_char not in starts
+            evidence.start_char - packet.node_start_char not in starts
             or evidence.end_char - packet.node_start_char != end
         ):
             raise EventConstructionReviewError(

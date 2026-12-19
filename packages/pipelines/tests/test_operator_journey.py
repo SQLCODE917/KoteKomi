@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,10 @@ from kotekomi_application import (
     EventConstructionReviewConflict,
     EventConstructionReviewError,
     EventReviewPacket,
+    IdentityOccurrenceProposalInput,
+    accept_identity_occurrence,
 )
+from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
@@ -409,6 +413,62 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
     assert statement_target.exact_text == (
         "HealthyJoCo is excited to share the Community Health Improvement Plan"
     )
+
+
+def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
+    journey: Journey,
+) -> None:
+    packet = journey.packet()
+    decision = journey.decision(packet)
+    subject = packet.select_candidate(decision.exact_text, decision.candidate_start)
+    (other,) = [
+        candidate
+        for candidate in packet.candidates
+        if candidate.exact_text == subject.exact_text and candidate.start != subject.start
+    ]
+    review = record_review_decision(
+        ledger_path=journey.ledger,
+        archive_path=journey.archive,
+        ingestion_run_id=journey.run_id,
+        event_id=journey.event_id,
+        decision=replace(decision, candidate_start=other.start, candidate_end=other.end),
+        now=NOW,
+    )
+    assert journey.recompose().status is EventCompositionStatus.HELD
+
+    proposal = propose_reviewed_identity_occurrence(
+        subject,
+        IdentityOccurrenceProposalInput(
+            identity_kind=decision.identity_kind,
+            decision="existing_identity",
+            identity_name=None,
+            existing_identity_id=review.subject_identity_id,
+            source_id=packet.source_id,
+            document_id=packet.document_id,
+            representation_id=packet.representation_id,
+            text_view_id=packet.text_view_id,
+            text_view_digest=packet.text_view_digest,
+            start_char=packet.node_start_char + subject.start,
+            end_char=packet.node_start_char + subject.end,
+            exact_text=subject.exact_text,
+            node_id=packet.paragraph_node_id,
+        ),
+        node_start_char=packet.node_start_char,
+        proposal_id="pcg_separate_reviewed_occurrence",
+        now=NOW,
+    )
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        repository.save_proposed_change(proposal)
+        accepted = accept_identity_occurrence(proposal, repository, agent="operator", now=NOW)
+        assert accepted.identity_id == review.subject_identity_id
+        assert accepted.evidence_target_id != review.evidence_target_id
+
+    with pytest.raises(EventConstructionReviewError, match="reviewed occurrence.*subject"):
+        journey.recompose()
+
+    assert journey.assertion_proposals() == []
+    outcome = CompositionOutcomeStore(journey.state / "composition-outcomes").load(journey.event_id)
+    assert outcome.status is EventCompositionStatus.HELD
 
 
 def test_recomposition_retry_keeps_one_proposal(journey: Journey) -> None:
