@@ -528,7 +528,7 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
 
 
 @pytest.fixture(scope="module")
-def paragraph_cli_capture(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def paragraph_cli_capture(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ParagraphInput]:
     from kotekomi_pipelines.cli import ingest_user_file
 
     from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -548,43 +548,45 @@ def paragraph_cli_capture(tmp_path_factory: pytest.TempPathFactory) -> Path:
         )
         == 0
     ), errors.getvalue()
-    return root / "state"
+    state = root / "state"
+    (paragraph,) = load_paragraph_inputs(state / "kotekomi.db", state / "archive")
+    return state, paragraph
 
 
 @pytest.fixture(params=["archive", "separate-archive"], ids=["default-archive", "custom-archive"])
-def paragraph_cli_root(
-    tmp_path: Path, paragraph_cli_capture: Path, request: pytest.FixtureRequest
-) -> tuple[Path, ParagraphInput, str | None]:
+def paragraph_cli_config(tmp_path: Path, request: pytest.FixtureRequest) -> tuple[Path, str | None]:
     from typing import cast
 
-    root = shutil.copytree(paragraph_cli_capture, tmp_path / "state")
     directory = cast(str, request.param)
-    archive_path = root / directory
-    if directory != "archive":
-        (root / "archive").rename(archive_path)
-    (root / "kotekomi.toml").write_text(
-        f'ledger_path = "kotekomi.db"\narchive_path = "{directory}"\n'
+    config = tmp_path / "kotekomi.toml"
+    config.write_text(
+        f'ledger_path = "state/kotekomi.db"\narchive_path = "state/{directory}"\n'
         '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
     )
-    (paragraph,) = load_paragraph_inputs(root / "kotekomi.db", archive_path)
-    archive_root = None if directory == "archive" else str(archive_path)
-    return root, paragraph, archive_root
+    archive_root = None if directory == "archive" else str(tmp_path / "state" / directory)
+    return config, archive_root
 
 
 def test_paragraph_cli_returns_compact_summary_and_typed_phase(
-    paragraph_cli_root: tuple[Path, ParagraphInput, str | None], capsys: pytest.CaptureFixture[str]
+    paragraph_cli_capture: tuple[Path, ParagraphInput],
+    paragraph_cli_config: tuple[Path, str | None],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     import json
 
     from kotekomi_application.ingestion_debug_summary import DebugSummary
     from kotekomi_pipelines.cli import main as cli_main
 
-    root, paragraph, archive_root = paragraph_cli_root
+    seed, paragraph = paragraph_cli_capture
     assert paragraph.context
-    before = _saved_files(root)
+    config, archive_root = paragraph_cli_config
+    root = shutil.copytree(seed, config.parent / "state")
+    if archive_root is not None:
+        (root / "archive").rename(archive_root)
+    before = _saved_files(config.parent)
     arguments = [
         "--config",
-        str(root / "kotekomi.toml"),
+        str(config),
         "ingestions",
         "paragraph",
         paragraph.context.ingestion_run_id,
@@ -599,7 +601,7 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     assert summary.source.text == paragraph.text == "Miss Pross took charge."
     assert summary.context is not None
     assert summary.context.ingestion_run_id == paragraph.context.ingestion_run_id
-    assert summary.context.state_root == paragraph.context.state_root
+    assert summary.context.state_root == str(root)
     assert summary.context.receipt_id == paragraph.context.receipt_id
     assert json.loads(output.out)["context"].get("archive_root") == archive_root
     assert summary.artifacts == paragraph.artifacts
@@ -613,7 +615,7 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     assert cli_main(arguments + ["--phase", "hp1_mentions", "--record-id", "missing"]) == 1
     output = capsys.readouterr()
     assert output.out == "" and "does not belong" in output.err
-    assert _saved_files(root) == before
+    assert _saved_files(config.parent) == before
 
     if archive_root is None:
         (root / "kotekomi.db").rename(root / "saved.db")
@@ -621,31 +623,30 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     else:
         Path(archive_root).rename(root / "archive")
         unavailable = "coverage report is missing from the Archive"
-    before = _saved_files(root)
+    before = _saved_files(config.parent)
     assert cli_main(arguments) == 1
     output = capsys.readouterr()
-    assert _saved_files(root) == before
+    assert _saved_files(config.parent) == before
     assert output.out == "" and unavailable in output.err
 
 
 def test_paragraph_cli_rejects_unscoped_selector_cleanly(
-    paragraph_cli_root: tuple[Path, ParagraphInput, str | None], capsys: pytest.CaptureFixture[str]
+    paragraph_cli_config: tuple[Path, str | None], capsys: pytest.CaptureFixture[str]
 ) -> None:
     from kotekomi_pipelines.cli import main as cli_main
 
-    root, paragraph, _ = paragraph_cli_root
-    assert paragraph.context
-    before = _saved_files(root)
+    config, _ = paragraph_cli_config
+    before = _saved_files(config.parent)
     assert (
         cli_main(
             [
                 "--config",
-                str(root / "kotekomi.toml"),
+                str(config),
                 "ingestions",
                 "paragraph",
-                paragraph.context.ingestion_run_id,
+                "igr_missing",
                 "--node",
-                paragraph.paragraph_node_id,
+                "nod_missing",
                 "--trace-id",
                 "missing",
             ]
@@ -654,4 +655,4 @@ def test_paragraph_cli_rejects_unscoped_selector_cleanly(
     )
     output = capsys.readouterr()
     assert output.out == "" and "require --phase" in output.err
-    assert _saved_files(root) == before
+    assert _saved_files(config.parent) == before
