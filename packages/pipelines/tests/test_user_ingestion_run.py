@@ -13,6 +13,7 @@ from typing import BinaryIO, cast
 
 import pytest
 from kotekomi_adapters import (
+    DoclingPdfParser,
     LocalArchiveStore,
     SQLiteLedgerInitializer,
     SQLiteLedgerRepository,
@@ -29,6 +30,8 @@ from kotekomi_application import (
     HybridParagraphStatus,
     ModelTaskRequest,
     ModelTaskResponse,
+    PdfParseInput,
+    PdfProcessingError,
     canonical_hybrid_paragraph_receipt_bytes,
     hybrid_document_coverage_report_from_bytes,
     hybrid_event_semantics_preview_from_bytes,
@@ -98,6 +101,13 @@ def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCh
                 PDF_SOURCE_URL,
             ]
         )
+    if result:
+        diagnostics = [
+            line
+            for line in stderr.getvalue().splitlines()
+            if line.startswith("PDF parser classification: ")
+        ]
+        pytest.fail("\n".join(diagnostics) or "Public PDF capture failed.", pytrace=False)
     return SavedPdfCheckpoint(root, result, stdout.getvalue(), stderr.getvalue())
 
 
@@ -110,6 +120,50 @@ def saved_pdf_paragraphs(saved_pdf_checkpoint: SavedPdfCheckpoint) -> tuple[Para
 def _copy_saved_pdf_checkpoint(saved: SavedPdfCheckpoint, tmp_path: Path) -> Path:
     shutil.copytree(saved.root / "state", tmp_path / "state")
     return write_fixture_ingestion_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("code", "failure_type", "classification"),
+    (
+        (
+            "pdf_parser_failure",
+            "IncompleteSnapshotError",
+            "code=pdf_parser_failure failure_type=IncompleteSnapshotError",
+        ),
+        ("/private/code", "Injected\n/private/body", "code=unrecognized failure_type=unrecognized"),
+    ),
+)
+def test_ingest_reports_the_first_safe_pdf_parser_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    failure_type: str,
+    classification: str,
+) -> None:
+    def fail(_parser: DoclingPdfParser, _input: PdfParseInput) -> None:
+        raise PdfProcessingError(
+            code=code, failure_type=failure_type, retryable=True, safe_message="/private/message"
+        )
+
+    monkeypatch.setattr(DoclingPdfParser, "parse", fail)
+    monkeypatch.setenv("RUNNER_OS", "Linux")
+    config = write_fixture_ingestion_config(tmp_path)
+    assert (
+        main(["--config", str(config), "ingest", str(PDF_FIXTURE_PATH), "--url", PDF_SOURCE_URL])
+        == 1
+    )
+    captured = capsys.readouterr()
+    diagnostic, summary = captured.err.splitlines()
+    assert diagnostic.startswith(f"PDF parser classification: {classification} retryable=true sha=")
+    assert " runner_os=Linux " in diagnostic
+    assert summary == "The deposited PDF representation failed."
+    assert "/private/" not in captured.err
+    assert "Extraction:" not in captured.out
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db", create=False) as repository:
+        (run,) = repository.list_ingestion_runs()
+    assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
+    assert run.ingestion_change_set_id is None
 
 
 def test_user_ingest_auto_initializes_storage_and_records_history(

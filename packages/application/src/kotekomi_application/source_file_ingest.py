@@ -157,6 +157,7 @@ class AuthoritativePdfCaptureOutcome:
     blocking_reasons: tuple[str, ...]
     failed: bool
     created: bool
+    parser_diagnostic: str | None = None
 
 
 def commit_authoritative_capture(
@@ -652,6 +653,7 @@ def commit_authoritative_pdf_capture(
             blocking_reasons=(error.code,),
             failed=True,
             created=capture.created,
+            parser_diagnostic=error.classification(),
         )
     return AuthoritativePdfCaptureOutcome(
         source_id=capture.source.id,

@@ -526,6 +526,30 @@ def _pin_docling_model_runtime() -> None:
     torch.use_deterministic_algorithms(True)
 
 
+def cached_docling_model_snapshots() -> tuple[str, ...]:
+    """Report local cache observations without resolving refs over the network."""
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+    except ImportError:
+        return ("docling_model_cache=unavailable",)
+
+    observations: list[str] = []
+    for name, ref in (("docling-layout-heron", "main"), ("docling-models", "v2.3.0")):
+        model = Path(HF_HUB_CACHE) / f"models--docling-project--{name}"
+        label = f"{name}@{ref}"
+        try:
+            revision = (model / "refs" / ref).read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{40}", revision):
+                observations.append(f"{label}=unrecognized_ref")
+                continue
+            snapshot = model / "snapshots" / revision
+            count = sum(path.is_file() for path in snapshot.rglob("*"))
+            observations.append(f"{label}={revision} cached_files={count}")
+        except (OSError, UnicodeError):
+            observations.append(f"{label}=cache_unavailable")
+    return tuple(observations)
+
+
 def _raise_stack_limit_for_docling_import() -> None:
     """Retain the operating-system stack contract for Docling imports."""
 

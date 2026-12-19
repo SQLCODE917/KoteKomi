@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import shlex
 import sqlite3
 import sys
@@ -2666,6 +2667,17 @@ def run_user_ingestion(
     if pdf_capture_result is not None and (
         pdf_capture_result.failed or pdf_capture_result.blocking_reasons
     ):
+        if pdf_capture_result.parser_diagnostic is not None:
+            from kotekomi_adapters.docling_pdf_parser import cached_docling_model_snapshots
+
+            runner = os.environ.get("RUNNER_OS")
+            runner_info = f" runner_os={runner}" if runner in {"Linux", "macOS", "Windows"} else ""
+            print(
+                f"PDF parser classification: {pdf_capture_result.parser_diagnostic} "
+                f"sha={build_identity.source_revision}{runner_info} "
+                f"{' '.join(cached_docling_model_snapshots())}",
+                file=err,
+            )
         return _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,

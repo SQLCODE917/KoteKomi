@@ -167,6 +167,50 @@ class PdfAccessCredential:
             raise ValueError("PDF access credentials require an ID and a nonempty password.")
 
 
+_PDF_FAILURE_CODES = frozenset(
+    {
+        "pdf_ocr_failure",
+        "pdf_parser_failure",
+        "pdf_parser_forced_termination",
+        "pdf_parser_subprocess_failure",
+        "pdf_parser_timeout",
+        "pdf_source_tool_failure",
+    }
+)
+
+# Worker payloads may name arbitrary exception types. Display recognized labels only.
+_PDF_FAILURE_TYPES = frozenset(
+    {
+        "ConnectionError",
+        "ConnectError",
+        "ConnectTimeout",
+        "FileNotFoundError",
+        "HfHubHTTPError",
+        "ImportError",
+        "IncompleteSnapshotError",
+        "LocalEntryNotFoundError",
+        "ModuleNotFoundError",
+        "OfflineModeIsEnabled",
+        "OSError",
+        "PermissionError",
+        "QpdfDecryptionFailure",
+        "ReadTimeout",
+        "RemoteEntryNotFoundError",
+        "RuntimeError",
+        "TimeoutExpired",
+        "ValueError",
+        "WorkerForcedTermination",
+        "WorkerProcessFailure",
+        "WorkerProtocolError",
+        "WorkerRequestTimeout",
+    }
+)
+
+
+def _recognized_label(value: object, allowed: frozenset[str]) -> str:
+    return value if type(value) is str and value in allowed else "unrecognized"
+
+
 class PdfProcessingError(RuntimeError):
     """Typed, credential-safe failure emitted by a PDF processor Port implementation."""
 
@@ -183,6 +227,13 @@ class PdfProcessingError(RuntimeError):
         self.failure_type = failure_type
         self.safe_message = safe_message
         self.retryable = retryable
+
+    def classification(self) -> str:
+        """Expose recognized parser labels without including worker messages."""
+        code = _recognized_label(self.code, _PDF_FAILURE_CODES)
+        failure_type = _recognized_label(self.failure_type, _PDF_FAILURE_TYPES)
+        retryable = str(self.retryable).lower() if type(self.retryable) is bool else "unrecognized"
+        return f"code={code} failure_type={failure_type} retryable={retryable}"
 
 
 @dataclass(frozen=True)
