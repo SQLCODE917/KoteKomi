@@ -326,7 +326,7 @@ def test_snapshot_delivery_error_leaves_ingestion_captured(
 def post_capture_failure(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> tuple[Path, _RecordingConnection]:
-    """Capture the real worker state when Composition raises after intake."""
+    """Capture the worker's post-intake failure for read-only inspection."""
     from kotekomi_pipelines import ingestion_workflow
 
     root = tmp_path_factory.mktemp("post-capture-failure")
@@ -334,17 +334,16 @@ def post_capture_failure(
         _install_fixtures(monkeypatch)
         monkeypatch.setattr(ingestion_workflow, "compose_ingested_run", _raise_composition_outage)
         connection = _run_worker(root, monkeypatch)
-    return root / "state", connection
+    return root, connection
 
 
 def test_post_capture_composition_failure_is_a_typed_terminal_fact(
-    tmp_path: Path,
     post_capture_failure: tuple[Path, _RecordingConnection],
 ) -> None:
     """A Composition exception after capture preserves the run and the exit code."""
-    retained_state, connection = post_capture_failure
-    worker = tmp_path / "worker"
-    state = shutil.copytree(retained_state, worker / "state")
+    worker, connection = post_capture_failure
+    state = worker / "state"
+    before = _state_snapshot(worker)
     paragraphs = load_paragraph_inputs(state / "kotekomi.db", state / "archive")
     terminal = json.loads(connection.frames[-1])
 
@@ -367,6 +366,7 @@ def test_post_capture_composition_failure_is_a_typed_terminal_fact(
     assert _ingestion_run_ids(state / "kotekomi.db") == ["igr_isc01_worker"]
     assert paragraphs and all(item.status == "complete" for item in paragraphs)
     assert _composition_outcomes(worker) == []
+    assert _state_snapshot(worker) == before
 
 
 def test_persisted_composition_outcome_survives_the_token_write_failure(
@@ -445,22 +445,21 @@ def test_composition_readback_failure_keeps_the_original_diagnostic(
 
 
 def test_stored_replay_starts_no_ingestion(
-    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     post_capture_failure: tuple[Path, _RecordingConnection],
 ) -> None:
     """ISC-01-D: stored replay stays read-only and starts no ingestion."""
-    retained_state, _ = post_capture_failure
-    state = shutil.copytree(retained_state, tmp_path / "state")
+    worker, _ = post_capture_failure
+    state = worker / "state"
     assert not (state / "composition-outcomes").exists()
-    before = _state_snapshot(state)
+    before = _state_snapshot(worker)
 
     assert live.main(["--state-root", str(state), "--plain"]) == 0
     output = capsys.readouterr()
     assert not output.err
     assert "└─ Mention" in output.out
     assert _ingestion_run_ids(state / "kotekomi.db") == ["igr_isc01_worker"]
-    assert _state_snapshot(state) == before
+    assert _state_snapshot(worker) == before
 
 
 @pytest.mark.parametrize("command", [live.main, transport.main], ids=["live-replay", "replay"])
@@ -492,7 +491,7 @@ def test_plain_replay_reports_stale_composition_source_digest(
 
 
 def _ingestion_run_ids(ledger_path: Path) -> list[str]:
-    with sqlite_ledger_transaction(ledger_path) as repository:
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
         return sorted(run.id for run in repository.list_ingestion_runs())
 
 
@@ -603,14 +602,12 @@ def test_reused_event_reports_the_newer_saved_outcome(
 
 
 def test_composition_inspection_reopens_a_failed_run_without_writes(
-    tmp_path: Path,
     post_capture_failure: tuple[Path, _RecordingConnection],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A retained post-capture failure is inspectable with no analyzer or writes."""
-    retained_state, connection = post_capture_failure
-    worker = tmp_path / "worker"
-    state = shutil.copytree(retained_state, worker / "state")
+    worker, connection = post_capture_failure
+    state = worker / "state"
     assert json.loads(connection.frames[-1])["composition_failure"]["diagnostic"] == (
         "fixture composition outage"
     )
@@ -622,9 +619,9 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
     }
     assert expected
     assert _composition_outcomes(worker) == []
-    before = _state_snapshot(state)
+    before = _state_snapshot(worker)
 
-    config = write_fixture_ingestion_config(worker)
+    config = worker / "kotekomi.toml"
     command = ["--config", str(config), "ingestions", "composition", "igr_isc01_worker"]
     assert cli.main([*command, "--format", "json"]) == 0
     output = capsys.readouterr()
@@ -643,4 +640,4 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
     assert {(row["event_id"], tuple(row["paragraphs"]), row["status"]) for row in rows} == {
         (event_id, (paragraph,), "missing") for event_id, paragraph in expected
     }
-    assert _state_snapshot(state) == before
+    assert _state_snapshot(worker) == before
