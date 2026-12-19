@@ -1,5 +1,5 @@
 # Inert template. Install as a workflow only through a separately reviewed activation.
-name: Corrected one-shot public PDF baseline
+name: One-shot public PDF live verification
 on:
   push:
     branches: [refactor/ingestion-2026-12-19-daytime]
@@ -12,12 +12,12 @@ jobs:
       github.repository == 'SQLCODE917/KoteKomi' &&
       github.ref == 'refs/heads/refactor/ingestion-2026-12-19-daytime' &&
       github.run_attempt == 1 &&
-      github.event.before == '90011c84093b771fea97c82ff8bf4ef8cc4e1c99' &&
+      github.event.before == '02c664e0a0f1da48ebd865d09f503e14bd1b3439' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      PRIOR_BOUND_UNITS: '100000000'
+      PRIOR_BOUND_UNITS: '150000000'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -44,8 +44,9 @@ jobs:
       - name: Set runner paths without a key
         run: |
           set -euo pipefail
-          printf 'HF_HOME=%s\nRELEASE_MODELS=%s\n' "$RUNNER_TEMP/hf" "$RUNNER_TEMP/release-models" >> "$GITHUB_ENV"
-      - name: Provision and rehearse without a key
+          printf 'HF_HOME=%s\nHF_HUB_CACHE=%s\nRELEASE_MODELS=%s\n' \
+            "$RUNNER_TEMP/hf" "$RUNNER_TEMP/hf/hub" "$RUNNER_TEMP/release-models" >> "$GITHUB_ENV"
+      - name: Provision dependencies and complete pinned resources without a key
         working-directory: baseline
         env:
           HF_HUB_DISABLE_XET: '1'
@@ -56,21 +57,35 @@ jobs:
           qpdf --version
           pdftotext -v
           uv sync --frozen
-          .venv/bin/python -m pytest -q packages/pipelines/tests/test_openai_extraction.py \
-            packages/pipelines/tests/test_release_experiment.py \
-            packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint
+          test -z "${OPENAI_API_KEY+x}"
+          .venv/bin/python -B "$GITHUB_WORKSPACE/carrier/experiments/daytime-baseline/export_evidence.py" --provision-docling
           printf '[model_resources]\nroot = "%s"\n' "$RELEASE_MODELS" > "$RUNNER_TEMP/release.toml"
           .venv/bin/kotekomi --config "$RUNNER_TEMP/release.toml" model resources install --resource gliner --resource stanza
-      - name: Verify pinned checkout and resources without a key
+      - name: Verify both public PDF paths and pinned checkout without a key
         id: preflight
         working-directory: baseline
         env:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: 'http://127.0.0.1:9'
+          HTTPS_PROXY: 'http://127.0.0.1:9'
+          ALL_PROXY: 'http://127.0.0.1:9'
+          NO_PROXY: ''
         run: |
           set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
           mkdir -m 700 "$RUNNER_TEMP/paid-baseline"
-          .venv/bin/python -I -B - "$GITHUB_WORKSPACE/baseline/scripts/evaluate_release.py" <<'PY'
+          exporter="$GITHUB_WORKSPACE/carrier/experiments/daytime-baseline/export_evidence.py"
+          status=0
+          .venv/bin/python -B -m pytest -q -p no:cacheprovider --junitxml="$RUNNER_TEMP/preflight.xml" \
+            packages/pipelines/tests/test_openai_extraction.py \
+            packages/pipelines/tests/test_release_experiment.py \
+            packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint \
+            packages/adapters/tests/test_docling_pdf_tables.py::test_nist_table_continuation_is_one_logical_table_with_three_page_fragments \
+            > "$RUNNER_TEMP/preflight.log" 2>&1 || status=$?
+          .venv/bin/python -B "$exporter" --report-pytest "$RUNNER_TEMP/preflight.xml" "$status"
+          .venv/bin/python -I -B - "$GITHUB_WORKSPACE/baseline/scripts/evaluate_release.py" > "$RUNNER_TEMP/evaluator.log" 2>&1 <<'PY' || { echo 'Pinned evaluator preflight: failed (EvaluatorSetupError)' | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           import importlib.util
           import os
           import sys
@@ -83,7 +98,7 @@ jobs:
           if not callable(release.evaluate) or not callable(release.inspect_run):
               raise SystemExit("Pinned evaluator entry points are missing.")
           PY
-          .venv/bin/python -B "$GITHUB_WORKSPACE/carrier/experiments/daytime-baseline/export_evidence.py" --preflight
+          .venv/bin/python -B "$exporter" --preflight
       - name: Measure the public PDF with the standard prompt once
         id: measure
         if: success() && steps.admission.outputs.authorized == 'true' && steps.preflight.outcome == 'success' && github.run_attempt == 1
@@ -123,9 +138,9 @@ jobs:
               def reserve(self, inputs, maximum_outputs):
                   super().reserve(max(inputs, 400_000), maximum_outputs)
 
-          if os.environ.get("PRIOR_BOUND_UNITS") != str(ONE_DOLLAR):
+          if os.environ.get("PRIOR_BOUND_UNITS") != str(3 * ONE_DOLLAR // 2):
               raise SystemExit(2)
-          budget = Budget(limit=ONE_DOLLAR // 2)
+          budget = Budget(limit=ONE_DOLLAR)
           run_id = None
           status = "setup_failed"
           provider_reason = None
