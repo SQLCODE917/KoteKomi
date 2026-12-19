@@ -354,7 +354,7 @@ class PdfIngestLedger(DocumentRepresentationBundleLedger, ProcessingLedger, Prot
 
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
-    ) -> BundleCommitDisposition: ...
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]: ...
 
     def commit_pdf_document_processing(
         self,
@@ -472,7 +472,9 @@ def ingest_pdf(
             transformation_blobs=(),
             failure_reason="processor_failed_before_page_inventory",
         )
-        _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
+        _, page_accounting = _commit_pdf_page_accounting(
+            ledger_repository, page_accounting, attempt, processing_clock
+        )
         _record_pdf_failure(
             ledger_repository=ledger_repository,
             attempt=attempt,
@@ -488,7 +490,6 @@ def ingest_pdf(
             raw_blob=raw_blob,
             created_at=ingest_input.ingested_at,
             archive=transformation_archive,
-            ledger=ledger_repository,
         )
     except Exception as exc:
         failed_parse_result = replace(
@@ -508,7 +509,9 @@ def ingest_pdf(
             transformation_blobs=(),
             failure_reason="transformation_archive_failed",
         )
-        _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
+        _, page_accounting = _commit_pdf_page_accounting(
+            ledger_repository, page_accounting, attempt, processing_clock
+        )
         _record_pdf_failure(
             ledger_repository=ledger_repository,
             attempt=attempt,
@@ -535,7 +538,7 @@ def ingest_pdf(
             extraction_policy=extraction_policy,
             transformation_blobs=transformation_blobs,
         )
-        page_disposition = _commit_pdf_page_accounting(
+        page_disposition, page_accounting = _commit_pdf_page_accounting(
             ledger_repository, page_accounting, attempt, processing_clock
         )
         provenance = _pdf_page_accounting_provenance(
@@ -623,7 +626,7 @@ def ingest_pdf(
             transformation_blobs=transformation_blobs,
             failure_reason="representation_validation_failed",
         )
-        _commit_pdf_page_accounting(
+        _, failed_page_accounting = _commit_pdf_page_accounting(
             ledger_repository, failed_page_accounting, attempt, processing_clock
         )
         _record_pdf_failure(
@@ -637,7 +640,9 @@ def ingest_pdf(
             output_artifacts=_page_accounting_artifact_refs(failed_page_accounting),
         )
         raise error
-    _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
+    _, page_accounting = _commit_pdf_page_accounting(
+        ledger_repository, page_accounting, attempt, processing_clock
+    )
     provenance_activity_id = deterministic_pdf_ingest_activity_id(
         document.id, bundle.representation.id, ingest_input.policy_id
     )
@@ -758,7 +763,7 @@ def _commit_pdf_page_accounting(
     accounting: PdfPageAccountingBundle,
     attempt: ProcessingAttempt,
     clock: ProcessingClock,
-) -> BundleCommitDisposition:
+) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
     try:
         return ledger.commit_pdf_page_accounting(accounting)
     except Exception as exc:
@@ -1086,7 +1091,6 @@ def _archive_pdf_transformation_payloads(
     raw_blob: RawBlob,
     created_at: datetime,
     archive: PdfTransformationArchive | None,
-    ledger: PdfIngestLedger,
 ) -> tuple[RawBlob, ...]:
     if payloads and archive is None:
         raise ValueError("PDF transformation output requires an Archive capability.")
@@ -1102,8 +1106,6 @@ def _archive_pdf_transformation_payloads(
         archive.put_pdf_transformation_blob(blob_id, payload.output_payload, output_digest)
         if archive.read_pdf_transformation_blob(blob_id) != payload.output_payload:
             raise ValueError("Archived PDF transformation bytes disagree with parser output.")
-        existing_blob = ledger.get_raw_blob(blob_id)
-        # Keep the first publication time. The immutable write compares all blob fields.
         blobs.append(
             RawBlob(
                 id=blob_id,
@@ -1112,7 +1114,7 @@ def _archive_pdf_transformation_payloads(
                 byte_length=len(payload.output_payload),
                 media_type=payload.output_media_type,
                 storage_locator=f"transformations/{blob_id}.bin",
-                created_at=existing_blob.created_at if existing_blob is not None else created_at,
+                created_at=created_at,
             )
         )
         available_input_digests.add(output_digest)

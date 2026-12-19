@@ -1520,11 +1520,11 @@ class SQLiteLedgerRepository:
 
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
-    ) -> BundleCommitDisposition:
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
         """Durably preserve the source-page denominator before representation publication."""
-        disposition = self._commit_pdf_page_accounting(page_accounting)
+        result = self._commit_pdf_page_accounting(page_accounting)
         self._connection.commit()
-        return disposition
+        return result
 
     def _require_committed_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
@@ -1542,12 +1542,12 @@ class SQLiteLedgerRepository:
 
     def _commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
-    ) -> BundleCommitDisposition:
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
         validated = PdfPageAccountingBundle.model_validate(page_accounting.model_dump())
         existing = self.get_pdf_page_accounting_bundle(validated.preflight_report.id)
         if existing is not None:
             if existing == validated:
-                return BundleCommitDisposition.REUSED
+                return BundleCommitDisposition.REUSED, existing
             raise ImmutableRecordConflict(
                 "PdfPageAccountingBundle",
                 validated.preflight_report.id,
@@ -1557,16 +1557,25 @@ class SQLiteLedgerRepository:
         self._save(PDF_PREFLIGHT_REPORT_SPEC, validated.preflight_report)
         for page in validated.page_inventory:
             self._save(PDF_PAGE_INVENTORY_SPEC, page)
+        committed_blobs: list[RawBlob] = []
         for artifact, blob in zip(
             validated.transformation_artifacts,
             validated.transformation_blobs,
             strict=True,
         ):
+            # The report insert already acquired the SQLite writer. Preserve the
+            # first publication time and compare all other fields in the immutable save.
+            existing_blob = self.get_raw_blob(blob.id)
+            if existing_blob is not None:
+                blob = blob.model_copy(update={"created_at": existing_blob.created_at})
             self.save_raw_blob(blob)
+            committed_blobs.append(blob)
             self._save(PDF_TRANSFORMATION_ARTIFACT_SPEC, artifact)
         for status in validated.page_extraction_statuses:
             self._save(PDF_PAGE_EXTRACTION_STATUS_SPEC, status)
-        return BundleCommitDisposition.CREATED
+        return BundleCommitDisposition.CREATED, validated.model_copy(
+            update={"transformation_blobs": tuple(committed_blobs)}
+        )
 
     def _validate_pdf_page_accounting_binding(
         self,

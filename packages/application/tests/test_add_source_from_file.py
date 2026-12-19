@@ -392,9 +392,8 @@ class FakeLedgerRepository:
 
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
-    ) -> BundleCommitDisposition:
-        del page_accounting
-        return BundleCommitDisposition.CREATED
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
+        return BundleCommitDisposition.CREATED, page_accounting
 
     def commit_pdf_document_processing(
         self,

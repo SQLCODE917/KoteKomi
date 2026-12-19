@@ -266,12 +266,12 @@ class FakePdfLedger:
 
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
-    ) -> BundleCommitDisposition:
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
         if self.page_accounting is None:
             self.page_accounting = page_accounting
-            return BundleCommitDisposition.CREATED
+            return BundleCommitDisposition.CREATED, page_accounting
         assert self.page_accounting == page_accounting
-        return BundleCommitDisposition.REUSED
+        return BundleCommitDisposition.REUSED, self.page_accounting
 
     def commit_processing_attempt_start(self) -> None:
         return None
