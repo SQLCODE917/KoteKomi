@@ -1039,44 +1039,37 @@ def test_failed_residual_judgment_cannot_veto_exact_possessor_boundary() -> None
     ] == ["Anthropic"]
 
 
-def test_valid_boundary_line_survives_invalid_sibling_as_partial() -> None:
+def test_boundary_line_rejections_preserve_the_valid_sibling() -> None:
     result = _run(
         FixtureLedger(paragraph_text="Amodei wrote an op-ed."),
         FixtureArchive(),
         FixtureProposer(proposal_spans=("Amodei", "Amodei wrote")),
         FixtureModelRuntime(
             proposal_abstains=True,
-            boundary_output=b"c1 | complete\ncandidate c2 | incomplete\n",
-        ),
-    )
-
-    assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
-    assert len(result.preview.interpretations) == 1
-    assert result.preview.boundary_adjudications[0].judgments[0].status.value == "complete"
-    assert result.preview.boundary_adjudications[0].judgments[1].status.value == "unresolved"
-    assert result.preview.boundary_adjudications[0].rejected_lines[0].code == (
-        "invalid_candidate_label"
-    )
-
-
-def test_unknown_boundary_label_is_rejected_without_erasing_valid_sibling() -> None:
-    result = _run(
-        FixtureLedger(paragraph_text="Amodei wrote an op-ed."),
-        FixtureArchive(),
-        FixtureProposer(proposal_spans=("Amodei", "Amodei wrote")),
-        FixtureModelRuntime(
-            proposal_abstains=True,
-            boundary_output=b"c1 | complete\nc9 | incomplete\n",
+            boundary_output=b"c1 | complete\ncandidate c2 | incomplete\nc9 | incomplete\n",
         ),
     )
 
     adjudication = result.preview.boundary_adjudications[0]
+    trace = next(item for item in result.preview.traces if item.id == adjudication.trace_id)
     assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
     assert [item.status.value for item in adjudication.judgments] == [
         "complete",
         "unresolved",
     ]
-    assert adjudication.rejected_lines[0].code == "unknown_candidate_label"
+    assert [item.candidate_id for item in result.preview.interpretations] == [
+        adjudication.judgments[0].candidate_id
+    ]
+    assert [(line.line_number, line.code) for line in adjudication.rejected_lines] == [
+        (2, "invalid_candidate_label"),
+        (3, "unknown_candidate_label"),
+    ]
+    assert trace.status.value == "rejected"
+    assert trace.diagnostics == (
+        "boundary_candidate_omitted:c2",
+        "boundary_line_rejected:2:invalid_candidate_label",
+        "boundary_line_rejected:3:unknown_candidate_label",
+    )
 
 
 def test_duplicate_boundary_line_makes_only_that_candidate_unresolved() -> None:

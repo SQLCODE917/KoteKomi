@@ -1147,7 +1147,6 @@ def _map_boundary_judgments(
         for item in deterministic_complete_candidates
     }
     rejected: list[MentionBoundaryAdjudicationLineRejection] = []
-    diagnostics: list[str] = []
     if batch is not None:
         rejected.extend(
             MentionBoundaryAdjudicationLineRejection(
@@ -1156,9 +1155,6 @@ def _map_boundary_judgments(
                 code=item.code,
             )
             for item in batch.rejections
-        )
-        diagnostics.extend(
-            f"boundary_line_rejected:{item.line_number}:{item.code}" for item in batch.rejections
         )
         for item in batch.judgments:
             candidate = candidate_labels.get(item.candidate_label)
@@ -1170,11 +1166,9 @@ def _map_boundary_judgments(
                         code="unknown_candidate_label",
                     )
                 )
-                diagnostics.append(
-                    f"boundary_line_rejected:{item.line_number}:unknown_candidate_label"
-                )
                 continue
             by_candidate[candidate.id] = MentionBoundaryCandidateStatus(item.judgment.value)
+    diagnostics = [f"boundary_line_rejected:{item.line_number}:{item.code}" for item in rejected]
     judgments: list[MentionBoundaryAdjudicationJudgment] = []
     all_candidates = tuple(
         sorted(
