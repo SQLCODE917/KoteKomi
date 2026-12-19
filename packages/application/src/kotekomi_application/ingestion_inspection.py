@@ -420,8 +420,7 @@ def _references(
 ) -> tuple[ReferenceAnnotation, ...]:
     if bundle is None:
         raise ValueError("reference annotations require source context.")
-    spans_by_id = {item.expanded_span.id: item.expanded_span for item in preview.alias_declarations}
-    spans_by_id.update({span.id: span for span in preview.semantic_antecedent_spans})
+    spans_by_id = preview.antecedent_spans_by_id()
     references: list[ReferenceAnnotation] = []
     for decision in preview.reference_decisions:
         source = _reference_target(

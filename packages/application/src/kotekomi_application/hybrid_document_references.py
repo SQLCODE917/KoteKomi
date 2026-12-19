@@ -257,6 +257,12 @@ class HybridReferencePreview(BaseModel):
     terminal_status: Literal["complete"] = "complete"
     diagnostics: tuple[Annotated[str, Field(min_length=1)], ...] = ()
 
+    def antecedent_spans_by_id(self) -> dict[str, ReferenceSpan]:
+        """Return the exact source spans that reference decisions can cite as antecedents."""
+        spans = {item.expanded_span.id: item.expanded_span for item in self.alias_declarations}
+        spans.update({span.id: span for span in self.semantic_antecedent_spans})
+        return spans
+
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
         _require_ordered_distinct("diagnostics", self.diagnostics)

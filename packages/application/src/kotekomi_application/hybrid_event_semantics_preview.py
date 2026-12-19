@@ -1320,13 +1320,7 @@ def _local_inputs(
             start=1,
         )
     }
-    spans = {
-        item.id: item
-        for item in (
-            *(declaration.expanded_span for declaration in context.references.alias_declarations),
-            *context.references.semantic_antecedent_spans,
-        )
-    }
+    spans = context.references.antecedent_spans_by_id()
     reference_metadata = {
         label: (
             decision,

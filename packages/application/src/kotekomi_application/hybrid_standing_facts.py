@@ -1120,13 +1120,7 @@ def _eligible_candidates(
     )
     interpretation_by_id = {x.candidate_id: x for x in context.mentions.interpretations}
     reference_by_id = {x.candidate_id: x for x in context.references.reference_decisions}
-    antecedent_by_id = {
-        declaration.expanded_span.id: declaration.expanded_span.text
-        for declaration in context.references.alias_declarations
-    }
-    antecedent_by_id.update(
-        {span.id: span.text for span in context.references.semantic_antecedent_spans}
-    )
+    antecedent_by_id = context.references.antecedent_spans_by_id()
     grouped: dict[str, list[_EligibleMention]] = {}
     for candidate in context.mentions.candidates:
         interpretation = interpretation_by_id.get(candidate.id)
@@ -1158,7 +1152,7 @@ def _eligible_candidates(
         name = candidate.text
         identity = candidate.id
         if reference is not None:
-            antecedents = [antecedent_by_id[x] for x in reference.antecedent_span_ids]
+            antecedents = [antecedent_by_id[x].text for x in reference.antecedent_span_ids]
             if len(antecedents) != 1:
                 continue
             name = antecedents[0]
