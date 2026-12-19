@@ -87,6 +87,7 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         body = json.loads(request.content)
         trace.append((request.url.path, body))
         assert request.url.host == "api.openai.com"
+        assert request.headers["Authorization"] == "Bearer fixture-token"
         if request.url.path.endswith("input_tokens"):
             if mode == "token-failure":
                 return httpx.Response(401, json={"error": "private-fake-body"})
@@ -197,9 +198,18 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         state / "capture",
         cap=scope["CAP"] - 1 if mode == "denied" else scope["CAP"],
         transport=transport,
+        token="fixture-token" if transport else None,
     )
     output = state / "worker.json"
-    result = worker_export(state, output, SHA, "success" if code == 0 else "failure")
+    outcome = "success" if code == 0 else "failure"
+    result = worker_export(state, output, SHA, outcome)
+    paid_path = state / "paid-rehearsal.json"
+    paid = worker_export(state, paid_path, SHA, outcome, paid=True)
+    assert paid["measurement"] == result["measurement"]
+    assert paid["first_provider_phase"] == ("token counting" if trace else None)
+    assert (paid["model_usage"] is None) == (not paid["measurement"]["completed"])
+    assert paid["actual_billed_usd"] is None
+    assert "fixture-token" not in paid_path.read_text()
     expected = {
         "success": ("occurrence_selected", 1, None, 0),
         "omission": ("valid_omission", 1, None, 0),
@@ -277,6 +287,15 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
     if proof:
         assert "OPENAI_API_KEY" not in os.environ
         shutil.copyfile(output, Path(proof) / f"mock-{mode}.json")
+        shutil.copyfile(paid_path, Path(proof) / f"paid-rehearsal-{mode}.json")
+    if mode == "success":
+        receipt_path = state / "capture" / "measurement.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["source_witness"]["representation_id"] = "rep_" + "a" * 24
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        altered = worker_export(state, paid_path, SHA, outcome, paid=True)
+        assert altered["status"] == "measurement_inconclusive"
+        assert altered["model_usage"] is None
     old = len(trace)
     assert scope["run"](Path.cwd(), state / "capture", transport=transport) == 1
     assert len(trace) == old
@@ -333,3 +352,73 @@ def test_failed_capture_preserves_independent_parser_results(state, monkeypatch)
     for stage in ("partial", "complete", "nist"):
         assert proof["controls"][stage]["status"] == "passed"
     assert proof["mock_cases"] == {} and proof["external_provider_requests"] == 0
+
+
+def test_paid_export_reports_unstarted_phase_on_keyless_control_failure(state, monkeypatch):
+    monkeypatch.setitem(sys.modules, "controls", load("controls"))
+    export = load("export").export
+    report_path = state / "pdf-controls.json"
+    report = json.loads(report_path.read_text())
+    report["capture"] = {"status": "failed", "code": "paragraph_bytes"}
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    data = export(state, state / "worker.json", SHA, "skipped", paid=True)
+    assert data["status"] == "measurement_skipped"
+    assert data["first_provider_phase"] is data["model_usage"] is data["measurement"] is None
+    assert data["controls"]["capture"]["code"] == "paragraph_bytes"
+
+
+@pytest.mark.parametrize("fault", [None, "rerun", "forced", "wrong_parent", "extra_file", "bytes"])
+def test_immutable_activation_gate(tmp_path, monkeypatch, fault):
+    guard = load("guard")
+    parent, head = "b" * 40, "c" * 40
+    event = tmp_path / "push.json"
+    event.write_text(
+        json.dumps(
+            {
+                "ref": guard.REF,
+                "before": parent,
+                "after": head,
+                "created": False,
+                "deleted": False,
+                "forced": fault == "forced",
+            }
+        ),
+        encoding="utf-8",
+    )
+    environment = {
+        "GITHUB_SHA": head,
+        "REVIEWED_PARENT": parent,
+        "GITHUB_REPOSITORY": guard.REPO,
+        "GITHUB_REF": guard.REF,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_RUN_ATTEMPT": "2" if fault == "rerun" else "1",
+    }
+    template = (DIRECTORY / "paid-workflow.yml.in").read_bytes()
+
+    def git(root, *args):
+        if args == ("status", "--porcelain"):
+            return b""
+        if args == ("rev-parse", "HEAD"):
+            return (head if root == "carrier" else guard.BASE).encode()
+        if args[:3] == ("show", "-s", "--format=%P"):
+            if args[3] == parent:
+                return (("d" * 40) if fault == "wrong_parent" else guard.CORRECTION).encode()
+            return parent.encode()
+        if args[:1] == ("diff",):
+            extra = "M\tpyproject.toml\n" if fault == "extra_file" else ""
+            return f"A\t{guard.ACTIVE}\n{extra}".encode()
+        if args[-1] == f"{parent}:{guard.TEMPLATE}":
+            return template
+        if args[-1] == f"{head}:{guard.ACTIVE}":
+            return template.replace(guard.MARKER, parent.encode()) + (
+                b"# changed" if fault == "bytes" else b""
+            )
+        raise AssertionError(args)
+
+    monkeypatch.setattr(guard, "git", git)
+    if fault is None:
+        guard.verify("tested", "carrier", environment)
+    else:
+        with pytest.raises(ValueError):
+            guard.verify("tested", "carrier", environment)

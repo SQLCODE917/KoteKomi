@@ -1,5 +1,6 @@
-"""The reviewed occurrence task, restricted to an injected MockTransport."""
+"""Run the reviewed occurrence task with one bounded transport."""
 
+import asyncio
 import json
 import sqlite3
 from hashlib import sha256
@@ -40,6 +41,7 @@ from kotekomi_application.staged_model_extraction import (
 from kotekomi_domain import ModelRunStatus
 
 MODEL = "gpt-5.4-mini-2026-03-17"
+ENDPOINT = "https://api.openai.com/v1"
 CONTEXT, MARGIN = 16_384, 256
 MAX_PROVIDER_INPUT, MAX_OUTPUT = 400_000, 2_048
 PRIOR, CAP, HOLD = 250_000_000, 30_921_600, 200_000_000
@@ -73,6 +75,10 @@ class Runtime(provider.OpenAIModelRuntime):
     counts_sent = 0
     generations_sent = 0
     exact_input_count = None
+
+    def __init__(self, *, token, **kwargs):
+        super().__init__(**kwargs)
+        self._token = token
 
     async def _send(self, route, payload):
         if route == "/responses/input_tokens":
@@ -114,10 +120,25 @@ class Runtime(provider.OpenAIModelRuntime):
         else:
             self._budget.stopped = True
             raise ModelRuntimeResponseError("Unexpected provider operation.")
-        if not isinstance(self._transport, httpx.MockTransport):
-            raise ModelRuntimeResponseError("A local mock transport is required.")
-        async with httpx.AsyncClient(transport=self._transport, trust_env=False) as client:
-            return await client.post("https://api.openai.com/v1" + route, json=payload)
+        if isinstance(self._transport, httpx.MockTransport):
+            transport = self._transport
+        elif self._transport is None and valid_token(self._token):
+            transport = httpx.AsyncHTTPTransport(retries=0)
+        else:
+            raise ModelRuntimeResponseError("No reviewed transport.")
+        headers = {"Authorization": "Bearer " + self._token} if self._token else {}
+        async with (
+            asyncio.timeout(self._timeout),
+            httpx.AsyncClient(
+                transport=transport,
+                timeout=None,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client,
+        ):
+            return await client.post(
+                provider.OPENAI_ENDPOINT + route, headers=headers, json=payload
+            )
 
 
 def proposal(checkout, ledger, archive, runtime, binding, paragraph):
@@ -226,7 +247,13 @@ def proposal(checkout, ledger, archive, runtime, binding, paragraph):
     }
 
 
-def run(checkout, root, *, transport, prior=PRIOR, cap=CAP):
+def valid_token(token):
+    return bool(
+        token and token.isascii() and token.isprintable() and not any(c.isspace() for c in token)
+    )
+
+
+def run(checkout, root, *, transport, token=None, prior=PRIOR, cap=CAP):
     status, evidence, runtime, budget = "admission_denied", None, None, None
     binding = None
     if not root.is_dir():
@@ -241,8 +268,11 @@ def run(checkout, root, *, transport, prior=PRIOR, cap=CAP):
             (prior, cap) != (PRIOR, CAP)
             or CAP != MAX_PROVIDER_INPUT * 75 + MAX_OUTPUT * 450
             or prior + cap + HOLD > 500_000_000
-            or (provider.OPENAI_MODEL, provider._CONTEXT_LIMIT) != (MODEL, MAX_PROVIDER_INPUT)
-            or not isinstance(transport, httpx.MockTransport)
+            or (provider.OPENAI_MODEL, provider._CONTEXT_LIMIT, provider.OPENAI_ENDPOINT)
+            != (MODEL, MAX_PROVIDER_INPUT, ENDPOINT)
+            or (transport is not None and not isinstance(transport, httpx.MockTransport))
+            or (transport is None and not valid_token(token))
+            or (token is not None and not valid_token(token))
             or not (root / "ledger.db").is_file()
             or sha256((checkout / RELEASE).read_bytes()).hexdigest() != PDF_SHA
         ):
@@ -260,6 +290,7 @@ def run(checkout, root, *, transport, prior=PRIOR, cap=CAP):
             max_output_tokens=MAX_OUTPUT,
             budget=budget,
             transport=transport,
+            token=token,
         )
         archive = LocalArchiveStore(root / "archive")
         with sqlite_ledger_transaction(root / "ledger.db", create=False) as ledger:
@@ -297,6 +328,7 @@ def run(checkout, root, *, transport, prior=PRIOR, cap=CAP):
             "source_witness": binding,
             "task": evidence,
             "count_requests": 0 if runtime is None else runtime.counts_sent,
+            "first_provider_phase": "token counting" if runtime and runtime.counts_sent else None,
             "generation_requests": 0 if runtime is None else runtime.generations_sent,
             "exact_input_count": None if runtime is None else runtime.exact_input_count,
             "phase": None if failure is None else failure.phase,

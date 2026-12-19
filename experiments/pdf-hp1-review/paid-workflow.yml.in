@@ -1,0 +1,148 @@
+name: One reviewed public PDF HP-1 activation
+on:
+  push:
+    branches: [probe/pdf-hp1-corrected-2026-12-19]
+    paths: [.github/workflows/paid-pdf-hp1-corrected.yml]
+permissions:
+  contents: read
+jobs:
+  occurrence:
+    if: >-
+      github.repository == 'SQLCODE917/KoteKomi' &&
+      github.ref == 'refs/heads/probe/pdf-hp1-corrected-2026-12-19' &&
+      github.run_attempt == 1 && github.event.before == '@REVIEWED_PARENT@' &&
+      !github.event.forced && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      KOTEKOMI_QPDF_EXECUTABLE: /usr/bin/qpdf
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: carrier
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: tested
+          ref: 82b8d63c0dc30e975ba42a09149285dfdce8b301
+          persist-credentials: false
+      - id: admission
+        name: Verify the approved transition without credentials
+        env:
+          REVIEWED_PARENT: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          env -u PYTHONPATH python3 -B carrier/experiments/pdf-hp1-review/guard.py tested carrier
+          umask 077
+          mkdir "$RUNNER_TEMP/hp1" "$RUNNER_TEMP/hp1/mock-reports"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - id: provision
+        name: Provision exact public PDF assets
+        working-directory: tested
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          export HF_HOME="$RUNNER_TEMP/hf" HF_HUB_CACHE="$RUNNER_TEMP/hf/hub"
+          printf 'HF_HOME=%s\nHF_HUB_CACHE=%s\n' "$HF_HOME" "$HF_HUB_CACHE" >> "$GITHUB_ENV"
+          sudo apt-get update --error-on=any
+          sudo apt-get install --yes poppler-utils qpdf
+          uv sync --frozen
+          env -u PYTHONPATH .venv/bin/python -B ../carrier/experiments/pdf-hp1-review/controls.py provision
+      - id: controls
+        name: Run matched PDF controls and verify fresh persisted witness
+        working-directory: tested
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          ALL_PROXY: http://127.0.0.1:9
+          NO_PROXY: ''
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          env -u PYTHONPATH .venv/bin/python -B ../carrier/experiments/pdf-hp1-review/controls.py "$RUNNER_TEMP/hp1"
+      - id: mock
+        name: Prove the one-task mock in an isolated network namespace
+        working-directory: tested
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          sudo -n /usr/bin/unshare --net -- /usr/sbin/runuser -u "$USER" -- \
+            /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+              HP1_CONTROLS="$RUNNER_TEMP/hp1" HP1_TEST_REPORTS="$RUNNER_TEMP/hp1/mock-reports" \
+              "$PWD/.venv/bin/python" -B -m pytest -q --tb=no -p no:cacheprovider \
+              ../carrier/experiments/pdf-hp1-review/test_handoff.py
+      - id: recheck
+        name: Reverify the exact trees after keyless proof
+        env:
+          REVIEWED_PARENT: ${{ github.event.before }}
+        run: env -u PYTHONPATH python3 -B carrier/experiments/pdf-hp1-review/guard.py tested carrier
+      - id: measurement
+        name: Run only the approved HealthyJoCo occurrence task
+        if: success() && steps.admission.outcome == 'success' && steps.controls.outcome == 'success' && steps.mock.outcome == 'success' && steps.recheck.outcome == 'success'
+        working-directory: tested
+        shell: bash
+        env:
+          BASH_ENV: /dev/null
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          exec 3<<< "${OPENAI_API_KEY:-}"
+          unset OPENAI_API_KEY PYTHONPATH
+          exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+            "$PWD/.venv/bin/python" -I -B - "$PWD" "$RUNNER_TEMP/hp1/capture" \
+            "$GITHUB_WORKSPACE/carrier/experiments/pdf-hp1-review" >/dev/null 2>&1 <<'PY'
+          import os
+
+          os.set_inheritable(3, False)
+          from pathlib import Path
+          import sys
+
+          assert "OPENAI_API_KEY" not in os.environ and "PYTHONPATH" not in os.environ
+          checkout, capture, reviewed = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+          if checkout != Path.cwd():
+              raise SystemExit(1)
+          sys.path.insert(0, str(reviewed))
+          from mock_hp1 import run
+
+          with os.fdopen(3, encoding="ascii") as descriptor:
+              token = descriptor.read().removesuffix("\n")
+          raise SystemExit(run(checkout, capture, transport=None, token=token))
+          PY
+      - id: evidence
+        name: Export only the allowlisted result without credentials
+        if: always() && steps.admission.outcome == 'success'
+        env:
+          ADMISSION: ${{ steps.admission.outcome }}
+          PROVISION: ${{ steps.provision.outcome }}
+          CONTROLS: ${{ steps.controls.outcome }}
+          MOCK: ${{ steps.mock.outcome }}
+          RECHECK: ${{ steps.recheck.outcome }}
+          MEASUREMENT: ${{ steps.measurement.outcome }}
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          env -u PYTHONPATH python3 -B carrier/experiments/pdf-hp1-review/export.py \
+            "$RUNNER_TEMP/hp1" "$RUNNER_TEMP/hp1-paid-result.json" paid "$ADMISSION" \
+            "${PROVISION:-skipped}" "${CONTROLS:-skipped}" "${MOCK:-skipped}" "${RECHECK:-skipped}" "${MEASUREMENT:-skipped}"
+          test -s "$RUNNER_TEMP/hp1-paid-result.json"
+          cat "$RUNNER_TEMP/hp1-paid-result.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve only the paid result
+        if: always() && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-pdf-hp1-result-${{ github.sha }}
+          path: ${{ runner.temp }}/hp1-paid-result.json
+          if-no-files-found: error

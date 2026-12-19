@@ -1,7 +1,7 @@
 name: Public PDF HP-1 keyless proof
 on:
   push:
-    branches: [probe/pdf-hp1-keyless-2026-12-19]
+    branches: [probe/pdf-hp1-corrected-2026-12-19]
     paths: [.github/workflows/pdf-hp1-keyless.yml]
 permissions:
   contents: read
@@ -9,7 +9,7 @@ jobs:
   keyless:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.ref == 'refs/heads/probe/pdf-hp1-keyless-2026-12-19' &&
+      github.ref == 'refs/heads/probe/pdf-hp1-corrected-2026-12-19' &&
       github.run_attempt == 1 && github.event.created &&
       !github.event.forced && !github.event.deleted
     runs-on: ubuntu-24.04
@@ -34,10 +34,11 @@ jobs:
           set -euo pipefail
           test -z "${OPENAI_API_KEY+x}"
           test "$(git -C carrier rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C carrier show -s --format=%P HEAD)" = 461a72c8c92f61a4931e242758e7a9e21dc1b836
+          test "$(git -C carrier show -s --format=%P HEAD)" = 4622a9357005b159186756c09fccb9dd37fe16c7
           test "$(git -C tested rev-parse HEAD)" = 82b8d63c0dc30e975ba42a09149285dfdce8b301
           test -z "$(git -C tested status --porcelain)"
           test ! -e carrier/.github/workflows/paid-pdf-hp1.yml
+          test ! -e carrier/.github/workflows/paid-pdf-hp1-corrected.yml
           test ! -e carrier/experiments/pdf-hp1-review/workflow.yml.in
           changes=$(git -C carrier diff --name-only HEAD^ HEAD -- .github)
           test "$changes" = .github/workflows/pdf-hp1-keyless.yml

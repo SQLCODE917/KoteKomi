@@ -202,7 +202,18 @@ def measurement(root):
     )
     if (
         set(observed)
-        != {*numeric, "status", "source_witness", "phase", "category", "exact_input_count", "task"}
+        != {
+            *numeric,
+            "status",
+            "source_witness",
+            "phase",
+            "category",
+            "exact_input_count",
+            "first_provider_phase",
+            "task",
+        }
+        or observed["first_provider_phase"]
+        != ("token counting" if observed["count_requests"] else None)
         or (
             observed["source_witness"] is not None and not valid_witness(observed["source_witness"])
         )
@@ -242,7 +253,7 @@ def measurement(root):
     return {**observed, "task": task_result(observed["task"], status)}
 
 
-def export(root, output, carrier, measure_outcome):
+def export(root, output, carrier, measure_outcome, *, paid=False, preflight=None):
     if "OPENAI_API_KEY" in os.environ or not re.fullmatch(r"[0-9a-f]{40}", carrier):
         raise ValueError("Exporter requires an uncredentialed exact carrier.")
     try:
@@ -253,9 +264,21 @@ def export(root, output, carrier, measure_outcome):
         observed = measurement(root)
     except (OSError, ValueError, KeyError, TypeError):
         observed = None
+    if (
+        observed
+        and observed["source_witness"] is not None
+        and (controls is None or controls["capture"].get("result") != observed["source_witness"])
+    ):
+        observed = None
     result = {
-        "record": "public_pdf_hp1_keyless_mock",
-        "external_provider_requests": 0,
+        "record": "public_pdf_hp1_paid_result" if paid else "public_pdf_hp1_keyless_mock",
+        "first_provider_phase": observed["first_provider_phase"] if observed else None,
+        "model_usage": (
+            {"input_tokens": observed["inputs"], "output_tokens": observed["outputs"]}
+            if observed and observed["completed"]
+            else None
+        ),
+        **({"step_outcomes": preflight} if paid else {"external_provider_requests": 0}),
         "status": observed["status"]
         if observed
         else (
@@ -318,10 +341,23 @@ def publish_keyless(root, output, carrier, run_id, statuses):
             ):
                 raise ValueError("Unexpected mock record.")
             measure = case["measurement"]
+            paid = read(root / "mock-reports" / f"paid-rehearsal-{name}.json")
+            if (
+                paid["record"] != "public_pdf_hp1_paid_result"
+                or paid["measurement"] != measure
+                or paid["first_provider_phase"] != measure["first_provider_phase"]
+                or (paid["model_usage"] is None) != (not measure["completed"])
+            ):
+                raise ValueError("Paid exporter rehearsal differs.")
             cases[name] = {
                 "status": case["status"],
                 "measurement": measure,
                 "source_witness": case["source_witness"],
+                "paid_export_rehearsal": {
+                    "first_provider_phase": paid["first_provider_phase"],
+                    "model_usage": paid["model_usage"],
+                    "actual_billed_usd": paid["actual_billed_usd"],
+                },
             }
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -371,12 +407,23 @@ def publish_keyless(root, output, carrier, run_id, statuses):
 if __name__ == "__main__":
     import sys
 
-    raise SystemExit(
-        publish_keyless(
-            Path(sys.argv[1]),
-            Path(sys.argv[2]),
+    root, output = map(Path, sys.argv[1:3])
+    if len(sys.argv) == 10 and sys.argv[3] == "paid":
+        phases = ("admission", "provision", "controls", "mock", "recheck", "measurement")
+        statuses = sys.argv[4:]
+        if any(item not in {"success", "failure", "skipped", "cancelled"} for item in statuses):
+            raise SystemExit("unrecognized_step_outcome")
+        export(
+            root,
+            output,
             os.environ["GITHUB_SHA"],
-            os.environ["GITHUB_RUN_ID"],
-            sys.argv[3:],
+            statuses[-1],
+            paid=True,
+            preflight=dict(zip(phases, statuses, strict=True)),
         )
-    )
+    else:
+        raise SystemExit(
+            publish_keyless(
+                root, output, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], sys.argv[3:]
+            )
+        )
