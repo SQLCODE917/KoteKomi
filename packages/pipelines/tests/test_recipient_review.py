@@ -10,9 +10,7 @@ import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import LinguisticAnalysis, LinguisticAnalysisInput
-from kotekomi_application.composition_inspection import composition_inspection_records
 from kotekomi_application.event_participants import matches_reviewed_event
-from kotekomi_application.ingestion_inspection import build_profile
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.proposed_change_review import (
     ReviewProposedChangeInput,
@@ -22,7 +20,7 @@ from kotekomi_application.proposed_change_review import (
 from kotekomi_domain import Event, ReviewStatus
 from kotekomi_pipelines import cli, event_review_workflow
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+from kotekomi_pipelines.replay_reader.live import main as replay_main
 
 from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
 from packages.pipelines.tests import test_operator_journey as operator
@@ -151,21 +149,15 @@ def test_review_recipient(
     output = command("recompose")
     assert command("recompose") == output
     assert output["object"] == "a letter" and output["recipient_text"] == "Atlas"
-    (paragraph,) = load_paragraph_inputs(j.ledger, j.archive, ingestion_run_id=j.run_id)
-    profile = build_profile(
-        text=paragraph.text,
-        representation_id=paragraph.representation_id,
-        paragraph_node_id=paragraph.paragraph_node_id,
-        node_start_char=paragraph.node_start_char,
-        stage_outputs=paragraph.stage_outputs,
-        bundle=paragraph.bundle,
+    assert replay_main(["--state-root", str(j.state), "--ingestion-run", j.run_id, "--plain"]) == 0
+    replay = capsys.readouterr()
+    assert replay.err == ""
+    assert f"Assertion: {output['assertion_id']}\n" in replay.out
+    assert "Assertion state: proposed\nReview: pending\n" in replay.out
+    assert (
+        'Linked source spans:\n0:4 "Maya"\n5:9 "gave"\n10:15 "Atlas"\n16:24 "a letter"'
+        in replay.out
     )
-    annotations = CompositionOutcomeStore(j.state / "composition-outcomes").annotations(
-        (j.event_id,)
-    )
-    (item,) = composition_inspection_records(replace(profile, composition=annotations))
-    assert item.data["recipient"] == "Atlas"
-    assert {s.text for s in item.spans} == {"Maya", "gave", "a letter", "Atlas"}
     with sqlite_ledger_transaction(j.ledger) as ledger:
         (review,) = ledger.list_event_construction_reviews()
         assert len(review.subjects) == 1 and review.recipient
@@ -190,8 +182,9 @@ def test_review_recipient(
         )
         with pytest.raises(ValueError, match="matching Event"):
             approve_proposed_change(accept, ledger)
-        assert item.record_id == output["assertion_id"]
-        source = annotations[0].assertion
+        source = (
+            CompositionOutcomeStore(j.state / "composition-outcomes").load(j.event_id).assertion
+        )
         assert source
         edited = source.model_dump(mode="json")
         edited["qualifiers"] = {"polarity": "affirmed", "modality": "actual"}
