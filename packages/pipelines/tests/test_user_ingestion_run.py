@@ -1,7 +1,9 @@
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
+import subprocess
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -24,6 +26,7 @@ from kotekomi_application import (
     HYBRID_STAGE_ORDER,
     HybridEventSemanticsPreview,
     HybridParagraphReceipt,
+    HybridParagraphStatus,
     ModelTaskRequest,
     ModelTaskResponse,
     canonical_hybrid_paragraph_receipt_bytes,
@@ -999,13 +1002,32 @@ def test_user_ingest_continues_after_one_proposer_fails_and_closes_with_gaps(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    source = tmp_path / "two-paragraphs.pdf"
+    fixtures = FIXTURE_PATH.parent
+    subprocess.run(
+        (
+            os.environ.get("KOTEKOMI_QPDF_EXECUTABLE", "qpdf"),
+            "--deterministic-id",
+            "--empty",
+            "--pages",
+            str(fixtures / "took-charge.pdf"),
+            str(fixtures / "made-progress.pdf"),
+            "--",
+            str(source),
+        ),
+        check=True,
+        timeout=15,
+    )
     original = FixtureModelTaskRuntime.run_model_task
 
     def invalid_mention_output(
         self: FixtureModelTaskRuntime, task: ModelTaskRequest
     ) -> ModelTaskResponse:
         result = original(self, task)
-        if task.task_type == "hybrid_mention_proposal":
+        if (
+            task.task_type == "hybrid_mention_proposal"
+            and b"Miss Pross took charge." in task.rendered_input
+        ):
             return replace(result, raw_output=b"invalid fixture output\n")
         return result
 
@@ -1018,7 +1040,7 @@ def test_user_ingest_continues_after_one_proposer_fails_and_closes_with_gaps(
                 "--config",
                 str(config_path),
                 "ingest",
-                str(PDF_FIXTURE_PATH),
+                str(source),
                 "--url",
                 "https://example.test/articles/hybrid-gaps",
             ]
@@ -1027,24 +1049,23 @@ def test_user_ingest_continues_after_one_proposer_fails_and_closes_with_gaps(
     )
     output = capsys.readouterr()
     assert output.err == ""
-    assert "0/15 paragraphs complete; 15 gaps" in output.out
-    coverage_path = next(
-        (tmp_path / "state" / "archive" / "extraction" / "document-coverage").glob("*.json")
-    )
+    assert "1/2 paragraphs complete; 1 gaps" in output.out
+    extraction = tmp_path / "state" / "archive" / "extraction"
+    (coverage_path,) = (extraction / "document-coverage").glob("*.json")
     report = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
-    assert report.gap_paragraph_count == report.required_paragraph_count == 15
-    receipt_paths = tuple(
-        (tmp_path / "state" / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    first, second = report.records
+    assert (first.status, second.status) == (
+        HybridParagraphStatus.GAP,
+        HybridParagraphStatus.COMPLETE,
     )
-    receipts = tuple(
-        hybrid_paragraph_receipt_from_bytes(path.read_bytes()) for path in receipt_paths
-    )
-    assert len(receipts) == 15
-    assert all(receipt.stages[0].terminal_status == "partial" for receipt in receipts)
-    assert all(
-        "qwen_proposer_failed:output_contract" in receipt.stages[0].diagnostics
-        for receipt in receipts
-    )
+    receipts = {
+        path.stem: hybrid_paragraph_receipt_from_bytes(path.read_bytes())
+        for path in (extraction / "paragraph-receipts").glob("*.json")
+    }
+    assert receipts.keys() == {first.receipt_id, second.receipt_id}
+    first_mentions = receipts[first.receipt_id].stages[0]
+    assert first_mentions.terminal_status == "partial"
+    assert "qwen_proposer_failed:output_contract" in first_mentions.diagnostics
     with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as repository:
         ingestion = repository.list_ingestion_runs()[0]
         assert ingestion.analysis_run_id is not None
