@@ -31,6 +31,7 @@ from kotekomi_application import (
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
 )
+from kotekomi_application.context_planning import load_context_manifest
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphStageProgress,
     ParagraphInput,
@@ -464,6 +465,88 @@ def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
         assert code == 1
         assert not output.out
         assert output.err == expected_error
+
+
+def test_paragraph_reports_saved_context_exclusions(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    state = tmp_path / "state"
+    ledger_path = state / "kotekomi.db"
+    extraction = state / "archive" / "extraction"
+    (coverage_path,) = (extraction / "document-coverage").glob("*.json")
+    coverage = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
+    first, second, *_ = coverage.records
+    receipt_dir = extraction / "paragraph-receipts"
+    receipt_path = receipt_dir / f"{first.receipt_id}.json"
+    first_raw = receipt_path.read_bytes()
+    manifest_id = hybrid_paragraph_receipt_from_bytes(first_raw).context_manifest_id
+    sibling_id = hybrid_paragraph_receipt_from_bytes(
+        (receipt_dir / f"{second.receipt_id}.json").read_bytes()
+    ).context_manifest_id
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+        (run,) = repository.list_ingestion_runs()
+        manifest = load_context_manifest(manifest_id, repository)
+        sibling = load_context_manifest(sibling_id, repository)
+        assert manifest.id != sibling.id
+        assert len(manifest.excluded_candidates) == len(sibling.excluded_candidates) == 2
+        bundle = repository.get_document_representation_bundle(coverage.representation_id)
+        assert bundle is not None
+    nodes = {node.id: node for node in bundle.nodes}
+    views = {view.id: view for view in bundle.text_views}
+    args = [
+        "--config",
+        str(config),
+        "ingestions",
+        "paragraph",
+        run.id,
+        "--node",
+        first.paragraph_node_id,
+        "--phase",
+        "hp1_mentions",
+    ]
+    before = ledger_path.read_bytes()
+    assert main(args) == 0
+    plain = capsys.readouterr()
+    assert plain.err == ""
+    assert main([*args, "--context-exclusions"]) == 0
+    shown = capsys.readouterr()
+    assert shown.err == ""
+    payload = json.loads(shown.out)
+    exclusions = payload.pop("context_exclusions")
+    assert payload == json.loads(plain.out)
+    assert exclusions["manifest_id"] == manifest_id
+    assert exclusions["manifest_digest"] == manifest.manifest_digest
+    assert [item["node_id"] for item in exclusions["regions"]] == [
+        item.candidate.node_id for item in manifest.excluded_candidates
+    ]
+    for item in exclusions["regions"]:
+        node = nodes[item["node_id"]]
+        assert node.node_type == "furniture"
+        assert item["reason_code"] == "furniture_excluded"
+        assert item["text_view_id"] == node.text_view_id
+        assert item["source_region_ids"] == list(node.source_region_ids)
+        assert item["span"] == {
+            "start": node.start_char,
+            "end": node.end_char,
+            "text": views[node.text_view_id].text[node.start_char : node.end_char],
+        }
+
+    read = SQLiteLedgerRepository.get_context_manifest_artifact
+
+    def misfiled(repository: SQLiteLedgerRepository, record_id: str):
+        return read(repository, sibling_id if record_id == manifest_id else record_id)
+
+    monkeypatch.setattr(SQLiteLedgerRepository, "get_context_manifest_artifact", misfiled)
+    assert main([*args, "--context-exclusions"]) == 1
+    refused = capsys.readouterr()
+    assert not refused.out
+    assert "ContextManifest artifact does not match the requested ID" in refused.err
+    assert ledger_path.read_bytes() == before
+    assert receipt_path.read_bytes() == first_raw
 
 
 @pytest.mark.parametrize("artifact", ("coverage", "receipt"))

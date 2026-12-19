@@ -1038,6 +1038,11 @@ def build_parser() -> argparse.ArgumentParser:
     paragraph_parser.add_argument("--artifact-id", default=None)
     paragraph_parser.add_argument("--sha256", dest="artifact_sha256", default=None)
     paragraph_parser.add_argument(
+        "--context-exclusions",
+        action="store_true",
+        help="Include saved Source exclusions for the HP-1 phase.",
+    )
+    paragraph_parser.add_argument(
         "--format", dest="output_format", choices=("json",), default="json"
     )
 
@@ -3215,6 +3220,7 @@ def show_ingestion_paragraph(args: argparse.Namespace) -> int:
             archive_root=inspection_archive_root(
                 config.storage.ledger_path, config.storage.archive_path
             ),
+            context_exclusions=args.context_exclusions,
         )
         with sqlite_ledger_transaction(config.storage.ledger_path, create=False) as ledger:
             result = inspect_ingestion_paragraph(

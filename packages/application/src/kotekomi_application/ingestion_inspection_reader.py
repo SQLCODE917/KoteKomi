@@ -15,6 +15,11 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from kotekomi_application.context_planning import (
+    ContextCandidateRole,
+    ContextManifestStatus,
+    load_context_manifest,
+)
 from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentCoverageReport,
     HybridDocumentLedger,
@@ -31,6 +36,7 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
+from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.ingestion_debug_summary import (
     DebugSummary,
     SnapshotOperation,
@@ -49,6 +55,7 @@ from kotekomi_application.ingestion_observability import (
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 
 class InspectionLedger(HybridDocumentLedger, IngestionLinkageLedger, Protocol):
@@ -76,6 +83,7 @@ class InspectParagraphInput(BaseModel):
     artifact_id: str | None = None
     artifact_sha256: str | None = None
     archive_root: str | None = None
+    context_exclusions: bool = False
 
     @model_validator(mode="after")
     def selectors(self) -> InspectParagraphInput:
@@ -85,7 +93,36 @@ class InspectParagraphInput(BaseModel):
             raise ValueError("Record and trace selectors are mutually exclusive.")
         if (self.artifact_id is None) != (self.artifact_sha256 is None):
             raise ValueError("An explicit artifact requires its SHA-256 digest.")
+        if self.context_exclusions and (
+            self.phase is not HybridStageId.HP1_MENTIONS
+            or self.record_id is not None
+            or self.trace_id is not None
+        ):
+            raise ValueError("Context exclusions require an unfiltered HP-1 phase.")
         return self
+
+
+class ContextExclusionEvidence(BaseModel):
+    """One recorded exclusion located in the authoritative TextView."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    node_id: str
+    reason_code: str
+    text_view_id: str
+    span: SourceRange
+    source_region_ids: tuple[str, ...]
+
+
+class ParagraphContextExclusions(BaseModel):
+    """The excluded regions from the receipt's HP-1 ContextManifest."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    manifest_id: str
+    manifest_digest: str
+    prompt_id: str
+    regions: tuple[ContextExclusionEvidence, ...]
 
 
 class InspectParagraphResult(BaseModel):
@@ -93,6 +130,7 @@ class InspectParagraphResult(BaseModel):
     summary: DebugSummary | None = None
     evidence: dict[str, JsonValue] | None = None
     binding: Literal["receipt", "explicit_artifact"] = "receipt"
+    context_exclusions: ParagraphContextExclusions | None = None
 
 
 _RECORD_FIELDS: dict[str, tuple[str, ...]] = {
@@ -486,6 +524,9 @@ def inspect_ingestion_paragraph(
     input: InspectParagraphInput, ledger: InspectionLedger, archive: IngestionObservabilityArchive
 ) -> InspectParagraphResult:
     run = _require_inspection_run(input.ingestion_run_id, ledger)
+    if input.context_exclusions and run.ingestion_change_set_id is None:
+        raise ValueError("Context exclusions require a completed Run's paragraph receipt.")
+    context_exclusions = None
     if input.artifact_id is not None and run.ingestion_change_set_id is None:
         # Without coverage this is an artifact diagnostic, not proof of Run membership.
         assert input.phase is not None
@@ -548,6 +589,10 @@ def inspect_ingestion_paragraph(
             if handle.sha256 != input.artifact_sha256:
                 raise ValueError("Explicit artifact digest does not match the paragraph receipt.")
         output = paragraph.stage_outputs.get(input.phase.value)
+        if input.context_exclusions:
+            if not isinstance(output, HybridExtractionPreview) or paragraph.bundle is None:
+                raise ValueError("The paragraph receipt has no HP-1 context evidence.")
+            context_exclusions = _read_context_exclusions(output, paragraph.bundle, ledger)
         if output is None:
             if input.record_id is not None or input.trace_id is not None:
                 raise ValueError("Requested phase did not produce an artifact.")
@@ -571,4 +616,52 @@ def inspect_ingestion_paragraph(
         evidence = cast(dict[str, JsonValue], output.model_dump(mode="json"))
     else:
         raise ValueError("Unsupported phase output.")
-    return InspectParagraphResult(evidence=evidence, binding=binding)
+    return InspectParagraphResult(
+        evidence=evidence, binding=binding, context_exclusions=context_exclusions
+    )
+
+
+def _read_context_exclusions(
+    preview: HybridExtractionPreview,
+    bundle: DocumentRepresentationBundle,
+    ledger: InspectionLedger,
+) -> ParagraphContextExclusions:
+    manifest = load_context_manifest(preview.context_manifest_id, ledger, verified_bundle=bundle)
+    focus_nodes = tuple(
+        candidate.node_id
+        for candidate in manifest.selected_candidates
+        if candidate.role is ContextCandidateRole.FOCUS
+    )
+    if manifest.status is not ContextManifestStatus.READY or focus_nodes != (
+        preview.paragraph_node_id,
+    ):
+        raise ValueError("HP-1 ContextManifest does not match its selected paragraph.")
+    nodes = {node.id: node for node in bundle.nodes}
+    views = {view.id: view for view in bundle.text_views}
+    regions: list[ContextExclusionEvidence] = []
+    for item in manifest.excluded_candidates:
+        node = nodes.get(item.candidate.node_id)
+        if node is None or item.candidate.source_node_ids != (node.id,):
+            raise ValueError("Context exclusion does not match a Source node.")
+        view = views.get(node.text_view_id)
+        if view is None or not 0 <= node.start_char < node.end_char <= len(view.text):
+            raise ValueError("Context exclusion is outside its authoritative TextView.")
+        regions.append(
+            ContextExclusionEvidence(
+                node_id=node.id,
+                reason_code=item.reason_code,
+                text_view_id=view.id,
+                span=SourceRange(
+                    start=node.start_char,
+                    end=node.end_char,
+                    text=view.text[node.start_char : node.end_char],
+                ),
+                source_region_ids=node.source_region_ids,
+            )
+        )
+    return ParagraphContextExclusions(
+        manifest_id=manifest.id,
+        manifest_digest=manifest.manifest_digest,
+        prompt_id=manifest.prompt_id,
+        regions=tuple(regions),
+    )

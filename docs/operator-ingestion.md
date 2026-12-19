@@ -146,6 +146,15 @@ uv run kotekomi-live-replay --state-root <state-root> --witness-summary witness.
 
 Replay checks the selected record, exact TextView range, and artifact against the copied Run's receipt.
 
+To see which Source regions HP-1 left out of the saved context for a completed Run's paragraph:
+
+```bash
+uv run kotekomi ingestions paragraph <igr_...> --node <nod_...> --phase hp1_mentions --context-exclusions
+```
+
+The result includes the ContextManifest ID and digest, each saved exclusion reason, the exact half-open span in its TextView, and the SourceRegion IDs.
+An empty `regions` list means that manifest recorded no exclusions.
+
 ## 5. Review one Event and accept its prerequisites
 
 Ingestion produces grounding candidates, not accepted identities.
