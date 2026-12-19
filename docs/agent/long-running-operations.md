@@ -26,6 +26,9 @@ Access to a secret grants no additional authority.
    Use the existing command or workflow and a fresh output location for local checks.
    Before the first expensive offline suite, preflight the pinned dependencies and model assets its scope requires.
    Include the declared Docling layout or TableFormer assets only when the suite exercises them.
+   Docling requests the complete snapshot for each model it opens.
+   Fetch each required snapshot at its declared revision before running Docling offline.
+   Hugging Face rejects incomplete snapshots offline when its cache contains the repository tree.
    If an input is missing, record the environment blocker, provision the approved pinned input and rerun the same scope.
    Split local checks that accumulate large fixtures into serial groups with separate scratch directories.
    Compare collected pytest node IDs so the groups cover the original selection exactly once.
