@@ -3060,7 +3060,7 @@ def build_hybrid_event_semantics(
                 resource_identity=nli_expected_resource_identity(),
             ),
         )
-    publish_hybrid_event_semantics_preview(result, archive)
+    archive_path = publish_hybrid_event_semantics_preview(result, archive)
     counts = {
         outcome: 0
         for outcome in (
@@ -3074,7 +3074,7 @@ def build_hybrid_event_semantics(
     for judgment in result.preview.judgments:
         counts[judgment.outcome.value] += 1
     payload = {
-        "archive_path": result.archive_path,
+        "archive_path": archive_path,
         "assignment_count": len(result.preview.assignments),
         "diagnostics": list(result.preview.diagnostics),
         "evidence_target_count": len(result.preview.evidence_target_ids),

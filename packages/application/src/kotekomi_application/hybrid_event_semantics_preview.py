@@ -152,6 +152,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
+from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     NaturalLanguageInferenceInput,
@@ -200,15 +201,13 @@ class HybridEventSemanticsArchive(HybridEventTriggerArchive, Protocol):
         preview: HybridEventSemanticsPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object: ...
+    ) -> ArchivePutOutcome: ...
 
     def read_hybrid_event_semantics_preview(
         self, preview_id: str
     ) -> tuple[bytes, HybridEventSemanticsPreview]:
         """Return the exact Archive bytes and their canonically validated Preview."""
         ...
-
-    def ingestion_evidence_path(self, record_type: str, record_id: str) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -223,7 +222,6 @@ class HybridEventSemanticsCommand:
 class HybridEventSemanticsResult:
     preview: HybridEventSemanticsPreview
     sha256: str
-    archive_path: str
 
 
 @dataclass(frozen=True)
@@ -356,7 +354,7 @@ def run_hybrid_event_semantics_preview(
             terminal_status=HybridEventSemanticsStatus.BLOCKED,
             diagnostics=("hp4_status:blocked",),
         )
-        return _result(preview, archive)
+        return _result(preview)
 
     events: list[EventSemanticDraft] = []
     targets: list[EventArgumentTargetDraft] = []
@@ -420,7 +418,7 @@ def run_hybrid_event_semantics_preview(
             ),
             diagnostics=tuple(sorted(set(diagnostics))),
         )
-        return _result(preview, archive)
+        return _result(preview)
 
     for subject in subjects:
         trigger = context.triggers[subject.trigger_id]
@@ -1146,17 +1144,19 @@ def run_hybrid_event_semantics_preview(
         terminal_status=status,
         diagnostics=tuple(sorted(set(diagnostics))),
     )
-    return _result(preview, archive)
+    return _result(preview)
 
 
 def publish_hybrid_event_semantics_preview(
     result: HybridEventSemanticsResult,
     archive: HybridEventSemanticsArchive,
-) -> None:
+) -> str:
+    """Publish the checked Preview bytes and return their Archive path."""
     payload = canonical_hybrid_event_semantics_preview_bytes(result.preview)
     if hashlib.sha256(payload).hexdigest() != result.sha256:
         raise ValueError("HP-6 result digest changed before Archive publication.")
-    archive.put_hybrid_event_semantics_preview(result.preview, payload, result.sha256)
+    stored = archive.put_hybrid_event_semantics_preview(result.preview, payload, result.sha256)
+    return stored.object.relative_path
 
 
 def load_hybrid_event_semantics_preview(
@@ -2915,14 +2915,8 @@ def _preview_common(
     }
 
 
-def _result(
-    preview: HybridEventSemanticsPreview, archive: HybridEventSemanticsArchive
-) -> HybridEventSemanticsResult:
-    return HybridEventSemanticsResult(
-        preview,
-        hybrid_event_semantics_preview_sha256(preview),
-        archive.ingestion_evidence_path("hp6_event_semantics", preview.id),
-    )
+def _result(preview: HybridEventSemanticsPreview) -> HybridEventSemanticsResult:
+    return HybridEventSemanticsResult(preview, hybrid_event_semantics_preview_sha256(preview))
 
 
 def _model_payload(value: object) -> JsonValue:

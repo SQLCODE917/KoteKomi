@@ -1138,14 +1138,6 @@ def test_hybrid_event_semantics_command_prints_typed_result(
         diagnostics=diagnostics,
     )
     digest = hybrid_event_semantics_preview_sha256(preview)
-    published: list[str] = []
-
-    class FakeArchive:
-        def __init__(self, archive_path: Path) -> None:
-            assert archive_path == config.archive_path
-
-        def initialize(self) -> None:
-            pass
 
     @contextmanager
     def fake_transaction(ledger_path: Path) -> Generator[object]:
@@ -1155,17 +1147,7 @@ def test_hybrid_event_semantics_command_prints_typed_result(
     def fake_run(**kwargs: object) -> HybridEventSemanticsResult:
         command = cast(HybridEventSemanticsCommand, kwargs["command"])
         assert command.parent_preview_id == preview.parent_preview_id
-        return HybridEventSemanticsResult(
-            preview,
-            digest,
-            f"extraction/event-semantic-previews/{preview.id}.json",
-        )
-
-    def fake_publish(result: HybridEventSemanticsResult, archive: object) -> None:
-        del archive
-        published.append(result.preview.id)
-
-    monkeypatch.setattr(cli, "LocalArchiveStore", FakeArchive)
+        return HybridEventSemanticsResult(preview, digest)
 
     def fake_runtime(_config: ModelExecutionConfig) -> object:
         return object()
@@ -1173,7 +1155,6 @@ def test_hybrid_event_semantics_command_prints_typed_result(
     monkeypatch.setattr(cli, "build_model_task_runtime", fake_runtime)
     monkeypatch.setattr(cli, "sqlite_ledger_transaction", fake_transaction)
     monkeypatch.setattr(cli, "run_hybrid_event_semantics_preview", fake_run)
-    monkeypatch.setattr(cli, "publish_hybrid_event_semantics_preview", fake_publish)
 
     assert (
         cli.build_hybrid_event_semantics(
@@ -1184,10 +1165,11 @@ def test_hybrid_event_semantics_command_prints_typed_result(
         == expected_exit
     )
     output = capsys.readouterr().out
-    assert published == [preview.id]
+    archive_path = f"extraction/event-semantic-previews/{preview.id}.json"
+    assert hashlib.sha256((config.archive_path / archive_path).read_bytes()).hexdigest() == digest
     if output_format == "json":
         assert json.loads(output) == {
-            "archive_path": f"extraction/event-semantic-previews/{preview.id}.json",
+            "archive_path": archive_path,
             "assignment_count": 0,
             "diagnostics": list(diagnostics),
             "evidence_target_count": 0,

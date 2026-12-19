@@ -75,6 +75,7 @@ from kotekomi_application.hybrid_event_semantics import (
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
     HybridEventSemanticsLedger,
+    publish_hybrid_event_semantics_preview,
 )
 from kotekomi_application.hybrid_event_trigger_preview import (
     HybridEventTriggerArchive,
@@ -834,14 +835,13 @@ class _Archive:
         preview: HybridEventSemanticsPreview,
         payload: bytes,
         expected_sha256: str,
-    ) -> object:
+    ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected_sha256
         self.semantic_previews[preview.id] = payload
-        return object()
-
-    def ingestion_evidence_path(self, record_type: str, record_id: str) -> str:
-        assert record_type == "hp6_event_semantics"
-        return f"fixture/event-semantic-previews/{record_id}.json"
+        return ArchivePutOutcome(
+            ArchivePutDisposition.CREATED,
+            ArchiveObject(f"fixture/event-semantic-previews/{preview.id}.json", len(payload)),
+        )
 
     def read_hybrid_event_semantics_preview(
         self, preview_id: str
@@ -2191,8 +2191,12 @@ def test_blocked_trigger_parent_preserves_unrequested_enrichment_contract() -> N
     assert result.preview.terminal_status is HybridEventSemanticsStatus.BLOCKED
     assert result.preview.governed_enrichment_requested is False
     assert result.preview.event_type_assignments == ()
-    assert result.archive_path == f"fixture/event-semantic-previews/{result.preview.id}.json"
+    with pytest.raises(ValueError, match="HP-6 result digest changed before Archive publication"):
+        publish_hybrid_event_semantics_preview(replace(result, sha256="0" * 64), archive)
     assert result.preview.id not in archive.semantic_previews
+    path = publish_hybrid_event_semantics_preview(result, archive)
+    assert path == f"fixture/event-semantic-previews/{result.preview.id}.json"
+    assert hashlib.sha256(archive.semantic_previews[result.preview.id]).hexdigest() == result.sha256
 
 
 def _preview_with_misbound_trigger(
