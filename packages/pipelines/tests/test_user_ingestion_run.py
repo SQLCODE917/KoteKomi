@@ -101,6 +101,12 @@ def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCh
     return SavedPdfCheckpoint(root, result, stdout.getvalue(), stderr.getvalue())
 
 
+@pytest.fixture(scope="module")
+def saved_pdf_paragraphs(saved_pdf_checkpoint: SavedPdfCheckpoint) -> tuple[ParagraphInput, ...]:
+    state = saved_pdf_checkpoint.root / "state"
+    return load_paragraph_inputs(state / "kotekomi.db", state / "archive")
+
+
 def _copy_saved_pdf_checkpoint(saved: SavedPdfCheckpoint, tmp_path: Path) -> Path:
     shutil.copytree(saved.root / "state", tmp_path / "state")
     return write_fixture_ingestion_config(tmp_path)
@@ -322,11 +328,12 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
     assert len(replay) == len(paragraphs)
     # Each row identifies one saved region and the original units it touches.
     # The image in 02 has no text node. The two parts of 04 route separately.
+    release_date = "For Immediate Release March 18, 2025"
     regions = (
         ((1,), "A community where all"),
         ((3,), "Danielle Pettit-Majewski, Director"),
         ((4,), "PRESS RELEASE"),
-        ((4,), "For Immediate Release March 18, 2025"),
+        ((4,), release_date),
         ((5,), "Contact"),
         ((5,), ": Jamie Gade"),
         ((5,), "Social Determinants of Health"),
@@ -355,6 +362,8 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
         assert len(matches) == 1, anchor
         key = matches[0]
         text = remaining.pop(key)
+        if units == (4,):
+            assert (key in replay) == (anchor == release_date), anchor
         if key in replay:
             assert replay.pop(key) == text
             touched.update(units)
@@ -439,13 +448,9 @@ def test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint(
 
 
 def test_saved_pdf_checkpoint_accounts_for_every_release_region(
-    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    saved_pdf_paragraphs: tuple[ParagraphInput, ...],
 ) -> None:
-    paragraphs = load_paragraph_inputs(
-        saved_pdf_checkpoint.root / "state" / "kotekomi.db",
-        saved_pdf_checkpoint.root / "state" / "archive",
-    )
-    _check_release_coverage(paragraphs)
+    _check_release_coverage(saved_pdf_paragraphs)
 
 
 def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
@@ -706,17 +711,16 @@ def test_artifact_inspection_reports_the_evidence_it_replayed(
 
 def test_saved_pdf_checkpoint_replays_every_hybrid_stage(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
+    saved_pdf_paragraphs: tuple[ParagraphInput, ...],
 ) -> None:
     ledger_path = saved_pdf_checkpoint.root / "state" / "kotekomi.db"
-    archive_root = saved_pdf_checkpoint.root / "state" / "archive"
     snapshots: list[ParagraphSnapshot] = []
     presenter = create_inspection_session(ledger_path, on_snapshot=snapshots.append)
-    paragraphs = load_paragraph_inputs(ledger_path, archive_root)
-    presenter.replay_stored(paragraphs, None)
+    presenter.replay_stored(saved_pdf_paragraphs, None)
 
     assert not presenter.presentation_failed
     final_profiles = {snapshot.ordinal: snapshot.profile for snapshot in snapshots}
-    assert len(final_profiles) == len(paragraphs)
+    assert len(final_profiles) == len(saved_pdf_paragraphs)
     assert all(
         profile.present_stages == frozenset(stage.value for stage in HYBRID_STAGE_ORDER)
         for profile in final_profiles.values()
