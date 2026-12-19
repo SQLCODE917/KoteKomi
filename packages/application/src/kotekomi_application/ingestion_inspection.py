@@ -588,8 +588,9 @@ def build_profile(
     node_start_char: int,
     stage_outputs: Mapping[str, object],
     bundle: DocumentRepresentationBundle | None = None,
+    receipt_stages: tuple[HybridParagraphStageRecord, ...] = (),
 ) -> ParagraphAnnotationProfile:
-    """Derive one paragraph's annotation profile from persisted stage output."""
+    """Build source annotations and prefer committed stage records for status and diagnostics."""
     identified_segments = tuple(
         (hybrid_source_segment_id(representation_id, paragraph_node_id, segment), segment)
         for segment in _source_segments(text)
@@ -691,16 +692,18 @@ def build_profile(
         standing_facts=standing_facts,
         present_stages=frozenset(stage_outputs),
         proposal_plan=proposals,
+    )
+    records = inspection_records(stage_outputs, profile)
+    if receipt_stages:
+        return replace(profile.with_receipt_stages(receipt_stages), records=records)
+    return replace(
+        profile,
+        records=records,
         stage_statuses=tuple(
             (stage.value, hybrid_stage_output_status(preview))
             for stage, preview in phase_outputs
             if preview is not None
         ),
-    )
-
-    return replace(
-        profile,
-        records=inspection_records(stage_outputs, profile),
         phase_diagnostics=tuple(
             (stage, tuple(getattr(output, "diagnostics", ())))
             for stage, output in stage_outputs.items()

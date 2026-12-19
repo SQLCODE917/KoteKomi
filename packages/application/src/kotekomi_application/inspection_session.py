@@ -168,9 +168,10 @@ class InspectionSession:
                 node_start_char=meta.node_start_char,
                 stage_outputs=outputs,
                 bundle=meta.bundle,
+                receipt_stages=phase_records,
             )
             profile = replace(
-                profile.with_receipt_stages(phase_records),
+                profile,
                 artifacts=tuple(a for a in self._artifacts if a.stage in outputs),
                 composition=self._composition_annotations(profile),
             )

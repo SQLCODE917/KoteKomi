@@ -200,6 +200,7 @@ def resolve_copied_witness(
             node_start_char=paragraph.node_start_char,
             stage_outputs=paragraph.stage_outputs,
             bundle=paragraph.bundle,
+            receipt_stages=paragraph.phase_records,
         )
     )
     witness = next(
