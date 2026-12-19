@@ -242,37 +242,51 @@ def test_reopen_uses_the_selected_ledgers_archive_without_sibling_fallback(
     refuses_missing_report(arguments)
 
 
-@pytest.mark.parametrize("older", [False, True])
-def test_multiple_reports_resolve_through_selected_ingestion_run(
-    multiple_ingestion_root: Path, monkeypatch: pytest.MonkeyPatch, older: bool
+def test_replay_requires_only_the_selected_runs_coverage(
+    multiple_ingestion_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
 
     root = multiple_ingestion_root
-    with sqlite_ledger_transaction(root / "kotekomi.db") as ledger:
-        runs = ledger.list_ingestion_runs()
-        selected = runs[1 if older else 0]
-        assert selected.ingestion_change_set_id is not None
-        change_set = ledger.get_ingestion_change_set(selected.ingestion_change_set_id)
-        assert change_set is not None
-        report_id = LocalArchiveStore(
-            root / "archive"
-        ).find_hybrid_document_coverage_report_by_sha256(change_set.coverage_report_digest)
-    reads: list[str] = []
-    read_report = LocalArchiveStore.read_hybrid_document_coverage_report
+    archive_path = root / "archive"
+    archive = LocalArchiveStore(archive_path)
+    reports: dict[str, Path] = {}
+    with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
+        newest, older = ledger.list_ingestion_runs()
+        for run in (newest, older):
+            assert run.ingestion_change_set_id is not None
+            change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+            assert change_set is not None
+            report_id = archive.find_hybrid_document_coverage_report_by_sha256(
+                change_set.coverage_report_digest
+            )
+            assert report_id is not None
+            reports[run.id] = archive_path / archive.ingestion_evidence_path(
+                "HybridDocumentCoverageReport", report_id
+            )
 
-    def read(archive: LocalArchiveStore, record_id: str) -> bytes:
-        reads.append(record_id)
-        return read_report(archive, record_id)
-
-    monkeypatch.setattr(LocalArchiveStore, "read_hybrid_document_coverage_report", read)
-    inputs = load_paragraph_inputs(
-        root / "kotekomi.db",
-        root / "archive",
-        ingestion_run_id=selected.id if older else None,
-    )
-    assert inputs == ()  # Markdown ingestion has no Hybrid paragraph scope.
-    assert reads and set(reads) == {report_id}
+    default = ["--state-root", str(root), "--plain"]
+    explicit = [*default, "--ingestion-run", older.id]
+    for omitted, available, unavailable in (
+        (newest, explicit, default),
+        (older, default, explicit),
+    ):
+        report = reports[omitted.id]
+        parked_report = report.rename(root.parent / report.name)
+        try:
+            before = _saved_files(root)
+            assert main(available) == 0
+            assert capsys.readouterr() == ("", "")
+            assert _saved_files(root) == before
+            with pytest.raises(
+                SystemExit,
+                match=f"IngestionRun {omitted.id}: coverage report is missing from the Archive",
+            ):
+                main(unavailable)
+            assert capsys.readouterr() == ("", "")
+            assert _saved_files(root) == before
+        finally:
+            parked_report.rename(report)
 
 
 @pytest.mark.parametrize(
