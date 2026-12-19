@@ -173,11 +173,7 @@ def portable_capture(tmp_path_factory: pytest.TempPathFactory) -> Journey:
 
 @pytest.fixture
 def portable_journey(tmp_path: Path, portable_capture: Journey) -> Journey:
-    journey = Journey(tmp_path)
-    journey.prepare()
-    shutil.copytree(portable_capture.state, journey.state)
-    journey.run_id = portable_capture.run_id
-    return journey
+    return portable_capture.copy_to(tmp_path)
 
 
 def _add_gap_paragraph(journey: Journey, archive: LocalArchiveStore) -> None:

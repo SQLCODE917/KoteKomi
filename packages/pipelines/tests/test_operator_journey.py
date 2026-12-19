@@ -67,10 +67,19 @@ class Journey:
     def prepare(self) -> None:
         self.config = write_fixture_ingestion_config(self.root)
 
-    def ingest(self) -> Any:
+    def copy_to(self, root: Path) -> Journey:
+        """Give a review its own writable Ledger, Archive, and config."""
+        copy = Journey(root)
+        copy.prepare()
+        shutil.copytree(self.state, copy.state)
+        copy.run_id = self.run_id
+        copy.event_id = self.event_id
+        return copy
+
+    def ingest(self, *, source_file_path: Path = PDF_FIXTURE) -> Any:
         return run_ingestion_workflow(
             config_path=self.config,
-            source_file_path=PDF_FIXTURE,
+            source_file_path=source_file_path,
             source_url=SOURCE_URL,
             stdout=__import__("io").StringIO(),
             stderr=__import__("io").StringIO(),
@@ -167,12 +176,7 @@ def terminal_journey(tmp_path_factory: pytest.TempPathFactory) -> Journey:
 @pytest.fixture
 def journey(tmp_path: Path, terminal_journey: Journey) -> Journey:
     """Start each review with its own copy of the same completed ingestion."""
-    runner = Journey(tmp_path)
-    runner.prepare()
-    shutil.copytree(terminal_journey.state, runner.state)
-    runner.run_id = terminal_journey.run_id
-    runner.event_id = terminal_journey.event_id
-    return runner
+    return terminal_journey.copy_to(tmp_path)
 
 
 def test_normal_ingestion_persists_event_candidate_and_hold(journey: Journey) -> None:

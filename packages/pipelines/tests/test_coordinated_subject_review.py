@@ -2,6 +2,8 @@
 
 # pyright: reportPrivateUsage=false
 import json
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,16 @@ from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
 
 from packages.pipelines.tests import test_operator_journey as operator
 from packages.pipelines.tests.support import operator_journey_fixtures as fixtures
+
+_JOINT_CASES = {
+    "led": ("led-the-way.pdf", ("Mrs. Reynolds", "Mr. Darcy"), "led the way"),
+    "made": ("made-progress.pdf", ("Caleb", "Miriam"), "made progress"),
+    "welcomed": (
+        "coordinated-subjects.pdf",
+        ("Mrs. Reynolds", "Mr. Darcy"),
+        "welcomed the visitors",
+    ),
+}
 
 
 def _analysis(self: object, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
@@ -86,15 +98,12 @@ def _ingest(
     def mentions(self: object, proposal_input: MentionProposalInput) -> MentionProposalBatch:
         return fixtures.named_mentions(names, proposal_input)
 
-    monkeypatch.setattr(
-        operator, "PDF_FIXTURE", Path(__file__).parent / "fixtures/source_files" / filename
-    )
     monkeypatch.setattr(fixtures.ChosenAnalyzer, "analyze", _analysis)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", mentions)
     fixtures.install_ingestion_fixtures(monkeypatch, subjects=names, event_verb=verb)
     j = operator.Journey(tmp_path)
     j.prepare()
-    result = j.ingest()
+    result = j.ingest(source_file_path=Path(__file__).parent / "fixtures/source_files" / filename)
     assert result.ingestion_code == 0
     j.run_id = result.ingestion_run_id
     (record,) = result.composition_records
@@ -133,6 +142,23 @@ def test_one_subject_recovers_action_from_selected_noun(
     assert result.supporting_object_span is None and result.assertion.object_value is None
 
 
+@pytest.fixture(scope="module")
+def joint_capture(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Callable[[str], operator.Journey]:
+    """Capture each source once before any review edits its copy."""
+
+    @cache
+    def capture(verb: str) -> operator.Journey:
+        filename, names, _ = _JOINT_CASES[verb]
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            return _ingest(
+                tmp_path_factory.mktemp(f"joint-{verb}"), monkeypatch, filename, verb, names
+            )
+
+    return capture
+
+
 @pytest.mark.parametrize(
     ("verb", "predicate", "obj"),
     [
@@ -147,18 +173,14 @@ def test_joint_review(
     predicate: str,
     obj: str | None,
     tmp_path: Path,
+    joint_capture: Callable[[str], operator.Journey],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    names = ("Caleb", "Miriam") if verb == "made" else ("Mrs. Reynolds", "Mr. Darcy")
+    _, names, action = _JOINT_CASES[verb]
     subject = " and ".join(names)
-    filename, action = {
-        "led": ("led-the-way.pdf", "led the way"),
-        "made": ("made-progress.pdf", "made progress"),
-        "welcomed": ("coordinated-subjects.pdf", "welcomed the visitors"),
-    }[verb]
     text = f"{subject} {action}."
-    j = _ingest(tmp_path, monkeypatch, filename, verb, names)
+    j = joint_capture(verb).copy_to(tmp_path)
     capsys.readouterr()
 
     def command(action: str, *args: str, expected: int = 0) -> dict[str, Any]:
