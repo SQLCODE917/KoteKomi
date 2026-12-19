@@ -17,7 +17,6 @@ from typing import TextIO
 from kotekomi_application.ingestion_execution import (
     FinishedEvent,
     IngestionProcessRequest,
-    IngestionProcessResult,
     ParagraphEvent,
     ProcessEvent,
     TextEvent,
@@ -125,7 +124,9 @@ class IngestionProcess:
             else:
                 process.kill()
 
-    def run(self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO) -> int:
+    def run(
+        self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
+    ) -> FinishedEvent | int:
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         process = context.Process(target=self.worker, args=(self.request, send))
@@ -168,7 +169,7 @@ class IngestionProcess:
                             "Ingestion worker Composition failure belongs to another IngestionRun."
                         )
                     terminal = event
-                    return IngestionProcessResult(event)
+                    return event
             return INTERRUPTED_EXIT_CODE
         except (EOFError, OSError) as error:
             if not self.cancelled.is_set():

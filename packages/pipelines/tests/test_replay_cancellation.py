@@ -36,7 +36,6 @@ from kotekomi_application.ingestion_execution import (
     CompositionFailure,
     FinishedEvent,
     IngestionProcessRequest,
-    IngestionProcessResult,
     ParagraphEvent,
     TextEvent,
 )
@@ -267,7 +266,7 @@ def test_spawned_ingestion_finishes_with_assigned_run_identity(
         expected.symlink_to("../kotekomi.db")
     process = controller(fresh_process_root, ledger_path=expected)
     out, err = io.StringIO(), io.StringIO()
-    assert process.run(lambda snapshot: None, out, err) == 0
+    assert process.run(lambda snapshot: None, out, err) == FinishedEvent(code=0)
     assert process.request.ingestion_run_id in out.getvalue()
     assert err.getvalue() == ""
     assert process.process is None
@@ -313,10 +312,11 @@ def test_terminal_composition_failure_is_bound_to_the_worker_run(
             process.run(lambda _: None, io.StringIO(), io.StringIO())
     else:
         result = process.run(lambda _: None, io.StringIO(), io.StringIO())
-        assert isinstance(result, IngestionProcessResult)
-        assert result == 0
-        assert result.finished.composition_failure == CompositionFailure(
-            ingestion_run_id=run_id, diagnostic="fixture composition outage"
+        assert result == FinishedEvent(
+            code=0,
+            composition_failure=CompositionFailure(
+                ingestion_run_id=run_id, diagnostic="fixture composition outage"
+            ),
         )
 
     assert process.process is None
@@ -341,7 +341,7 @@ def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_
     snapshots: list[ParagraphSnapshot] = []
     out, err = io.StringIO(), io.StringIO()
 
-    assert process.run(snapshots.append, out, err) == 0, err.getvalue()
+    assert process.run(snapshots.append, out, err) == FinishedEvent(code=0), err.getvalue()
     assert not err.getvalue()
     assert not (root / "archive").exists()
     run_id = process.request.ingestion_run_id
@@ -426,9 +426,7 @@ def test_worker_refuses_ledger_mismatch_before_writes(
     out, err = io.StringIO(), io.StringIO()
     result = process.run(snapshots.append, out, err)
 
-    assert result == 1
-    assert isinstance(result, IngestionProcessResult)
-    assert result.finished.admission_refused
+    assert result == FinishedEvent(code=1, admission_refused=True)
     assert err.getvalue() == "Configured Ledger does not match the inspection Ledger.\n"
     assert out.getvalue() == "" and not snapshots and not stopped
     assert not archive.exists() and process.process is None
@@ -447,7 +445,7 @@ def test_unexpected_worker_failure_closes_its_running_ingestion_record(
     process.worker = terminal_failure_worker if reports_terminal else missing_terminal_worker
     out, err = io.StringIO(), io.StringIO()
     if reports_terminal:
-        assert process.run(lambda snapshot: None, out, err) == 1
+        assert process.run(lambda snapshot: None, out, err) == FinishedEvent(code=1)
         assert err.getvalue() == "Unexpected runtime failure\n"
     else:
         with pytest.raises(RuntimeError, match="without a terminal result|closed unexpectedly"):
@@ -478,7 +476,7 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
     }
     assert archived
     ready = Event()
-    results: list[int] = []
+    results: list[FinishedEvent | int] = []
     failures: list[Exception] = []
 
     class Output(io.StringIO):
@@ -728,8 +726,7 @@ def test_process_channel_roundtrips_typed_phase_snapshot_and_exit_code(
     snapshots: list[ParagraphSnapshot] = []
     out, err = io.StringIO(), io.StringIO()
     result = process.run(snapshots.append, out, err)
-    assert isinstance(result, IngestionProcessResult)
-    assert result == 7 and result.finished == FinishedEvent(code=7)
+    assert result == FinishedEvent(code=7)
     assert snapshots == [ParagraphSnapshot(0, 1, example_profile())]
     assert out.getvalue() == "fixture status\n"
     assert err.getvalue() == ""

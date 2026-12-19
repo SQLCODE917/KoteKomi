@@ -188,24 +188,21 @@ def test_captured_source_with_failed_composition_reports_the_retained_run() -> N
     from kotekomi_application.ingestion_execution import (
         CompositionFailure,
         FinishedEvent,
-        IngestionProcessResult,
     )
 
     profile = example_profile()
 
     def operation(
         publish: Callable[[ParagraphSnapshot], None], out: MessageStream, err: MessageStream
-    ) -> int:
+    ) -> FinishedEvent:
         publish(ParagraphSnapshot(0, 1, profile, "complete"))
         err.write("Composition pass failed: fixture composition outage\n")
-        return IngestionProcessResult(
-            FinishedEvent(
-                code=0,
-                composition_failure=CompositionFailure(
-                    ingestion_run_id="igr_retained",
-                    diagnostic="fixture composition outage",
-                ),
-            )
+        return FinishedEvent(
+            code=0,
+            composition_failure=CompositionFailure(
+                ingestion_run_id="igr_retained",
+                diagnostic="fixture composition outage",
+            ),
         )
 
     async def scenario() -> None:
@@ -264,12 +261,11 @@ def test_saved_composition_outcome_survives_the_run_failure() -> None:
     from kotekomi_application.ingestion_execution import (
         CompositionFailure,
         FinishedEvent,
-        IngestionProcessResult,
     )
 
     def operation(
         publish: Callable[[ParagraphSnapshot], None], out: MessageStream, err: MessageStream
-    ) -> int:
+    ) -> FinishedEvent:
         publish(ParagraphSnapshot(0, 2, _profile_without_events(), "complete"))
         publish(
             ParagraphSnapshot(
@@ -277,14 +273,12 @@ def test_saved_composition_outcome_survives_the_run_failure() -> None:
             )
         )
         err.write("Composition pass failed: fixture token write failure\n")
-        return IngestionProcessResult(
-            FinishedEvent(
-                code=0,
-                composition_failure=CompositionFailure(
-                    ingestion_run_id="igr_retained",
-                    diagnostic="fixture token write failure",
-                ),
-            )
+        return FinishedEvent(
+            code=0,
+            composition_failure=CompositionFailure(
+                ingestion_run_id="igr_retained",
+                diagnostic="fixture token write failure",
+            ),
         )
 
     async def scenario() -> None:

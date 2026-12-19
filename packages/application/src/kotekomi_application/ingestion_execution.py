@@ -68,21 +68,6 @@ class FinishedEvent(ProcessRecord):
         return self
 
 
-class IngestionProcessResult(int):
-    """Preserved worker exit status carrying the validated terminal event.
-
-    The live view reports the typed terminal event; the integer value keeps the
-    process exit contract its callers already use.
-    """
-
-    finished: FinishedEvent
-
-    def __new__(cls, finished: FinishedEvent) -> IngestionProcessResult:
-        result = super().__new__(cls, finished.code)
-        result.finished = finished
-        return result
-
-
 ProcessEvent = Annotated[ParagraphEvent | TextEvent | FinishedEvent, Field(discriminator="kind")]
 
 

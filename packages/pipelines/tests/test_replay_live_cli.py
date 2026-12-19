@@ -463,6 +463,7 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
 
     from kotekomi_adapters.extraction_view.execution import IngestionProcess
     from kotekomi_adapters.extraction_view.tui import MessageStream, ReplayApp, StatusChanged
+    from kotekomi_application.ingestion_execution import FinishedEvent
     from kotekomi_application.ingestion_inspection import ParagraphSnapshot
     from kotekomi_pipelines.replay_reader import live
     from textual.message import Message
@@ -481,10 +482,10 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
         publish: Callable[[ParagraphSnapshot], None],
         out: TextIO,
         _err: TextIO,
-    ) -> int:
+    ) -> FinishedEvent:
         out.write("Ingestion run: igr_fixture\n")
         publish(snapshot)
-        return 0
+        return FinishedEvent(code=0)
 
     def post(message: Message) -> bool:
         messages.append(message)
@@ -493,9 +494,11 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
     def run(app: ReplayApp) -> int:
         assert app.mode == "ingestion"
         with redirect_stdout(io.StringIO()):
-            return app.operation(
+            result = app.operation(
                 snapshots.append, MessageStream(post), MessageStream(post, is_error=True)
             )
+        assert isinstance(result, FinishedEvent)
+        return result.code
 
     monkeypatch.setattr(live, "_is_interactive", is_interactive)
     monkeypatch.setattr(IngestionProcess, "run", run_process)

@@ -20,7 +20,6 @@ from kotekomi_application.ingestion_debug_summary import (
 from kotekomi_application.ingestion_execution import (
     CompositionFailure,
     FinishedEvent,
-    IngestionProcessResult,
 )
 from kotekomi_application.ingestion_inspection import (
     InspectionClipboardPort,
@@ -61,10 +60,12 @@ class StatusChanged(Message):
 
 
 class OperationFinished(Message):
-    def __init__(self, code: int, finished: FinishedEvent | None = None) -> None:
+    def __init__(self, result: FinishedEvent | int) -> None:
         super().__init__()
-        self.code = code
-        self.finished = finished
+        if isinstance(result, FinishedEvent):
+            self.code, self.finished = result.code, result
+        else:
+            self.code, self.finished = result, None
 
 
 class MessageStream(StringIO):
@@ -125,7 +126,9 @@ class PhasePane(Static):
             self.post_message(self.LayerToggled(index))
 
 
-Operation = Callable[[Callable[[ParagraphSnapshot], None], MessageStream, MessageStream], int]
+Operation = Callable[
+    [Callable[[ParagraphSnapshot], None], MessageStream, MessageStream], FinishedEvent | int
+]
 CheckpointReader = Callable[[], tuple[tuple[ParagraphSnapshot, ...], bool]]
 
 
@@ -261,21 +264,16 @@ class ReplayApp(App[int]):
             self.post_message(ParagraphChanged(snapshot))
 
         try:
-            code = self.operation(publish, out, err)
+            result = self.operation(publish, out, err)
         except Exception as error:
             # Presentation/operation errors are visible; this worker must not kill the screen.
             err.write(f"Operation failed: {error}\n")
-            code = 1
+            result = 1
         finally:
             out.flush()
             err.flush()
         if not self.exit_requested:
-            self.post_message(
-                OperationFinished(
-                    code,
-                    code.finished if isinstance(code, IngestionProcessResult) else None,
-                )
-            )
+            self.post_message(OperationFinished(result))
 
     def _set_layout(self, width: int | None = None) -> None:
         self.screen.set_class((self.size.width if width is None else width) < 100, "narrow")
