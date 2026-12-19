@@ -15,7 +15,6 @@ from kotekomi_domain import (
     Actor,
     AssertionType,
     AttributionBasis,
-    Document,
     DocumentRepresentationBundle,
     EpistemicScope,
     EvidenceNecessity,
@@ -26,7 +25,6 @@ from kotekomi_domain import (
     ModelRunStatus,
     Organization,
     ProposedAssertion,
-    Source,
     SourceAuthority,
     StandingFactQualificationOutcome,
     canonical_evidence_target_digest,
@@ -523,8 +521,8 @@ class _SourceContext:
     references: HybridReferencePreview
     reference_preview_sha256: str
     bundle: DocumentRepresentationBundle
-    document: Document
-    source: Source
+    document_id: str
+    source_id: str
     paragraph_text: str
     segments: tuple[SourceSegment, ...]
     segment_ids: dict[str, str]
@@ -599,7 +597,7 @@ def run_hybrid_standing_fact_plan(
 ) -> HybridStandingFactResult:
     """Propose paragraph-local standing facts without writing accepted state."""
     parent = replay_hybrid_proposal_plan(command.parent_plan_id, ledger, archive)
-    context = _load_context(parent, ledger, archive)
+    context = _load_context(parent, archive)
     candidates_by_segment = _eligible_candidates(context)
     source_value_subject_segments = frozenset(
         context.segment_ids[segment.label]
@@ -634,8 +632,8 @@ def run_hybrid_standing_fact_plan(
         task_input = _task_input(segment, candidates, occurrences)
         outcome = run_bounded_extraction(
             BoundedExtractionInput(
-                source_id=context.source.id,
-                document_id=context.document.id,
+                source_id=context.source_id,
+                document_id=context.document_id,
                 representation_id=context.bundle.representation.id,
                 context_manifest_id=manifest.id,
                 prompt_bytes=prompt_bytes,
@@ -735,8 +733,8 @@ def run_hybrid_standing_fact_plan(
         task_input = _qualification_task_input(segment.exact_text, proposition)
         outcome = run_bounded_extraction(
             BoundedExtractionInput(
-                source_id=context.source.id,
-                document_id=context.document.id,
+                source_id=context.source_id,
+                document_id=context.document_id,
                 representation_id=context.bundle.representation.id,
                 context_manifest_id=qualification_manifest.id,
                 prompt_bytes=qualification_prompt_bytes,
@@ -1015,7 +1013,7 @@ def load_standing_fact_plan(
         != plan.parent_plan_sha256
     ):
         raise ValueError("Standing Fact Plan parent digest is stale.")
-    context = _load_context(parent, ledger, archive)
+    context = _load_context(parent, archive)
     if (
         context.mentions.id != plan.mention_preview_id
         or context.mention_preview_sha256 != plan.mention_preview_sha256
@@ -1043,7 +1041,6 @@ def standing_fact_plan_from_bytes(payload: bytes) -> StandingFactPlan:
 
 def _load_context(
     replayed_parent: ReplayedHybridProposalPlan,
-    ledger: HybridStandingFactLedger,
     archive: HybridStandingFactArchive,
 ) -> _SourceContext:
     parent = replayed_parent.plan
@@ -1065,12 +1062,6 @@ def _load_context(
     ):
         raise ValueError("HP-10 HP-2 lineage does not match its pinned bytes.")
     bundle = replayed_parent.bundle
-    document = ledger.get_document(bundle.representation.document_id)
-    if document is None:
-        raise ValueError("HP-10 authoritative Document is missing.")
-    source = ledger.get_source(document.source_id)
-    if source is None:
-        raise ValueError("HP-10 authoritative Source is missing.")
     node = next((x for x in bundle.nodes if x.id == parent.paragraph_node_id), None)
     if node is None or node.node_type != "paragraph":
         raise ValueError("HP-10 parent paragraph is missing or invalid.")
@@ -1098,8 +1089,8 @@ def _load_context(
         references=references,
         reference_preview_sha256=reference_sha256,
         bundle=bundle,
-        document=document,
-        source=source,
+        document_id=replayed_parent.document_id,
+        source_id=replayed_parent.source_id,
         paragraph_text=paragraph_text,
         segments=segments,
         segment_ids=segment_ids,
@@ -1821,7 +1812,7 @@ def _standing_fact_changes(
         representation_id=context.bundle.representation.id,
         subject_entity_id=subject_id,
         object_entity_id=object_id,
-        source_id=context.source.id,
+        source_id=context.source_id,
         evidence_target_id=target.id,
     )
     additions: dict[str, PlannedProposedChange] = {}
@@ -1844,8 +1835,8 @@ def _standing_fact_changes(
     lineage = _lineage_json(draft, context)
     additions[assertion.id] = _planned_change(
         provenance_activity_id,
-        context.source.id,
-        context.document.id,
+        context.source_id,
+        context.document_id,
         {
             "record_type": "Assertion",
             "stable_label": assertion.id,
@@ -1882,8 +1873,8 @@ def _entity_change(
         )
     return _planned_change(
         provenance_id,
-        context.source.id,
-        context.document.id,
+        context.source_id,
+        context.document_id,
         {
             "record_type": candidate.record_type,
             "stable_label": record_id,
@@ -1922,8 +1913,8 @@ def _prepare_segment_evidence(
             str(end),
             segment.exact_text,
         ),
-        source_id=context.source.id,
-        document_id=context.document.id,
+        source_id=context.source_id,
+        document_id=context.document_id,
         representation_id=context.bundle.representation.id,
         text_view_id=view.id,
         text_view_digest=view.content_digest,
@@ -2266,8 +2257,8 @@ def _candidate_evidence_json(
     if view.text[start:end] != candidate.candidate.text:
         raise ValueError("HP-10 candidate evidence does not replay exact source characters.")
     return {
-        "source_id": context.source.id,
-        "document_id": context.document.id,
+        "source_id": context.source_id,
+        "document_id": context.document_id,
         "selector_type": "pinned_text",
         "exact_text": candidate.candidate.text,
         "prefix_text": view.text[max(0, start - 32) : start],
