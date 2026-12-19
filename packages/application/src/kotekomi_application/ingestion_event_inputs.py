@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
-from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_event_triggers import (
+    HybridEventTriggerPreview,
+    event_trigger_grounding_error,
+)
 from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
 from kotekomi_application.source_ranges import SourceRange
 
@@ -110,6 +113,9 @@ def ingestion_event_inputs(
         segment = segments.get(trigger.source_segment_id)
         if segment is None:
             raise ValueError("Event trigger references an unknown SourceSegment.")
+        grounding_error = event_trigger_grounding_error(trigger, segment.exact_text)
+        if grounding_error is not None:
+            raise ValueError(f"Event trigger SourceSegment evidence disagrees: {grounding_error}.")
         inputs.append(
             IngestionEventInput(
                 event_id=event.id,
@@ -120,7 +126,6 @@ def ingestion_event_inputs(
                 trigger=_paragraph_range(
                     source_text=source_text,
                     segment_start=segment.start_char,
-                    segment_text=segment.exact_text,
                     start=trigger.start,
                     end=trigger.end,
                     expected_text=trigger.text,
@@ -128,7 +133,6 @@ def ingestion_event_inputs(
                 trigger_head=_paragraph_range(
                     source_text=source_text,
                     segment_start=segment.start_char,
-                    segment_text=segment.exact_text,
                     start=trigger.head_start,
                     end=trigger.head_end,
                     expected_text=trigger.head_text,
@@ -143,13 +147,10 @@ def _paragraph_range(
     *,
     source_text: str,
     segment_start: int,
-    segment_text: str,
     start: int,
     end: int,
     expected_text: str,
 ) -> SourceRange:
-    if not 0 <= start < end <= len(segment_text) or segment_text[start:end] != expected_text:
-        raise ValueError("Event trigger range disagrees with its SourceSegment.")
     paragraph_start = segment_start + start
     paragraph_end = segment_start + end
     if source_text[paragraph_start:paragraph_end] != expected_text:

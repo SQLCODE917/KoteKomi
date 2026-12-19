@@ -361,6 +361,21 @@ def event_trigger_id(
     )
 
 
+def event_trigger_grounding_error(trigger: EventTriggerDraft, source_text: str) -> str | None:
+    """Check one trigger's exact expression and head against its SourceSegment."""
+    if hashlib.sha256(source_text.encode()).hexdigest() != trigger.source_text_sha256:
+        return "source_text_digest_mismatch"
+    if not (0 <= trigger.start < trigger.end <= len(source_text)):
+        return "expression_range_outside_source"
+    if source_text[trigger.start : trigger.end] != trigger.text:
+        return "expression_text_mismatch"
+    if not (trigger.start <= trigger.head_start < trigger.head_end <= trigger.end):
+        return "head_range_outside_expression"
+    if source_text[trigger.head_start : trigger.head_end] != trigger.head_text:
+        return "head_text_mismatch"
+    return None
+
+
 def event_trigger_expression_range(
     candidate: EventHeadCandidate,
     source_text: str,

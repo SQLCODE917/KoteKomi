@@ -64,7 +64,13 @@ from kotekomi_application.hybrid_document_references import (
     ReferenceStatus,
     hybrid_reference_preview_from_bytes,
 )
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    HybridEventSemanticsPreview,
+    SourceGroundedEventDraft,
+    build_hybrid_event_semantics_preview,
+    build_source_grounded_event_draft,
+    event_subject_draft_id,
+)
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
     HybridEventSemanticsLedger,
@@ -90,6 +96,7 @@ from kotekomi_application.hybrid_reference_preview import (
     HybridReferenceArchive,
     HybridReferenceLedger,
 )
+from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
@@ -2276,6 +2283,84 @@ def test_invalid_source_grounding_isolated_from_a_valid_sibling_event() -> None:
     assert result.preview.diagnostics == (
         f"source_grounding_failed:{invalid.id}:source_text_digest_mismatch",
     )
+
+
+def test_event_input_binding_refuses_a_sibling_occurrence_digest() -> None:
+    paragraph = "Alice spoke. Clara spoke."
+    runtime = _Runtime(mentions=(), trigger_output=b"event: o2 | spoke\n", semantic_output=b"")
+    ledger, archive, hp4 = _run_to_triggers(
+        f"Events\n{paragraph}",
+        (),
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"spoke": UniversalPartOfSpeech.VERB}),
+    )
+    hp6 = _run_source_grounding(ledger, archive, hp4, runtime)
+    node = next(item for item in ledger.bundle.nodes if item.id == hp4.preview.paragraph_node_id)
+
+    def bind(triggers: HybridEventTriggerPreview, semantics: HybridEventSemanticsPreview):
+        return ingestion_event_inputs(
+            source_text=paragraph,
+            representation_id=hp4.preview.representation_id,
+            paragraph_node_id=node.id,
+            node_start_char=node.start_char,
+            stage_outputs={"hp4_event_triggers": triggers, "hp6_event_semantics": semantics},
+            bundle=ledger.bundle,
+        )
+
+    inputs = sorted(bind(hp4.preview, hp6.preview), key=lambda item: item.trigger_head.start)
+    assert [
+        (item.trigger_head.start, item.trigger_head.end, item.head_text) for item in inputs
+    ] == [
+        (6, 11, "spoke"),
+        (19, 24, "spoke"),
+    ]
+    first, second = (
+        next(
+            item
+            for item in hp4.preview.triggers
+            if item.source_segment_id == event.source_segment_id
+        )
+        for event in inputs
+    )
+    assert first.source_text_sha256 != second.source_text_sha256
+    fields = second.model_dump(exclude={"id"})
+    fields["source_text_sha256"] = first.source_text_sha256
+    wrong_trigger = EventTriggerDraft(id=event_trigger_id(**fields), **fields)
+    trigger_preview = build_hybrid_event_trigger_preview(
+        **hp4.preview.model_dump(exclude={"triggers", "traces"}),
+        triggers=(first, wrong_trigger),
+        traces=hp4.preview.traces,
+    )
+    first_event, second_event = (
+        next(item for item in hp6.preview.source_grounded_events if item.trigger_id == trigger.id)
+        for trigger in (first, second)
+    )
+
+    def rebound(event: SourceGroundedEventDraft, trigger: EventTriggerDraft):
+        return build_source_grounded_event_draft(
+            event_subject_id=event_subject_draft_id(trigger_preview.id, trigger.id),
+            trigger_id=trigger.id,
+            source_segment_id=trigger.source_segment_id,
+            source_text_sha256=trigger.source_text_sha256,
+            expression_text=trigger.text,
+            head_text=trigger.head_text,
+            head_evidence_target_id=event.mention.head_evidence_target_id,
+            expression_evidence_target_id=event.mention.expression_evidence_target_id,
+            support_evidence_target_id=event.mention.support_evidence_target_id,
+        )
+
+    semantics = build_hybrid_event_semantics_preview(
+        **hp6.preview.model_dump(
+            exclude={"parent_preview_id", "parent_preview_sha256", "source_grounded_events"}
+        ),
+        parent_preview_id=trigger_preview.id,
+        parent_preview_sha256=hashlib.sha256(
+            canonical_hybrid_event_trigger_preview_bytes(trigger_preview)
+        ).hexdigest(),
+        source_grounded_events=(rebound(first_event, first), rebound(second_event, wrong_trigger)),
+    )
+    with pytest.raises(ValueError, match="source_text_digest_mismatch"):
+        bind(trigger_preview, semantics)
 
 
 def test_governed_task_exposes_resolved_reference_metadata_without_transferring_identity() -> None:

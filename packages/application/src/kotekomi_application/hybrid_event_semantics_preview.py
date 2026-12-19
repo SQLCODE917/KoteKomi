@@ -139,6 +139,7 @@ from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
     HybridEventTriggerStatus,
     canonical_hybrid_event_trigger_preview_bytes,
+    event_trigger_grounding_error,
 )
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
@@ -1360,7 +1361,7 @@ def _build_source_grounded_events(
     for subject in subjects:
         trigger = context.triggers[subject.trigger_id]
         segment = context.segments[trigger.source_segment_id]
-        grounding_error = _trigger_grounding_error(trigger, segment)
+        grounding_error = event_trigger_grounding_error(trigger, segment.segment.exact_text)
         if grounding_error is not None:
             diagnostics.append(f"source_grounding_failed:{trigger.id}:{grounding_error}")
             continue
@@ -1427,24 +1428,6 @@ def _type_assignment(
         model_run_ids=tuple(sorted(model_run_ids)),
         diagnostic_code=diagnostic_code,
     )
-
-
-def _trigger_grounding_error(
-    trigger: EventTriggerDraft,
-    segment: _SegmentContext,
-) -> str | None:
-    source_text = segment.segment.exact_text
-    if hashlib.sha256(source_text.encode()).hexdigest() != trigger.source_text_sha256:
-        return "source_text_digest_mismatch"
-    if not (0 <= trigger.start < trigger.end <= len(source_text)):
-        return "expression_range_outside_source"
-    if source_text[trigger.start : trigger.end] != trigger.text:
-        return "expression_text_mismatch"
-    if not (trigger.start <= trigger.head_start < trigger.head_end <= trigger.end):
-        return "head_range_outside_expression"
-    if source_text[trigger.head_start : trigger.head_end] != trigger.head_text:
-        return "head_text_mismatch"
-    return None
 
 
 def _candidate_is_role_eligible(
