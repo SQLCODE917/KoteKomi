@@ -31,7 +31,11 @@ COMPOSITION_LAYER = "composition"
 INSPECTION_LAYERS = (*STAGE_ORDER, COMPOSITION_LAYER)
 
 
-class CompositionSourceDigestMismatchError(ValueError):
+class CompositionSourceMismatchError(ValueError):
+    """Saved Composition evidence disagrees with its authoritative Source."""
+
+
+class CompositionSourceDigestMismatchError(CompositionSourceMismatchError):
     """A saved Composition outcome belongs to different paragraph text."""
 
 
@@ -256,7 +260,9 @@ def composition_inspections(
                 or action_end >= min(start, item.object_span.start)
                 or not profile.text[action_end : min(start, item.object_span.start)].isspace()
             ):
-                raise ValueError("The recipient predicate must follow its subject.")
+                raise CompositionSourceMismatchError(
+                    "Composition recipient span does not match the source action."
+                )
             predicate_span = Span(action_start, action_end, verb)
         spans = tuple(
             dict.fromkeys(
@@ -272,9 +278,13 @@ def composition_inspections(
         )
         for span in spans:
             if not 0 <= span.start < span.end <= len(profile.text):
-                raise ValueError("Composition inspection span lies outside the paragraph.")
+                raise CompositionSourceMismatchError(
+                    "Composition inspection span lies outside the paragraph."
+                )
             if profile.text[span.start : span.end] != span.text:
-                raise ValueError("Composition inspection span differs from authoritative text.")
+                raise CompositionSourceMismatchError(
+                    "Composition inspection span differs from authoritative text."
+                )
         subject = None
         object_value: JsonValue = None
         if item.status == "composed":

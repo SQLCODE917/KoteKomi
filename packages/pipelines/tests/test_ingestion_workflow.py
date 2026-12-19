@@ -483,7 +483,7 @@ def test_plain_replay_reports_stale_composition_source_digest(
     assert output.err == (
         "Presentation error: Composition inspection source digest differs from the paragraph.\n"
     )
-    assert "Composition held" not in output.out
+    assert output.out == ""
     assert _state_snapshot(state) == before
 
 

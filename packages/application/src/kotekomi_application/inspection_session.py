@@ -223,6 +223,7 @@ class InspectionSession:
         *,
         document_total: int | None = None,
         emit_progress: bool = True,
+        wait_for_phase: Callable[[], None] | None = None,
     ) -> None:
         total = len(paragraphs) if document_total is None else document_total
         for paragraph in paragraphs:
@@ -255,7 +256,9 @@ class InspectionSession:
                 if stage not in paragraph.stage_outputs:
                     continue
                 if emit_progress and delay:
-                    if stop is None:
+                    if wait_for_phase is not None:
+                        wait_for_phase()
+                    elif stop is None:
                         time.sleep(delay)
                     elif stop.wait(delay):
                         return

@@ -14,9 +14,11 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
+from io import StringIO
 from pathlib import Path
 from threading import Event
 from typing import TextIO
@@ -32,7 +34,7 @@ from kotekomi_adapters.extraction_view.source import (
 from kotekomi_adapters.extraction_view.tui import ReplayApp, SavedParagraphView
 from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
 from kotekomi_application.composition_inspection import (
-    CompositionSourceDigestMismatchError,
+    CompositionSourceMismatchError,
     enrich_composition_annotation,
 )
 from kotekomi_application.ingestion_debug_summary import DebugSummary, resolve_copied_witness
@@ -271,7 +273,10 @@ def replay_paragraphs(
     stop = Event()
 
     def operation(
-        on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO | None = None
+        on_snapshot: Callable[[ParagraphSnapshot], None],
+        out: TextIO | None = None,
+        *,
+        wait_for_phase: Callable[[], None] | None = None,
     ) -> int:
         if saved_view is not None:
             if out is not None:
@@ -290,24 +295,44 @@ def replay_paragraphs(
             show_composition=running_document_total is None,
         )
         presenter.replay_stored(
-            paragraphs, select_ordinal, delay, stop, document_total=running_document_total
+            paragraphs,
+            select_ordinal,
+            delay,
+            stop,
+            document_total=running_document_total,
+            wait_for_phase=wait_for_phase,
         )
         return 130 if stop.is_set() else (1 if presenter.presentation_failed else 0)
 
     if plain or not _is_interactive(sys.stdout):
+        output = StringIO()
+        pause_offsets: list[int] = []
         try:
             if running_document_total is not None:
-                sys.stdout.write("Saved paragraph only (Ledger recorded the Run as running)\n")
+                output.write("Saved paragraph only (Ledger recorded the Run as running)\n")
             if initial_witness is not None:
                 span = initial_witness.spans[0]
-                sys.stdout.write(
+                output.write(
                     f"Witness {initial_witness.record_id} · {span.start}:{span.end} "
                     f"{json.dumps(span.text, ensure_ascii=False)}\n"
                 )
-            return operation(lambda snapshot: None, sys.stdout)
-        except CompositionSourceDigestMismatchError as error:
+            code = operation(
+                lambda snapshot: None,
+                output,
+                wait_for_phase=lambda: pause_offsets.append(output.tell()),
+            )
+        except CompositionSourceMismatchError as error:
             sys.stderr.write(f"Presentation error: {error}\n")
             return 1
+        rendered = output.getvalue()
+        start = 0
+        for offset in pause_offsets:
+            sys.stdout.write(rendered[start:offset])
+            sys.stdout.flush()
+            time.sleep(delay)
+            start = offset
+        sys.stdout.write(rendered[start:])
+        return code
     app = ReplayApp(
         lambda on_snapshot, out, err: operation(on_snapshot),
         mode="replay",

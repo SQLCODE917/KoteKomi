@@ -17,6 +17,7 @@ from kotekomi_application.proposed_change_review import (
     approve_proposed_change,
     edit_proposed_change,
 )
+from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
 from kotekomi_domain import Event, ReviewStatus
 from kotekomi_pipelines import cli, event_review_workflow
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
@@ -149,7 +150,8 @@ def test_review_recipient(
     output = command("recompose")
     assert command("recompose") == output
     assert output["object"] == "a letter" and output["recipient_text"] == "Atlas"
-    assert replay_main(["--state-root", str(j.state), "--ingestion-run", j.run_id, "--plain"]) == 0
+    replay_args = ["--state-root", str(j.state), "--ingestion-run", j.run_id, "--plain"]
+    assert replay_main(replay_args) == 0
     replay = capsys.readouterr()
     assert replay.err == ""
     assert f"Assertion: {output['assertion_id']}\n" in replay.out
@@ -158,6 +160,8 @@ def test_review_recipient(
         'Linked source spans:\n0:4 "Maya"\n5:9 "gave"\n10:15 "Atlas"\n16:24 "a letter"'
         in replay.out
     )
+    store = CompositionOutcomeStore(j.state / "composition-outcomes")
+    outcome = store.load(j.event_id)
     with sqlite_ledger_transaction(j.ledger) as ledger:
         (review,) = ledger.list_event_construction_reviews()
         assert len(review.subjects) == 1 and review.recipient
@@ -182,9 +186,7 @@ def test_review_recipient(
         )
         with pytest.raises(ValueError, match="matching Event"):
             approve_proposed_change(accept, ledger)
-        source = (
-            CompositionOutcomeStore(j.state / "composition-outcomes").load(j.event_id).assertion
-        )
+        source = outcome.assertion
         assert source
         edited = source.model_dump(mode="json")
         edited["qualifiers"] = {"polarity": "affirmed", "modality": "actual"}
@@ -208,3 +210,19 @@ def test_review_recipient(
         )
         assert saved.subject_entity_id == receipt["subject_identity_id"]
         assert saved.object_value == "a letter" and saved.predicate == "gave"
+
+    altered = outcome.model_dump()
+    altered["assertion"]["qualifiers"]["recipient_start"] += 1
+    store.save(EventCompositionRecord.model_validate(altered))
+    before_replay = {path: path.read_bytes() for path in j.state.rglob("*") if path.is_file()}
+
+    assert replay_main([*replay_args, "--delay", "0.001"]) == 1
+    refused = capsys.readouterr()
+    assert refused.out == ""
+    assert (
+        refused.err
+        == "Presentation error: Composition recipient span does not match the source action.\n"
+    )
+    assert {
+        path: path.read_bytes() for path in j.state.rglob("*") if path.is_file()
+    } == before_replay
