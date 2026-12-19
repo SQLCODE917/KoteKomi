@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Protocol, cast
 
 from kotekomi_domain import Actor, Assertion, DocumentRepresentationBundle, Event, Organization
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import JsonValue, ReviewStatus
 
 from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
@@ -198,6 +198,12 @@ class ParagraphAnnotationProfile:
 
 
 @dataclass(frozen=True)
+class CompositionProposalReview:
+    id: str
+    review_status: ReviewStatus
+
+
+@dataclass(frozen=True)
 class CompositionAnnotation:
     """One Event's source-grounded composition outcome for the replay view."""
 
@@ -210,7 +216,7 @@ class CompositionAnnotation:
     hold_reason: str | None = None
     unavailable_reference: str | None = None
     subject_name: str | None = None
-    proposal_handles: tuple[tuple[str, str], ...] = ()
+    proposals: tuple[CompositionProposalReview, ...] = ()
     outcome_path: str | None = None
     outcome_sha256: str | None = None
 

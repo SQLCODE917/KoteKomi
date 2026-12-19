@@ -188,9 +188,9 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
         assertion = composition.assertion
         if assertion is not None:
             evidence_ids = ", ".join(assertion.evidence_target_ids)
-            proposal_ids = ", ".join(identity for identity, _status in composition.proposal_handles)
+            proposal_ids = ", ".join(proposal.id for proposal in composition.proposals)
             reviews = (
-                ", ".join(status for _identity, status in composition.proposal_handles)
+                ", ".join(proposal.review_status.value for proposal in composition.proposals)
                 or "no proposal recorded"
             )
             statement = f"{inspection.subject} → {assertion.predicate}"

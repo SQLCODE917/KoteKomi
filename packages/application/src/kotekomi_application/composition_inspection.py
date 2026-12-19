@@ -21,6 +21,7 @@ from kotekomi_domain.models import JsonValue
 from kotekomi_application.ingestion_inspection import (
     STAGE_ORDER,
     CompositionAnnotation,
+    CompositionProposalReview,
     InspectionRecord,
     ParagraphAnnotationProfile,
     Span,
@@ -117,12 +118,6 @@ def composition_assertion_proposal(assertion: Assertion, relation_label: str) ->
 
 
 @dataclass(frozen=True)
-class CompositionProposalReview:
-    id: str
-    review_status: ReviewStatus
-
-
-@dataclass(frozen=True)
 class CompositionReviewEvidence:
     proposals: tuple[CompositionProposalReview, ...] = ()
     accepted_assertion_id: str | None = None
@@ -203,9 +198,7 @@ def enrich_composition_annotation(
     return replace(
         annotation,
         subject_name=None if subject is None else subject.name,
-        proposal_handles=tuple(
-            (proposal.id, proposal.review_status.value) for proposal in review.proposals
-        ),
+        proposals=review.proposals,
     )
 
 
@@ -352,8 +345,8 @@ def composition_inspection_records(
                     "source_ids": list(assertion.source_ids),
                     "evidence_target_ids": list(assertion.evidence_target_ids),
                     "proposals": [
-                        {"id": identity, "review_status": status}
-                        for identity, status in item.proposal_handles
+                        {"id": proposal.id, "review_status": proposal.review_status.value}
+                        for proposal in item.proposals
                     ],
                 }
             )
@@ -367,7 +360,7 @@ def composition_inspection_records(
                     )
                 )
             related_ids.extend((*assertion.source_ids, *assertion.evidence_target_ids))
-            related_ids.extend(identity for identity, _status in item.proposal_handles)
+            related_ids.extend(proposal.id for proposal in item.proposals)
         else:
             data.update(
                 {
