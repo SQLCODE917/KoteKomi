@@ -1,20 +1,16 @@
 import hashlib
 import sqlite3
-from collections.abc import Generator
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from kotekomi_adapters import (
     SQLiteLedgerInitializer,
-    SQLiteLedgerRepository,
     sqlite_ledger_transaction,
 )
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
 from kotekomi_application import (
     BuildIdentity,
-    BundleCommitOutcome,
     CaptureRequest,
     PdfIngestInput,
     PdfPagePreflight,
@@ -39,14 +35,11 @@ from kotekomi_domain import (
     DocumentVersionKind,
     ParseQualityReport,
     PdfExtractionPath,
-    PdfPageAccountingBundle,
     PdfPageInventoryDisposition,
     PdfPageQualityStatus,
     ProcessingArtifactKind,
-    ProcessingAttemptOutcome,
     ProcessingAttemptStatus,
     ProcessingStage,
-    ProvenanceActivity,
     RepresentationAnalyzability,
     SourceCoordinateSystem,
     SourceRegion,
@@ -330,45 +323,6 @@ class MutatingFixturePdfParser(FixturePdfParser):
             representation_bundle=bundle,
             blocking_reasons=result.blocking_reasons,
         )
-
-
-class PersistenceFailingRepository(SQLiteLedgerRepository):
-    def commit_pdf_document_processing(
-        self,
-        *,
-        expected_task_fingerprint_id: str,
-        bundle: DocumentRepresentationBundle,
-        page_accounting: PdfPageAccountingBundle,
-        created_provenance_activity: ProvenanceActivity,
-        created_outcome: ProcessingAttemptOutcome,
-        reused_outcome: ProcessingAttemptOutcome,
-    ) -> BundleCommitOutcome:
-        del (
-            expected_task_fingerprint_id,
-            bundle,
-            page_accounting,
-            created_provenance_activity,
-            created_outcome,
-            reused_outcome,
-        )
-        raise RuntimeError("simulated PDF persistence failure")
-
-
-@contextmanager
-def persistence_failing_transaction(
-    ledger_path: Path,
-) -> Generator[PersistenceFailingRepository]:
-    connection = sqlite3.connect(ledger_path)
-    connection.execute("PRAGMA foreign_keys = ON")
-    try:
-        connection.execute("BEGIN")
-        yield PersistenceFailingRepository(connection)
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
 
 
 def _capture_request(
@@ -1118,14 +1072,26 @@ def test_pdf_processing_rejects_task_a_output_for_changed_build_identity_task_b(
     assert failed_outcome.failure.stage is ProcessingStage.REPRESENTATION_VALIDATION
 
 
-def test_pdf_production_path_records_persistence_failure_without_representation(
+@pytest.mark.parametrize(
+    ("failure_table", "accounting_committed"),
+    (("pdf_page_extraction_statuses", False), ("provenance_activities", True)),
+    ids=("page-accounting", "representation"),
+)
+def test_pdf_production_path_records_persistence_failure_and_retries(
     tmp_path: Path,
+    failure_table: str,
+    accounting_committed: bool,
 ) -> None:
     ledger_path = tmp_path / "ledger.db"
     document_id, raw_blob_id = _initialize_captured_pdf(ledger_path)
+    with sqlite3.connect(ledger_path) as connection:
+        connection.execute(
+            f"""CREATE TRIGGER fail_pdf_persistence BEFORE INSERT ON {failure_table}
+            BEGIN SELECT RAISE(ABORT, 'simulated PDF persistence failure'); END"""
+        )
 
-    with pytest.raises(RuntimeError, match="simulated PDF persistence failure"):
-        with persistence_failing_transaction(ledger_path) as repository:
+    with pytest.raises(sqlite3.IntegrityError, match="simulated PDF persistence failure"):
+        with sqlite_ledger_transaction(ledger_path) as repository:
             ingest_pdf(
                 _ingest_input(document_id, raw_blob_id),
                 repository,
@@ -1139,8 +1105,28 @@ def test_pdf_production_path_records_persistence_failure_without_representation(
         outcome = repository.get_processing_attempt_outcome(attempts[0].id)
         assert repository.list_document_representations() == ()
         assert repository.list_provenance_activities() == ()
+        report = repository.find_latest_complete_pdf_preflight_report_for_task(task_id)
+        assert (report is not None) == accounting_committed
 
     assert outcome is not None
     assert outcome.status is ProcessingAttemptStatus.FAILED
     assert outcome.failure is not None
     assert outcome.failure.stage is ProcessingStage.PERSISTENCE
+    assert outcome.failure.code == (
+        "pdf_persistence_failure"
+        if accounting_committed
+        else "pdf_page_accounting_persistence_failure"
+    )
+
+    with sqlite3.connect(ledger_path) as connection:
+        connection.execute("DROP TRIGGER fail_pdf_persistence")
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        retry = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            FixturePdfParser(),
+            Uuid4ProcessingAttemptIdFactory(),
+        )
+        assert retry.representation_id is not None
+        assert repository.get_pdf_page_accounting_bundle(retry.preflight_report_id) is not None
+        assert repository.get_processing_attempt_outcome(attempts[0].id) == outcome

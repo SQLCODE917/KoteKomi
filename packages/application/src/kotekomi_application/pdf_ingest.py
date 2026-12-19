@@ -472,7 +472,7 @@ def ingest_pdf(
             transformation_blobs=(),
             failure_reason="processor_failed_before_page_inventory",
         )
-        ledger_repository.commit_pdf_page_accounting(page_accounting)
+        _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
         _record_pdf_failure(
             ledger_repository=ledger_repository,
             attempt=attempt,
@@ -508,7 +508,7 @@ def ingest_pdf(
             transformation_blobs=(),
             failure_reason="transformation_archive_failed",
         )
-        ledger_repository.commit_pdf_page_accounting(page_accounting)
+        _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
         _record_pdf_failure(
             ledger_repository=ledger_repository,
             attempt=attempt,
@@ -535,7 +535,9 @@ def ingest_pdf(
             extraction_policy=extraction_policy,
             transformation_blobs=transformation_blobs,
         )
-        page_disposition = ledger_repository.commit_pdf_page_accounting(page_accounting)
+        page_disposition = _commit_pdf_page_accounting(
+            ledger_repository, page_accounting, attempt, processing_clock
+        )
         provenance = _pdf_page_accounting_provenance(
             document=document,
             page_accounting=page_accounting,
@@ -621,7 +623,9 @@ def ingest_pdf(
             transformation_blobs=transformation_blobs,
             failure_reason="representation_validation_failed",
         )
-        ledger_repository.commit_pdf_page_accounting(failed_page_accounting)
+        _commit_pdf_page_accounting(
+            ledger_repository, failed_page_accounting, attempt, processing_clock
+        )
         _record_pdf_failure(
             ledger_repository=ledger_repository,
             attempt=attempt,
@@ -633,7 +637,7 @@ def ingest_pdf(
             output_artifacts=_page_accounting_artifact_refs(failed_page_accounting),
         )
         raise error
-    ledger_repository.commit_pdf_page_accounting(page_accounting)
+    _commit_pdf_page_accounting(ledger_repository, page_accounting, attempt, processing_clock)
     provenance_activity_id = deterministic_pdf_ingest_activity_id(
         document.id, bundle.representation.id, ingest_input.policy_id
     )
@@ -747,6 +751,27 @@ def ingest_pdf(
         blocking_reasons=parse_result.blocking_reasons,
         preflight_report_id=page_accounting.preflight_report.id,
     )
+
+
+def _commit_pdf_page_accounting(
+    ledger: PdfIngestLedger,
+    accounting: PdfPageAccountingBundle,
+    attempt: ProcessingAttempt,
+    clock: ProcessingClock,
+) -> BundleCommitDisposition:
+    try:
+        return ledger.commit_pdf_page_accounting(accounting)
+    except Exception as exc:
+        _record_pdf_failure(
+            ledger_repository=ledger,
+            attempt=attempt,
+            finished_at=clock.now(),
+            exception=exc,
+            code="pdf_page_accounting_persistence_failure",
+            stage=ProcessingStage.PERSISTENCE,
+            safe_message="PDF page accounting could not be committed.",
+        )
+        raise
 
 
 def _bind_processor_identity_to_access_credential(
