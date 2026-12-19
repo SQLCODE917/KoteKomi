@@ -329,7 +329,7 @@ def closed_fixture(
         raw = canonical_hybrid_extraction_preview_bytes(preview)
         archive.previews[preview.id] = raw
         receipt = build_hybrid_paragraph_receipt(
-            manifest=plan.manifest,
+            plan=plan,
             work=work,
             context_manifest_id=preview.context_manifest_id,
             stages=(

@@ -525,13 +525,14 @@ def plan_hybrid_document(
 
 def build_hybrid_paragraph_receipt(
     *,
-    manifest: HybridPipelinePolicyManifest,
+    plan: HybridDocumentPlan,
     work: HybridParagraphWork,
     context_manifest_id: str,
     stages: tuple[HybridParagraphStageRecord, ...],
     proposed_change_ids: tuple[str, ...] = (),
 ) -> HybridParagraphReceipt:
     """Construct one terminal receipt from exact HP stage results."""
+    manifest = plan.manifest
     if work not in manifest.work_items:
         raise ValueError("Paragraph Receipt work is outside the Hybrid Pipeline Policy.")
     gap_reasons = tuple(
@@ -550,11 +551,10 @@ def build_hybrid_paragraph_receipt(
             }
         )
     )
-    manifest_bytes = canonical_hybrid_pipeline_policy_manifest_bytes(manifest)
     return HybridParagraphReceipt(
         id=_receipt_id(work.input_fingerprint),
         policy_manifest_id=manifest.id,
-        policy_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        policy_manifest_sha256=plan.sha256,
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
         analysis_unit_id=work.analysis_unit_id,

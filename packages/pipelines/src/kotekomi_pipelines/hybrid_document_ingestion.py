@@ -61,7 +61,6 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentPlan,
     HybridParagraphReceipt,
     HybridParagraphStageRecord,
-    HybridPipelinePolicyManifest,
     HybridPolicyManifestInput,
     HybridPolicyPin,
     HybridStageDisposition,
@@ -607,7 +606,7 @@ def run_hybrid_document_ingestion(
             if not reused:
                 receipt = _run_paragraph(
                     config=config,
-                    manifest=plan.manifest,
+                    plan=plan,
                     work_ordinal=work.ordinal,
                     archive=archive,
                     resources=resources,
@@ -740,7 +739,7 @@ def _emit_stage_progress(
 def _run_paragraph(
     *,
     config: PipelineConfig,
-    manifest: HybridPipelinePolicyManifest,
+    plan: HybridDocumentPlan,
     work_ordinal: int,
     archive: LocalArchiveStore,
     resources: _RuntimeResources,
@@ -751,6 +750,7 @@ def _run_paragraph(
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     total: int = 1,
 ) -> HybridParagraphReceipt:
+    manifest = plan.manifest
     work = manifest.work_items[work_ordinal]
     _emit_stage_progress(
         stage_progress,
@@ -794,7 +794,7 @@ def _run_paragraph(
     if hp1.preview.terminal_status is HybridPreviewStatus.BLOCKED:
         stages.extend(_not_run_stages(HybridStageId.HP1_MENTIONS, "blocked"))
         return build_hybrid_paragraph_receipt(
-            manifest=manifest,
+            plan=plan,
             work=work,
             context_manifest_id=hp1.preview.context_manifest_id,
             stages=tuple(stages),
@@ -978,7 +978,7 @@ def _run_paragraph(
         stage_output=hp10.plan,
     )
     return build_hybrid_paragraph_receipt(
-        manifest=manifest,
+        plan=plan,
         work=work,
         context_manifest_id=hp1.preview.context_manifest_id,
         stages=tuple(stages),

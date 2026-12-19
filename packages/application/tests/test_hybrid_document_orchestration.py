@@ -182,7 +182,7 @@ def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None
     archive = _PlanningArchive()
     plan = _plan(_policy_input(), _PlanningLedger(), archive)
     receipt = build_hybrid_paragraph_receipt(
-        manifest=plan.manifest,
+        plan=plan,
         work=plan.manifest.work_items[0],
         context_manifest_id="ctx_fixture",
         stages=tuple(map(_stage, HYBRID_STAGE_ORDER)),
@@ -191,6 +191,8 @@ def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None
     digest, path = publish_hybrid_paragraph_receipt(receipt, cast(HybridDocumentArchive, archive))
 
     assert path == f"fixture/receipts/{receipt.id}.json"
+    policy_bytes = archive.read_hybrid_pipeline_policy_manifest(plan.manifest.id)
+    assert receipt.policy_manifest_sha256 == hashlib.sha256(policy_bytes).hexdigest()
     assert digest == hashlib.sha256(archive.read_hybrid_paragraph_receipt(receipt.id)).hexdigest()
 
 
@@ -235,13 +237,13 @@ def test_partial_stage_is_an_accounted_gap_but_advisory_hp7_diagnostic_is_not() 
     )
 
     partial = build_hybrid_paragraph_receipt(
-        manifest=plan.manifest,
+        plan=plan,
         work=work,
         context_manifest_id="ctx_fixture",
         stages=stages,
     )
     complete = build_hybrid_paragraph_receipt(
-        manifest=plan.manifest,
+        plan=plan,
         work=work,
         context_manifest_id="ctx_fixture",
         stages=tuple(
@@ -384,7 +386,7 @@ def test_receipt_replay_rejects_changed_authoritative_paragraph_characters() -> 
         ),
     )
     receipt = build_hybrid_paragraph_receipt(
-        manifest=plan.manifest,
+        plan=plan,
         work=work,
         context_manifest_id="ctx_fixture",
         stages=stages,
