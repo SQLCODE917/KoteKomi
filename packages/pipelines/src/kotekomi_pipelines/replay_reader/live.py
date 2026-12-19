@@ -101,10 +101,13 @@ def create_inspection_session(
 
     def composition_source(event_ids: tuple[str, ...]) -> tuple[CompositionAnnotation, ...]:
         annotations = composition_store.annotations(event_ids)
-        if not any(item.assertion is not None for item in annotations):
+        assertion_ids = tuple(
+            item.assertion.id for item in annotations if item.assertion is not None
+        )
+        if not assertion_ids:
             return annotations
         with sqlite_ledger_transaction(ledger_path, create=False) as repository:
-            proposals = repository.list_proposed_changes()
+            proposals = repository.list_proposed_changes_for_stable_labels(assertion_ids)
             enriched: list[CompositionAnnotation] = []
             for item in annotations:
                 subject = None

@@ -7,7 +7,13 @@ from kotekomi_adapters import (
     SQLiteLedgerInitializer,
     sqlite_ledger_transaction,
 )
-from kotekomi_domain import Event, EventMention, deterministic_event_mention_id
+from kotekomi_domain import (
+    Event,
+    EventMention,
+    ProposedChange,
+    ReviewStatus,
+    deterministic_event_mention_id,
+)
 
 from .domain_fixtures import sample_domain_records
 
@@ -66,6 +72,32 @@ def test_repository_round_trips_all_domain_records(tmp_path: Path) -> None:
         assert repository.get_provenance_activity(provenance_activity.id) == provenance_activity
         assert repository.get_proposed_change(proposed_change.id) == proposed_change
         assert repository.get_briefing(briefing.id) == briefing
+
+
+def test_proposed_change_label_lookup_preserves_review_history_and_id_order(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "kotekomi.db"
+    SQLiteLedgerInitializer(ledger_path).initialize()
+    earlier = ProposedChange(
+        id="pcg_a",
+        proposed_json={"stable_label": "ast_second"},
+        review_status=ReviewStatus.REJECTED,
+    )
+    later = ProposedChange(id="pcg_b", proposed_json={"stable_label": "ast_first"})
+    retry = ProposedChange(id="pcg_c", proposed_json={"stable_label": "ast_second"})
+    unrelated = ProposedChange(
+        id="pcg_d",
+        proposed_json={"stable_label": "ast_other"},
+        original_proposed_json={"stable_label": "ast_first"},
+    )
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        for proposal in (unrelated, retry, later, earlier):
+            repository.save_proposed_change(proposal)
+
+        assert repository.list_proposed_changes_for_stable_labels(
+            ("ast_first", "ast_second", "ast_first")
+        ) == (earlier, later, retry)
+        assert repository.list_proposed_changes_for_stable_labels(("ast_missing",)) == ()
+        assert repository.list_proposed_changes_for_stable_labels(()) == ()
 
 
 def test_repository_round_trips_an_event_with_embedded_source_mention(

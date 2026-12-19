@@ -2366,6 +2366,23 @@ class SQLiteLedgerRepository:
     def list_proposed_changes(self) -> tuple[ProposedChange, ...]:
         return self._list(PROPOSED_CHANGE_SPEC)
 
+    def list_proposed_changes_for_stable_labels(
+        self, stable_labels: tuple[str, ...]
+    ) -> tuple[ProposedChange, ...]:
+        """Load proposals with the requested labels in their current proposed bodies."""
+        if not stable_labels:
+            return ()
+        rows = self._connection.execute(
+            """
+            SELECT payload_json FROM proposed_changes
+            WHERE json_extract(payload_json, '$.proposed_json.stable_label')
+                  IN (SELECT value FROM json_each(?))
+            ORDER BY id
+            """,
+            (json.dumps(stable_labels),),
+        ).fetchall()
+        return tuple(ProposedChange.model_validate_json(str(row[0])) for row in rows)
+
     def list_proposed_changes_for_model_run(self, model_run_id: str) -> tuple[ProposedChange, ...]:
         """Return proposals whose creating activity explicitly names one run.
 
