@@ -591,20 +591,6 @@ class ValidatedHybridParagraphReceipt:
 type ReplayedParagraphStages = tuple[HybridParagraphReceipt, Mapping[HybridStageId, object]]
 
 
-def load_validated_hybrid_paragraph_receipt(
-    *,
-    manifest: HybridPipelinePolicyManifest,
-    work: HybridParagraphWork,
-    ledger: HybridDocumentLedger,
-    archive: HybridDocumentArchive,
-) -> ValidatedHybridParagraphReceipt | None:
-    """Load one reusable checkpoint with the Source and stages validated against it."""
-    loaded = read_validated_hybrid_paragraph_receipt(
-        manifest=manifest, work=work, ledger=ledger, archive=archive
-    )
-    return loaded[0] if loaded is not None else None
-
-
 def read_validated_hybrid_paragraph_receipt(
     *,
     manifest: HybridPipelinePolicyManifest,
@@ -630,10 +616,10 @@ def load_reusable_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
 ) -> HybridParagraphReceipt | None:
     """Return a fully replayed checkpoint or report that no checkpoint exists."""
-    validated = load_validated_hybrid_paragraph_receipt(
+    loaded = read_validated_hybrid_paragraph_receipt(
         manifest=manifest, work=work, ledger=ledger, archive=archive
     )
-    return validated.receipt if validated is not None else None
+    return loaded[0].receipt if loaded is not None else None
 
 
 def validate_hybrid_paragraph_receipt(
