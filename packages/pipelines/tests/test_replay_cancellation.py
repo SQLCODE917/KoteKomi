@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -154,32 +155,49 @@ def missing_terminal_worker(request: IngestionProcessRequest, connection: Connec
     connection.close()
 
 
-@pytest.fixture
-def fresh_process_root(tmp_path: Path) -> Path:
-    config = tmp_path / "kotekomi.toml"
+def _write_process_inputs(root: Path) -> Path:
+    config = root / "kotekomi.toml"
     config.write_text(
         'ledger_path = "kotekomi.db"\n'
         'archive_path = "archive"\nruntime_profile = "fixture"\n'
         '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
     )
-    source = tmp_path / "source.md"
+    source = root / "source.md"
     source.write_text("# Source\n\nA coherent deposited fixture.\n")
-    return tmp_path
+    return root
 
 
 @pytest.fixture
-def process_root(fresh_process_root: Path) -> Path:
-    # Leave actual committed capture and coverage evidence to prove cancellation preserves it.
+def fresh_process_root(tmp_path: Path) -> Path:
+    return _write_process_inputs(tmp_path)
+
+
+@pytest.fixture
+def initialized_process_root(fresh_process_root: Path) -> Path:
+    SQLiteLedgerInitializer(fresh_process_root / "kotekomi.db").initialize()
+    return fresh_process_root
+
+
+@pytest.fixture(scope="module")
+def retained_process_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = _write_process_inputs(tmp_path_factory.mktemp("retained-worker-state"))
     assert (
         ingest_user_file(
-            config_path=fresh_process_root / "kotekomi.toml",
-            source_file_path=fresh_process_root / "source.md",
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
             source_url="https://example.test/source",
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
         == 0
     )
+    return root
+
+
+@pytest.fixture
+def retained_process_root(fresh_process_root: Path, retained_process_seed: Path) -> Path:
+    shutil.copy2(retained_process_seed / "kotekomi.db", fresh_process_root / "kotekomi.db")
+    shutil.copytree(retained_process_seed / "archive", fresh_process_root / "archive")
     return fresh_process_root
 
 
@@ -356,18 +374,11 @@ def test_worker_refuses_ledger_mismatch_before_writes(
 
 @pytest.mark.parametrize("reports_terminal", [True, False], ids=["error-status", "missing-status"])
 def test_unexpected_worker_failure_closes_its_running_ingestion_record(
-    process_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    initialized_process_root: Path,
     reports_terminal: bool,
 ) -> None:
-    from kotekomi_pipelines.replay_reader import ingestion_worker as ingestion_process
-
-    monkeypatch.setattr(
-        ingestion_process,
-        "run_ingestion_worker",
-        terminal_failure_worker if reports_terminal else missing_terminal_worker,
-    )
-    process = controller(process_root)
+    process = controller(initialized_process_root)
+    process.worker = terminal_failure_worker if reports_terminal else missing_terminal_worker
     out, err = io.StringIO(), io.StringIO()
     if reports_terminal:
         assert process.run(lambda snapshot: None, out, err) == 1
@@ -376,7 +387,7 @@ def test_unexpected_worker_failure_closes_its_running_ingestion_record(
         with pytest.raises(RuntimeError, match="without a terminal result|closed unexpectedly"):
             process.run(lambda snapshot: None, out, err)
     assert process.process is None
-    with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
+    with sqlite_ledger_transaction(initialized_process_root / "kotekomi.db") as ledger:
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.ERROR
         assert run.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
@@ -384,21 +395,22 @@ def test_unexpected_worker_failure_closes_its_running_ingestion_record(
 
 @pytest.mark.parametrize("descendant", [False, True])
 def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
-    process_root: Path, monkeypatch: pytest.MonkeyPatch, descendant: bool
+    retained_process_root: Path, descendant: bool
 ) -> None:
-    from kotekomi_pipelines.replay_reader import ingestion_worker as ingestion_process
-
     if descendant and os.name != "posix":
         pytest.skip("POSIX process groups are required for this descendant assertion.")
-    monkeypatch.setattr(
-        ingestion_process,
-        "run_ingestion_worker",
-        worker_with_descendant if descendant else blocked_worker,
-    )
-    process = controller(process_root)
+    process = controller(retained_process_root)
+    process.worker = worker_with_descendant if descendant else blocked_worker
+    ledger_path = retained_process_root / "kotekomi.db"
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (prior_run,) = ledger.list_ingestion_runs()
+    assert prior_run.status is IngestionRunStatus.CAPTURED
     archived = {
-        path: path.read_bytes() for path in (process_root / "archive").rglob("*") if path.is_file()
+        path: path.read_bytes()
+        for path in (retained_process_root / "archive").rglob("*")
+        if path.is_file()
     }
+    assert archived
     ready = Event()
     results: list[int] = []
     failures: list[Exception] = []
@@ -427,7 +439,8 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
         assert failures == []
         assert results == [130]
         assert process.process is None
-        with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            assert ledger.get_ingestion_run(prior_run.id) == prior_run
             run = ledger.get_ingestion_run(process.request.ingestion_run_id)
             assert run is not None and run.status is IngestionRunStatus.ERROR
             assert run.failure_stage is IngestionFailureStage.INTERRUPTION
@@ -438,7 +451,7 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
             )
         assert all(path.read_bytes() == payload for path, payload in archived.items())
         if descendant:
-            pid = (process_root / "descendant-pid").read_text()
+            pid = (retained_process_root / "descendant-pid").read_text()
             state = subprocess.run(
                 ["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True, check=False
             ).stdout.strip()
@@ -608,15 +621,12 @@ def test_stop_before_admission_preserves_uninitialized_storage(
 
 
 def test_sync_tui_run_returns_to_caller_while_worker_was_blocked(
-    process_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    initialized_process_root: Path,
 ) -> None:
     import asyncio
 
-    from kotekomi_pipelines.replay_reader import ingestion_worker as ingestion_process
-
-    monkeypatch.setattr(ingestion_process, "run_ingestion_worker", blocked_worker)
-    process = controller(process_root)
+    process = controller(initialized_process_root)
+    process.worker = blocked_worker
     ready = Event()
     quit_times: list[float] = []
 
@@ -639,22 +649,21 @@ def test_sync_tui_run_returns_to_caller_while_worker_was_blocked(
         process.cancel()
     assert monotonic() - quit_times[0] < 2
     assert process.process is None
-    with sqlite_ledger_transaction(process_root / "kotekomi.db") as ledger:
+    with sqlite_ledger_transaction(initialized_process_root / "kotekomi.db") as ledger:
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.failure_code is IngestionFailureCode.USER_INTERRUPTED
 
 
 def test_process_channel_roundtrips_typed_phase_snapshot_and_exit_code(
-    process_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    fresh_process_root: Path,
 ) -> None:
-    from kotekomi_pipelines.replay_reader import ingestion_worker as ingestion_process
-
-    monkeypatch.setattr(ingestion_process, "run_ingestion_worker", snapshot_worker)
-    process = controller(process_root)
+    process = controller(fresh_process_root)
+    process.worker = snapshot_worker
     snapshots: list[ParagraphSnapshot] = []
     out, err = io.StringIO(), io.StringIO()
-    assert process.run(snapshots.append, out, err) == 7
+    result = process.run(snapshots.append, out, err)
+    assert isinstance(result, IngestionProcessResult)
+    assert result == 7 and result.finished == FinishedEvent(code=7)
     assert snapshots == [ParagraphSnapshot(0, 1, example_profile())]
     assert out.getvalue() == "fixture status\n"
     assert err.getvalue() == ""
