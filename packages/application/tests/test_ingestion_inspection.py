@@ -15,6 +15,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphStageRecord,
     HybridStageDisposition,
     HybridStageId,
+    IngestionParagraphCheckpoint,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     canonical_hybrid_document_coverage_report_bytes,
@@ -29,6 +30,7 @@ from kotekomi_application.hybrid_mention_interpretation import hybrid_extraction
 from kotekomi_application.ingestion_debug_summary import SnapshotOperation, build_debug_summary
 from kotekomi_application.ingestion_inspection import (
     ArtifactHandle,
+    HybridParagraphProgress,
     HybridParagraphStageProgress,
     InspectionContext,
     ParagraphInput,
@@ -865,3 +867,44 @@ def test_not_run_phase_lookup_returns_receipt_diagnostics_and_matches_replay() -
     session.replay_stored((paragraph,), None)
     snapshot = snapshots[-1]
     assert dict(snapshot.profile.phase_diagnostics)["hp2_references"] == ("fixture_blocked",)
+
+    context = paragraph.context
+    assert context is not None and context.receipt_id is not None
+    payload = archive.read_hybrid_paragraph_receipt(context.receipt_id)
+    receipt = hybrid_paragraph_receipt_from_bytes(payload)
+    checkpoint = IngestionParagraphCheckpoint(
+        context.ingestion_run_id,
+        paragraph.ordinal,
+        paragraph.paragraph_node_id,
+        receipt.id,
+        hashlib.sha256(payload).hexdigest(),
+    )
+    session = InspectionSession(
+        ledger,
+        context=replace(context, receipt_id=None, policy_manifest_id=None, coverage_report_id=None),
+        on_snapshot=snapshots.append,
+    )
+    session.on_stage_progress(
+        HybridParagraphStageProgress(
+            paragraph.ordinal,
+            1,
+            paragraph.representation_id,
+            paragraph.paragraph_node_id,
+            HybridStageId.HP1_MENTIONS,
+            paragraph.stage_outputs["hp1_mentions"],
+            False,
+        )
+    )
+    assert snapshots[-1].status == "processing"
+    assert snapshots[-1].context is not None and snapshots[-1].context.receipt_id is None
+    with pytest.raises(ValueError, match="committed receipt does not match"):
+        session.on_paragraph_progress(
+            HybridParagraphProgress(replace(checkpoint, ingestion_run_id="other"), 1, receipt, True)
+        )
+    session.on_paragraph_progress(HybridParagraphProgress(checkpoint, 1, receipt, True))
+    live = snapshots[-1]
+    assert live.status == snapshot.status == "gap"
+    assert live.gap_reasons == snapshot.gap_reasons and live.gap_reasons
+    assert live.profile.stage_statuses == snapshot.profile.stage_statuses
+    assert live.profile.phase_diagnostics == snapshot.profile.phase_diagnostics
+    assert live.context is not None and live.context.receipt_id == receipt.id

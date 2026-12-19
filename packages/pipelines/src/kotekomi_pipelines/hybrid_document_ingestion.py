@@ -629,14 +629,15 @@ def run_hybrid_document_ingestion(
                         )
                 validated, receipt_digest = checked
                 receipt = validated.receipt
+                checkpoint = IngestionParagraphCheckpoint(
+                    input.ingestion_run_id,
+                    work.ordinal,
+                    work.paragraph_node_id,
+                    receipt.id,
+                    receipt_digest,
+                )
                 ledger.save_ingestion_paragraph_checkpoint(
-                    IngestionParagraphCheckpoint(
-                        input.ingestion_run_id,
-                        work.ordinal,
-                        work.paragraph_node_id,
-                        receipt.id,
-                        receipt_digest,
-                    ),
+                    checkpoint,
                     representation_id=input.representation_id,
                 )
             if reused:
@@ -672,9 +673,9 @@ def run_hybrid_document_ingestion(
             if progress is not None:
                 progress(
                     HybridParagraphProgress(
-                        ordinal=work.ordinal,
+                        checkpoint=checkpoint,
                         total=total,
-                        status=receipt.status.value,
+                        receipt=receipt,
                         receipt_reused=reused,
                     )
                 )

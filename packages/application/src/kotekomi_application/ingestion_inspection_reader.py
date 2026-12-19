@@ -465,10 +465,8 @@ def _paragraph_input(
         {stage.value: output for stage, output in validated.stage_outputs.items()},
         validated.bundle,
         context,
-        tuple(artifacts),
-        tuple((s.stage_id.value, s.terminal_status or "not run") for s in receipt.stages),
-        tuple((s.stage_id.value, s.diagnostics) for s in receipt.stages),
-        receipt.stages,
+        artifacts=tuple(artifacts),
+        phase_records=receipt.stages,
     )
 
 
@@ -527,10 +525,8 @@ def inspect_ingestion_paragraph(
                 bundle=paragraph.bundle,
             )
             profile = replace(
-                profile,
+                profile.with_receipt_stages(paragraph.phase_records),
                 artifacts=paragraph.artifacts,
-                stage_statuses=paragraph.phase_states,
-                phase_diagnostics=paragraph.phase_diagnostics,
             )
             return InspectParagraphResult(
                 summary=build_debug_summary(

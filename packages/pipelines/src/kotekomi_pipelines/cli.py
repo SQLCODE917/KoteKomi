@@ -2778,8 +2778,8 @@ def _print_hybrid_paragraph_progress(
 ) -> None:
     disposition = "reused" if progress.receipt_reused else "executed"
     print(
-        f"Extraction paragraph {progress.ordinal + 1}/{progress.total}: "
-        f"{progress.status} ({disposition})",
+        f"Extraction paragraph {progress.checkpoint.ordinal + 1}/{progress.total}: "
+        f"{progress.receipt.status.value} ({disposition})",
         file=sys.stdout if stream is None else stream,
     )
 

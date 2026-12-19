@@ -9,6 +9,7 @@ from threading import Event
 
 from kotekomi_domain import DocumentRepresentationBundle
 
+from kotekomi_application.hybrid_document_orchestration import HybridParagraphStageRecord
 from kotekomi_application.ingestion_inspection import (
     STAGE_ORDER,
     ArtifactHandle,
@@ -57,8 +58,6 @@ class InspectionSession:
         self._select_ordinal = select_ordinal
         self._composition_source = composition_source
         self._artifacts: tuple[ArtifactHandle, ...] = ()
-        self._phase_states: tuple[tuple[str, str], ...] = ()
-        self._phase_diagnostics: tuple[tuple[str, tuple[str, ...]], ...] = ()
         self._bundle: DocumentRepresentationBundle | None = None
         self._outputs: dict[int, dict[str, object]] = {}
         self._snapshots: dict[int, ParagraphSnapshot] = {}
@@ -74,10 +73,8 @@ class InspectionSession:
             self._outputs.pop(event.ordinal, None)
             return
         meta = self._meta(event.representation_id, event.paragraph_node_id)
-        if event.stage_id is None and not event.finished:
+        if event.stage_id is None:
             self._artifacts = ()
-            self._phase_states = ()
-            self._phase_diagnostics = ()
         outputs = self._outputs.setdefault(event.ordinal, {})
         if event.stage_id is not None and event.stage_output is not None:
             outputs[event.stage_id.value] = event.stage_output
@@ -99,10 +96,34 @@ class InspectionSession:
         self._publish(meta, outputs, event.ordinal, event.total)
 
     def on_paragraph_progress(self, event: HybridParagraphProgress) -> None:
-        snapshot = self._snapshots.get(event.ordinal)
-        if snapshot is not None:
-            snapshot = replace(snapshot, status=event.status, receipt_reused=event.receipt_reused)
-            self._emit(snapshot)
+        checkpoint = event.checkpoint
+        snapshot = self._snapshots.get(checkpoint.ordinal)
+        if snapshot is None:
+            return
+        receipt = event.receipt
+        context = snapshot.context
+        if (
+            checkpoint.receipt_id != receipt.id
+            or checkpoint.paragraph_node_id != receipt.paragraph_node_id
+            or snapshot.profile.paragraph_node_id != receipt.paragraph_node_id
+            or snapshot.profile.representation_id != receipt.representation_id
+            or (context is not None and context.ingestion_run_id != checkpoint.ingestion_run_id)
+        ):
+            raise ValueError("The committed receipt does not match this live paragraph.")
+        if context is not None:
+            context = replace(
+                context, receipt_id=receipt.id, policy_manifest_id=receipt.policy_manifest_id
+            )
+        self._emit(
+            replace(
+                snapshot,
+                profile=snapshot.profile.with_receipt_stages(receipt.stages),
+                status=receipt.status.value,
+                context=context,
+                receipt_reused=event.receipt_reused,
+                gap_reasons=receipt.gap_reasons,
+            )
+        )
 
     def _meta(self, representation_id: str, paragraph_node_id: str) -> _ParagraphMeta:
         if self._bundle is None or self._bundle.representation.id != representation_id:
@@ -136,6 +157,8 @@ class InspectionSession:
         total: int,
         status: str = "processing",
         gap_reasons: tuple[str, ...] = (),
+        *,
+        phase_records: tuple[HybridParagraphStageRecord, ...] = (),
     ) -> None:
         try:
             profile = build_profile(
@@ -147,16 +170,8 @@ class InspectionSession:
                 bundle=meta.bundle,
             )
             profile = replace(
-                profile,
+                profile.with_receipt_stages(phase_records),
                 artifacts=tuple(a for a in self._artifacts if a.stage in outputs),
-                stage_statuses=profile.stage_statuses
-                + tuple((s, v) for s, v in self._phase_states if s in outputs or v == "not run"),
-                phase_diagnostics=profile.phase_diagnostics
-                + tuple(
-                    (s, d)
-                    for s, d in self._phase_diagnostics
-                    if s in outputs or dict(self._phase_states).get(s) == "not run"
-                ),
                 composition=self._composition_annotations(profile),
             )
             snapshot = ParagraphSnapshot(
@@ -223,11 +238,16 @@ class InspectionSession:
             )
             self._context = paragraph.context or self._context
             self._artifacts = paragraph.artifacts
-            self._phase_states = paragraph.phase_states
-            self._phase_diagnostics = paragraph.phase_diagnostics
             outputs: dict[str, object] = {}
             if emit_progress:
-                self._publish(meta, outputs, paragraph.ordinal, total, "replaying")
+                self._publish(
+                    meta,
+                    outputs,
+                    paragraph.ordinal,
+                    total,
+                    "replaying",
+                    phase_records=paragraph.phase_records,
+                )
             for stage in STAGE_ORDER:
                 if stop is not None and stop.is_set():
                     return
@@ -240,7 +260,14 @@ class InspectionSession:
                         return
                 outputs[stage] = paragraph.stage_outputs[stage]
                 if emit_progress:
-                    self._publish(meta, outputs, paragraph.ordinal, total, "replaying")
+                    self._publish(
+                        meta,
+                        outputs,
+                        paragraph.ordinal,
+                        total,
+                        "replaying",
+                        phase_records=paragraph.phase_records,
+                    )
             self._publish(
                 meta,
                 outputs,
@@ -248,4 +275,5 @@ class InspectionSession:
                 total,
                 paragraph.status,
                 paragraph.gap_reasons,
+                phase_records=paragraph.phase_records,
             )

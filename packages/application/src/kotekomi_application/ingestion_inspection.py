@@ -25,8 +25,11 @@ from kotekomi_application.context_planning import (
 )
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
+    HybridParagraphReceipt,
     HybridParagraphStageRecord,
+    HybridStageDisposition,
     HybridStageId,
+    IngestionParagraphCheckpoint,
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
@@ -174,6 +177,25 @@ class ParagraphAnnotationProfile:
     artifacts: tuple[ArtifactHandle, ...] = ()
     phase_diagnostics: tuple[tuple[str, tuple[str, ...]], ...] = ()
     composition: tuple[CompositionAnnotation, ...] = ()
+
+    def with_receipt_stages(
+        self, stages: tuple[HybridParagraphStageRecord, ...]
+    ) -> ParagraphAnnotationProfile:
+        if not stages:
+            return self
+        visible = tuple(
+            stage
+            for stage in stages
+            if stage.stage_id.value in self.present_stages
+            or stage.disposition is HybridStageDisposition.NOT_RUN
+        )
+        return replace(
+            self,
+            stage_statuses=tuple(
+                (stage.stage_id.value, stage.terminal_status or "not run") for stage in visible
+            ),
+            phase_diagnostics=tuple((stage.stage_id.value, stage.diagnostics) for stage in visible),
+        )
 
 
 @dataclass(frozen=True)
@@ -693,9 +715,9 @@ def build_profile(
 
 @dataclass(frozen=True)
 class HybridParagraphProgress:
-    ordinal: int
+    checkpoint: IngestionParagraphCheckpoint
     total: int
-    status: str
+    receipt: HybridParagraphReceipt
     receipt_reused: bool
 
 
@@ -734,8 +756,6 @@ class ParagraphInput:
     bundle: DocumentRepresentationBundle | None = None
     context: InspectionContext | None = None
     artifacts: tuple[ArtifactHandle, ...] = ()
-    phase_states: tuple[tuple[str, str], ...] = ()
-    phase_diagnostics: tuple[tuple[str, tuple[str, ...]], ...] = ()
     phase_records: tuple[HybridParagraphStageRecord, ...] = ()
 
 

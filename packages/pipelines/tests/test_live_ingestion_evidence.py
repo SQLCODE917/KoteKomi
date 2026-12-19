@@ -407,6 +407,17 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     "Paragraph receipt digest does not match the Run checkpoint",
                 )
                 assert hashlib.sha256(raw_receipt).hexdigest() == checkpoint.receipt_sha256
+                receipt = hybrid_paragraph_receipt_from_bytes(raw_receipt)
+                assert first.context.receipt_id == receipt.id
+                assert first.context.policy_manifest_id == receipt.policy_manifest_id
+                assert first.gap_reasons == receipt.gap_reasons
+                assert dict(first.profile.stage_statuses) == {
+                    stage.stage_id.value: stage.terminal_status or "not run"
+                    for stage in receipt.stages
+                }
+                assert dict(first.profile.phase_diagnostics) == {
+                    stage.stage_id.value: stage.diagnostics for stage in receipt.stages
+                }
                 os.write(terminal, b"c")
                 await asyncio.to_thread(
                     _expect_terminal, terminal, "No verified paragraph is available to copy."

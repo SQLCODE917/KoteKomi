@@ -182,7 +182,10 @@ def resolve_copied_witness(
     if (
         artifact is None
         or artifact not in paragraph.artifacts
-        or dict(paragraph.phase_states).get(stage) != "complete"
+        or not any(
+            phase.stage_id.value == stage and phase.terminal_status == "complete"
+            for phase in paragraph.phase_records
+        )
     ):
         raise ValueError("The copied witness does not match a completed stage in the receipt.")
 
