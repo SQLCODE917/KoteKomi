@@ -281,9 +281,9 @@ def _source_segments(text: str) -> tuple[SourceSegment, ...]:
     return paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
 
 
-def _to_segment(representation_id: str, node_id: str, segment: SourceSegment) -> Segment:
+def _to_segment(segment_id: str, segment: SourceSegment) -> Segment:
     return Segment(
-        segment_id=hybrid_source_segment_id(representation_id, node_id, segment),
+        segment_id=segment_id,
         start=segment.start_char,
         end=segment.end_char,
         text=segment.exact_text,
@@ -292,7 +292,10 @@ def _to_segment(representation_id: str, node_id: str, segment: SourceSegment) ->
 
 def build_segments(text: str, representation_id: str, node_id: str) -> tuple[Segment, ...]:
     """Rebuild the authoritative SourceSegments with their HP-1 identities."""
-    return tuple(_to_segment(representation_id, node_id, seg) for seg in _source_segments(text))
+    return tuple(
+        _to_segment(hybrid_source_segment_id(representation_id, node_id, segment), segment)
+        for segment in _source_segments(text)
+    )
 
 
 def paragraph_segments(
@@ -588,11 +591,11 @@ def build_profile(
     bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphAnnotationProfile:
     """Derive one paragraph's annotation profile from persisted stage output."""
-    source_segments = _source_segments(text)
-    by_id = {
-        hybrid_source_segment_id(representation_id, paragraph_node_id, segment): segment
-        for segment in source_segments
-    }
+    identified_segments = tuple(
+        (hybrid_source_segment_id(representation_id, paragraph_node_id, segment), segment)
+        for segment in _source_segments(text)
+    )
+    by_id = dict(identified_segments)
     if set(stage_outputs) - set(STAGE_ORDER):
         raise ValueError("unknown replay stage.")
     if bundle is not None and bundle.representation.id != representation_id:
@@ -679,8 +682,7 @@ def build_profile(
         if bundle is not None
         else None,
         segments=tuple(
-            _to_segment(representation_id, paragraph_node_id, segment)
-            for segment in source_segments
+            _to_segment(segment_id, segment) for segment_id, segment in identified_segments
         ),
         mentions=mentions,
         references=references,
