@@ -572,8 +572,18 @@ def build_context_manifest(
             ledger_repository,
         )
     required = tuple(candidate for candidate in candidates if candidate.required)
-    rendered_input, segments, evidence_candidates = _render_context(
-        manifest_input, required, bundle
+    evidence_candidates = _evidence_candidates_for_context(
+        manifest_input.evidence_selection_policy_id, required, bundle
+    )
+    rendered_input, segments = _render_context(
+        required,
+        evidence_candidates,
+        bundle,
+        prompt_bytes=manifest_input.prompt_bytes,
+        schema_bytes=manifest_input.schema_bytes,
+        evidence_selection_policy_id=manifest_input.evidence_selection_policy_id,
+        source_segment_policy_id=manifest_input.source_segment_policy_id,
+        source_segment_label=manifest_input.analysis_unit.source_segment_label,
     )
     if tokenizer.count_tokens(rendered_input) <= token_budget:
         excluded = tuple(
@@ -802,54 +812,60 @@ def _candidate(
     )
 
 
-def _render_context(
-    manifest_input: ContextManifestInput,
+def _rendered_candidates(
     candidates: tuple[ContextCandidate, ...],
-    bundle: DocumentRepresentationBundle,
-) -> tuple[bytes, tuple[RenderedContextSegment, ...], tuple[EvidenceCandidate, ...]]:
-    rendered = bytearray(manifest_input.prompt_bytes + b"\n\n" + manifest_input.schema_bytes)
-    segments: list[RenderedContextSegment] = []
-    evidence_candidates = _evidence_candidates_for_context(
-        manifest_input.evidence_selection_policy_id, candidates, bundle
-    )
-    evidence_by_node_id = {candidate.node_id: candidate for candidate in evidence_candidates}
-    rendered_candidates = candidates
+    evidence_candidates: tuple[EvidenceCandidate, ...],
+    *,
+    evidence_selection_policy_id: str | None,
+    source_segment_policy_id: str | None,
+) -> tuple[ContextCandidate, ...]:
     if (
-        manifest_input.source_segment_policy_id
-        in {
-            PARAGRAPH_SEGMENT_V1,
-            PARAGRAPH_SEGMENT_V2,
-            PARAGRAPH_SEGMENT_V3,
-        }
-        and manifest_input.evidence_selection_policy_id != HYBRID_MENTION_EVIDENCE_SELECTION_V1
+        source_segment_policy_id
+        in {PARAGRAPH_SEGMENT_V1, PARAGRAPH_SEGMENT_V2, PARAGRAPH_SEGMENT_V3}
+        and evidence_selection_policy_id != HYBRID_MENTION_EVIDENCE_SELECTION_V1
     ):
-        rendered_candidates = tuple(
-            candidate for candidate in candidates if candidate.node_id in evidence_by_node_id
+        evidence_node_ids = {candidate.node_id for candidate in evidence_candidates}
+        return tuple(
+            candidate for candidate in candidates if candidate.node_id in evidence_node_ids
         )
-    for candidate in rendered_candidates:
+    return candidates
+
+
+def _render_context(
+    candidates: tuple[ContextCandidate, ...],
+    evidence_candidates: tuple[EvidenceCandidate, ...],
+    bundle: DocumentRepresentationBundle,
+    *,
+    prompt_bytes: bytes,
+    schema_bytes: bytes,
+    evidence_selection_policy_id: str | None,
+    source_segment_policy_id: str | None,
+    source_segment_label: str | None,
+) -> tuple[bytes, tuple[RenderedContextSegment, ...]]:
+    rendered = bytearray(prompt_bytes + b"\n\n" + schema_bytes)
+    segments: list[RenderedContextSegment] = []
+    evidence_by_node_id = {candidate.node_id: candidate for candidate in evidence_candidates}
+    for candidate in _rendered_candidates(
+        candidates,
+        evidence_candidates,
+        evidence_selection_policy_id=evidence_selection_policy_id,
+        source_segment_policy_id=source_segment_policy_id,
+    ):
         node = _node_by_id(bundle, candidate.node_id)
         evidence_candidate = evidence_by_node_id.get(node.id)
         segment = _render_node(
             node,
             _text_view_by_id(bundle, node.text_view_id),
-            evidence_candidate_id=(evidence_candidate.id if evidence_candidate else None),
-            include_node_id=manifest_input.evidence_selection_policy_id is None,
-            direct_prose=manifest_input.evidence_selection_policy_id
-            in {
-                DIRECT_PROSE_EVIDENCE_SELECTION_V1,
-                PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
-                HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-            },
-            source_segment_policy_id=(
-                manifest_input.source_segment_policy_id if evidence_candidate is not None else None
-            ),
-            source_segment_label=manifest_input.analysis_unit.source_segment_label,
+            evidence_candidate_id=evidence_candidate.id if evidence_candidate else None,
+            evidence_selection_policy_id=evidence_selection_policy_id,
+            source_segment_policy_id=source_segment_policy_id,
+            source_segment_label=source_segment_label,
         )
         rendered.extend(b"\n\n")
         start_byte = len(rendered)
         rendered.extend(segment)
         segments.append(RenderedContextSegment(node.id, start_byte, len(rendered)))
-    return bytes(rendered), tuple(segments), evidence_candidates
+    return bytes(rendered), tuple(segments)
 
 
 def _render_node(
@@ -857,12 +873,16 @@ def _render_node(
     text_view: TextView,
     *,
     evidence_candidate_id: str | None = None,
-    include_node_id: bool = True,
-    direct_prose: bool = False,
+    evidence_selection_policy_id: str | None = None,
     source_segment_policy_id: str | None = None,
     source_segment_label: str | None = None,
 ) -> bytes:
     text = text_view.text[node.start_char : node.end_char]
+    direct_prose = evidence_selection_policy_id in {
+        DIRECT_PROSE_EVIDENCE_SELECTION_V1,
+        PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
+        HYBRID_MENTION_EVIDENCE_SELECTION_V1,
+    }
     evidence_label = (
         "[direct_prose]\n"
         if direct_prose and evidence_candidate_id is not None
@@ -870,8 +890,12 @@ def _render_node(
         if evidence_candidate_id is not None
         else ""
     )
-    node_label = f"[{node.node_type}:{node.id}]" if include_node_id else f"[{node.node_type}]"
-    if source_segment_policy_id is None:
+    node_label = (
+        f"[{node.node_type}:{node.id}]"
+        if evidence_selection_policy_id is None
+        else f"[{node.node_type}]"
+    )
+    if source_segment_policy_id is None or evidence_candidate_id is None:
         rendered_text = text
     elif source_segment_policy_id in {
         PARAGRAPH_SEGMENT_V1,
@@ -1453,7 +1477,16 @@ def verify_context_manifest(
         raise ValueError("ContextManifest prompt bytes do not match the persisted prompt bytes.")
     bundle = _load_acceptable_bundle(manifest.representation_id, ledger_repository)
     _validate_evidence_candidates(manifest, bundle)
-    rendered, segments = _render_verified_input(manifest, bundle, prompt_bytes, schema_bytes)
+    rendered, segments = _render_context(
+        manifest.selected_candidates,
+        manifest.evidence_candidates,
+        bundle,
+        prompt_bytes=prompt_bytes,
+        schema_bytes=schema_bytes,
+        evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+        source_segment_policy_id=manifest.source_segment_policy_id,
+        source_segment_label=manifest.source_segment_label,
+    )
     if rendered != manifest.rendered_input or segments != manifest.rendered_segments:
         raise ValueError("ContextManifest rendered input or segment boundaries are corrupted.")
     if tokenizer.count_tokens(rendered) != manifest.input_token_count:
@@ -1519,22 +1552,12 @@ def _validate_context_manifest_artifact(
     ):
         raise ValueError("ContextManifest verified bundle binding is invalid.")
     _validate_evidence_candidates(manifest, bundle)
-    rendered_candidates = manifest.selected_candidates
-    if (
-        manifest.source_segment_policy_id
-        in {
-            PARAGRAPH_SEGMENT_V1,
-            PARAGRAPH_SEGMENT_V2,
-            PARAGRAPH_SEGMENT_V3,
-        }
-        and manifest.evidence_selection_policy_id != HYBRID_MENTION_EVIDENCE_SELECTION_V1
-    ):
-        evidence_node_ids = {candidate.node_id for candidate in manifest.evidence_candidates}
-        rendered_candidates = tuple(
-            candidate
-            for candidate in manifest.selected_candidates
-            if candidate.node_id in evidence_node_ids
-        )
+    rendered_candidates = _rendered_candidates(
+        manifest.selected_candidates,
+        manifest.evidence_candidates,
+        evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+        source_segment_policy_id=manifest.source_segment_policy_id,
+    )
     if len(rendered_candidates) != len(manifest.rendered_segments):
         raise ValueError("ContextManifest selected candidates and rendered segments disagree.")
     prior_end = 0
@@ -1551,17 +1574,9 @@ def _validate_context_manifest_artifact(
         rendered_node = _render_node(
             node,
             _text_view_by_id(bundle, node.text_view_id),
-            evidence_candidate_id=(evidence_candidate.id if evidence_candidate else None),
-            include_node_id=manifest.evidence_selection_policy_id is None,
-            direct_prose=manifest.evidence_selection_policy_id
-            in {
-                DIRECT_PROSE_EVIDENCE_SELECTION_V1,
-                PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
-                HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-            },
-            source_segment_policy_id=(
-                manifest.source_segment_policy_id if evidence_candidate is not None else None
-            ),
+            evidence_candidate_id=evidence_candidate.id if evidence_candidate else None,
+            evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+            source_segment_policy_id=manifest.source_segment_policy_id,
             source_segment_label=manifest.source_segment_label,
         )
         if manifest.rendered_input[segment.start_byte : segment.end_byte] != rendered_node:
@@ -1613,59 +1628,6 @@ def _artifact_payload(manifest: ContextManifest) -> dict[str, object]:
         "rendered_input_base64": b64encode(manifest.rendered_input).decode("ascii"),
     }
     return json.loads(json.dumps(payload, ensure_ascii=False))
-
-
-def _render_verified_input(
-    manifest: ContextManifest,
-    bundle: DocumentRepresentationBundle,
-    prompt_bytes: bytes,
-    schema_bytes: bytes,
-) -> tuple[bytes, tuple[RenderedContextSegment, ...]]:
-    rendered = bytearray(prompt_bytes + b"\n\n" + schema_bytes)
-    segments: list[RenderedContextSegment] = []
-    evidence_by_node_id = {
-        candidate.node_id: candidate for candidate in manifest.evidence_candidates
-    }
-    rendered_candidates = manifest.selected_candidates
-    if (
-        manifest.source_segment_policy_id
-        in {
-            PARAGRAPH_SEGMENT_V1,
-            PARAGRAPH_SEGMENT_V2,
-            PARAGRAPH_SEGMENT_V3,
-        }
-        and manifest.evidence_selection_policy_id != HYBRID_MENTION_EVIDENCE_SELECTION_V1
-    ):
-        evidence_node_ids = {candidate.node_id for candidate in manifest.evidence_candidates}
-        rendered_candidates = tuple(
-            candidate
-            for candidate in manifest.selected_candidates
-            if candidate.node_id in evidence_node_ids
-        )
-    for candidate in rendered_candidates:
-        node = _node_by_id(bundle, candidate.node_id)
-        evidence_candidate = evidence_by_node_id.get(node.id)
-        segment = _render_node(
-            node,
-            _text_view_by_id(bundle, node.text_view_id),
-            evidence_candidate_id=(evidence_candidate.id if evidence_candidate else None),
-            include_node_id=manifest.evidence_selection_policy_id is None,
-            direct_prose=manifest.evidence_selection_policy_id
-            in {
-                DIRECT_PROSE_EVIDENCE_SELECTION_V1,
-                PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
-                HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-            },
-            source_segment_policy_id=(
-                manifest.source_segment_policy_id if evidence_candidate is not None else None
-            ),
-            source_segment_label=manifest.source_segment_label,
-        )
-        rendered.extend(b"\n\n")
-        start_byte = len(rendered)
-        rendered.extend(segment)
-        segments.append(RenderedContextSegment(node.id, start_byte, len(rendered)))
-    return bytes(rendered), tuple(segments)
 
 
 def _mapping(value: dict[str, JsonValue], key: str) -> dict[str, JsonValue]:
