@@ -11,7 +11,7 @@ jobs:
       github.repository == 'SQLCODE917/KoteKomi' &&
       github.ref == 'refs/heads/refactor/ingestion-2026-12-19-daytime' &&
       github.event_name == 'push' && github.run_attempt == 1 &&
-      github.event.before == '0f3904aa402933943465b1de37879a10ee1c4d63' &&
+      github.event.before == '24390e3c76f362e82c75de8ac36c964b2118edf7' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -46,7 +46,7 @@ jobs:
           test "$(git -C carrier rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C carrier log -1 --format=%P HEAD)" = "$REVIEWED_PARENT"
           test "$(git -C carrier diff --name-status --no-renames "$REVIEWED_PARENT" HEAD)" = \
-            $'A\t.github/workflows/daytime-docling-rehearsal.yml'
+            $'M\t.github/workflows/daytime-docling-rehearsal.yml'
           test "$(git -C baseline rev-parse HEAD)" = "$TRUSTED_BASE"
           test -z "$(git -C baseline status --porcelain --untracked-files=no)"
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
@@ -112,12 +112,17 @@ jobs:
             echo 'Pinned GLiNER or Stanza installation failed.' >&2
             exit 1
           fi
-          printf '%s\n' HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1 \
-            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 \
-            ALL_PROXY=http://127.0.0.1:9 NO_PROXY= >> "$GITHUB_ENV"
-      - name: Verify evaluator inputs and rehearse the prior offline smoke
-        id: prior_smoke
+      - name: Verify evaluator inputs offline
+        id: evaluator
         working-directory: baseline
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: 'http://127.0.0.1:9'
+          HTTPS_PROXY: 'http://127.0.0.1:9'
+          ALL_PROXY: 'http://127.0.0.1:9'
+          NO_PROXY: ''
         run: |
           set -euo pipefail
           test -z "${OPENAI_API_KEY+x}"
@@ -145,52 +150,127 @@ jobs:
                      (GlinerModelResourceAdapter(), StanzaEnglishModelResourceAdapter())):
               raise SystemExit('Pinned GLiNER or Stanza resources are unavailable offline.')
           PY
-          if ! .venv/bin/python -B -m pytest -q -p no:cacheprovider \
+      - name: Rehearse the prior offline smoke
+        id: prior_smoke
+        working-directory: baseline
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: 'http://127.0.0.1:9'
+          HTTPS_PROXY: 'http://127.0.0.1:9'
+          ALL_PROXY: 'http://127.0.0.1:9'
+          NO_PROXY: ''
+        run: |
+          set -euo pipefail
+          .venv/bin/python -B -m pytest -q -p no:cacheprovider --junitxml="$RUNNER_TEMP/prior-smoke.xml" \
               packages/pipelines/tests/test_openai_extraction.py \
               packages/pipelines/tests/test_release_experiment.py \
               packages/pipelines/tests/test_user_ingestion_run.py::test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint \
-              > "$RUNNER_TEMP/prior-smoke.log" 2>&1; then
-            echo 'Prior offline smoke failed.' >&2
-            exit 1
-          fi
+              > "$RUNNER_TEMP/prior-smoke.log" 2>&1
       - name: Rehearse a real multi-page table offline
         id: table
+        if: ${{ !cancelled() && steps.admission.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.assets.outcome == 'success' }}
         working-directory: baseline
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: 'http://127.0.0.1:9'
+          HTTPS_PROXY: 'http://127.0.0.1:9'
+          ALL_PROXY: 'http://127.0.0.1:9'
+          NO_PROXY: ''
         run: |
           set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
           printf '%s  %s\n' 'f3dcad66dcba49e3cd17215abe5fa1e350303073ae8480506d9aba95a51ca5cd' \
             packages/adapters/tests/fixtures/pdf/tables/nist-srm-2259-certificate.pdf | sha256sum --check --status
-          if ! .venv/bin/python -B -m pytest -q -p no:cacheprovider \
+          .venv/bin/python -B -m pytest -q -p no:cacheprovider --junitxml="$RUNNER_TEMP/table-smoke.xml" \
               packages/adapters/tests/test_docling_pdf_tables.py::test_nist_table_continuation_is_one_logical_table_with_three_page_fragments \
-              > "$RUNNER_TEMP/table-smoke.log" 2>&1; then
-            echo 'Offline NIST table continuation fixture failed.' >&2
-            exit 1
-          fi
+              > "$RUNNER_TEMP/table-smoke.log" 2>&1
       - name: Write only rehearsal facts
         id: evidence
         if: always() && steps.admission.outcome == 'success'
+        working-directory: baseline
         env:
           DEPENDENCIES: ${{ steps.dependencies.outcome }}
           ASSETS: ${{ steps.assets.outcome }}
           SPECIALISTS: ${{ steps.specialists.outcome }}
+          EVALUATOR: ${{ steps.evaluator.outcome }}
           PRIOR_SMOKE: ${{ steps.prior_smoke.outcome }}
           TABLE: ${{ steps.table.outcome }}
         run: |
           set -euo pipefail
           python3 -I -B - <<'PY'
+          import ast
           import json
           import os
+          import re
+          import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          names = ('DEPENDENCIES', 'ASSETS', 'SPECIALISTS', 'PRIOR_SMOKE', 'TABLE')
+          temp = Path(os.environ['RUNNER_TEMP'])
+          files = (
+              'packages/pipelines/tests/test_openai_extraction.py',
+              'packages/pipelines/tests/test_release_experiment.py',
+              'packages/pipelines/tests/test_user_ingestion_run.py',
+              'packages/adapters/tests/test_docling_pdf_tables.py',
+          )
+          known = {
+              f'{path[:-3].replace("/", ".")}::{node.name}'
+              for path in files for node in ast.parse(Path(path).read_bytes()).body
+              if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')
+          }
+          classes = {'AssertionError', 'ValueError', 'TypeError', 'RuntimeError', 'OSError',
+                     'FileNotFoundError', 'TimeoutError', 'PdfProcessingError', 'ImportError',
+                     'ModuleNotFoundError', 'OperationalError', 'ModelRuntimeError'}
+          ingestion_test = ('packages.pipelines.tests.test_user_ingestion_run::'
+                            'test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint')
+          diagnostics = {'The deposited PDF representation failed.': 'representation_failed',
+                         'Automatic extraction could not complete.': 'extraction_incomplete'}
+
+          def report(filename):
+              try:
+                  cases = list(ET.parse(temp / filename).iter('testcase'))
+              except (OSError, ET.ParseError):
+                  return {'report': 'unavailable'}
+              counts = dict.fromkeys(('passed', 'failure', 'error', 'skipped'), 0)
+              details = []
+              for case in cases:
+                  outcome = next((item for item in case if item.tag in ('failure', 'error', 'skipped')), None)
+                  counts[outcome.tag if outcome is not None else 'passed'] += 1
+                  if outcome is None or outcome.tag == 'skipped':
+                      continue
+                  name = case.get('name', '').split('[', 1)[0]
+                  node = f"{case.get('classname', '')}::{name}"
+                  message = outcome.get('message', '')
+                  match = re.match(r'^(?:[\w.]+\.)?(\w+):', message)
+                  kind = match.group(1) if match and match.group(1) in classes else 'unclassified'
+                  if message.startswith('assert '):
+                      kind = 'AssertionError'
+                  detail = {'test': node if node in known else 'unlisted', 'outcome': outcome.tag, 'class': kind}
+                  if node == ingestion_test:
+                      for sentence, code in diagnostics.items():
+                          if sentence in message or sentence in (outcome.text or ''):
+                              detail['diagnostic'] = code
+                              break
+                  details.append(detail)
+              return {'counts': counts, 'failures': details}
+
+          names = ('DEPENDENCIES', 'ASSETS', 'SPECIALISTS', 'EVALUATOR', 'PRIOR_SMOKE', 'TABLE')
           checks = {name.lower(): os.environ[name] for name in names}
           allowed = {'success', 'failure', 'cancelled', 'skipped'}
           checks = {name: value if value in allowed else 'unreported' for name, value in checks.items()}
-          facts = {'schema': 1, 'product_sha': os.environ['TRUSTED_BASE'], 'checks': checks}
+          facts = {'schema': 2, 'product_sha': os.environ['TRUSTED_BASE'], 'checks': checks,
+                   'pytest': {'prior_smoke': report('prior-smoke.xml'), 'table': report('table-smoke.xml')}}
           if checks['assets'] == 'success':
               facts['heron_snapshot'] = os.environ['HERON_SNAPSHOT']
               facts['tableformer_snapshot'] = os.environ['TABLEFORMER_SNAPSHOT']
-          (Path(os.environ['RUNNER_TEMP']) / 'docling-rehearsal.json').write_text(json.dumps(facts) + '\n')
+          rendered = json.dumps(facts, indent=2)
+          print(rendered)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+              summary.write(f'## Docling prerequisite rehearsal\n\n```json\n{rendered}\n```\n')
+          (temp / 'docling-rehearsal.json').write_text(rendered + '\n', encoding='utf-8')
           PY
       - name: Preserve rehearsal facts
         if: always() && steps.evidence.outcome == 'success'
