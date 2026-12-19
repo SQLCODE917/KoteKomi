@@ -419,13 +419,15 @@ class LocalArchiveStore:
             "HybridEventSemanticsPreview",
         )
 
-    def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes:
+    def read_hybrid_event_semantics_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventSemanticsPreview]:
         return self._read_canonical_hybrid_evidence(
             _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP6_EVENT_SEMANTICS],
             preview_id,
             hybrid_event_semantics_preview_from_bytes,
             identity_error="Stored HybridEventSemanticsPreview failed canonical validation.",
-        )[0]
+        )
 
     def put_hybrid_proposal_plan(
         self,

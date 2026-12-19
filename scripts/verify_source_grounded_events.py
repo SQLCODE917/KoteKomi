@@ -76,7 +76,7 @@ def main() -> int:
             )
             if stage.output_id is None:
                 continue
-            preview_payload = archive.read_hybrid_event_semantics_preview(stage.output_id)
+            preview_payload, _ = archive.read_hybrid_event_semantics_preview(stage.output_id)
             if hashlib.sha256(preview_payload).hexdigest() != stage.output_sha256:
                 raise ValueError("Paragraph receipt references changed Event evidence.")
             preview = load_hybrid_event_semantics_preview(stage.output_id, ledger, archive)

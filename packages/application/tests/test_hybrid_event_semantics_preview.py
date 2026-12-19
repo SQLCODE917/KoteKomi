@@ -51,6 +51,7 @@ from kotekomi_application import (
     canonical_hybrid_event_semantics_preview_bytes,
     canonical_hybrid_event_trigger_preview_bytes,
     generation_parameters_digest,
+    hybrid_event_semantics_preview_from_bytes,
     hybrid_event_trigger_preview_from_bytes,
     load_hybrid_proposal_plan,
     model_identity_snapshot_digest,
@@ -842,8 +843,11 @@ class _Archive:
         assert record_type == "hp6_event_semantics"
         return f"fixture/event-semantic-previews/{record_id}.json"
 
-    def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes:
-        return self.semantic_previews[preview_id]
+    def read_hybrid_event_semantics_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventSemanticsPreview]:
+        payload = self.semantic_previews[preview_id]
+        return payload, hybrid_event_semantics_preview_from_bytes(payload)
 
     def put_hybrid_proposal_plan(
         self,

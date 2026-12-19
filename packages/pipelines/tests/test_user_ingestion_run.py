@@ -22,6 +22,7 @@ from kotekomi_adapters import (
 )
 from kotekomi_application import (
     HYBRID_STAGE_ORDER,
+    HybridEventSemanticsPreview,
     HybridParagraphReceipt,
     ModelTaskRequest,
     ModelTaskResponse,
@@ -659,15 +660,15 @@ def test_standing_fact_replay_uses_the_hp6_checked_by_its_parent_plan(
     read = archive.read_hybrid_event_semantics_preview
     consumed = False
 
-    def read_then_replace(preview_id: str) -> bytes:
+    def read_then_replace(preview_id: str) -> tuple[bytes, HybridEventSemanticsPreview]:
         nonlocal consumed
-        payload = read(preview_id)
-        if preview_id != parent.parent_preview_id:
-            return payload
-        if consumed:
-            return payload + b" "
-        consumed = True
-        return payload
+        payload, preview = read(preview_id)
+        if preview_id == parent.parent_preview_id:
+            if consumed:
+                payload += b" "
+                preview = hybrid_event_semantics_preview_from_bytes(payload)
+            consumed = True
+        return payload, preview
 
     monkeypatch.setattr(archive, "read_hybrid_event_semantics_preview", read_then_replace)
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:

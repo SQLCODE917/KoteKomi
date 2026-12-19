@@ -400,13 +400,36 @@ def test_put_reuse_and_restart_hybrid_event_semantics_preview(tmp_path: Path) ->
     assert created.object.relative_path == expected_path
     assert store.ingestion_evidence_path("hp6_event_semantics", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
-    assert reopened.read_hybrid_event_semantics_preview(preview.id) == payload
+    assert reopened.read_hybrid_event_semantics_preview(preview.id) == (payload, preview)
 
     stored = tmp_path / "extraction" / "event-semantic-previews" / f"{preview.id}.json"
     stored.write_bytes(b"different bytes")
     with pytest.raises(ValueError, match="conflicts with its immutable identity"):
         store.put_hybrid_event_semantics_preview(preview, payload, digest)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="is not valid JSON"):
+        reopened.read_hybrid_event_semantics_preview(preview.id)
+
+    other_source = build_hybrid_event_semantics_preview(
+        **(
+            preview.model_dump(exclude={"id"})
+            | {
+                "representation_id": "rep_other_fixture",
+                "paragraph_node_id": "nod_other_fixture",
+            }
+        )
+    )
+    other_payload = canonical_hybrid_event_semantics_preview_bytes(other_source)
+    store.put_hybrid_event_semantics_preview(
+        other_source, other_payload, hybrid_event_semantics_preview_sha256(other_source)
+    )
+    assert reopened.read_hybrid_event_semantics_preview(other_source.id) == (
+        other_payload,
+        other_source,
+    )
+    stored.write_bytes(other_payload)
+    with pytest.raises(
+        ValueError, match="Stored HybridEventSemanticsPreview failed canonical validation"
+    ):
         reopened.read_hybrid_event_semantics_preview(preview.id)
 
 

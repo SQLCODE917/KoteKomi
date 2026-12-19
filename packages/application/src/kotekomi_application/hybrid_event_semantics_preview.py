@@ -103,7 +103,6 @@ from kotekomi_application.hybrid_event_semantics import (
     build_source_grounded_event_draft,
     canonical_hybrid_event_semantics_preview_bytes,
     event_subject_draft_id,
-    hybrid_event_semantics_preview_from_bytes,
     hybrid_event_semantics_preview_sha256,
     resolve_unique_source_literal,
 )
@@ -203,7 +202,11 @@ class HybridEventSemanticsArchive(HybridEventTriggerArchive, Protocol):
         expected_sha256: str,
     ) -> object: ...
 
-    def read_hybrid_event_semantics_preview(self, preview_id: str) -> bytes: ...
+    def read_hybrid_event_semantics_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventSemanticsPreview]:
+        """Return the exact Archive bytes and their canonically validated Preview."""
+        ...
 
     def ingestion_evidence_path(self, record_type: str, record_id: str) -> str: ...
 
@@ -1172,8 +1175,7 @@ def load_hybrid_event_semantics_with_trigger(
     archive: HybridEventSemanticsArchive,
 ) -> tuple[HybridEventSemanticsPreview, HybridEventTriggerPreview]:
     """Replay HP-6 evidence and return the HP-4 parent verified in that replay."""
-    payload = archive.read_hybrid_event_semantics_preview(preview_id)
-    preview = hybrid_event_semantics_preview_from_bytes(payload)
+    _, preview = archive.read_hybrid_event_semantics_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("HP-6 Preview identity does not match its path.")
     parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)

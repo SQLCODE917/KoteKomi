@@ -48,7 +48,6 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
-from kotekomi_application.hybrid_event_semantics import hybrid_event_semantics_preview_from_bytes
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
@@ -1083,8 +1082,7 @@ def read_hybrid_stage_output(
     elif stage_id is HybridStageId.HP4_EVENT_TRIGGERS:
         return archive.read_hybrid_event_trigger_preview(output_id)
     elif stage_id is HybridStageId.HP6_EVENT_SEMANTICS:
-        raw = archive.read_hybrid_event_semantics_preview(output_id)
-        return raw, hybrid_event_semantics_preview_from_bytes(raw)
+        return archive.read_hybrid_event_semantics_preview(output_id)
     elif stage_id is HybridStageId.HP7_PROPOSAL_PLAN:
         raw = archive.read_hybrid_proposal_plan(output_id)
         return raw, hybrid_proposal_plan_from_bytes(raw)

@@ -153,7 +153,9 @@ def _collect_inputs(
         )
         if semantics_stage is None or semantics_stage.output_id is None:
             continue
-        semantics_payload = archive.read_hybrid_event_semantics_preview(semantics_stage.output_id)
+        semantics_payload, _ = archive.read_hybrid_event_semantics_preview(
+            semantics_stage.output_id
+        )
         if _sha(semantics_payload) != semantics_stage.output_sha256:
             raise ValueError("Paragraph receipt references changed Event evidence.")
         semantics = load_hybrid_event_semantics_preview(
