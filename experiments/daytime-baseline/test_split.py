@@ -62,9 +62,12 @@ def evaluate(root, models, budget):
     budget.reserve(16384, 2048)
     assert budget.reserved == 30_921_600
     if os.environ["FAKE_BUDGET_STOP"] == "true":
+        for _ in range(2):
+            budget.settle(400_000, 2048)
+            budget.reserve(16384, 2048)
         budget.settle(400_000, 2048)
         budget.reserve(16384, 2048)
-        raise AssertionError("A second reservation should not fit.")
+        raise AssertionError("A fourth reservation should not fit.")
     budget.settle(101, 1)
     inspect_run(root/"ledger.db", root/"archive", SimpleNamespace(
         ingestion_code=0, ingestion_run_id="igr_fixture", composition_error=None,
@@ -80,7 +83,13 @@ def test_workflow_separates_secret_upload_and_checkouts():
     assert "steps.admission.outputs.authorized == 'true'" in paid["if"]
     assert "github.run_attempt == 1" in paid["if"]
     assert STEPS[1]["with"]["ref"] == guard.BASE
-    assert STEPS[STEPS.index(paid) - 1]["id"] == "preflight"
+    preflight = STEPS[STEPS.index(paid) - 1]
+    assert preflight["id"] == "preflight"
+    assert preflight["env"]["HF_HUB_OFFLINE"] == "1"
+    assert "HTTP_PROXY" not in paid["env"]
+    assert all(test in preflight["run"] for test in exporter.PDF_TESTS)
+    assert preflight["run"].count("--report-pytest") == 1
+    assert any("--provision-docling" in step.get("run", "") for step in STEPS)
     assert "-I -B -" in LAUNCHER and "unset OPENAI_API_KEY PYTHONPATH" in LAUNCHER
     assert "carrier" not in LAUNCHER and "constrained_input" not in LAUNCHER
     assert "test -s" in STEPS[-2]["run"]
@@ -154,7 +163,7 @@ def test_exact_inline_launcher_offline(
         "PYTHONPATH": str(tripwire),
         "FAKE_PROVIDER_FAILURE": str(provider_failure).lower(),
         "FAKE_BUDGET_STOP": str(budget_stop).lower(),
-        "PRIOR_BOUND_UNITS": "100000000",
+        "PRIOR_BOUND_UNITS": "150000000",
     }
     if key_present:
         env["OPENAI_API_KEY"] = "synthetic-test-only"
@@ -175,7 +184,7 @@ def test_exact_inline_launcher_offline(
     if expected_status == "provider_failed":
         assert row["provider_reason"] == "service_unavailable"
     if expected_status == "budget_stopped":
-        assert row["completed"] == 1 and row["in_flight_units"] == 0
+        assert row["completed"] == 3 and row["in_flight_units"] == 0
     if expected_status == "complete":
         assert row == {
             "status": "complete",
@@ -191,9 +200,9 @@ def test_exact_inline_launcher_offline(
 @pytest.mark.parametrize(
     ("state", "step", "expected_status", "expected_bound"),
     [
-        (None, "failure", "measurement_unreported", 50_000_000),
-        (None, "skipped", "setup_failed", 50_000_000),
-        ("provider_failed", "failure", "provider_failed", 50_000_000),
+        (None, "failure", "measurement_unreported", 100_000_000),
+        (None, "skipped", "setup_failed", 100_000_000),
+        ("provider_failed", "failure", "provider_failed", 100_000_000),
         ("complete", "success", "complete", 8_025),
     ],
 )
@@ -201,11 +210,14 @@ def test_uncredentialed_opaque_receipt_export(
     tmp_path, monkeypatch, state, step, expected_status, expected_bound
 ):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("PRIOR_BOUND_UNITS", "100000000")
+    monkeypatch.setenv("PRIOR_BOUND_UNITS", "150000000")
     monkeypatch.setattr(
         exporter,
         "summarize",
-        lambda *_: exporter.IngestionEvidence("igr_fixture", 1, 1, 0, 7, 0, 0, None),
+        lambda *_: exporter.IngestionEvidence(
+            "igr_fixture", "2026-12-19T14:00:00+00:00", "2026-12-19T14:01:00+00:00",
+            1, 1, 0, 7, 0, 0, None,
+        ),
     )
     if state:
         (tmp_path / "measurement.json").write_text(
@@ -228,7 +240,40 @@ def test_uncredentialed_opaque_receipt_export(
     evidence = json.loads(raw)
     assert evidence["status"] == expected_status
     assert evidence["worst_case_units"] == expected_bound
-    assert evidence["prior_bound_units"] == 100_000_000
-    assert evidence["cumulative_baseline_bound_units"] == 100_000_000 + expected_bound
+    assert evidence["prior_bound_units"] == 150_000_000
+    assert evidence["cumulative_probe_bound_units"] == 150_000_000 + expected_bound
     if state == "complete":
         assert evidence["result"]["target"] is None  # Business result, not provider failure.
+
+
+def test_reservation_keeps_both_prior_bookings_and_final_reserve():
+    assert guard.reservation_limit(150_000_000) == 100_000_000
+    for prior in (None, 0, 100_000_000, 200_000_000):
+        with pytest.raises(ValueError):
+            guard.reservation_limit(prior)
+
+
+@pytest.mark.parametrize(
+    ("fault", "exit_code", "expected", "diagnostic"),
+    [
+        ("", 0, True, "passed"),
+        ('<failure message="PdfProcessingError: private-test-marker"/>', 1, False,
+         "PdfProcessingError"),
+        ('<skipped message="private-test-marker"/>', 0, False, "UnclassifiedTestFailure"),
+        ("missing", 0, False, "UnclassifiedTestFailure"),
+    ],
+)
+def test_preflight_requires_both_successful_conversions(
+    tmp_path, monkeypatch, fault, exit_code, expected, diagnostic
+):
+    johnson, nist = sorted(exporter.PDF_TESTS)
+    cases = [f'<testcase name="{johnson}"/>']
+    if fault != "missing":
+        cases.append(f'<testcase name="{nist}">{fault}</testcase>')
+    xml = tmp_path / "preflight.xml"
+    xml.write_text("<testsuite>" + "".join(cases) + "</testsuite>")
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert exporter.report_pytest(xml, exit_code) is expected
+    assert diagnostic in summary.read_text()
+    assert "private-test-marker" not in summary.read_text()

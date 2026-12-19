@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from xml.etree import ElementTree
 
 from guard import BASE, USD, reservation_limit, verify_baseline
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 MODEL = "gpt-5.4-mini-2026-03-17"
 PDF_DIGEST = "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
+NIST_DIGEST = "f3dcad66dcba49e3cd17215abe5fa1e350303073ae8480506d9aba95a51ca5cd"
 SPEAKER = "Jamie Gade"
 STATEMENT = (
     "Many of the goals and strategies in the plan build upon the incredible work "
@@ -58,6 +60,8 @@ class Target:
 @dataclass(frozen=True)
 class IngestionEvidence:
     ingestion_run_id: str
+    started_at: str
+    completed_at: str
     required: int
     complete: int
     gaps: int
@@ -203,7 +207,10 @@ def summarize(ledger: Path, archive: Path, run_id: str) -> IngestionEvidence:
             if run is None or run.ingestion_change_set_id is None
             else repo.get_ingestion_change_set(run.ingestion_change_set_id)
         )
-        if change is None or change.coverage_report_digest != sha256(coverage_bytes).hexdigest():
+        if (
+            run is None or run.completed_at is None or change is None
+            or change.coverage_report_digest != sha256(coverage_bytes).hexdigest()
+        ):
             raise ValueError("Coverage differs from the committed ChangeSet.")
         proposals = sum(
             item.proposed_json.get("record_type") == "Assertion"
@@ -214,6 +221,8 @@ def summarize(ledger: Path, archive: Path, run_id: str) -> IngestionEvidence:
             raise ValueError("The baseline unexpectedly wrote a review or Assertion.")
     return IngestionEvidence(
         run_id,
+        run.started_at.isoformat(),
+        run.completed_at.isoformat(),
         coverage.required_paragraph_count,
         coverage.complete_paragraph_count,
         coverage.gap_paragraph_count,
@@ -224,38 +233,87 @@ def summarize(ledger: Path, archive: Path, run_id: str) -> IngestionEvidence:
     )
 
 
+DOCLING_PINS = (
+    ("docling-layout-heron", "main", "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8", 6),
+    ("docling-models", "v2.3.0", "fc0f2d45e2218ea24bce5045f58a389aed16dc23", 8),
+)
+PDF_TESTS = frozenset({
+    "test_user_ingest_real_pdf_cli_smoke_saves_complete_checkpoint",
+    "test_nist_table_continuation_is_one_logical_table_with_three_page_fragments",
+})
+SAFE_FAILURE_CLASSES = frozenset({
+    "AssertionError", "CachedRepoTreeNotFoundError", "FileNotFoundError",
+    "HfHubHTTPError", "IncompleteSnapshotError", "LocalEntryNotFoundError",
+    "PdfProcessingError", "RevisionNotFoundError", "ValueError",
+})
+
+
+def preflight_summary(stage: str, status: str, failure: str | None = None) -> None:
+    line = f"{stage}: {status}" + (f" ({failure})" if failure else "")
+    print(line)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a", encoding="utf-8") as file:
+            file.write(line + "\n")
+
+
+def docling_snapshots(*, provision: bool) -> None:
+    from huggingface_hub import HfApi, get_cached_repo_tree, snapshot_download
+
+    hub = Path(os.environ["HF_HOME"]) / "hub"
+    for model, tag, pin, count in DOCLING_PINS:
+        repo = f"docling-project/{model}"
+        if provision:
+            if HfApi(token=False).model_info(repo, revision=tag).sha != pin:
+                raise ValueError("Public Docling ref differs from its reviewed pin.")
+            # The Hub writes both the ref and the full tree into this cache.
+            snapshot_download(repo, revision=tag, cache_dir=hub, token=False)
+        tree = get_cached_repo_tree(repo, revision=pin, cache_dir=hub)
+        snapshot = Path(snapshot_download(
+            repo, revision=tag, cache_dir=hub, local_files_only=True, token=False
+        ))
+        if snapshot.name != pin or len(tree) != count or any(
+            not (snapshot / file.path).is_file() or
+            (snapshot / file.path).stat().st_size != file.size for file in tree
+        ):
+            raise ValueError("Pinned Docling snapshot content is incomplete.")
+
+
+def report_pytest(junit: Path, status: int) -> bool:
+    cases = list(ElementTree.parse(junit).getroot().iter("testcase")) if junit.is_file() else []
+    results = [
+        node for case in cases for node in case
+        if node.tag in {"failure", "error", "skipped"}
+    ]
+    names = [case.get("name") for case in cases]
+    if status == 0 and not results and all(names.count(name) == 1 for name in PDF_TESTS):
+        preflight_summary("Offline public PDF and NIST table", "passed")
+        return True
+    classes = {
+        candidate for node in results for candidate in SAFE_FAILURE_CLASSES
+        if re.search(rf"\b{candidate}\b", node.get("message", ""))
+    }
+    preflight_summary(
+        "Offline public PDF and NIST table", "failed",
+        ", ".join(sorted(classes)) or "UnclassifiedTestFailure",
+    )
+    return False
+
+
 def preflight() -> None:
     root = Path.cwd()
     from kotekomi_adapters import GlinerModelResourceAdapter, StanzaEnglishModelResourceAdapter
     from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL
 
-    pdf = (
-        root
-        / "packages/adapters/tests/fixtures/pdf"
-        / "2025-community-health-improvement-plan-press-release.pdf"
-    )
-    if OPENAI_MODEL != MODEL or sha256(pdf.read_bytes()).hexdigest() != PDF_DIGEST:
-        raise ValueError("Model or public input differs from the reviewed selection.")
-    hub = Path(os.environ["HF_HOME"]) / "hub"
-    for model, tag, snapshot, asset in (
-        (
-            "docling-layout-heron",
-            "main",
-            "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
-            "model.safetensors",
-        ),
-        (
-            "docling-models",
-            "v2.3.0",
-            "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
-            "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors",
-        ),
+    fixtures = root / "packages/adapters/tests/fixtures/pdf"
+    for name, digest in (
+        ("2025-community-health-improvement-plan-press-release.pdf", PDF_DIGEST),
+        ("tables/nist-srm-2259-certificate.pdf", NIST_DIGEST),
     ):
-        cached = hub / f"models--docling-project--{model}"
-        if (cached / "refs" / tag).read_text().strip() != snapshot or not (
-            cached / "snapshots" / snapshot / asset
-        ).is_file():
-            raise ValueError("Pinned PDF assets are unavailable.")
+        if sha256((fixtures / name).read_bytes()).hexdigest() != digest:
+            raise ValueError("Public input differs from the reviewed selection.")
+    if OPENAI_MODEL != MODEL:
+        raise ValueError("Model differs from the reviewed selection.")
+    docling_snapshots(provision=False)
     models = Path(os.environ["RELEASE_MODELS"]).resolve()
     if not all(
         adapter.inspect(models).ready
@@ -344,6 +402,12 @@ def export(root: Path, output: Path, step_outcome: str) -> None:
         "model": MODEL,
         "pdf_sha256": PDF_DIGEST,
         "mention_prompt": "normal",
+        "specialist_controls": {
+            "linker": "no_links",
+            "coreference": "fixture",
+            "nli": "fixture",
+            "nominalization": "fixture",
+        },
         "status": status,
         "provider_reason": provider_reason,
         "result": None if evidence is None else asdict(evidence),
@@ -353,7 +417,7 @@ def export(root: Path, output: Path, step_outcome: str) -> None:
         "worst_case_units": worst,
         "attempt_cap_units": reservation,
         "prior_bound_units": prior,
-        "cumulative_baseline_bound_units": prior + worst,
+        "cumulative_probe_bound_units": prior + worst,
     }
     partial = output.with_suffix(".tmp")
     partial.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
@@ -363,8 +427,27 @@ def export(root: Path, output: Path, step_outcome: str) -> None:
 if __name__ == "__main__":
     if "OPENAI_API_KEY" in os.environ:
         raise SystemExit("Exporter must be uncredentialed.")
-    if sys.argv[1:] == ["--preflight"]:
-        preflight()
+    if sys.argv[1:] in (["--provision-docling"], ["--preflight"]) or (
+        len(sys.argv) == 4 and sys.argv[1] == "--report-pytest"
+    ):
+        stage = {
+            "--provision-docling": "Complete pinned Docling snapshots",
+            "--preflight": "Pinned checkout and resources",
+            "--report-pytest": "Offline public PDF and NIST table",
+        }[sys.argv[1]]
+        try:
+            if sys.argv[1] == "--provision-docling":
+                docling_snapshots(provision=True)
+            elif sys.argv[1] == "--preflight":
+                preflight()
+            else:
+                raise SystemExit(0 if report_pytest(Path(sys.argv[2]), int(sys.argv[3])) else 1)
+        except Exception as error:
+            failure = type(error).__name__
+            preflight_summary(stage, "failed", failure if failure in SAFE_FAILURE_CLASSES
+                              else "UnclassifiedPreflightFailure")
+            raise SystemExit(1) from None
+        preflight_summary(stage, "passed")
     elif len(sys.argv) == 3:
         export(Path(sys.argv[1]), Path(sys.argv[2]), os.environ["MEASUREMENT_OUTCOME"])
     else:

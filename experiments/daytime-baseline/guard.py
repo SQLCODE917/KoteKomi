@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 BASE = "05948b3cfa354c4009eb10650007f23c8f75179f"
-CHECKPOINT_BASE = "1dc4bc8374a90179c345f07856c7cd92f488f1da"
+CHECKPOINT_BASE = "caca03970623802073423d649c1811c4e24826d5"
 CHECKPOINT_PATHS = [
     f"M\t{path}"
     for path in (
@@ -28,10 +28,10 @@ USD = 100_000_000
 
 
 def reservation_limit(prior_bound: int | None) -> int:
-    # Carry the entire booking for Actions run 50492907239.
-    if type(prior_bound) is not int or prior_bound != USD:
-        raise ValueError("The original one-dollar baseline booking must be retained.")
-    return min(150_000_000 - prior_bound, 5 * USD - prior_bound - 150_000_000 - 2 * USD)
+    # Carry both previous reservations, even though neither admitted a paid step.
+    if type(prior_bound) is not int or prior_bound != 3 * USD // 2:
+        raise ValueError("Both prior baseline reservations must be retained.")
+    return min(USD, 5 * USD - prior_bound - 2 * USD)
 
 
 def authorized_transition(
