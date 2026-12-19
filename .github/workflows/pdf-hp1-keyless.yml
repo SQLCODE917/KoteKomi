@@ -1,0 +1,114 @@
+name: Public PDF HP-1 keyless proof
+on:
+  push:
+    branches: [probe/pdf-hp1-keyless-2026-12-19]
+    paths: [.github/workflows/pdf-hp1-keyless.yml]
+permissions:
+  contents: read
+jobs:
+  keyless:
+    if: >-
+      github.repository == 'SQLCODE917/KoteKomi' &&
+      github.ref == 'refs/heads/probe/pdf-hp1-keyless-2026-12-19' &&
+      github.run_attempt == 1 && github.event.created &&
+      !github.event.forced && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      KOTEKOMI_QPDF_EXECUTABLE: /usr/bin/qpdf
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: carrier
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: tested
+          ref: 82b8d63c0dc30e975ba42a09149285dfdce8b301
+          persist-credentials: false
+      - id: admission
+        name: Verify the isolated probe without credentials
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          test "$(git -C carrier rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C carrier show -s --format=%P HEAD)" = 461a72c8c92f61a4931e242758e7a9e21dc1b836
+          test "$(git -C tested rev-parse HEAD)" = 82b8d63c0dc30e975ba42a09149285dfdce8b301
+          test -z "$(git -C tested status --porcelain)"
+          test ! -e carrier/.github/workflows/paid-pdf-hp1.yml
+          test ! -e carrier/experiments/pdf-hp1-review/workflow.yml.in
+          changes=$(git -C carrier diff --name-only HEAD^ HEAD -- .github)
+          test "$changes" = .github/workflows/pdf-hp1-keyless.yml
+          umask 077
+          mkdir "$RUNNER_TEMP/hp1" "$RUNNER_TEMP/hp1/mock-reports"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - id: provision
+        name: Provision exact public PDF assets
+        working-directory: tested
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          export HF_HOME="$RUNNER_TEMP/hf" HF_HUB_CACHE="$RUNNER_TEMP/hf/hub"
+          printf 'HF_HOME=%s\nHF_HUB_CACHE=%s\n' "$HF_HOME" "$HF_HUB_CACHE" >> "$GITHUB_ENV"
+          sudo apt-get update --error-on=any
+          sudo apt-get install --yes poppler-utils qpdf
+          uv sync --frozen
+          env -u PYTHONPATH .venv/bin/python -B ../carrier/experiments/pdf-hp1-review/controls.py provision
+      - id: controls
+        name: Run matched PDF controls and verify fresh persisted witness
+        working-directory: tested
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          UV_OFFLINE: '1'
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          ALL_PROXY: http://127.0.0.1:9
+          NO_PROXY: ''
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          env -u PYTHONPATH .venv/bin/python -B ../carrier/experiments/pdf-hp1-review/controls.py "$RUNNER_TEMP/hp1"
+      - id: mock
+        name: Prove the one-task mock in an isolated network namespace
+        working-directory: tested
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          sudo -n /usr/bin/unshare --net -- /usr/sbin/runuser -u "$USER" -- \
+            /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+              HP1_CONTROLS="$RUNNER_TEMP/hp1" HP1_TEST_REPORTS="$RUNNER_TEMP/hp1/mock-reports" \
+              "$PWD/.venv/bin/python" -B -m pytest -q --tb=no -p no:cacheprovider \
+              ../carrier/experiments/pdf-hp1-review/test_handoff.py
+      - id: evidence
+        name: Export safe keyless proof even after a failed check
+        if: always() && steps.admission.outcome == 'success'
+        env:
+          ADMISSION: ${{ steps.admission.outcome }}
+          PROVISION: ${{ steps.provision.outcome }}
+          CONTROLS: ${{ steps.controls.outcome }}
+          MOCK: ${{ steps.mock.outcome }}
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY+x}"
+          code=0
+          env -u PYTHONPATH python3 -B carrier/experiments/pdf-hp1-review/export.py \
+            "$RUNNER_TEMP/hp1" "$RUNNER_TEMP/keyless-proof.json" "$ADMISSION" \
+            "${PROVISION:-skipped}" "${CONTROLS:-skipped}" "${MOCK:-skipped}" || code=$?
+          test -s "$RUNNER_TEMP/keyless-proof.json"
+          cat "$RUNNER_TEMP/keyless-proof.json" >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+      - name: Preserve only the keyless proof
+        if: always() && steps.admission.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-pdf-hp1-keyless-${{ github.sha }}
+          path: ${{ runner.temp }}/keyless-proof.json
+          if-no-files-found: error

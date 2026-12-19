@@ -8,7 +8,7 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 
-BASE = "82b8d63c0dc30e975ba42a09149285dfdce8b301"
+from binding import BASE, PDF_SHA, BindingError, source_witness
 
 PINS = (
     ("docling-layout-heron", "main", "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8", 6),
@@ -41,7 +41,7 @@ def snapshots(hub, *, provision=False):
         repo = f"docling-project/{model}"
         if provision:
             if HfApi(token=False).model_info(repo, revision=ref).sha != pin:
-                raise ValueError("A public ref changed from the reviewed revision.")
+                raise ControlFailure("asset_revision")
             snapshot_download(repo, revision=ref, cache_dir=hub, token=False)
         tree = get_cached_repo_tree(repo, revision=pin, cache_dir=hub)
         path = Path(
@@ -56,15 +56,42 @@ def snapshots(hub, *, provision=False):
                 for entry in tree
             )
         ):
-            raise ValueError("A pinned public snapshot is incomplete.")
+            raise ControlFailure("asset_incomplete")
 
 
-PDF_SHA = "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
-IDS = {
-    "source_id": "src_ff36633b67d9dada43df8b2a",
-    "document_id": "doc_533df93ba3fd3c5053cb7ce7",
-    "representation_id": "rep_99a452fa6cbc0e8cb774bd8e",
-}
+STAGES = ("assets", "partial", "complete", "capture", "nist")
+CODES = frozenset(
+    {
+        "asset_revision",
+        "asset_incomplete",
+        "fixture_digest",
+        "partial_diagnostic",
+        "partial_cache_observation",
+        "complete_ingest",
+        "capture_status",
+        "capture_identity",
+        "nist_table",
+        "source_identity",
+        "archive_pdf_digest",
+        "representation_count",
+        "representation_identity",
+        "paragraph_identity",
+        "text_view_identity",
+        "paragraph_bytes",
+        *(f"{stage}_runtime" for stage in STAGES),
+        "not_run",
+    }
+)
+
+
+class ControlFailure(ValueError):
+    """Carry one closed diagnostic code without propagating subprocess output."""
+
+
+def failure_code(error, stage):
+    if isinstance(error, (ControlFailure, BindingError)) and str(error) in CODES:
+        return str(error)
+    return f"{stage}_runtime"
 
 
 def recorded(root, label, result):
@@ -73,11 +100,11 @@ def recorded(root, label, result):
     return sha256(payload).hexdigest()
 
 
-def controls(root, hub):
-    snapshots(hub)
+def paired_controls(root, hub, report, active):
+    active[0] = "partial"
     pdf = Path(RELEASE)
     if sha256(pdf.read_bytes()).hexdigest() != PDF_SHA:
-        raise ValueError("Unexpected public fixture.")
+        raise ControlFailure("fixture_digest")
     partial = root / "partial-hub"
     shutil.copytree(hub, partial, copy_function=os.link, symlinks=True)
     for (model, _ref, pin, _count), omitted in zip(PINS, OMIT, strict=True):
@@ -118,12 +145,13 @@ def controls(root, hub):
         or f"code=pdf_parser_failure failure_type=IncompleteSnapshotError retryable=true sha={BASE}"
         not in diagnostic
     ):
-        raise ValueError("Partial-cache refusal differs.")
+        raise ControlFailure("partial_diagnostic")
     for (model, ref, pin, count), omitted in zip(PINS, OMIT, strict=True):
         if f"{model}@{ref}={pin} cached_files={count - len(omitted)}" not in diagnostic:
-            raise ValueError("Partial-cache observations differ.")
-    report = {
-        "partial_sha256": recorded(
+            raise ControlFailure("partial_cache_observation")
+    report["partial"] = {
+        "status": "passed",
+        "sha256": recorded(
             root,
             "partial-control",
             {
@@ -136,9 +164,10 @@ def controls(root, hub):
                 "tested_sha": BASE,
                 "exit_code": result.returncode,
             },
-        )
+        ),
     }
 
+    active[0] = "complete"
     # Same installed entry point, argument vector and fresh state. Only the
     # cache's completeness changes between the two fixture-profile controls.
     shutil.rmtree(first / "archive")
@@ -150,8 +179,22 @@ def controls(root, hub):
         check=False,
     )
     if complete.returncode:
-        raise ValueError("Matched complete-cache fixture command failed.")
+        raise ControlFailure("complete_ingest")
+    report["complete"] = {
+        "status": "passed",
+        "sha256": recorded(
+            root,
+            "complete-control",
+            {
+                "cache_files": [6, 8],
+                "matched_fixture_exit_code": complete.returncode,
+                "pdf_sha256": PDF_SHA,
+                "tested_sha": BASE,
+            },
+        ),
+    }
     shutil.rmtree(first)
+    active[0] = "capture"
     config = root / "capture" / "run.toml"
     command = (".venv/bin/kotekomi", "--config", str(config))
     subprocess.run((*command, "init"), capture_output=True, check=True)
@@ -161,31 +204,49 @@ def controls(root, hub):
         check=True,
     )
     captured = json.loads(result.stdout)
-    if captured["status"] != "created" or {key: captured.get(key) for key in IDS} != IDS:
-        raise ValueError("Fresh complete-cache capture disagrees with the reviewed source.")
-    report["complete_sha256"] = recorded(
-        root,
-        "complete-control",
-        {
-            **IDS,
-            "cache_files": [6, 8],
-            "exit_code": result.returncode,
-            "pdf_sha256": PDF_SHA,
-            "tested_sha": BASE,
-            "status": "representation_created",
-            "matched_fixture_exit_code": complete.returncode,
-        },
-    )
-    table = subprocess.run(
-        (sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", TABLE),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if table.returncode:
-        raise ValueError("Complete-cache NIST table check failed.")
-    report["nist_table"] = "passed"
-    (root / "pdf-controls.json").write_text(json.dumps(report) + "\n", encoding="utf-8")
+    if captured["status"] != "created":
+        raise ControlFailure("capture_status")
+    from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
+
+    capture = root / "capture"
+    with sqlite_ledger_transaction(capture / "ledger.db", create=False) as ledger:
+        witness, _ = source_witness(ledger, LocalArchiveStore(capture / "archive"))
+    if {key: captured.get(key) for key in ("source_id", "document_id", "representation_id")} != {
+        key: witness[key] for key in ("source_id", "document_id", "representation_id")
+    }:
+        raise ControlFailure("capture_identity")
+    report["capture"] = {
+        "status": "passed",
+        "sha256": recorded(root, "capture-control", witness),
+    }
+
+
+def controls(root, hub):
+    report = {stage: {"status": "not_run", "code": "not_run"} for stage in STAGES}
+    active = ["assets"]
+    try:
+        snapshots(hub)
+        report["assets"] = {"status": "passed"}
+        paired_controls(root, hub, report, active)
+    except Exception as error:
+        report[active[0]] = {"status": "failed", "code": failure_code(error, active[0])}
+    if report["assets"]["status"] == "passed":
+        try:
+            table = subprocess.run(
+                (sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", TABLE),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if table.returncode:
+                raise ControlFailure("nist_table")
+            report["nist"] = {"status": "passed"}
+        except Exception as error:
+            report["nist"] = {"status": "failed", "code": failure_code(error, "nist")}
+    encoded = json.dumps(report, sort_keys=True) + "\n"
+    (root / "pdf-controls.json").write_text(encoded, encoding="utf-8")
+    sys.stdout.write(encoded)
+    return int(any(item["status"] != "passed" for item in report.values()))
 
 
 if __name__ == "__main__":
@@ -196,14 +257,6 @@ if __name__ == "__main__":
         if sys.argv[1] == "provision":
             snapshots(hub, provision=True)
         else:
-            controls(Path(sys.argv[1]), hub)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        safe = type(error).__name__
-        if safe not in {
-            "IncompleteSnapshotError",
-            "ValueError",
-            "FileNotFoundError",
-            "CalledProcessError",
-        }:
-            safe = "setup_error"
-        raise SystemExit(f"Keyless PDF preflight failed ({safe}).") from None
+            raise SystemExit(controls(Path(sys.argv[1]), hub))
+    except Exception as error:
+        raise SystemExit(failure_code(error, "assets")) from None

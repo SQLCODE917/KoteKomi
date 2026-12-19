@@ -3,11 +3,11 @@
 import json
 import os
 import re
-import sys
 from hashlib import sha256
 from pathlib import Path
 
-from controls import BASE, IDS, PDF_SHA, PINS
+from binding import BASE, DOCUMENT, END, PARAGRAPH_SHA, PDF_SHA, SOURCE, START, WITNESS
+from controls import CODES, PINS, STAGES
 
 USD = 100_000_000
 CAP = 30_921_600
@@ -69,6 +69,28 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def valid_witness(data):
+    pinned = {
+        "source_id": SOURCE,
+        "document_id": DOCUMENT,
+        "pdf_sha256": PDF_SHA,
+        "paragraph_range": [START, END],
+        "paragraph_sha256": PARAGRAPH_SHA,
+        "range": [START, START + len(WITNESS)],
+        "text": WITNESS,
+    }
+    names = {"representation_id": "rep_", "node_id": "nod_", "text_view_id": "tvw_"}
+    return (
+        isinstance(data, dict)
+        and set(data) == {*pinned, *names}
+        and all(data[key] == value for key, value in pinned.items())
+        and all(
+            isinstance(data[key], str) and re.fullmatch(prefix + r"[a-z0-9_]{8,90}", data[key])
+            for key, prefix in names.items()
+        )
+    )
+
+
 def control_evidence(root):
     report = read(root / "pdf-controls.json")
     controls = {}
@@ -80,26 +102,34 @@ def control_evidence(root):
             "paragraph_receipt": False,
             "cache_files": [3, 2],
             "exit_code": 1,
+            "pdf_sha256": PDF_SHA,
+            "tested_sha": BASE,
         },
         "complete": {
-            **IDS,
-            "status": "representation_created",
             "matched_fixture_exit_code": 0,
             "cache_files": [6, 8],
-            "exit_code": 0,
+            "pdf_sha256": PDF_SHA,
+            "tested_sha": BASE,
         },
     }
-    for name, fields in expected.items():
-        path = root / f"{name}-control.json"
-        data = read(path)
-        want = {**fields, "pdf_sha256": PDF_SHA, "tested_sha": BASE}
-        digest = sha256(path.read_bytes()).hexdigest()
-        if data != want or report.get(f"{name}_sha256") != digest:
-            raise ValueError("Parser control record is missing or changed.")
-        controls[name] = {"result": want, "sha256": digest}
-    if report.get("nist_table") != "passed":
-        raise ValueError("Missing independent table preflight.")
-    return {**controls, "nist_table": "passed"}
+    for stage in STAGES:
+        item = report[stage]
+        if item["status"] in {"failed", "not_run"} and item["code"] in CODES:
+            controls[stage] = {"status": item["status"], "code": item["code"]}
+            continue
+        if item["status"] != "passed":
+            raise ValueError("Unknown control status.")
+        controls[stage] = {"status": "passed"}
+        if stage in {"partial", "complete", "capture"}:
+            path = root / f"{stage}-control.json"
+            data = read(path)
+            digest = sha256(path.read_bytes()).hexdigest()
+            if item["sha256"] != digest or (
+                not valid_witness(data) if stage == "capture" else data != expected[stage]
+            ):
+                raise ValueError("Parser control record is missing or changed.")
+            controls[stage].update(result=data, sha256=digest)
+    return controls
 
 
 def task_result(task, status):
@@ -172,9 +202,11 @@ def measurement(root):
     )
     if (
         set(observed)
-        != {*numeric, "status", "source_bound", "phase", "category", "exact_input_count", "task"}
-        or type(observed["source_bound"]) is not bool
-        or (not observed["source_bound"] and any(observed[key] for key in numeric))
+        != {*numeric, "status", "source_witness", "phase", "category", "exact_input_count", "task"}
+        or (
+            observed["source_witness"] is not None and not valid_witness(observed["source_witness"])
+        )
+        or (not observed["source_witness"] and any(observed[key] for key in numeric))
         or any(type(observed[key]) is not int or observed[key] < 0 for key in numeric)
         or not observed["completed"] <= observed["generation_requests"] <= 1
         or not observed["count_requests"] <= 12
@@ -222,7 +254,8 @@ def export(root, output, carrier, measure_outcome):
     except (OSError, ValueError, KeyError, TypeError):
         observed = None
     result = {
-        "record": "public_pdf_hp1_smoke",
+        "record": "public_pdf_hp1_keyless_mock",
+        "external_provider_requests": 0,
         "status": observed["status"]
         if observed
         else (
@@ -236,17 +269,7 @@ def export(root, output, carrier, measure_outcome):
         "quote_evaluated": False,
         "specialists_used": [],
         "pinned_docling_revisions": {model: revision for model, _ref, revision, _count in PINS},
-        "source_witness": {
-            **IDS,
-            "pdf_sha256": PDF_SHA,
-            "node_id": "nod_99a452fa6cbc0e8cb774bd8e_0015",
-            "text_view_id": "tvw_99a452fa6cbc0e8cb774bd8e_logical",
-            "paragraph_range": [1613, 1798],
-            "range": [1613, 1624],
-            "text": "HealthyJoCo",
-        }
-        if observed and observed["source_bound"]
-        else None,
+        "source_witness": observed["source_witness"] if observed else None,
         "controls": controls,
         "measurement": observed,
         "actual_billed_usd": None,
@@ -262,10 +285,98 @@ def export(root, output, carrier, measure_outcome):
     return result
 
 
+def publish_keyless(root, output, carrier, run_id, statuses):
+    """Keep individual controls and closed execution codes after a failed step."""
+    if "OPENAI_API_KEY" in os.environ or not re.fullmatch(r"[a-f0-9]{40}", carrier):
+        raise ValueError("Keyless export required.")
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise ValueError("Missing run identity.")
+    phases = ("admission", "provision", "controls", "mock")
+    if len(statuses) != len(phases) or any(
+        item not in {"success", "failure", "cancelled", "skipped"} for item in statuses
+    ):
+        raise ValueError("Unrecognized keyless workflow outcomes.")
+    try:
+        controls = control_evidence(root)
+    except (OSError, ValueError, KeyError, TypeError):
+        controls = None
+    names = (
+        "success",
+        "omission",
+        "abstain",
+        "token-failure",
+        "invalid-generation",
+        "second-generation",
+    )
+    cases = {}
+    for name in names:
+        try:
+            case = read(root / "mock-reports" / f"mock-{name}.json")
+            if (
+                case["record"] != "public_pdf_hp1_keyless_mock"
+                or case["external_provider_requests"] != 0
+            ):
+                raise ValueError("Unexpected mock record.")
+            measure = case["measurement"]
+            cases[name] = {
+                "status": case["status"],
+                "measurement": measure,
+                "source_witness": case["source_witness"],
+            }
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    first_failure = next(
+        (
+            f"{phase}_failed"
+            for phase, state in zip(phases, statuses, strict=True)
+            if state != "success"
+        ),
+        None,
+    )
+    if first_failure == "controls_failed" and controls is not None:
+        first_failure = next(
+            (controls[stage]["code"] for stage in STAGES if controls[stage]["status"] == "failed"),
+            first_failure,
+        )
+    if first_failure is None and (
+        controls is None
+        or any(control["status"] != "passed" for control in controls.values())
+        or set(cases) != set(names)
+    ):
+        first_failure = "proof_incomplete"
+    output.write_text(
+        json.dumps(
+            {
+                "record": "public_pdf_hp1_keyless_proof",
+                "tested_sha": BASE,
+                "runner_sha": carrier,
+                "run_id": run_id,
+                "status": "passed" if first_failure is None else "failed",
+                "step_outcomes": dict(zip(phases, statuses, strict=True)),
+                "first_failure": first_failure,
+                "controls": controls,
+                "mock_cases": cases,
+                "external_provider_requests": 0,
+                "quote_evaluated": False,
+                "specialists_used": [],
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return int(first_failure is not None)
+
+
 if __name__ == "__main__":
-    export(
-        Path(sys.argv[1]),
-        Path(sys.argv[2]),
-        os.environ["GITHUB_SHA"],
-        os.environ["MEASUREMENT_OUTCOME"],
+    import sys
+
+    raise SystemExit(
+        publish_keyless(
+            Path(sys.argv[1]),
+            Path(sys.argv[2]),
+            os.environ["GITHUB_SHA"],
+            os.environ["GITHUB_RUN_ID"],
+            sys.argv[3:],
+        )
     )

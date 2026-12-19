@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,17 +26,16 @@ def load(name):
     return module
 
 
-def launcher():
-    template = (DIRECTORY / "workflow.yml.in").read_text(encoding="utf-8")
-    raw = template.split("          # Begin exact Python launcher\n", 1)[1].split(
-        "          PY\n", 1
-    )[0]
-    scope = {"__name__": "hp1_exact_workflow"}
-    exec(
-        compile("\n".join(line[10:] for line in raw.splitlines()), "hp1_exact_workflow", "exec"),
-        scope,
-    )
-    return scope
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.syspath_prepend(str(DIRECTORY))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("Network is disabled for mock proof.")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
 
 
 @pytest.fixture
@@ -45,7 +45,12 @@ def state(monkeypatch):
     with TemporaryDirectory() as directory:
         root = Path(directory)
         shutil.copytree(source / "capture", root / "capture")
-        for name in ("pdf-controls.json", "partial-control.json", "complete-control.json"):
+        for name in (
+            "pdf-controls.json",
+            "partial-control.json",
+            "complete-control.json",
+            "capture-control.json",
+        ):
             shutil.copyfile(source / name, root / name)
         yield root
 
@@ -66,10 +71,14 @@ def state(monkeypatch):
         "too-long",
         "bad-controls",
         "wrong-source",
+        "changed-bytes",
+        "same-span-wrong-source",
+        "same-span-changed-text",
+        "nonmock-transport",
     ],
 )
 def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
-    scope = launcher()
+    scope = vars(load("mock_hp1"))
     monkeypatch.setitem(sys.modules, "controls", load("controls"))
     worker_export = load("export").export
     trace = []
@@ -126,8 +135,8 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
     if mode == "second-generation":
         original = scope["proposal"]
 
-        def twice(checkout, ledger, archive, runtime, paragraph):
-            first = original(checkout, ledger, archive, runtime, paragraph)
+        def twice(checkout, ledger, archive, runtime, binding, paragraph):
+            first = original(checkout, ledger, archive, runtime, binding, paragraph)
             try:
                 asyncio.run(runtime._send("/responses", trace[-1][1]))
             except scope["ModelRuntimeResponseError"]:
@@ -139,13 +148,53 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         (state / "partial-control.json").write_text("changed")
     if mode == "wrong-source":
         next((state / "capture/archive/sources/raw").glob("blb_510e*.bin")).unlink()
+    if mode == "changed-bytes":
+        next((state / "capture/archive/sources/raw").glob("blb_510e*.bin")).write_bytes(
+            b"wrong PDF"
+        )
+    if mode in {"same-span-wrong-source", "same-span-changed-text"}:
+        from hashlib import sha256
+
+        from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
+        if mode == "same-span-wrong-source":
+            fetch = SQLiteLedgerRepository.get_document
+
+            def foreign_source(ledger, record_id):
+                document = fetch(ledger, record_id)
+                return type(document).model_validate(
+                    {**document.model_dump(), "source_id": "src_" + "a" * 24}
+                )
+
+            monkeypatch.setattr(SQLiteLedgerRepository, "get_document", foreign_source)
+        else:
+            fetch = SQLiteLedgerRepository.get_document_representation_bundle
+
+            def changed_text(ledger, record_id):
+                bundle = fetch(ledger, record_id)
+                views = []
+                for view in bundle.text_views:
+                    if view.kind.value == "logical":
+                        text = view.text[:1797] + "!" + view.text[1798:]
+                        view = type(view).model_validate(
+                            {
+                                **view.model_dump(),
+                                "text": text,
+                                "content_digest": sha256(text.encode()).hexdigest(),
+                            }
+                        )
+                    views.append(view)
+                return bundle.model_copy(update={"text_views": tuple(views)})
+
+            monkeypatch.setattr(
+                SQLiteLedgerRepository, "get_document_representation_bundle", changed_text
+            )
     if mode == "unsupported-context":
         monkeypatch.setattr(scope["provider"], "_CONTEXT_LIMIT", 399_999)
-    transport = httpx.MockTransport(respond)
+    transport = httpx.MockTransport(respond) if mode != "nonmock-transport" else None
     code = scope["run"](
         Path.cwd(),
         state / "capture",
-        "mock-only-key",
         cap=scope["CAP"] - 1 if mode == "denied" else scope["CAP"],
         transport=transport,
     )
@@ -165,6 +214,10 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         "too-long": ("task_preflight_refused", 0, None, 0),
         "bad-controls": ("admission_denied", 0, None, 0),
         "wrong-source": ("source_refused", 0, None, 0),
+        "changed-bytes": ("source_refused", 0, None, 0),
+        "same-span-wrong-source": ("source_refused", 0, None, 0),
+        "same-span-changed-text": ("source_refused", 0, None, 0),
+        "nonmock-transport": ("admission_denied", 0, None, 0),
     }[mode]
     measure = result["measurement"]
     assert (
@@ -177,7 +230,7 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
     assert measure["count_requests"] == sum(path.endswith("input_tokens") for path, _ in trace)
     assert len(trace) <= 13
     assert result["actual_billed_usd"] is None
-    assert result["tested_sha"] == scope["BASE"] and result["runner_sha"] == SHA
+    assert result["tested_sha"] == load("binding").BASE and result["runner_sha"] == SHA
     assert result["scope"] == "one_normal_hp1_mention_occurrence_proposal"
     assert result["specialists_used"] == [] and not result["quote_evaluated"]
     content = output.read_text()
@@ -186,7 +239,10 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         if mode == "bad-controls":
             assert result["controls"] is None
             break
-        assert result["controls"][field]["sha256"] == scope["CONTROL_DIGESTS"][field]
+        assert (
+            result["controls"][field]["sha256"]
+            == json.loads((state / "pdf-controls.json").read_text())[field]["sha256"]
+        )
     if mode in {"denied", "unsupported-context", "bad-controls", "wrong-source"}:
         assert not trace
     if mode in {"success", "omission", "bad-span", "abstain"}:
@@ -222,64 +278,58 @@ def test_actual_task_to_worker_artifact(state, mode, monkeypatch):
         assert "OPENAI_API_KEY" not in os.environ
         shutil.copyfile(output, Path(proof) / f"mock-{mode}.json")
     old = len(trace)
-    assert scope["run"](Path.cwd(), state / "capture", "mock-only-key", transport=transport) == 1
+    assert scope["run"](Path.cwd(), state / "capture", transport=transport) == 1
     assert len(trace) == old
 
 
-@pytest.mark.parametrize(
-    "fault", [None, "rerun", "forced", "wrong_checkout", "extra_path", "workflow_bytes"]
-)
-def test_guard_refuses_unreviewed_transition(fault, monkeypatch):
-    guard = load("guard")
+@pytest.mark.parametrize("stage", ["assets", "partial", "complete", "capture", "nist"])
+def test_unexpected_errors_have_closed_phase_codes(stage, tmp_path, monkeypatch):
+    control = load("controls")
 
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    head, parent = "b" * 40, "c" * 40
-    checkout, carrier = Path("tested"), Path("carrier")
-    template = (DIRECTORY / "workflow.yml.in").read_bytes()
-    active = template.replace(guard.MARKER, parent.encode())
+    def fail(*args, **kwargs):
+        raise RuntimeError("untrusted exception body")
 
-    def git(root, *args):
-        if args == ("rev-parse", "HEAD"):
-            return (
-                head if root == carrier else "d" * 40 if fault == "wrong_checkout" else guard.BASE
-            ).encode()
-        if args[:1] == ("status",):
-            return b""
-        if args[:3] == ("show", "-s", "--format=%P"):
-            return (parent if args[-1] == head else guard.BASE).encode()
-        if args[:1] == ("diff",) and args[-1] == head:
-            extra = "M\tpyproject.toml\n" if fault == "extra_path" else ""
-            return f"A\t{guard.WORKFLOW}\n{extra}".encode()
-        if args[:1] == ("diff",):
-            return "\n".join(f"A\t{guard.DIRECTORY}/{file}" for file in guard.SUPPORT).encode()
-        if args[-1] == f"{head}:{guard.WORKFLOW}":
-            return active + (b"# changed" if fault == "workflow_bytes" else b"")
-        if args[-1] == f"{parent}:{guard.TEMPLATE}":
-            return template
-        raise AssertionError(args)
-
-    monkeypatch.setattr(guard, "git", git)
-    event = {
-        "ref": guard.REF,
-        "before": parent,
-        "after": head,
-        "created": False,
-        "deleted": False,
-        "forced": fault == "forced",
-    }
-    args = (
-        checkout,
-        carrier,
-        parent,
-        head,
-        event,
-        "SQLCODE917/KoteKomi",
-        guard.REF,
-        "push",
-        "2" if fault == "rerun" else "1",
-    )
-    if fault:
-        with pytest.raises(ValueError):
-            guard.check(*args)
+    if stage == "assets":
+        monkeypatch.setattr(control, "snapshots", fail)
     else:
-        guard.check(*args)
+        monkeypatch.setattr(control, "snapshots", lambda *_: None)
+
+        def paired(root, hub, report, active):
+            if stage == "nist":
+                for name in ("partial", "complete", "capture"):
+                    report[name] = {"status": "passed"}
+            else:
+                active[0] = stage
+                fail()
+
+        monkeypatch.setattr(control, "paired_controls", paired)
+        if stage == "nist":
+            monkeypatch.setattr(control.subprocess, "run", fail)
+        else:
+            from types import SimpleNamespace
+
+            monkeypatch.setattr(
+                control,
+                "subprocess",
+                SimpleNamespace(run=lambda *args, **kwargs: SimpleNamespace(returncode=0)),
+            )
+    assert control.controls(tmp_path, tmp_path) == 1
+    raw = (tmp_path / "pdf-controls.json").read_text()
+    assert json.loads(raw)[stage] == {"status": "failed", "code": f"{stage}_runtime"}
+    assert "untrusted" not in raw
+
+
+def test_failed_capture_preserves_independent_parser_results(state, monkeypatch):
+    monkeypatch.setitem(sys.modules, "controls", load("controls"))
+    publish = load("export").publish_keyless
+    report_path = state / "pdf-controls.json"
+    report = json.loads(report_path.read_text())
+    report["capture"] = {"status": "failed", "code": "paragraph_bytes"}
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    output = state / "proof.json"
+    assert publish(state, output, SHA, "1", ["success", "success", "failure", "skipped"]) == 1
+    proof = json.loads(output.read_text())
+    assert proof["first_failure"] == "paragraph_bytes"
+    for stage in ("partial", "complete", "nist"):
+        assert proof["controls"][stage]["status"] == "passed"
+    assert proof["mock_cases"] == {} and proof["external_provider_requests"] == 0
