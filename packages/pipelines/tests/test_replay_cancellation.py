@@ -33,6 +33,7 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
+    CompositionFailure,
     FinishedEvent,
     IngestionProcessRequest,
     IngestionProcessResult,
@@ -143,6 +144,32 @@ def wrong_run_worker(request: IngestionProcessRequest, connection: Connection) -
     connection.close()
 
 
+def captured_composition_failure_worker(
+    foreign_run_id: str | None, request: IngestionProcessRequest, connection: Connection
+) -> None:
+    err = io.StringIO()
+    code = ingest_user_file(
+        config_path=Path(request.config_path),
+        source_file_path=Path(request.source_path),
+        source_url=request.source_url,
+        ingestion_run_id_factory=AssignedIngestionRunIdFactory(request.ingestion_run_id),
+        stdout=io.StringIO(),
+        stderr=err,
+    )
+    assert code == 0, err.getvalue()
+    send_event(
+        connection,
+        FinishedEvent(
+            code=0,
+            composition_failure=CompositionFailure(
+                ingestion_run_id=foreign_run_id or request.ingestion_run_id,
+                diagnostic="fixture composition outage",
+            ),
+        ),
+    )
+    connection.close()
+
+
 def terminal_failure_worker(request: IngestionProcessRequest, connection: Connection) -> None:
     start_worker_run(request)
     send_event(connection, TextEvent(text="Unexpected runtime failure", is_error=True))
@@ -202,7 +229,11 @@ def retained_process_root(fresh_process_root: Path, retained_process_seed: Path)
 
 
 def controller(
-    root: Path, *, ledger_path: Path | None = None, source_path: Path | None = None
+    root: Path,
+    *,
+    ledger_path: Path | None = None,
+    source_path: Path | None = None,
+    source_url: str = "https://example.test/source",
 ) -> IngestionProcess:
     from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 
@@ -214,7 +245,7 @@ def controller(
     process = IngestionProcess(
         config_path=str(root / "kotekomi.toml"),
         source_path=str(source_path or root / "source.md"),
-        source_url="https://example.test/source",
+        source_url=source_url,
         ledger_path=str(ledger_path),
         paragraph_ordinal=None,
         worker=run_ingestion_worker,
@@ -258,6 +289,41 @@ def test_worker_refuses_snapshot_from_another_run(fresh_process_root: Path) -> N
     assert snapshots == []
     assert process.process is None
     assert not (fresh_process_root / "kotekomi.db").exists()
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["assigned-run", "other-captured-run"])
+def test_terminal_composition_failure_is_bound_to_the_worker_run(
+    retained_process_root: Path, foreign: bool
+) -> None:
+    root = retained_process_root
+    ledger_path = root / "kotekomi.db"
+    source = root / "new.md"
+    source.write_text("# Another Source\n\nIndependent deposited evidence.\n")
+    process = controller(root, source_path=source, source_url="https://example.test/new")
+    run_id = process.request.ingestion_run_id
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (prior,) = ledger.list_ingestion_runs()
+    assert prior.status is IngestionRunStatus.CAPTURED and prior.id != run_id
+    process.worker = partial(captured_composition_failure_worker, prior.id if foreign else None)
+
+    if foreign:
+        with pytest.raises(
+            RuntimeError, match="Composition failure belongs to another IngestionRun"
+        ):
+            process.run(lambda _: None, io.StringIO(), io.StringIO())
+    else:
+        result = process.run(lambda _: None, io.StringIO(), io.StringIO())
+        assert isinstance(result, IngestionProcessResult)
+        assert result == 0
+        assert result.finished.composition_failure == CompositionFailure(
+            ingestion_run_id=run_id, diagnostic="fixture composition outage"
+        )
+
+    assert process.process is None
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        assert ledger.get_ingestion_run(prior.id) == prior
+        captured = ledger.get_ingestion_run(run_id)
+        assert captured is not None and captured.status is IngestionRunStatus.CAPTURED
 
 
 def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_root: Path) -> None:

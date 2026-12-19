@@ -159,6 +159,14 @@ class IngestionProcess:
                     stream = err if event.is_error else out
                     stream.write(event.text + "\n")
                 else:
+                    failure = event.composition_failure
+                    if (
+                        failure is not None
+                        and failure.ingestion_run_id != self.request.ingestion_run_id
+                    ):
+                        raise RuntimeError(
+                            "Ingestion worker Composition failure belongs to another IngestionRun."
+                        )
                     terminal = event
                     return IngestionProcessResult(event)
             return INTERRUPTED_EXIT_CODE
