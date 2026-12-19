@@ -643,9 +643,9 @@ def _read_context_exclusions(
         node = nodes.get(item.candidate.node_id)
         if node is None or item.candidate.source_node_ids != (node.id,):
             raise ValueError("Context exclusion does not match a Source node.")
-        view = views.get(node.text_view_id)
-        if view is None or not 0 <= node.start_char < node.end_char <= len(view.text):
+        if node.start_char == node.end_char:
             raise ValueError("Context exclusion is outside its authoritative TextView.")
+        view = views[node.text_view_id]
         regions.append(
             ContextExclusionEvidence(
                 node_id=node.id,

@@ -471,7 +471,6 @@ def test_paragraph_reports_saved_context_exclusions(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
     state = tmp_path / "state"
@@ -489,12 +488,13 @@ def test_paragraph_reports_saved_context_exclusions(
     ).context_manifest_id
     with sqlite_ledger_transaction(ledger_path, create=False) as repository:
         (run,) = repository.list_ingestion_runs()
-        manifest = load_context_manifest(manifest_id, repository)
-        sibling = load_context_manifest(sibling_id, repository)
-        assert manifest.id != sibling.id
-        assert len(manifest.excluded_candidates) == len(sibling.excluded_candidates) == 2
         bundle = repository.get_document_representation_bundle(coverage.representation_id)
         assert bundle is not None
+        manifest = load_context_manifest(manifest_id, repository, verified_bundle=bundle)
+        sibling = load_context_manifest(sibling_id, repository, verified_bundle=bundle)
+    assert first.paragraph_node_id != second.paragraph_node_id
+    assert manifest.id != sibling.id
+    assert len(manifest.excluded_candidates) == len(sibling.excluded_candidates) == 2
     nodes = {node.id: node for node in bundle.nodes}
     views = {view.id: view for view in bundle.text_views}
     args = [
@@ -535,17 +535,25 @@ def test_paragraph_reports_saved_context_exclusions(
             "text": views[node.text_view_id].text[node.start_char : node.end_char],
         }
 
-    read = SQLiteLedgerRepository.get_context_manifest_artifact
-
-    def misfiled(repository: SQLiteLedgerRepository, record_id: str):
-        return read(repository, sibling_id if record_id == manifest_id else record_id)
-
-    monkeypatch.setattr(SQLiteLedgerRepository, "get_context_manifest_artifact", misfiled)
+    assert ledger_path.read_bytes() == before
+    with sqlite3.connect(ledger_path) as connection:
+        (guard_sql,) = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE name = 'immutable_context_manifest_artifacts_no_update'"
+        ).fetchone()
+        connection.execute("DROP TRIGGER immutable_context_manifest_artifacts_no_update")
+        connection.execute(
+            "UPDATE context_manifest_artifacts SET payload_json = "
+            "(SELECT payload_json FROM context_manifest_artifacts WHERE id = ?) WHERE id = ?",
+            (sibling_id, manifest_id),
+        )
+        connection.execute(guard_sql)
+    misfiled_state = ledger_path.read_bytes()
     assert main([*args, "--context-exclusions"]) == 1
     refused = capsys.readouterr()
     assert not refused.out
     assert "ContextManifest artifact does not match the requested ID" in refused.err
-    assert ledger_path.read_bytes() == before
+    assert ledger_path.read_bytes() == misfiled_state
     assert receipt_path.read_bytes() == first_raw
 
 
