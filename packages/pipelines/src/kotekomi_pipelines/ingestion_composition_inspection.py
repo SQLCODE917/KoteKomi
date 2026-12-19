@@ -125,7 +125,7 @@ def inspect_composition_outcomes(
                         source_id=run.source_id,
                         document_id=run.document_id,
                         proposals=proposals,
-                        accepted=ledger.get_assertion(assertion.id),
+                        get_assertion=ledger.get_assertion,
                     ),
                 )
                 for row, assertion in resolved

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
@@ -129,7 +130,7 @@ def composition_review_evidence(
     source_id: str | None,
     document_id: str | None,
     proposals: tuple[ProposedChange, ...],
-    accepted: Assertion | None = None,
+    get_assertion: Callable[[str], Assertion | None] | None = None,
 ) -> CompositionReviewEvidence:
     """Attach only review evidence for this precise claim and document."""
     if document_id is None or assertion.source_ids != (source_id,):
@@ -146,14 +147,8 @@ def composition_review_evidence(
         and change.proposed_json.get("record") == expected
     )
     accepted_id = None
-    if (
-        accepted is not None
-        and accepted.id == assertion.id
-        and accepted.status is not AssertionStatus.PROPOSED
-        and accepted.source_ids == assertion.source_ids
-        and accepted.evidence_target_ids == assertion.evidence_target_ids
-    ):
-        binding = accepted.model_dump(
+    if get_assertion is not None and matches:
+        binding = assertion.model_dump(
             mode="json", include={"id", "source_ids", "evidence_target_ids"}
         )
         if any(
@@ -162,7 +157,15 @@ def composition_review_evidence(
             and all(change.accepted_json.get(field) == value for field, value in binding.items())
             for change in matches
         ):
-            accepted_id = accepted.id
+            accepted = get_assertion(assertion.id)
+            if (
+                accepted is not None
+                and accepted.id == assertion.id
+                and accepted.status is not AssertionStatus.PROPOSED
+                and accepted.source_ids == assertion.source_ids
+                and accepted.evidence_target_ids == assertion.evidence_target_ids
+            ):
+                accepted_id = accepted.id
     return CompositionReviewEvidence(
         tuple(CompositionProposalReview(change.id, change.review_status) for change in matches),
         accepted_id,
