@@ -109,6 +109,10 @@ Point it at an existing state root.
 uv run kotekomi-live-replay --state-root <state-root>
 ```
 
+Plain replay (`--plain` or output without a terminal) prepares the display before printing,
+then applies any requested `--delay` between phase results. Use Live Ingestion to see
+progress while ingestion runs.
+
 `--state-root` selects that directory's `kotekomi.db`. Replay uses the Archive from
 `--config` or the state's `kotekomi.toml` when the configuration resolves to that Ledger.
 Without a matching configuration, replay uses the sibling `archive/`.
@@ -118,9 +122,8 @@ A missing configured Archive is an error.
 coverage. While the original worker is running, reopen one paragraph with
 `--ingestion-run <igr_...> --paragraph <n>` after the Archive publishes its receipt and the
 Ledger commits the Run's receipt link.
-That read opens the verified paragraph directly. A positive `--delay` plays its saved
-phases in sequence. The original terminal still owns its worker and quitting that
-terminal cancels unfinished ingestion.
+That read opens the verified paragraph directly. The original terminal still owns its
+worker and quitting that terminal cancels unfinished ingestion.
 
 After document closure, `kotekomi ingestions paragraph <igr_...> --node <nod_...>` verifies
 Run membership through the paragraph receipt. Before closure, add
