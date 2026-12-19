@@ -38,19 +38,7 @@ class CompositionOutcomeStore:
 
     def save(self, record: EventCompositionRecord) -> None:
         """Replace one record atomically so a reader sees a complete file."""
-        path = self._path(record.event_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = record.model_dump_json(indent=2)
-        handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+        self.save_at(self._path(record.event_id), record)
 
     def save_at(self, path: Path, record: EventCompositionRecord) -> None:
         """Replace one explicit file atomically with one validated record."""

@@ -63,7 +63,7 @@ def test_ingestion_recomposition_and_replay_share_one_store(tmp_path: Path) -> N
     """ISC-03-A: saving and reading through the Adapter round-trips one record."""
     store = CompositionOutcomeStore(tmp_path / "composition-outcomes")
     store.save(_held("AHE-001"))
-    store.save(_composed("AHE-002"))
+    store.save_at(store.root / "AHE-002.json", _composed("AHE-002"))
 
     held = store.load("AHE-001")
     assert (held.event_id, held.status, held.hold_reason) == (
@@ -93,13 +93,21 @@ def test_interrupted_replacement_preserves_the_previous_record(
     """ISC-03-B: a reader observes the previous complete record after a failure."""
     store = CompositionOutcomeStore(tmp_path / "composition-outcomes")
     store.save(_held("AHE-001"))
+    path = store.root / "AHE-001.json"
+    previous = path.read_bytes()
+    replacement = _composed("AHE-001")
 
     def fail_replace(source: object, destination: object) -> None:
         raise OSError("simulated replacement failure")
 
     monkeypatch.setattr("kotekomi_adapters.composition_outcome_store.os.replace", fail_replace)
-    with pytest.raises(OSError):
-        store.save(_composed("AHE-001"))
+    with pytest.raises(OSError, match="simulated replacement failure"):
+        store.save(replacement)
+    assert path.read_bytes() == previous
+
+    with pytest.raises(OSError, match="simulated replacement failure"):
+        store.save_at(path, replacement)
+    assert path.read_bytes() == previous
 
     assert store.load("AHE-001") == _held("AHE-001")
     leftovers = sorted(path.name for path in store.root.iterdir())
