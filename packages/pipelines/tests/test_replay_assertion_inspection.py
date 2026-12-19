@@ -130,6 +130,8 @@ def reviewed_profile(status: ReviewStatus = ReviewStatus.PENDING) -> ParagraphAn
     proposal = ProposedChange(
         id="pcg_inspection",
         review_status=status,
+        source_id=assertion.source_ids[0],
+        document_id="doc_inspection",
         proposed_json={
             "record_type": "Assertion",
             "stable_label": assertion.id,
@@ -137,7 +139,10 @@ def reviewed_profile(status: ReviewStatus = ReviewStatus.PENDING) -> ParagraphAn
         },
     )
     annotation = enrich_composition_annotation(
-        annotation, subject=Organization(id="org_us", name="United States"), proposals=(proposal,)
+        annotation,
+        subject=Organization(id="org_us", name="United States"),
+        proposals=(proposal,),
+        document_id="doc_inspection",
     )
     return replace(
         profile,

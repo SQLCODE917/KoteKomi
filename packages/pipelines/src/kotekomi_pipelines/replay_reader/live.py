@@ -111,6 +111,11 @@ def create_inspection_session(
             enriched: list[CompositionAnnotation] = []
             for item in annotations:
                 subject = None
+                evidence = None
+                if item.assertion is not None and len(item.assertion.evidence_target_ids) == 1:
+                    evidence = repository.get_evidence_target(item.assertion.evidence_target_ids[0])
+                    if evidence is not None and evidence.source_id not in item.assertion.source_ids:
+                        evidence = None
                 identity = None if item.assertion is None else item.assertion.subject_entity_id
                 if identity is not None:
                     if identity.startswith("act_"):
@@ -120,7 +125,12 @@ def create_inspection_session(
                     else:
                         raise ValueError("Unsupported subject kind in composed inspection.")
                 enriched.append(
-                    enrich_composition_annotation(item, subject=subject, proposals=proposals)
+                    enrich_composition_annotation(
+                        item,
+                        subject=subject,
+                        proposals=proposals,
+                        document_id=None if evidence is None else evidence.document_id,
+                    )
                 )
             return tuple(enriched)
 

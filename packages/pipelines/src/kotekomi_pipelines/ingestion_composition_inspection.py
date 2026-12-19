@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import EventCompositionRecord, EventCompositionStatus
 from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
+    CompositionReviewEvidence,
     CompositionSourceDigestMismatchError,
     EventCompositionBinding,
+    composition_review_evidence,
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
+from kotekomi_domain import Assertion
 from pydantic import ValidationError
 
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
@@ -44,6 +48,7 @@ class CompositionOutcomeRow:
     paragraphs: tuple[int, ...]
     hold_reason: str | None = None
     diagnostic: str | None = None
+    review: CompositionReviewEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -71,9 +76,16 @@ def inspect_composition_outcomes(
     input: InspectCompositionOutcomesInput,
 ) -> InspectCompositionOutcomesResult:
     """Report current saved outcomes for the selected run's realized Events."""
-    paragraphs = load_ingestion_run_inputs(
-        input.ledger_path, input.archive_path, ingestion_run_id=input.ingestion_run_id
-    )
+    with sqlite_ledger_transaction(input.ledger_path, create=False) as ledger:
+        paragraphs = load_ingestion_run_inputs(
+            input.ledger_path,
+            input.archive_path,
+            ingestion_run_id=input.ingestion_run_id,
+            ledger=ledger,
+        )
+        run = ledger.get_ingestion_run(input.ingestion_run_id)
+    if run is None:
+        raise ValueError("The selected ingestion run is missing.")
     evidence_by_event = realized_event_evidence(
         (
             paragraph.ordinal + 1,
@@ -93,20 +105,38 @@ def inspect_composition_outcomes(
         for paragraph in paragraphs
     )
     store = CompositionOutcomeStore(input.ledger_path.parent / "composition-outcomes")
-    rows = tuple(
-        sorted(
-            (
-                _resolve_outcome(event_id=event_id, evidence=evidence, load=store.load)
-                for event_id, evidence in evidence_by_event.items()
-            ),
-            key=lambda row: (row.paragraphs, row.event_id),
-        )
+    resolved = [
+        _resolve_outcome(event_id=event_id, evidence=evidence, load=store.load)
+        for event_id, evidence in evidence_by_event.items()
+    ]
+    assertion_ids = tuple(
+        dict.fromkeys(assertion.id for _, assertion in resolved if assertion is not None)
     )
+    if assertion_ids:
+        with sqlite_ledger_transaction(input.ledger_path, create=False) as ledger:
+            proposals = ledger.list_proposed_changes_for_stable_labels(assertion_ids)
+            rows = [
+                row
+                if assertion is None
+                else replace(
+                    row,
+                    review=composition_review_evidence(
+                        assertion,
+                        source_id=run.source_id,
+                        document_id=run.document_id,
+                        proposals=proposals,
+                        accepted=ledger.get_assertion(assertion.id),
+                    ),
+                )
+                for row, assertion in resolved
+            ]
+    else:
+        rows = [row for row, _ in resolved]
     return InspectCompositionOutcomesResult(
         ingestion_run_id=input.ingestion_run_id,
         total_events=len(rows),
         counts={status: sum(1 for row in rows if row.status == status) for status in _STATUSES},
-        rows=rows,
+        rows=tuple(sorted(rows, key=lambda row: (row.paragraphs, row.event_id))),
     )
 
 
@@ -115,32 +145,32 @@ def _resolve_outcome(
     event_id: str,
     evidence: tuple[EventEvidence, ...],
     load: Callable[[str], EventCompositionRecord],
-) -> CompositionOutcomeRow:
+) -> tuple[CompositionOutcomeRow, Assertion | None]:
     """Resolve one Event from exactly one retained evidence set."""
     paragraphs = tuple(sorted({paragraph for paragraph, _digest in evidence}))
     if len(evidence) != 1:
-        return _invalid(event_id, paragraphs, "conflicting paragraph evidence")
+        return _invalid(event_id, paragraphs, "conflicting paragraph evidence"), None
     try:
         record = load(event_id)
     except FileNotFoundError:
-        return CompositionOutcomeRow(event_id, "missing", paragraphs)
+        return CompositionOutcomeRow(event_id, "missing", paragraphs), None
     except OSError:
-        return _invalid(event_id, paragraphs, "outcome is unreadable")
+        return _invalid(event_id, paragraphs, "outcome is unreadable"), None
     except ValidationError:
-        return _invalid(event_id, paragraphs, "outcome is malformed")
+        return _invalid(event_id, paragraphs, "outcome is malformed"), None
     binding = EventCompositionBinding(event_id, evidence[0][1])
     try:
         binding.verify(event_id=record.event_id, source_text_sha256=record.source_text_sha256)
     except CompositionEventMismatchError:
-        return _invalid(event_id, paragraphs, "Event ID differs from its file name")
+        return _invalid(event_id, paragraphs, "Event ID differs from its file name"), None
     except CompositionSourceDigestMismatchError:
-        return _invalid(event_id, paragraphs, "source text digest differs from the paragraph")
+        return _invalid(event_id, paragraphs, "source text digest differs from the paragraph"), None
     if record.status is EventCompositionStatus.HELD:
         assert record.hold_reason is not None
-        return CompositionOutcomeRow(event_id, "held", paragraphs, record.hold_reason)
+        return CompositionOutcomeRow(event_id, "held", paragraphs, record.hold_reason), None
     if record.status is EventCompositionStatus.COMPOSED:
-        return CompositionOutcomeRow(event_id, "composed", paragraphs)
-    return _invalid(event_id, paragraphs, "unsupported outcome status")
+        return CompositionOutcomeRow(event_id, "composed", paragraphs), record.assertion
+    return _invalid(event_id, paragraphs, "unsupported outcome status"), None
 
 
 def _invalid(event_id: str, paragraphs: tuple[int, ...], diagnostic: str) -> CompositionOutcomeRow:

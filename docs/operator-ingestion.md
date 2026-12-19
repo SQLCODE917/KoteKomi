@@ -91,6 +91,10 @@ the error stream and never changes the ingestion exit code.
 A composition outcome is either a hold with a hold reason or a composed Assertion with
 supporting spans.
 
+`kotekomi ingestions composition <run>` reports proposal review separately from the saved composition status.
+A composed row shows any proposal that matches its Source, Document and exact Assertion evidence.
+An accepted Assertion ID appears only when the matching review and the canonical Ledger record carry that evidence.
+
 In a copied paragraph summary, an artifact handle uses the `archive/` namespace.
 If the summary includes `context.archive_root`, resolve the part after `archive/`
 under that configured Archive. Otherwise, resolve the full handle under

@@ -43,6 +43,7 @@ from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
     CompositionSourceDigestMismatchError,
     EventCompositionBinding,
+    composition_assertion_proposal,
 )
 from kotekomi_application.coordinated_subjects import SubjectMember, explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
@@ -82,7 +83,6 @@ from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
     EventConstructionReview,
-    ProposedAssertion,
     ProposedChange,
     TextView,
 )
@@ -699,22 +699,7 @@ def recompose_reviewed_event(
 def _proposal_payload(
     assertion: Assertion, review: EventConstructionReview, validation_attempt_id: str
 ) -> dict[str, Any]:
-    proposed = ProposedAssertion(
-        id=assertion.id,
-        assertion_type=assertion.assertion_type,
-        epistemic_scope=assertion.epistemic_scope,
-        subject_entity_id=assertion.subject_entity_id,
-        subject_value=assertion.subject_value,
-        relation_label=review.predicate,
-        object_entity_id=assertion.object_entity_id,
-        object_value=assertion.object_value,
-        source_authority=assertion.source_authority,
-        attribution_basis=assertion.attribution_basis,
-        attributed_to_id=assertion.attributed_to_id,
-        qualifiers=assertion.qualifiers,
-        source_ids=assertion.source_ids,
-        evidence_target_ids=assertion.evidence_target_ids,
-    )
+    proposed = composition_assertion_proposal(assertion, review.predicate)
     return {
         "record_type": "Assertion",
         "stable_label": assertion.id,

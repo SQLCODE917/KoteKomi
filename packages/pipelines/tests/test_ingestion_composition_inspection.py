@@ -45,13 +45,19 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.ingestion_change_sets import build_ingestion_change_set_record
 from kotekomi_application.ingestion_inspection import build_profile
+from kotekomi_application.proposed_change_review import (
+    ReviewProposedChangeInput,
+    approve_proposed_change,
+)
 from kotekomi_domain import (
+    AssertionStatus,
     AssertionType,
     AttributionBasis,
     IdentityOccurrenceKind,
     IngestionChangeSet,
     IngestionRun,
     IngestionRunStatus,
+    ReviewStatus,
     SourceAuthority,
 )
 from kotekomi_pipelines import cli
@@ -106,6 +112,12 @@ class _JsonRow(TypedDict):
     paragraphs: list[int]
     hold_reason: str | None
     diagnostic: str | None
+    review: _JsonReview | None
+
+
+class _JsonReview(TypedDict):
+    proposals: list[dict[str, str]]
+    accepted_assertion_id: str | None
 
 
 class _JsonPayload(TypedDict):
@@ -384,7 +396,25 @@ def test_portable_mixed_outcomes_are_reported(
     assert all(event.paragraph_ordinal != GAP_ORDINAL for event in events)
 
     _compose_established(journey)
+    (proposal,) = journey.assertion_proposals()
+    record = proposal.proposed_json["record"]
+    assert isinstance(record, dict)
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        ledger.save_proposed_change(
+            proposal.model_copy(update={"id": "pcg_foreign_review", "document_id": "doc_foreign"})
+        )
+        ledger.save_proposed_change(
+            proposal.model_copy(
+                update={
+                    "id": "pcg_stale_review",
+                    "proposed_json": proposal.proposed_json
+                    | {"record": record | {"evidence_target_ids": ["etg_stale"]}},
+                }
+            )
+        )
     store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    composed = store.load(COMPOSED_EVENT).assertion
+    assert composed is not None
     for event in events:
         if event.event_id not in {COMPOSED_EVENT, MISSING_EVENT}:
             _save_held(store, event)
@@ -396,6 +426,7 @@ def test_portable_mixed_outcomes_are_reported(
     assert "Missing: 1" in text
     assert "Invalid: 0" in text
     assert f"composed\tparagraph 1\t{COMPOSED_EVENT}" in text
+    assert f"\treview: pending {proposal.id}" in text
     assert f"held\tparagraph 2\t{HELD_EVENT}\thold: assertion_inputs_unavailable" in text
     assert f"missing\tparagraph 2\t{MISSING_EVENT}" in text
     assert "paragraph 3" not in text
@@ -418,6 +449,10 @@ def test_portable_mixed_outcomes_are_reported(
         "composed",
         [1],
     )
+    assert by_id[COMPOSED_EVENT]["review"] == {
+        "proposals": [{"id": proposal.id, "review_status": "pending"}],
+        "accepted_assertion_id": None,
+    }
     assert (by_id[HELD_EVENT]["status"], by_id[HELD_EVENT]["paragraphs"]) == ("held", [2])
     assert by_id[HELD_EVENT]["hold_reason"] == "assertion_inputs_unavailable"
     assert (by_id[MISSING_EVENT]["status"], by_id[MISSING_EVENT]["paragraphs"]) == (
@@ -425,6 +460,52 @@ def test_portable_mixed_outcomes_are_reported(
         [2],
     )
     assert all(3 not in row["paragraphs"] for row in payload["events"])
+
+    def current_review() -> _JsonReview | None:
+        saved = journey.ledger.read_bytes()
+        code, content, error = _run_cli(journey.config, journey.run_id, "json")
+        assert (code, error) == (0, "")
+        current = cast(_JsonPayload, json.loads(content))
+        assert current["counts"] == payload["counts"]
+        assert journey.ledger.read_bytes() == saved
+        return next(row["review"] for row in current["events"] if row["event_id"] == COMPOSED_EVENT)
+
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        ledger.save_proposed_change(proposal.model_copy(update={"document_id": "doc_other"}))
+    assert current_review() == {"proposals": [], "accepted_assertion_id": None}
+
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        ledger.save_proposed_change(
+            proposal.model_copy(
+                update={
+                    "review_status": ReviewStatus.APPROVED,
+                    "accepted_json": composed.model_copy(
+                        update={"status": AssertionStatus.REPORTED}
+                    ).model_dump(mode="json"),
+                }
+            )
+        )
+    assert current_review() == {
+        "proposals": [{"id": proposal.id, "review_status": "approved"}],
+        "accepted_assertion_id": None,
+    }
+
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        ledger.save_proposed_change(proposal)
+        accepted = approve_proposed_change(
+            ReviewProposedChangeInput(
+                proposal.id, "offline operator", NOW, canonical_predicate="established"
+            ),
+            ledger,
+        )
+        assert (
+            accepted.accepted_record_id is not None
+            and len(accepted.assertion_evidence_link_ids) == 1
+        )
+    assert current_review() == {
+        "proposals": [{"id": proposal.id, "review_status": "approved"}],
+        "accepted_assertion_id": accepted.accepted_record_id,
+    }
 
 
 def test_portable_invalid_evidence_is_actionable_and_not_repaired(
@@ -511,6 +592,7 @@ def test_portable_newer_saved_outcome_is_reported_as_current(
     row = {item.event_id: item for item in result.rows}[COMPOSED_EVENT]
     assert row.status == "held"
     assert row.hold_reason == "selection_gap"
+    assert row.review is None
     assert result.counts == {"composed": 0, "held": 1, "missing": 23, "invalid": 0}
 
     path = store.root / f"{COMPOSED_EVENT}.json"
@@ -567,13 +649,14 @@ def test_unreadable_outcome_is_invalid() -> None:
     def load(_event_id: str) -> EventCompositionRecord:
         raise OSError("fixture read failure")
 
-    row = _resolve_outcome(
+    row, assertion = _resolve_outcome(
         event_id="sge_unreadable",
         evidence=((1, "a" * 64),),
         load=load,
     )
 
     assert row.status == "invalid"
+    assert assertion is None
     assert row.diagnostic == "outcome is unreadable"
 
 
@@ -583,13 +666,14 @@ def test_conflicting_paragraph_evidence_is_invalid_not_deduplicated() -> None:
     def load(_event_id: str) -> EventCompositionRecord:
         raise AssertionError("conflicting evidence must not read one saved outcome")
 
-    row = _resolve_outcome(
+    row, assertion = _resolve_outcome(
         event_id="sge_conflict",
         evidence=((1, "a" * 64), (2, "b" * 64)),
         load=load,
     )
 
     assert row.status == "invalid"
+    assert assertion is None
     assert row.paragraphs == (1, 2)
     assert row.diagnostic == "conflicting paragraph evidence"
 

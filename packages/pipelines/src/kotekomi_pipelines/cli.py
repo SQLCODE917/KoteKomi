@@ -3465,6 +3465,16 @@ def _composition_inspection_text(result: InspectCompositionOutcomesResult) -> st
         )
         suffix = f"\thold: {row.hold_reason}" if row.hold_reason else ""
         suffix += f"\tdiagnostic: {row.diagnostic}" if row.diagnostic else ""
+        if row.review is not None:
+            if row.review.proposals:
+                suffix += "".join(
+                    f"\treview: {proposal.review_status.value} {proposal.id}"
+                    for proposal in row.review.proposals
+                )
+            else:
+                suffix += "\treview: no matching proposal"
+            if row.review.accepted_assertion_id is not None:
+                suffix += f"\taccepted assertion: {row.review.accepted_assertion_id}"
         lines.append(f"{row.status}\t{locations}\t{row.event_id}{suffix}")
     return "\n".join(lines)
 
