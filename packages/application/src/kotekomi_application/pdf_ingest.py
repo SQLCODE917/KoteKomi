@@ -484,10 +484,11 @@ def ingest_pdf(
         raise
     try:
         transformation_blobs = _archive_pdf_transformation_payloads(
-            parse_result.transformation_payloads,
-            raw_blob,
-            ingest_input.ingested_at,
-            transformation_archive,
+            payloads=parse_result.transformation_payloads,
+            raw_blob=raw_blob,
+            created_at=ingest_input.ingested_at,
+            archive=transformation_archive,
+            ledger=ledger_repository,
         )
     except Exception as exc:
         failed_parse_result = replace(
@@ -1055,10 +1056,12 @@ def _unavailable_pdf_parse_result(
 
 
 def _archive_pdf_transformation_payloads(
+    *,
     payloads: tuple[PdfTransformationPayload, ...],
     raw_blob: RawBlob,
     created_at: datetime,
     archive: PdfTransformationArchive | None,
+    ledger: PdfIngestLedger,
 ) -> tuple[RawBlob, ...]:
     if payloads and archive is None:
         raise ValueError("PDF transformation output requires an Archive capability.")
@@ -1074,6 +1077,8 @@ def _archive_pdf_transformation_payloads(
         archive.put_pdf_transformation_blob(blob_id, payload.output_payload, output_digest)
         if archive.read_pdf_transformation_blob(blob_id) != payload.output_payload:
             raise ValueError("Archived PDF transformation bytes disagree with parser output.")
+        existing_blob = ledger.get_raw_blob(blob_id)
+        # Keep the first publication time. The immutable write compares all blob fields.
         blobs.append(
             RawBlob(
                 id=blob_id,
@@ -1082,7 +1087,7 @@ def _archive_pdf_transformation_payloads(
                 byte_length=len(payload.output_payload),
                 media_type=payload.output_media_type,
                 storage_locator=f"transformations/{blob_id}.bin",
-                created_at=created_at,
+                created_at=existing_blob.created_at if existing_blob is not None else created_at,
             )
         )
         available_input_digests.add(output_digest)

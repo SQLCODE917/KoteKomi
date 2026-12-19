@@ -1,7 +1,8 @@
 import hashlib
 import json
 import re
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -100,7 +101,7 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
         document_id=capture.document.id,
         raw_bytes=RAW_PDF,
         policy_id="selective_mixed_pdf_v1",
-        ingested_at=NOW,
+        ingested_at=NOW + timedelta(minutes=1),
         raw_blob_id=capture.raw_blob.id,
         build_identity=BUILD_IDENTITY,
     )
@@ -120,7 +121,7 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     reopened_archive = LocalArchiveStore(archive_path)
     with sqlite_ledger_transaction(ledger_path) as repository:
         second = ingest_pdf(
-            ingest_input,
+            replace(ingest_input, ingested_at=ingest_input.ingested_at + timedelta(minutes=1)),
             repository,
             parser,
             Uuid4ProcessingAttemptIdFactory(),
@@ -165,6 +166,7 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     assert statuses[1].transformation_artifact_ids == tuple(artifact.id for artifact in artifacts)
 
     render_blob, sidecar_blob = first_accounting.transformation_blobs
+    assert render_blob.created_at == sidecar_blob.created_at == ingest_input.ingested_at
     render_bytes = reopened_archive.read_pdf_transformation_blob(render_blob.id)
     sidecar_bytes = reopened_archive.read_pdf_transformation_blob(sidecar_blob.id)
     assert render_bytes.startswith(b"\x89PNG\r\n\x1a\n")
