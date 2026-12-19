@@ -31,7 +31,7 @@ from kotekomi_application.analysis_coverage import (
 )
 from kotekomi_application.context_planning import (
     AnalysisUnitPlanningInput,
-    plan_analysis_units,
+    plan_analysis_units_for_bundle,
 )
 from kotekomi_application.document_entity_reconciliation import (
     DocumentEntityReconciliationArchive,
@@ -456,7 +456,7 @@ def plan_hybrid_document(
 ) -> HybridDocumentPlan:
     """Freeze every paragraph and publish one pinned Hybrid Pipeline Policy."""
     bundle = _require_bundle(input.representation_id, ledger)
-    analysis_plan = plan_analysis_units(
+    analysis_plan, paragraphs = plan_analysis_units_for_bundle(
         AnalysisUnitPlanningInput(
             representation_id=input.representation_id,
             policy_id=HYBRID_DOCUMENT_POLICY_ID,
@@ -464,14 +464,10 @@ def plan_hybrid_document(
             max_focus_nodes_per_unit=1,
             focus_node_types=("paragraph",),
         ),
+        bundle,
         ledger,
     )
     frozen = freeze_analysis_plan(analysis_plan, ledger)
-    paragraphs = tuple(
-        item
-        for item in sorted(bundle.nodes, key=lambda node: (node.order_index, node.id))
-        if item.node_type == "paragraph"
-    )
     if len(paragraphs) != len(frozen.units) or any(
         unit.focus_node_ids != (paragraph.id,)
         for unit, paragraph in zip(frozen.units, paragraphs, strict=True)

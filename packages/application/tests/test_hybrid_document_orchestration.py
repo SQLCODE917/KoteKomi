@@ -160,16 +160,6 @@ def test_hybrid_document_plan_selects_every_paragraph_in_reading_order() -> None
     )
 
 
-def test_changed_policy_pin_changes_every_paragraph_fingerprint() -> None:
-    first = _plan(_policy_input(prompt_sha="a" * 64), _PlanningLedger(), _PlanningArchive())
-    changed = _plan(_policy_input(prompt_sha="b" * 64), _PlanningLedger(), _PlanningArchive())
-
-    assert first.manifest.policy_digest != changed.manifest.policy_digest
-    assert tuple(item.input_fingerprint for item in first.manifest.work_items) != tuple(
-        item.input_fingerprint for item in changed.manifest.work_items
-    )
-
-
 def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None:
     archive = _PlanningArchive()
     plan = _plan(_policy_input(), _PlanningLedger(), archive)
@@ -189,6 +179,7 @@ def test_receipt_publication_reports_the_path_committed_by_the_archive() -> None
 def test_each_policy_configuration_input_changes_every_paragraph_fingerprint() -> None:
     policy = _policy_input()
     baseline = _plan(policy, _PlanningLedger(), _PlanningArchive())
+    assert baseline.manifest.work_items
     changed_inputs = (
         replace(policy, model_identity={"name": "changed-model"}),
         replace(policy, generation_parameters={"temperature": 1}),
@@ -203,8 +194,11 @@ def test_each_policy_configuration_input_changes_every_paragraph_fingerprint() -
     for changed_input in changed_inputs:
         result = _plan(changed_input, _PlanningLedger(), _PlanningArchive())
         assert result.manifest.policy_digest != baseline.manifest.policy_digest
-        assert tuple(item.input_fingerprint for item in result.manifest.work_items) != tuple(
-            item.input_fingerprint for item in baseline.manifest.work_items
+        assert all(
+            original.input_fingerprint != revised.input_fingerprint
+            for original, revised in zip(
+                baseline.manifest.work_items, result.manifest.work_items, strict=True
+            )
         )
 
 

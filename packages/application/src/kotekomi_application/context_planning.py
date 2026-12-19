@@ -356,7 +356,20 @@ def plan_analysis_units(
     ledger_repository: ContextPlanningLedger,
 ) -> AnalysisPlan:
     """Create deterministic units for the named structural node types."""
-    bundle = _load_acceptable_bundle(planning_input.representation_id, ledger_repository)
+    bundle = _load_bundle(planning_input.representation_id, ledger_repository)
+    plan, _ = plan_analysis_units_for_bundle(planning_input, bundle, ledger_repository)
+    return plan
+
+
+def plan_analysis_units_for_bundle(
+    planning_input: AnalysisUnitPlanningInput,
+    bundle: DocumentRepresentationBundle,
+    ledger_repository: ContextPlanningLedger,
+) -> tuple[AnalysisPlan, tuple[DocumentNode, ...]]:
+    """Plan from one canonical bundle and return its ordered focus nodes."""
+    if bundle.representation.id != planning_input.representation_id:
+        raise ValueError("Context planning bundle belongs to another DocumentRepresentation.")
+    _require_acceptable_bundle(bundle)
     if not planning_input.focus_node_types:
         raise ValueError("Analysis unit focus node types cannot be empty.")
     if len(set(planning_input.focus_node_types)) != len(planning_input.focus_node_types):
@@ -412,7 +425,7 @@ def plan_analysis_units(
     plan = AnalysisPlan(bundle.representation.id, planning_input.policy_id, units)
     for unit in plan.units:
         _persist_analysis_unit(unit, ledger_repository)
-    return plan
+    return plan, analysis_focus_nodes
 
 
 def plan_table_cell_analysis_unit(
@@ -967,7 +980,7 @@ def _ancestor_heading_chain(
     return tuple(reversed(ancestors))
 
 
-def _load_acceptable_bundle(
+def _load_bundle(
     representation_id: str,
     ledger_repository: ContextPlanningLedger,
 ) -> DocumentRepresentationBundle:
@@ -976,6 +989,19 @@ def _load_acceptable_bundle(
         raise ValueError(
             f"Context planning references missing DocumentRepresentation: {representation_id}"
         )
+    return bundle
+
+
+def _load_acceptable_bundle(
+    representation_id: str,
+    ledger_repository: ContextPlanningLedger,
+) -> DocumentRepresentationBundle:
+    bundle = _load_bundle(representation_id, ledger_repository)
+    _require_acceptable_bundle(bundle)
+    return bundle
+
+
+def _require_acceptable_bundle(bundle: DocumentRepresentationBundle) -> None:
     if bundle.quality_report.analyzability is not RepresentationAnalyzability.ACCEPTABLE:
         raise ValueError("Context planning requires an acceptable DocumentRepresentation.")
     actual_digest = canonical_representation_digest(
@@ -995,7 +1021,6 @@ def _load_acceptable_bundle(
     )
     if actual_digest != bundle.representation.canonical_output_digest:
         raise ValueError("Context planning DocumentRepresentation digest is corrupted.")
-    return bundle
 
 
 def _require_unit_matches_representation(
