@@ -404,25 +404,32 @@ def closed_fixture(
 
 
 @pytest.mark.parametrize(
-    ("order", "diagnostic"),
-    [
-        ((), "coverage count does not match"),
-        ((0,), "coverage count does not match"),
-        ((1, 0), "Paragraph does not belong to the policy manifest"),
-    ],
-    ids=["empty", "incomplete", "reordered"],
+    "order",
+    [(1, 0), (0, 0)],
+    ids=["reordered", "duplicate"],
 )
 def test_run_lookup_refuses_coverage_outside_the_pinned_policy_scope(
-    order: tuple[int, ...], diagnostic: str
+    order: tuple[int, ...],
 ) -> None:
     ledger, archive = closed_fixture(coverage_order=order)
-    with pytest.raises(ValueError, match=diagnostic):
+    with pytest.raises(ValueError, match="does not belong to the ordered policy manifest scope"):
         load_run_inspection_paragraphs(
             ledger.run.id,
             "/local/state",
             cast(InspectionLedger, ledger),
             cast(IngestionObservabilityArchive, archive),
         )
+
+
+def test_run_lookup_preserves_a_retained_subset_of_the_policy_scope() -> None:
+    ledger, archive = closed_fixture(coverage_order=(1,))
+    (paragraph,) = load_run_inspection_paragraphs(
+        ledger.run.id,
+        "/local/state",
+        cast(InspectionLedger, ledger),
+        cast(IngestionObservabilityArchive, archive),
+    )
+    assert (paragraph.ordinal, paragraph.paragraph_node_id) == (0, "nod_second")
 
 
 def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() -> None:

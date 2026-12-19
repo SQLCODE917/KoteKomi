@@ -24,6 +24,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentCoverageRecord,
     HybridDocumentCoverageReport,
     HybridDocumentLedger,
+    HybridParagraphWork,
     HybridPipelinePolicyManifest,
     HybridStageId,
     IngestionParagraphCheckpoint,
@@ -264,11 +265,20 @@ def _load_covered_run_paragraphs(
     if run.ingestion_change_set_id is None:
         raise ValueError(f"IngestionRun {run.id} has no completed Hybrid coverage report.")
     report = _read_inspection_coverage(run, ledger, archive)
+    if not report.records:
+        return ()
     # Pin the Run's expected policy once. Each receipt still checks the Archive bytes.
     manifest = _read_inspection_policy(report, archive)
+    remaining_work = iter(manifest.work_items)
     paragraphs: list[ParagraphInput] = []
     source_bundle: DocumentRepresentationBundle | None = None
     for record in report.records:
+        work = next(
+            (item for item in remaining_work if item.paragraph_node_id == record.paragraph_node_id),
+            None,
+        )
+        if work is None:
+            raise ValueError("Paragraph does not belong to the ordered policy manifest scope.")
         paragraph = _load_covered_paragraph(
             record,
             run,
@@ -278,6 +288,7 @@ def _load_covered_run_paragraphs(
             state_root=state_root,
             archive_root=archive_root,
             manifest=manifest,
+            work=work,
             source_bundle=source_bundle,
         )
         paragraphs.append(paragraph)
@@ -450,6 +461,7 @@ def _load_covered_paragraph(
     state_root: str,
     archive_root: str | None,
     manifest: HybridPipelinePolicyManifest | None = None,
+    work: HybridParagraphWork | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphInput:
     raw_receipt = archive.read_hybrid_paragraph_receipt(coverage.receipt_id)
@@ -460,8 +472,16 @@ def _load_covered_paragraph(
         manifest = _read_inspection_policy(report, archive)
     if receipt.id != coverage.receipt_id or receipt.status != coverage.status:
         raise ValueError("Coverage receipt or manifest identity mismatch.")
-    work = manifest.work_items[coverage.ordinal]
-    if work.paragraph_node_id != coverage.paragraph_node_id:
+    if work is None:
+        work = next(
+            (
+                item
+                for item in manifest.work_items
+                if item.paragraph_node_id == coverage.paragraph_node_id
+            ),
+            None,
+        )
+    if work is None:
         raise ValueError("Paragraph does not belong to the policy manifest.")
     validated = validate_hybrid_paragraph_receipt(
         receipt, manifest, work, ledger, archive, source_bundle=source_bundle
@@ -520,8 +540,6 @@ def _read_inspection_policy(
         or manifest.representation_id != report.representation_id
     ):
         raise ValueError("Coverage receipt or manifest identity mismatch.")
-    if report.required_paragraph_count != manifest.selected_node_count:
-        raise ValueError("Hybrid coverage count does not match the policy manifest.")
     return manifest
 
 
