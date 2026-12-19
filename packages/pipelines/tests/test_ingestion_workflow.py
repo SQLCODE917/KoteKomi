@@ -13,7 +13,6 @@ import io
 import json
 import os
 import shutil
-from collections.abc import Callable
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, cast
@@ -459,9 +458,7 @@ def test_stored_replay_starts_no_ingestion(
     assert _state_snapshot(worker) == before
 
 
-@pytest.mark.parametrize("command", [live.main, transport.main], ids=["live-replay", "replay"])
 def test_plain_replay_reports_stale_composition_source_digest(
-    command: Callable[[list[str]], int],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     fresh_worker_capture: tuple[Path, _RecordingConnection],
@@ -477,14 +474,14 @@ def test_plain_replay_reports_stale_composition_source_digest(
     )
     before = _state_snapshot(state)
 
-    assert command(["--state-root", str(state), "--plain"]) == 1
-
-    output = capsys.readouterr()
-    assert output.err == (
-        "Presentation error: Composition inspection source digest differs from the paragraph.\n"
-    )
-    assert output.out == ""
-    assert _state_snapshot(state) == before
+    for command in (live.main, transport.main):
+        assert command(["--state-root", str(state), "--plain"]) == 1, command.__module__
+        output = capsys.readouterr()
+        assert output.err == (
+            "Presentation error: Composition inspection source digest differs from the paragraph.\n"
+        )
+        assert output.out == ""
+        assert _state_snapshot(state) == before
 
 
 def _ingestion_run_ids(ledger_path: Path) -> list[str]:
