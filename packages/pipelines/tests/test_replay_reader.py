@@ -262,6 +262,10 @@ def test_semantic_antecedent_keeps_its_exact_local_span() -> None:
 
 def test_real_source_grounded_proposal_plan_binds_to_recorded_trigger() -> None:
     from kotekomi_application import build_hybrid_proposal_plan
+    from kotekomi_application.hybrid_proposed_changes import (
+        publish_hybrid_proposal_plan,
+        replay_hybrid_proposal_plan,
+    )
 
     from packages.application.tests.test_hybrid_event_semantics_preview import (
         _run_semantics,  # pyright: ignore[reportPrivateUsage]
@@ -321,6 +325,15 @@ def test_real_source_grounded_proposal_plan_binds_to_recorded_trigger() -> None:
     assert {item.record_type for item in proposal.proposed_changes} == {"Event", "Organization"}
     assert {item.name for item in proposal.proposed_changes} >= {"1789 Capital", "Anthropic"}
     assert any(item.stage == "hp7_proposal_plan" for item in profile_annotations(profile))
+
+    publish_hybrid_proposal_plan(plan, archive)
+    assert (
+        replay_hybrid_proposal_plan(plan.id, ledger, archive, source_bundle=ledger.bundle).plan
+        == plan
+    )
+    foreign_bundle = _bundle((paragraph,), representation_id="rep_other_proposal")
+    with pytest.raises(ValueError, match="authoritative representation identity does not match"):
+        replay_hybrid_proposal_plan(plan.id, ledger, archive, source_bundle=foreign_bundle)
 
 
 def test_partial_grapheme_annotation_paints_glyph_without_changing_source_coordinates() -> None:

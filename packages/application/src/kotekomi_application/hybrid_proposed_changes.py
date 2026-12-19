@@ -714,13 +714,15 @@ def replay_hybrid_proposal_plan(
     plan_id: str,
     ledger: HybridProposalLedger,
     archive: HybridProposalArchive,
+    *,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ReplayedHybridProposalPlan:
-    """Reload a Plan with the source evidence checked in the caller's snapshot."""
+    """Reload a Plan, optionally using a source bundle from the same Ledger snapshot."""
     payload = archive.read_hybrid_proposal_plan(plan_id)
     plan = hybrid_proposal_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("HP-7 Plan identity does not match its path.")
-    lineage = _load_lineage(plan.parent_preview_id, ledger, archive)
+    lineage = _load_lineage(plan.parent_preview_id, ledger, archive, source_bundle=source_bundle)
     rebuilt = _build_plan_from_lineage(lineage)
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
@@ -731,6 +733,8 @@ def _load_lineage(
     preview_id: str,
     ledger: HybridProposalLedger,
     archive: HybridProposalArchive,
+    *,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> _Lineage:
     preview, hp4 = load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive)
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
@@ -749,7 +753,11 @@ def _load_lineage(
         or hashlib.sha256(reference_payload).hexdigest() != hp4.reference_preview_sha256
     ):
         raise ValueError("HP-7 HP-2 lineage does not match its pinned identity.")
-    bundle = ledger.get_document_representation_bundle(preview.representation_id)
+    bundle = (
+        source_bundle
+        if source_bundle is not None
+        else ledger.get_document_representation_bundle(preview.representation_id)
+    )
     if bundle is None:
         raise ValueError("HP-7 authoritative DocumentRepresentationBundle is missing.")
     if bundle.representation.id != preview.representation_id:

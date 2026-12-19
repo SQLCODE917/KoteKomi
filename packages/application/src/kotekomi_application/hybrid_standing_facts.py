@@ -999,12 +999,17 @@ def load_standing_fact_plan(
     plan_id: str,
     ledger: HybridStandingFactLedger,
     archive: HybridStandingFactArchive,
+    *,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> StandingFactPlan:
+    """Replay a Plan, optionally using a source bundle from the same Ledger snapshot."""
     payload = archive.read_standing_fact_plan(plan_id)
     plan = standing_fact_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("Standing Fact Plan identity does not match its path.")
-    parent = replay_hybrid_proposal_plan(plan.parent_plan_id, ledger, archive)
+    parent = replay_hybrid_proposal_plan(
+        plan.parent_plan_id, ledger, archive, source_bundle=source_bundle
+    )
     if (
         hashlib.sha256(canonical_hybrid_proposal_plan_bytes(parent.plan)).hexdigest()
         != plan.parent_plan_sha256
