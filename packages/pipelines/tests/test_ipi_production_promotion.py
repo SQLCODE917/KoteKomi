@@ -398,18 +398,23 @@ def test_captured_input_packet_to_replay(
                 paragraph_text=packet.source_text,
             )
             verb, noun = ("AHE-901", 276, 283), (packet.event_id, 287, 296)
-            for events in ((verb, noun), (noun, verb)):
+            reviewed = {
+                event_id: assertion_inputs_from_review(
+                    review, relation_label=label, constructed_at=NOW
+                )
+                for event_id, label in ((verb[0], "reach"), (noun[0], "agreement"))
+            }
+            for events, inputs, expected_assertion, expected_hold in (
+                ((verb, noun), reviewed, assertion, None),
+                ((noun, verb), reviewed, assertion, None),
+                ((verb, noun), {verb[0]: reviewed[verb[0]]}, None, "assertion_inputs_unavailable"),
+            ):
                 records_by_head = compose_paragraph_events(
                     repository=ledger,
                     source_text=packet.source_text,
                     tokens=artifact.tokens,
                     events=events,
-                    assertion_inputs_by_event={
-                        event_id: assertion_inputs_from_review(
-                            review, relation_label=label, constructed_at=NOW
-                        )
-                        for event_id, label in ((verb[0], "reach"), (noun[0], "agreement"))
-                    },
+                    assertion_inputs_by_event=inputs,
                     representation_id=packet.representation_id,
                     text_view_id=packet.text_view_id,
                     node_start_char=packet.node_start_char,
@@ -418,7 +423,8 @@ def test_captured_input_packet_to_replay(
                 by_id = {record.event_id: record for record in records_by_head}
                 assert by_id[verb[0]].hold_reason == "covered_by_nominal_event"
                 assert by_id[verb[0]].assertion is None
-                assert by_id[noun[0]].assertion == assertion
+                assert by_id[noun[0]].assertion == expected_assertion
+                assert by_id[noun[0]].hold_reason == expected_hold
         if predicate in {"agreement", "participated", "partnered", "announced"}:
             assert review.subject_identity_id is not None
             organization = ledger.get_organization(review.subject_identity_id)

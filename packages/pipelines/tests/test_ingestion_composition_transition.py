@@ -394,17 +394,20 @@ def test_compose_paragraph_events_persists_every_outcome(tmp_path: Path) -> None
         assert held[0].hold_reason == "assertion_inputs_unavailable"
         assert (root / f"{EVENT_ID}.json").exists()
 
-        no_inventory = compose_paragraph_events(
-            repository=repository,
-            source_text=TEXT,
-            tokens=(),
-            events=events,
-            assertion_inputs_by_event={},
-            representation_id=REP_ID,
-            text_view_id=TVW_ID,
-            store=CompositionOutcomeStore(root),
-        )
-        assert no_inventory[0].hold_reason == "inventory_unavailable"
+        tokens = _tokens()
+        mismatched_tokens = (tokens[0].model_copy(update={"text": "Alter"}), *tokens[1:])
+        for unavailable_tokens in ((), mismatched_tokens):
+            no_inventory = compose_paragraph_events(
+                repository=repository,
+                source_text=TEXT,
+                tokens=unavailable_tokens,
+                events=events,
+                assertion_inputs_by_event={},
+                representation_id=REP_ID,
+                text_view_id=TVW_ID,
+                store=CompositionOutcomeStore(root),
+            )
+            assert no_inventory[0].hold_reason == "inventory_unavailable"
 
         occurrence = accept_identity_occurrence(
             proposal, repository, agent="kotekomi_agent", now=NOW

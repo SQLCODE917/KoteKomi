@@ -129,9 +129,11 @@ def compose_paragraph_events(
     source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
     pending = pending_identity_ids_by_event or {}
     records: list[EventCompositionRecord] = []
-    covered = supporting_verb_spans(
-        tokens, source_text, frozenset((start, end) for _, start, end in events)
-    )
+    covered: frozenset[tuple[int, int]] = frozenset()
+    if assertion_inputs_by_event:
+        covered = supporting_verb_spans(
+            tokens, source_text, frozenset((start, end) for _, start, end in events)
+        )
     for event_id, trigger_start, trigger_end in events:
         record = _compose_one_paragraph_event(
             repository=repository,
