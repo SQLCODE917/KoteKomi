@@ -14,7 +14,6 @@ from collections.abc import Mapping
 from kotekomi_application import (
     AssertionConstructionInputs,
     EventCompositionRecord,
-    EventCompositionStatus,
     EventCompositionStore,
     ObjectContentCompletion,
     ReferenceDiagnostic,
@@ -69,7 +68,7 @@ def compose_ingested_event(
         node_start_char=node_start_char,
     )
     if covered_by_nominal:
-        return _paragraph_hold(event_id, source_text_sha256, "covered_by_nominal_event")
+        return EventCompositionRecord.held(event_id, source_text_sha256, "covered_by_nominal_event")
     resolution = provider.resolve_references_with_diagnostics(
         event_id, source_text, source_text_sha256
     )
@@ -172,7 +171,7 @@ def _compose_one_paragraph_event(
     pending_identity_ids: tuple[str, ...],
 ) -> EventCompositionRecord:
     if not tokens:
-        return _paragraph_hold(event_id, source_text_sha256, "inventory_unavailable")
+        return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
     try:
         inventory = build_constituent_candidate_inventory(
             source_text=source_text,
@@ -182,9 +181,11 @@ def _compose_one_paragraph_event(
             event_expression_end=trigger_end,
         )
     except ValueError:
-        return _paragraph_hold(event_id, source_text_sha256, "inventory_unavailable")
+        return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
     if assertion_inputs is None:
-        return _paragraph_hold(event_id, source_text_sha256, "assertion_inputs_unavailable")
+        return EventCompositionRecord.held(
+            event_id, source_text_sha256, "assertion_inputs_unavailable"
+        )
     return compose_ingested_event(
         repository=repository,
         event_id=event_id,
@@ -200,15 +201,4 @@ def _compose_one_paragraph_event(
         text_view_id=text_view_id,
         node_start_char=node_start_char,
         pending_identity_ids=pending_identity_ids,
-    )
-
-
-def _paragraph_hold(
-    event_id: str, source_text_sha256: str, hold_reason: str
-) -> EventCompositionRecord:
-    return EventCompositionRecord(
-        event_id=event_id,
-        source_text_sha256=source_text_sha256,
-        status=EventCompositionStatus.HELD,
-        hold_reason=hold_reason,
     )

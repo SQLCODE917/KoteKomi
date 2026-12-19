@@ -86,6 +86,7 @@ from kotekomi_domain import (
     ProposedChange,
     TextView,
 )
+from pydantic import ValidationError
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_event
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
@@ -535,6 +536,10 @@ def _read_saved_hold(ledger_path: Path, binding: EventCompositionBinding) -> str
         outcome = store.load(binding.event_id)
     except FileNotFoundError:
         return None
+    except ValidationError as error:
+        raise EventConstructionReviewError(
+            f"Saved composition outcome for {binding.event_id}: outcome is malformed."
+        ) from error
     try:
         binding.verify(event_id=outcome.event_id, source_text_sha256=outcome.source_text_sha256)
     except (CompositionEventMismatchError, CompositionSourceDigestMismatchError) as error:

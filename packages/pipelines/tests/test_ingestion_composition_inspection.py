@@ -484,7 +484,9 @@ def test_portable_invalid_evidence_is_actionable_and_not_repaired(
     assert not (outcomes / f"{MISSING_EVENT}.json").exists()
 
 
-def test_portable_newer_saved_outcome_is_reported_as_current(portable_journey: Journey) -> None:
+def test_portable_newer_saved_outcome_is_reported_as_current(
+    portable_journey: Journey, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A later saved outcome replaces the earlier result without historical claims."""
     journey = portable_journey
     _compose_established(journey)
@@ -510,6 +512,40 @@ def test_portable_newer_saved_outcome_is_reported_as_current(portable_journey: J
     assert row.status == "held"
     assert row.hold_reason == "selection_gap"
     assert result.counts == {"composed": 0, "held": 1, "missing": 23, "invalid": 0}
+
+    path = store.root / f"{COMPOSED_EVENT}.json"
+    # Simulate an invalid replacement that retains the prior Assertion as well as the hold.
+    assert current.assertion is not None
+    payload = json.loads(path.read_bytes()) | {
+        "assertion": current.assertion.model_dump(mode="json")
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    original_ledger, original_record = journey.ledger.read_bytes(), path.read_bytes()
+
+    code, report, err = _run_cli(journey.config, journey.run_id, "json")
+    assert (code, err) == (1, "")
+    (invalid,) = [row for row in json.loads(report)["events"] if row["event_id"] == COMPOSED_EVENT]
+    assert (invalid["status"], invalid["diagnostic"]) == ("invalid", "outcome is malformed")
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(journey.config),
+                "review",
+                "event-packet",
+                "--run",
+                journey.run_id,
+                "--event",
+                COMPOSED_EVENT,
+            ]
+        )
+        == 2
+    )
+    output = capsys.readouterr()
+    assert not output.out
+    assert "outcome is malformed" in output.err
+    assert journey.ledger.read_bytes() == original_ledger
+    assert path.read_bytes() == original_record
 
 
 def test_realized_events_count_once_per_paragraph_evidence() -> None:

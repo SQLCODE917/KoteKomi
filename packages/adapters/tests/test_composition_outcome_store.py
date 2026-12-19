@@ -114,8 +114,9 @@ def test_corrupt_record_raises_a_validation_error(tmp_path: Path) -> None:
         json.dumps({"event_id": "AHE-001", "status": "composed"}), encoding="utf-8"
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as caught:
         store.load("AHE-001")
+    assert "AHE-001" not in str(caught.value)
     with pytest.raises(ValueError):
         store.annotations(("AHE-001",))
 

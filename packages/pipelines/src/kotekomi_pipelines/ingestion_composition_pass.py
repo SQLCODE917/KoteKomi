@@ -14,7 +14,6 @@ from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionRecord,
-    EventCompositionStatus,
     EventEntityLinguisticToken,
     IngestionTokenArtifact,
     LinguisticAnalysis,
@@ -156,12 +155,7 @@ def _paragraph_holds(
     source_text_sha256 = hashlib.sha256(paragraph.text.encode()).hexdigest()
     records: list[EventCompositionRecord] = []
     for event_id, _, _ in events:
-        record = EventCompositionRecord(
-            event_id=event_id,
-            source_text_sha256=source_text_sha256,
-            status=EventCompositionStatus.HELD,
-            hold_reason=hold_reason,
-        )
+        record = EventCompositionRecord.held(event_id, source_text_sha256, hold_reason)
         store.save(record)
         records.append(record)
     return tuple(records)

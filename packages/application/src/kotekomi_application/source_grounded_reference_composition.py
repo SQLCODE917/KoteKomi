@@ -85,7 +85,7 @@ class EventCompositionStatus(StrEnum):
 class EventCompositionRecord(BaseModel):
     """One Event's persisted composition outcome and its supporting spans."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
 
     event_id: _EventId
     source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
@@ -99,13 +99,31 @@ class EventCompositionRecord(BaseModel):
     hold_reason: Annotated[str, Field(min_length=1)] | None = None
     unavailable_reference: Annotated[str, Field(min_length=1)] | None = None
 
+    @classmethod
+    def held(
+        cls,
+        event_id: str,
+        source_text_sha256: str,
+        hold_reason: str,
+        *,
+        unavailable_reference: str | None = None,
+    ) -> Self:
+        """Build the durable outcome for an Event that could not compose."""
+        return cls(
+            event_id=event_id,
+            source_text_sha256=source_text_sha256,
+            status=EventCompositionStatus.HELD,
+            hold_reason=hold_reason,
+            unavailable_reference=unavailable_reference,
+        )
+
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
         if self.status is EventCompositionStatus.COMPOSED:
             if self.assertion is None or self.hold_reason is not None:
                 raise ValueError("A composed record requires an Assertion and no hold.")
-        elif self.hold_reason is None:
-            raise ValueError("A held record requires one hold reason.")
+        elif self.hold_reason is None or self.assertion is not None:
+            raise ValueError("A held record requires a hold reason and no Assertion.")
         return self
 
 
@@ -133,7 +151,7 @@ def compose_event_from_resolution(
         tokens=tokens,
     )
     if selection.status is SourceGroundedSelectionStatus.BOUNDARY_GAP or selection.answer is None:
-        return _held(event_id, source_text_sha256, "selection_gap", None)
+        return EventCompositionRecord.held(event_id, source_text_sha256, "selection_gap")
 
     proposition = build_decontextualized_proposition(
         event_id=event_id,
@@ -175,7 +193,7 @@ def compose_event_from_resolution(
                 ),
             )
         reason = construction.block_reason.value if construction.block_reason else "assertion"
-        return _held(event_id, source_text_sha256, reason, None)
+        return EventCompositionRecord.held(event_id, source_text_sha256, reason)
 
     reason = (
         proposition.hold_reason.value if proposition.hold_reason is not None else "composition_held"
@@ -188,26 +206,13 @@ def compose_event_from_resolution(
         diagnostic = resolution.diagnostics[0]
         reason = diagnostic.reason.value
         unavailable = diagnostic.identity_id
-    return _held(event_id, source_text_sha256, reason, unavailable)
+    return EventCompositionRecord.held(
+        event_id, source_text_sha256, reason, unavailable_reference=unavailable
+    )
 
 
 def _role_text(role: DecontextualizedRole | None) -> str | None:
     return None if role is None else role.exact_fragment.text
-
-
-def _held(
-    event_id: str,
-    source_text_sha256: str,
-    hold_reason: str,
-    unavailable_reference: str | None,
-) -> EventCompositionRecord:
-    return EventCompositionRecord(
-        event_id=event_id,
-        source_text_sha256=source_text_sha256,
-        status=EventCompositionStatus.HELD,
-        hold_reason=hold_reason,
-        unavailable_reference=unavailable_reference,
-    )
 
 
 class EventCompositionStore(Protocol):
