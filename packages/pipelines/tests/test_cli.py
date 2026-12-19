@@ -10,7 +10,7 @@ from typing import cast
 import kotekomi_pipelines.cli as cli
 import kotekomi_pipelines.event_review_workflow as event_review_workflow
 import pytest
-from kotekomi_adapters import SQLiteLedgerInitializer
+from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerInitializer
 from kotekomi_application import (
     EntityLinkingInput,
     EntityLinkingPort,
@@ -21,6 +21,7 @@ from kotekomi_application import (
     HybridEntityGroundingResult,
     HybridEntityGroundingStatus,
     HybridEventSemanticsCommand,
+    HybridEventSemanticsPreview,
     HybridEventSemanticsResult,
     HybridEventSemanticsStatus,
     HybridEventTriggerCommand,
@@ -49,6 +50,7 @@ from kotekomi_application import (
     build_hybrid_extraction_preview,
     build_hybrid_proposal_plan_record,
     build_hybrid_reference_preview_record,
+    canonical_hybrid_event_semantics_preview_bytes,
     hybrid_entity_grounding_preview_sha256,
     hybrid_event_semantics_preview_sha256,
     hybrid_event_trigger_preview_sha256,
@@ -1091,6 +1093,31 @@ def test_hybrid_event_semantics_command_routes_model_and_format_arguments(
     assert received == [(config, "htp_fixture", "json")]
 
 
+def _empty_event_semantics_preview(
+    terminal_status: HybridEventSemanticsStatus, diagnostics: tuple[str, ...]
+) -> HybridEventSemanticsPreview:
+    return build_hybrid_event_semantics_preview(
+        parent_preview_id="htp_" + "1" * 24,
+        parent_preview_sha256="a" * 64,
+        representation_id="rep_fixture",
+        paragraph_node_id="nod_fixture",
+        ontology_profile_id="hybrid_event_semantics_v4",
+        ontology_profile_sha256=hybrid_event_semantics_profile_sha256(),
+        frame_selection_prompt_sha256="b" * 64,
+        frame_selection_schema_sha256="c" * 64,
+        frame_fit_prompt_sha256="d" * 64,
+        frame_fit_schema_sha256="e" * 64,
+        role_selection_prompt_sha256="d" * 64,
+        role_selection_schema_sha256="e" * 64,
+        presentation_prompt_sha256="2" * 64,
+        presentation_schema_sha256="3" * 64,
+        support_prompt_sha256="f" * 64,
+        support_schema_sha256="1" * 64,
+        terminal_status=terminal_status,
+        diagnostics=diagnostics,
+    )
+
+
 @pytest.mark.parametrize("output_format", ("json", "text"))
 @pytest.mark.parametrize(
     ("terminal_status", "diagnostics", "expected_exit"),
@@ -1117,26 +1144,7 @@ def test_hybrid_event_semantics_command_prints_typed_result(
         embedding_profiles={},
         document_retrieval_embedding_profile_id=None,
     )
-    preview = build_hybrid_event_semantics_preview(
-        parent_preview_id="htp_" + "1" * 24,
-        parent_preview_sha256="a" * 64,
-        representation_id="rep_fixture",
-        paragraph_node_id="nod_fixture",
-        ontology_profile_id="hybrid_event_semantics_v4",
-        ontology_profile_sha256=hybrid_event_semantics_profile_sha256(),
-        frame_selection_prompt_sha256="b" * 64,
-        frame_selection_schema_sha256="c" * 64,
-        frame_fit_prompt_sha256="d" * 64,
-        frame_fit_schema_sha256="e" * 64,
-        role_selection_prompt_sha256="d" * 64,
-        role_selection_schema_sha256="e" * 64,
-        presentation_prompt_sha256="2" * 64,
-        presentation_schema_sha256="3" * 64,
-        support_prompt_sha256="f" * 64,
-        support_schema_sha256="1" * 64,
-        terminal_status=terminal_status,
-        diagnostics=diagnostics,
-    )
+    preview = _empty_event_semantics_preview(terminal_status, diagnostics)
     digest = hybrid_event_semantics_preview_sha256(preview)
 
     @contextmanager
@@ -1327,49 +1335,45 @@ def test_hybrid_proposal_command_accepts_a_valid_empty_plan(
         assert "Next: kotekomi review next" in output
 
 
-def test_hybrid_proposal_command_returns_one_for_invalid_parent_evidence(
+def test_hybrid_proposal_command_refuses_a_canonical_preview_under_another_identity(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config = PipelineConfig(
-        ledger_path=tmp_path / "kotekomi.db",
-        archive_path=tmp_path / "archive",
-        model_execution=ModelExecutionConfig(
-            "fixture", "fixture://local", "fixture", 300.0, 1024, 64
-        ),
-        embedding_profiles={},
-        document_retrieval_embedding_profile_id=None,
-    )
-
-    class FakeArchive:
-        def __init__(self, archive_path: Path) -> None:
-            assert archive_path == config.archive_path
-
-        def initialize(self) -> None:
-            pass
-
-    @contextmanager
-    def fake_transaction(ledger_path: Path) -> Generator[object]:
-        assert ledger_path == config.ledger_path
-        yield object()
-
-    def fake_run(**kwargs: object) -> HybridProposalResult:
-        del kwargs
-        raise ValueError("parent digest mismatch")
-
-    monkeypatch.setattr(cli, "LocalArchiveStore", FakeArchive)
-    monkeypatch.setattr(cli, "sqlite_ledger_transaction", fake_transaction)
-    monkeypatch.setattr(cli, "run_hybrid_proposal_submission", fake_run)
+    config_path = tmp_path / "kotekomi.toml"
+    config_path.write_text('ledger_path = "kotekomi.db"\narchive_path = "custom-archive"\n')
+    SQLiteLedgerInitializer(tmp_path / "kotekomi.db").initialize()
+    archive_path = tmp_path / "custom-archive"
+    LocalArchiveStore(archive_path).initialize()
+    requested = _empty_event_semantics_preview(HybridEventSemanticsStatus.COMPLETE, ())
+    sibling = _empty_event_semantics_preview(HybridEventSemanticsStatus.PARTIAL, ("fixture_gap",))
+    assert requested.id != sibling.id
+    staged = archive_path / "extraction" / "event-semantic-previews" / f"{requested.id}.json"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_bytes(canonical_hybrid_event_semantics_preview_bytes(sibling))
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
 
     assert (
-        cli.submit_hybrid_event_changes(
-            config=config,
-            parent_preview_id="hsp_missing",
+        main(
+            [
+                "--config",
+                str(config_path),
+                "extraction",
+                "submit-event-changes",
+                "--preview-id",
+                requested.id,
+                "--format",
+                "json",
+            ]
         )
         == 1
     )
-    assert "HP-7 proposal submission failed: parent digest mismatch" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "HP-7 proposal submission failed: "
+        "Stored HybridEventSemanticsPreview failed canonical validation.\n"
+    )
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
 
 def test_hybrid_event_trigger_command_returns_one_for_a_partial_preview(
