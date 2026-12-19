@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from traceback import format_exception
@@ -338,6 +339,7 @@ def test_evaluator_handoff_preserves_provider_phase_and_reservation(
     evidence = json.loads(captured.splitlines()[-1])
     assert evidence["record"] == "paid_smoke_evidence"
     assert evidence["status"] == ("complete" if category is None else "provider_failed")
+    assert evidence["admission_reason"] is None
     assert evidence["provider_phase"] == (None if category is None else phase)
     assert evidence["provider_category"] == category
     assert (evidence["completed"], evidence["inputs"], evidence["outputs"]) == (
@@ -361,11 +363,63 @@ def test_evaluator_handoff_preserves_provider_phase_and_reservation(
     )
 
 
-def test_evaluator_rejects_exhausted_admission_before_first_provider_request(
+@pytest.mark.parametrize(
+    ("prior_input", "prior_bound", "reason"),
+    [
+        ("100000000", 1.0, "exhausted_budget"),
+        ("250000000", 2.5, "exhausted_budget"),
+        ("-1", None, "invalid_prior_bound"),
+        ("1_000", None, "invalid_prior_bound"),
+        ("sensitive-prior-value", None, "invalid_prior_bound"),
+        ("9" * 400, None, "invalid_prior_bound"),
+        (None, None, "invalid_prior_bound"),
+        ("80857725", 0.80857725, "missing_key"),
+    ],
+    ids=(
+        "at-cap",
+        "historical",
+        "negative",
+        "nondecimal",
+        "redacted",
+        "overflow",
+        "absent",
+        "no-key",
+    ),
+)
+def test_evaluator_handoff_refuses_before_first_provider_request(
     requests: list[httpx.Request],
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prior_input: str | None,
+    prior_bound: float | None,
+    reason: str,
 ) -> None:
-    monkeypatch.setenv("PRIOR_COST_UNITS", "250000000")
-    with pytest.raises(ValueError, match="positive budget"):
+    if prior_input is None:
+        monkeypatch.delenv("PRIOR_COST_UNITS", raising=False)
+    else:
+        monkeypatch.setenv("PRIOR_COST_UNITS", prior_input)
+    if reason == "missing_key":
+        monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("RELEASE_MODELS", "/private-test-model-path")
+
+    with pytest.raises(SystemExit) as raised:
         release_main()
+
     assert not requests
+    captured = capsys.readouterr()
+    assert not captured.err
+    evidence = json.loads(captured.out)
+    expected_sha = subprocess.check_output(("git", "rev-parse", "HEAD"), text=True, env={}).strip()
+    assert evidence["record"] == "paid_smoke_evidence"
+    assert evidence["status"] == "admission_denied"
+    assert evidence["admission_reason"] == reason
+    assert evidence["tested_sha"] == expected_sha
+    assert evidence["provider_phase"] is None and evidence["provider_category"] is None
+    assert evidence["completed"] == evidence["inputs"] == evidence["outputs"] == 0
+    assert evidence["outstanding"] == evidence["usd_bound"] == 0
+    assert evidence["stopped"] is True
+    assert evidence["prior_usd_bound"] == evidence["total_usd_bound"] == prior_bound
+    assert evidence["actual_billed_usd"] is None
+    for marker in ("test-only", "sensitive-prior-value", "/private-test-model-path"):
+        assert marker not in captured.out and marker not in str(raised.value)

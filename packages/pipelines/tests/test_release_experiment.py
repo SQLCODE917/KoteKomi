@@ -35,16 +35,6 @@ def test_no_match_preserves_both_occurrences() -> None:
     assert all(item.returned_text == "NIST" and not item.candidates for item in evidence)
 
 
-def test_exhausted_or_negative_prior_cost_stops_before_extraction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
-    for value in ("100000000", "-1"):
-        monkeypatch.setenv("PRIOR_COST_UNITS", value)
-        with pytest.raises(ValueError, match="positive budget"):
-            main()
-
-
 def test_experiment_offers_only_parser_choices_and_the_current_support() -> None:
     for label in ("s1", "s12"):
         assert answer_instructions(label).decode().splitlines()[-5:] == [
@@ -67,13 +57,16 @@ def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forwar
     assert "feature/ledger-47-quoted-reporting" not in workflow
 
 
-def test_approved_one_shot_caps_the_remaining_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("prior", "limit"), [("80857725", 19_000_000), ("99000000", 1_000_000)])
+def test_approved_one_shot_caps_the_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch, prior: str, limit: int
+) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
-    monkeypatch.setenv("PRIOR_COST_UNITS", "80857725")
+    monkeypatch.setenv("PRIOR_COST_UNITS", prior)
     monkeypatch.setenv("RELEASE_MODELS", ".")
 
     def check_budget(_root: Path, _models: Path, budget: OpenAIExperimentBudget) -> None:
-        assert budget.limit == 19_000_000
+        assert budget.limit == limit
 
     monkeypatch.setattr("scripts.evaluate_release.evaluate", check_budget)
     main()

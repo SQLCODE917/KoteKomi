@@ -6,6 +6,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import subprocess
 from collections import Counter
 from functools import partial
 from pathlib import Path
@@ -121,6 +123,24 @@ class NoLinks:
 
 def emit(**values: object) -> None:
     print(json.dumps(values, ensure_ascii=True), flush=True)
+
+
+def evidence_checkout_sha() -> str | None:
+    # The workflow's event SHA may identify a carrier checkout. Read the checkout
+    # that contains this script, without passing credentials to the Git child.
+    try:
+        result = subprocess.run(
+            ("git", "rev-parse", "--verify", "HEAD"),
+            cwd=Path(__file__).resolve().parents[1],
+            env={},
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = result.stdout.strip()
+    return sha.decode("ascii") if re.fullmatch(rb"[0-9a-f]{40}", sha) else None
 
 
 def inspect_run(ledger: Path, archive: Path, result: IngestionWorkflowResult) -> None:
@@ -265,14 +285,31 @@ def evaluate(root: Path, models: Path, budget: OpenAIExperimentBudget) -> None:
 
 
 def main() -> None:
-    if not os.environ.get("OPENAI_API_KEY"):
-        raise SystemExit("Missing repository key.")
-    prior = int(os.environ["PRIOR_COST_UNITS"])
-    budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
-    # This one-shot run is separately approved for no more than $0.19.
-    budget.limit = min(budget.limit, 19_000_000)
-    outcome = "evaluation_failed"
+    prior = 0
+    prior_bound: float | None = None
+    budget: OpenAIExperimentBudget | None = None
+    admission_reason = "invalid_prior_bound"
+    outcome = "admission_denied"
     try:
+        raw_prior = os.environ.get("PRIOR_COST_UNITS", "")
+        try:
+            if not (raw_prior.isascii() and raw_prior.isdecimal()):
+                raise ValueError
+            prior = int(raw_prior)
+            prior_bound = prior / ONE_DOLLAR
+        except (ValueError, OverflowError):
+            raise SystemExit("Invalid prior experiment cost bound.") from None
+        admission_reason = "exhausted_budget"
+        try:
+            budget = OpenAIExperimentBudget(limit=ONE_DOLLAR - prior)
+        except ValueError:
+            raise SystemExit("Prior cost bound exhausts the experiment budget.") from None
+        admission_reason = "missing_key"
+        if not os.environ.get("OPENAI_API_KEY"):
+            raise SystemExit("Missing repository key.")
+        # The historical one-shot approval capped this experiment at $0.19.
+        budget.limit = min(budget.limit, 19_000_000)
+        outcome = "evaluation_failed"
         models = Path(os.environ["RELEASE_MODELS"]).resolve()
         # Keep the accepted #50 parser instructions and exercise the production
         # quoted-reporting boundary in one disposable Ledger.
@@ -285,27 +322,30 @@ def main() -> None:
             if budget.completed:
                 outcome = "complete"
     finally:
-        failure = budget.provider_failure
+        failure = None if budget is None else budget.provider_failure
+        committed = 0 if budget is None else budget.committed
         if failure is not None:
             outcome = "provider_failed"
-        elif budget.stopped:
+        elif budget is not None and budget.stopped:
             outcome = "budget_stopped"
         emit(
             record="paid_smoke_evidence",
             status=outcome,
+            admission_reason=admission_reason if outcome == "admission_denied" else None,
+            tested_sha=evidence_checkout_sha(),
             model=OPENAI_MODEL,
             document=DIGEST,
             arm="quoted_reporting_arguments",
             provider_phase=None if failure is None else failure.phase,
             provider_category=None if failure is None else failure.category,
-            completed=budget.completed,
-            inputs=budget.input_tokens,
-            outputs=budget.output_tokens,
-            stopped=budget.stopped,
-            outstanding=budget.reserved / ONE_DOLLAR,
-            usd_bound=budget.committed / ONE_DOLLAR,
-            prior_usd_bound=prior / ONE_DOLLAR,
-            total_usd_bound=(prior + budget.committed) / ONE_DOLLAR,
+            completed=0 if budget is None else budget.completed,
+            inputs=0 if budget is None else budget.input_tokens,
+            outputs=0 if budget is None else budget.output_tokens,
+            stopped=outcome == "admission_denied" or (budget is not None and budget.stopped),
+            outstanding=0 if budget is None else budget.reserved / ONE_DOLLAR,
+            usd_bound=committed / ONE_DOLLAR,
+            prior_usd_bound=prior_bound,
+            total_usd_bound=None if prior_bound is None else (prior + committed) / ONE_DOLLAR,
             actual_billed_usd=None,
         )
 
