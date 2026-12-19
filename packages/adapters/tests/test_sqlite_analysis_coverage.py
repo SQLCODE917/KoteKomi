@@ -606,6 +606,43 @@ def test_sqlite_coverage_isolates_two_plans_for_one_representation_after_restart
     _assert_restarted_report(ledger_path, run_b.analysis_run.id, run_b.report)
 
 
+def test_sqlite_coverage_rejects_another_focus_unit_from_the_same_page(tmp_path: Path) -> None:
+    ledger_path, archive = _initialize(tmp_path)
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        document = _install_document(repository, "same_page")
+        run = _create_complete_run(repository, archive, document, planner_policy_id="same_page_v1")
+        unit = run.frozen_plan.units[0]
+        alternate = plan_analysis_units(
+            AnalysisUnitPlanningInput(
+                representation_id=unit.representation_id,
+                policy_id=unit.planner_policy_id,
+                task_type=unit.task_type,
+                focus_node_types=("document",),
+            ),
+            repository,
+        ).units[0]
+    root, paragraph = document.bundle.nodes
+    assert unit.focus_node_ids == (paragraph.id,)
+    assert alternate.focus_node_ids == (root.id,)
+    assert root.source_region_ids == paragraph.source_region_ids
+    assert run.report.represented_page_numbers == (1,)
+
+    with sqlite3.connect(ledger_path) as connection:
+        # Simulate a corrupt restored Ledger after bypassing its normal write guard.
+        connection.execute("DROP TRIGGER immutable_analysis_unit_artifacts_no_update")
+        connection.execute(
+            """UPDATE analysis_unit_artifacts SET payload_json = (
+                SELECT payload_json FROM analysis_unit_artifacts WHERE id = ?
+            ) WHERE id = ?""",
+            (alternate.id, unit.id),
+        )
+    with (
+        sqlite_ledger_transaction(ledger_path, create=False) as repository,
+        pytest.raises(ValueError, match="AnalysisUnit persisted artifact is corrupted"),
+    ):
+        build_coverage_report(run.analysis_run.id, repository)
+
+
 @pytest.mark.parametrize(
     ("retry_status", "expected_terminal_status"),
     (

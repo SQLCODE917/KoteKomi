@@ -1108,7 +1108,8 @@ def load_analysis_unit(
         raise ValueError(f"AnalysisUnit is not persisted: {analysis_unit_id}")
     unit = _analysis_unit_from_payload(artifact.payload)
     if (
-        unit.id != artifact.id
+        artifact.id != analysis_unit_id
+        or unit.id != artifact.id
         or unit.representation_id != artifact.representation_id
         or unit.fingerprint != artifact.unit_fingerprint
         or _analysis_unit_payload(unit) != artifact.payload
