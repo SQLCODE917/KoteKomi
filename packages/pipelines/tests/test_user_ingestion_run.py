@@ -558,17 +558,31 @@ def test_paragraph_reports_saved_context_exclusions(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
-    state = tmp_path / "state"
-    ledger_path = state / "kotekomi.db"
-    extraction = state / "archive" / "extraction"
+    saved_state = saved_pdf_checkpoint.root / "state"
+    archive = saved_state / "archive"
+    ledger_path = tmp_path / "kotekomi.db"
+    shutil.copyfile(saved_state / "kotekomi.db", ledger_path)
+    config = tmp_path / "kotekomi.toml"
+    config.write_text(
+        f'ledger_path = "{ledger_path.name}"\narchive_path = "{archive.as_posix()}"\n'
+        '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
+    )
+
+    def archive_digests() -> dict[Path, str]:
+        return {
+            path: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in archive.rglob("*")
+            if path.is_file()
+        }
+
+    original_archive = archive_digests()
+    extraction = archive / "extraction"
     (coverage_path,) = (extraction / "document-coverage").glob("*.json")
     coverage = hybrid_document_coverage_report_from_bytes(coverage_path.read_bytes())
     first, second, *_ = coverage.records
     receipt_dir = extraction / "paragraph-receipts"
     receipt_path = receipt_dir / f"{first.receipt_id}.json"
-    first_raw = receipt_path.read_bytes()
-    manifest_id = hybrid_paragraph_receipt_from_bytes(first_raw).context_manifest_id
+    manifest_id = hybrid_paragraph_receipt_from_bytes(receipt_path.read_bytes()).context_manifest_id
     sibling_id = hybrid_paragraph_receipt_from_bytes(
         (receipt_dir / f"{second.receipt_id}.json").read_bytes()
     ).context_manifest_id
@@ -640,7 +654,7 @@ def test_paragraph_reports_saved_context_exclusions(
     assert not refused.out
     assert "ContextManifest artifact does not match the requested ID" in refused.err
     assert ledger_path.read_bytes() == misfiled_state
-    assert receipt_path.read_bytes() == first_raw
+    assert archive_digests() == original_archive
 
 
 @pytest.mark.parametrize("artifact", ("coverage", "receipt"))
