@@ -182,6 +182,10 @@ def multiple_ingestion_root(tmp_path: Path, multiple_ingestion_capture: Path) ->
     return shutil.copytree(multiple_ingestion_capture, tmp_path / "state")
 
 
+def _saved_files(root: Path) -> dict[Path, bytes]:
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
 @pytest.mark.parametrize("command", ["replay", "live-replay"])
 def test_reopen_uses_the_selected_ledgers_archive_without_sibling_fallback(
     multiple_ingestion_root: Path, capsys: pytest.CaptureFixture[str], command: str
@@ -217,16 +221,11 @@ def test_reopen_uses_the_selected_ledgers_archive_without_sibling_fallback(
     report.unlink()
     assert (sibling / report.relative_to(configured)).is_file()
 
-    def state() -> dict[Path, bytes]:
-        return {
-            path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()
-        }
-
     arguments = ["--state-root", str(root), "--plain"]
     # A launch configuration for another Ledger does not override the state root.
     foreign = root.parent / "foreign.toml"
     foreign.write_text(content.replace("state/kotekomi.db", "other/kotekomi.db"))
-    before = state()
+    before = _saved_files(root)
     assert run([*arguments, "--config", str(foreign)]) == 0
     assert run([*arguments, "--config", str(config), "--ingestion-run", older.id]) == 0
 
@@ -238,7 +237,7 @@ def test_reopen_uses_the_selected_ledgers_archive_without_sibling_fallback(
         assert "Traceback" not in message
 
     refuses_missing_report([*arguments, "--config", str(config)])
-    assert state() == before
+    assert _saved_files(root) == before
     (root / "kotekomi.toml").write_text(content.replace('"state/', '"'))
     refuses_missing_report(arguments)
 
@@ -528,53 +527,48 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
     ]
 
 
+@pytest.fixture(scope="module")
+def paragraph_cli_capture(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from kotekomi_pipelines.cli import ingest_user_file
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        write_fixture_ingestion_config,
+    )
+
+    root = tmp_path_factory.mktemp("paragraph-cli")
+    source = Path(__file__).parent / "fixtures/source_files/took-charge.pdf"
+    errors = io.StringIO()
+    assert (
+        ingest_user_file(
+            config_path=write_fixture_ingestion_config(root),
+            source_file_path=source,
+            source_url="https://example.test/took-charge",
+            stdout=io.StringIO(),
+            stderr=errors,
+        )
+        == 0
+    ), errors.getvalue()
+    return root / "state"
+
+
 @pytest.fixture(params=["archive", "separate-archive"], ids=["default-archive", "custom-archive"])
 def paragraph_cli_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, paragraph_cli_capture: Path, request: pytest.FixtureRequest
 ) -> tuple[Path, ParagraphInput, str | None]:
-    from collections.abc import Generator
-    from contextlib import contextmanager
     from typing import cast
 
-    from kotekomi_application.ingestion_inspection_reader import (
-        InspectionLedger,
-        InspectParagraphInput,
-        load_inspection_paragraph,
-    )
-    from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
-    from kotekomi_pipelines import cli
-
-    from packages.application.tests.test_ingestion_inspection import ScopedLedger, closed_fixture
-
-    ledger, archive = closed_fixture()
+    root = shutil.copytree(paragraph_cli_capture, tmp_path / "state")
     directory = cast(str, request.param)
-    archive_path = tmp_path / directory
-
-    @contextmanager
-    def transaction(path: Path, *, create: bool) -> Generator[ScopedLedger, None, None]:
-        assert not create
-        assert path == tmp_path / "kotekomi.db"
-        yield ledger
-
-    def archive_store(path: Path) -> IngestionObservabilityArchive:
-        assert path == archive_path
-        return cast(IngestionObservabilityArchive, archive)
-
-    monkeypatch.setattr(cli, "sqlite_ledger_transaction", transaction)
-    monkeypatch.setattr(cli, "LocalArchiveStore", archive_store)
-    (tmp_path / "kotekomi.toml").write_text(
-        f'ledger_path = "{tmp_path}/kotekomi.db"\narchive_path = "{archive_path}"\n'
+    archive_path = root / directory
+    if directory != "archive":
+        (root / "archive").rename(archive_path)
+    (root / "kotekomi.toml").write_text(
+        f'ledger_path = "kotekomi.db"\narchive_path = "{directory}"\n'
         '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
     )
-    paragraph = load_inspection_paragraph(
-        InspectParagraphInput(
-            ingestion_run_id=ledger.run.id, paragraph_node_id="nod_first", state_root=str(tmp_path)
-        ),
-        cast(InspectionLedger, ledger),
-        cast(IngestionObservabilityArchive, archive),
-    )
+    (paragraph,) = load_paragraph_inputs(root / "kotekomi.db", archive_path)
     archive_root = None if directory == "archive" else str(archive_path)
-    return tmp_path, paragraph, archive_root
+    return root, paragraph, archive_root
 
 
 def test_paragraph_cli_returns_compact_summary_and_typed_phase(
@@ -587,6 +581,7 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
 
     root, paragraph, archive_root = paragraph_cli_root
     assert paragraph.context
+    before = _saved_files(root)
     arguments = [
         "--config",
         str(root / "kotekomi.toml"),
@@ -601,7 +596,7 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     assert cli_main(arguments) == 0
     output = capsys.readouterr()
     summary = DebugSummary.model_validate_json(output.out)
-    assert summary.source.text == paragraph.text
+    assert summary.source.text == paragraph.text == "Miss Pross took charge."
     assert summary.context is not None
     assert summary.context.ingestion_run_id == paragraph.context.ingestion_run_id
     assert summary.context.state_root == paragraph.context.state_root
@@ -618,6 +613,19 @@ def test_paragraph_cli_returns_compact_summary_and_typed_phase(
     assert cli_main(arguments + ["--phase", "hp1_mentions", "--record-id", "missing"]) == 1
     output = capsys.readouterr()
     assert output.out == "" and "does not belong" in output.err
+    assert _saved_files(root) == before
+
+    if archive_root is None:
+        (root / "kotekomi.db").rename(root / "saved.db")
+        unavailable = "unable to open database file"
+    else:
+        Path(archive_root).rename(root / "archive")
+        unavailable = "coverage report is missing from the Archive"
+    before = _saved_files(root)
+    assert cli_main(arguments) == 1
+    output = capsys.readouterr()
+    assert _saved_files(root) == before
+    assert output.out == "" and unavailable in output.err
 
 
 def test_paragraph_cli_rejects_unscoped_selector_cleanly(
@@ -627,6 +635,7 @@ def test_paragraph_cli_rejects_unscoped_selector_cleanly(
 
     root, paragraph, _ = paragraph_cli_root
     assert paragraph.context
+    before = _saved_files(root)
     assert (
         cli_main(
             [
@@ -645,3 +654,4 @@ def test_paragraph_cli_rejects_unscoped_selector_cleanly(
     )
     output = capsys.readouterr()
     assert output.out == "" and "require --phase" in output.err
+    assert _saved_files(root) == before
