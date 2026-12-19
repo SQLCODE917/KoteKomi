@@ -604,15 +604,14 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
 ) -> None:
     """A retained post-capture failure is inspectable with no analyzer or writes."""
     worker, connection = post_capture_failure
-    state = worker / "state"
     assert json.loads(connection.frames[-1])["composition_failure"]["diagnostic"] == (
         "fixture composition outage"
     )
-    paragraphs = load_paragraph_inputs(state / "kotekomi.db", state / "archive")
+    snapshots = {snapshot.ordinal: snapshot for snapshot in connection.snapshots()}
     expected = {
-        (event.event_id, paragraph.ordinal + 1)
-        for paragraph in paragraphs
-        for event in _profile(paragraph).events
+        (event.event_id, ordinal + 1)
+        for ordinal, snapshot in snapshots.items()
+        for event in snapshot.profile.events
     }
     assert expected
     assert _composition_outcomes(worker) == []
