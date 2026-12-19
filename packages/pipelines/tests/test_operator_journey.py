@@ -415,6 +415,38 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
         assert repository.list_assertions() == ()
 
 
+def test_recomposition_requires_the_reviewed_run_with_shared_receipts(
+    journey: Journey, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_packet = journey.packet()
+    with monkeypatch.context() as fixtures:
+        install_ingestion_fixtures(fixtures)
+        retry = journey.ingest()
+    assert retry.ingestion_code == 0
+    assert retry.ingestion_run_id and retry.ingestion_run_id != journey.run_id
+    retry_packet = build_event_review_packet(
+        ledger_path=journey.ledger,
+        archive_path=journey.archive,
+        ingestion_run_id=retry.ingestion_run_id,
+        event_id=journey.event_id,
+    )
+    assert replace(retry_packet, ingestion_run_id=journey.run_id) == original_packet
+
+    review = journey.decide(original_packet)
+    outcome = journey.state / "composition-outcomes" / f"{journey.event_id}.json"
+    before = journey.ledger.read_bytes(), outcome.read_bytes()
+    base = ["--config", str(journey.config), "review", "recompose", "--event", journey.event_id]
+    with pytest.raises(EventConstructionReviewError, match=f"--run {review.ingestion_run_id}"):
+        cli.main([*base, "--run", retry.ingestion_run_id])
+    assert (journey.ledger.read_bytes(), outcome.read_bytes()) == before
+
+    assert cli.main([*base, "--run", journey.run_id]) == 0
+    (proposal,) = journey.assertion_proposals()
+    assert proposal.review_status.value == "pending"
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        assert repository.list_assertions() == ()
+
+
 def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
     journey: Journey,
 ) -> None:

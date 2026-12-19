@@ -629,6 +629,11 @@ def recompose_reviewed_event(
             raise EventConstructionReviewError(
                 "The approved review belongs to a different source revision."
             )
+        if review.ingestion_run_id != ingestion_run_id:
+            raise EventConstructionReviewError(
+                "The approved review belongs to a different ingestion run. "
+                f"Recompose with --run {review.ingestion_run_id}."
+            )
         if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
             review.predicate
         ):

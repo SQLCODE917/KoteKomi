@@ -311,6 +311,7 @@ uv run kotekomi --config <config> review recompose --run <igr_...> --event <sge_
 uv run kotekomi review list --record-type Assertion
 ```
 
+Use the Run from the saved construction review for recomposition, even when a later Run reuses the same paragraph receipts.
 The command prints the composed outcome and writes it through the same composition store
 as ingestion and replay. The Assertion is `proposed`: a pending `ProposedChange` appears in
 `review list`, and accepting it remains a separate review action.
