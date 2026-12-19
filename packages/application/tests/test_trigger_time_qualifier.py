@@ -6,10 +6,17 @@ acceptance run, sliced to the trigger's sentence with offsets re-based.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from kotekomi_application.event_construction_review import (
+    EventConstructionReviewError,
+    EventReviewPacket,
+    validate_packet_bindings,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
@@ -236,19 +243,11 @@ def test_unsupported_obliques_remain_held(
         )
 
 
-def test_packet_time_bindings_require_complete_fields_and_statement_coverage() -> None:
-    import hashlib
-    from dataclasses import replace
-
-    from kotekomi_application.event_construction_review import (
-        EventConstructionReviewError,
-        EventReviewPacket,
-        validate_packet_bindings,
-    )
-
+@pytest.fixture
+def packet_with_time_qualifier() -> EventReviewPacket:
     text = "met in 2012"
     digest = hashlib.sha256(text.encode()).hexdigest()
-    packet = EventReviewPacket(
+    return EventReviewPacket(
         ingestion_run_id="igr_fixture",
         event_id="sge_fixture",
         paragraph_node_id="nod_fixture",
@@ -281,6 +280,22 @@ def test_packet_time_bindings_require_complete_fields_and_statement_coverage() -
         time_qualifier_end=11,
         time_qualifier_text="in 2012",
     )
+
+
+def test_packet_rejects_a_changed_source_text(
+    packet_with_time_qualifier: EventReviewPacket,
+) -> None:
+    packet = packet_with_time_qualifier
+    validate_packet_bindings(packet)
+    changed = replace(packet, source_text=packet.source_text + ".")
+    with pytest.raises(EventConstructionReviewError, match="packet source text digest"):
+        validate_packet_bindings(changed)
+
+
+def test_packet_time_bindings_require_complete_fields_and_statement_coverage(
+    packet_with_time_qualifier: EventReviewPacket,
+) -> None:
+    packet = packet_with_time_qualifier
     validate_packet_bindings(packet)
     for invalid in (
         replace(packet, time_qualifier_start=None),

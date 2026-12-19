@@ -2191,6 +2191,21 @@ def test_blocked_trigger_parent_preserves_unrequested_enrichment_contract() -> N
     assert result.preview.id not in archive.semantic_previews
 
 
+def _preview_with_misbound_trigger(
+    parent: HybridEventTriggerPreview, trigger: EventTriggerDraft, segment_digest: str
+) -> tuple[HybridEventTriggerPreview, EventTriggerDraft]:
+    """Build canonical HP-4 evidence whose only source mismatch is the digest."""
+    fields = trigger.model_dump(exclude={"id"})
+    fields["source_text_sha256"] = segment_digest
+    misbound = EventTriggerDraft(id=event_trigger_id(**fields), **fields)
+    preview = build_hybrid_event_trigger_preview(
+        **parent.model_dump(exclude={"triggers", "traces"}),
+        triggers=tuple(misbound if item.id == trigger.id else item for item in parent.triggers),
+        traces=parent.traces,
+    )
+    return preview, misbound
+
+
 def test_invalid_source_grounding_isolated_from_a_valid_sibling_event() -> None:
     text = "Events\nOfficials opposed the use."
     runtime = _Runtime(
@@ -2213,68 +2228,15 @@ def test_invalid_source_grounding_isolated_from_a_valid_sibling_event() -> None:
         linguistic_analyzer=_ParticularizedNominalLinguisticAnalyzer(),
     )
     valid, invalid = hp4.preview.triggers
-    invalid_digest = "f" * 64
-    invalid = EventTriggerDraft(
-        id=event_trigger_id(
-            source_segment_id=invalid.source_segment_id,
-            source_text_sha256=invalid_digest,
-            start=invalid.start,
-            end=invalid.end,
-            text=invalid.text,
-            head_start=invalid.head_start,
-            head_end=invalid.head_end,
-            head_text=invalid.head_text,
-            event_type_label=invalid.event_type_label,
-            extraction_task_id=invalid.extraction_task_id,
-            model_run_id=invalid.model_run_id,
-            trace_id=invalid.trace_id,
-        ),
-        source_segment_id=invalid.source_segment_id,
-        source_text_sha256=invalid_digest,
-        start=invalid.start,
-        end=invalid.end,
-        text=invalid.text,
-        head_start=invalid.head_start,
-        head_end=invalid.head_end,
-        head_text=invalid.head_text,
-        event_type_label=invalid.event_type_label,
-        extraction_task_id=invalid.extraction_task_id,
-        model_run_id=invalid.model_run_id,
-        trace_id=invalid.trace_id,
-    )
-    parent = hp4.preview
-    mixed = build_hybrid_event_trigger_preview(
-        parent_preview_id=parent.parent_preview_id,
-        parent_preview_sha256=parent.parent_preview_sha256,
-        reference_preview_id=parent.reference_preview_id,
-        reference_preview_sha256=parent.reference_preview_sha256,
-        mention_preview_id=parent.mention_preview_id,
-        mention_preview_sha256=parent.mention_preview_sha256,
-        representation_id=parent.representation_id,
-        paragraph_node_id=parent.paragraph_node_id,
-        context_manifest_ids=parent.context_manifest_ids,
-        triggers=(valid, invalid),
-        extraction_task_ids=parent.extraction_task_ids,
-        model_run_ids=parent.model_run_ids,
-        traces=parent.traces,
-        terminal_status=parent.terminal_status,
-        diagnostics=parent.diagnostics,
-    )
+    mixed, invalid = _preview_with_misbound_trigger(hp4.preview, invalid, "f" * 64)
     mixed_payload = canonical_hybrid_event_trigger_preview_bytes(mixed)
-    archive.put_hybrid_event_trigger_preview(
-        mixed,
-        mixed_payload,
-        hashlib.sha256(mixed_payload).hexdigest(),
-    )
+    mixed_sha256 = hashlib.sha256(mixed_payload).hexdigest()
+    stored = archive.put_hybrid_event_trigger_preview(mixed, mixed_payload, mixed_sha256)
 
     result = _run_source_grounding(
         ledger,
         archive,
-        HybridEventTriggerResult(
-            mixed,
-            hashlib.sha256(mixed_payload).hexdigest(),
-            f"extraction/event-triggers/{mixed.id}.json",
-        ),
+        HybridEventTriggerResult(mixed, mixed_sha256, stored.object.relative_path),
         runtime,
     )
 
@@ -2323,13 +2285,8 @@ def test_event_input_binding_refuses_a_sibling_occurrence_digest() -> None:
         for event in inputs
     )
     assert first.source_text_sha256 != second.source_text_sha256
-    fields = second.model_dump(exclude={"id"})
-    fields["source_text_sha256"] = first.source_text_sha256
-    wrong_trigger = EventTriggerDraft(id=event_trigger_id(**fields), **fields)
-    trigger_preview = build_hybrid_event_trigger_preview(
-        **hp4.preview.model_dump(exclude={"triggers", "traces"}),
-        triggers=(first, wrong_trigger),
-        traces=hp4.preview.traces,
+    trigger_preview, wrong_trigger = _preview_with_misbound_trigger(
+        hp4.preview, second, first.source_text_sha256
     )
     first_event, second_event = (
         next(item for item in hp6.preview.source_grounded_events if item.trigger_id == trigger.id)

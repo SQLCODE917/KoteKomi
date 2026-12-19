@@ -235,19 +235,6 @@ def test_review_packet_rejects_an_event_from_another_run(journey: Journey) -> No
         )
 
 
-def test_packet_rejects_a_changed_source_text(journey: Journey) -> None:
-    """IRA-02-C: displayed spans must match the bound source text."""
-    from dataclasses import replace
-
-    from kotekomi_application import validate_packet_bindings
-
-    packet = journey.packet()
-    changed = replace(packet, source_text=packet.source_text.replace("Plan", "Plans"))
-
-    with pytest.raises(EventConstructionReviewError):
-        validate_packet_bindings(changed)
-
-
 @pytest.mark.parametrize(
     ("changes", "diagnostic"),
     (
