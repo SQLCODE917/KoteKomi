@@ -14,6 +14,7 @@ from kotekomi_domain import (
     DocumentNode,
     DocumentRepresentation,
     DocumentRepresentationBundle,
+    DocumentRevisionRelation,
     DocumentRevisionType,
     DocumentVersionKind,
     IngestionRun,
@@ -26,8 +27,10 @@ from kotekomi_domain import (
     ProcessingAttemptStatus,
     ProcessingFailure,
     ProcessingStage,
+    ProcessingTaskFingerprint,
     ProvenanceActivity,
     RepresentationAnalyzability,
+    SourceCapture,
     SourceType,
     TextView,
     TextViewKind,
@@ -62,6 +65,7 @@ from kotekomi_application.representation_identity import (
     deterministic_representation_id,
 )
 from kotekomi_application.source_capture import (
+    CaptureIdentity,
     CaptureLedger,
     CaptureOutcome,
     CaptureRequest,
@@ -97,6 +101,9 @@ class SourceFileLedger(
     def get_document_representation_bundle(
         self, record_id: str
     ) -> DocumentRepresentationBundle | None: ...
+    def list_document_revision_relations_to(
+        self, document_id: str
+    ) -> tuple[DocumentRevisionRelation, ...]: ...
 
 
 class PdfSourceFileLedger(SourceFileLedger, PdfIngestLedger, Protocol):
@@ -271,32 +278,53 @@ def commit_authoritative_capture(
     ):
         capture_request = request
         capture_path = canonical_local_file_path
+        committed_update = None
+        location_changed = request.request_metadata != existing_capture.request_metadata
+        is_update = existing_document.version_kind is DocumentVersionKind.UPDATE
         if (
             ingestion_run is not None
             and source_url is not None
             and ingest_input.idempotency_key is None
-            and request.request_metadata != existing_capture.request_metadata
+            and (location_changed or is_update)
         ):
-            # The admitted Run records this input location. The capture retains its original one.
-            original_path = existing_capture.request_metadata.get("local_file_path")
-            original_filename = existing_capture.request_metadata.get("filename")
             if (
                 ingestion_run.status is not IngestionRunStatus.RUNNING
                 or ingestion_run.requested_path != ingest_input.local_file_path
                 or ingestion_run.display_filename != ingest_input.filename
                 or normalize_source_url(ingestion_run.requested_source_url) != source_url
-                or not isinstance(original_path, str)
-                or not Path(original_path).is_absolute()
-                or not isinstance(original_filename, str)
-                or not original_filename
             ):
                 raise ValueError("Capture idempotency conflict.")
-            capture_path = original_path
-            capture_request = replace(
-                request,
-                request_metadata={"local_file_path": capture_path, "filename": original_filename},
-            )
+            if is_update:
+                committed_update = _committed_deposited_update(
+                    ledger_repository, identity, existing_capture, existing_document
+                )
+                capture_request = replace(
+                    capture_request,
+                    version_kind=DocumentVersionKind.UPDATE,
+                    revision_of_document_id=committed_update.earlier_document_id,
+                    revision_type=committed_update.relation_type,
+                )
+            if location_changed:
+                original_path = existing_capture.request_metadata.get("local_file_path")
+                original_filename = existing_capture.request_metadata.get("filename")
+                if (
+                    not isinstance(original_path, str)
+                    or not Path(original_path).is_absolute()
+                    or not isinstance(original_filename, str)
+                    or not original_filename
+                ):
+                    raise ValueError("Capture idempotency conflict.")
+                capture_path = original_path
+                capture_request = replace(
+                    capture_request,
+                    request_metadata={
+                        "local_file_path": capture_path,
+                        "filename": original_filename,
+                    },
+                )
         outcome = capture_source(capture_request, ledger_repository, identity_policy)
+        if outcome.revision_relation != committed_update:
+            raise ValueError("INCOMPLETE_CLOSURE: committed update lineage disagrees.")
         capture_provenance = _capture_provenance_activity(
             capture=outcome, local_file_path=capture_path, source_url=source_url
         )
@@ -315,6 +343,7 @@ def commit_authoritative_capture(
                 ledger_repository=ledger_repository,
                 raw_blob_id=identity.raw_blob_id,
                 raw_bytes=ingest_input.raw_bytes,
+                task=task,
                 representation_id=representation_id,
                 representation_provenance_activity_id=representation_provenance_activity_id,
             ),
@@ -661,12 +690,45 @@ def _pdf_capture_provenance_activity_id(
     )
 
 
+def _committed_deposited_update(
+    ledger: SourceFileLedger, identity: CaptureIdentity, capture: SourceCapture, document: Document
+) -> DocumentRevisionRelation:
+    if (
+        capture.id != identity.source_capture_id
+        or capture.source_id != identity.source_id
+        or capture.blob_id != identity.raw_blob_id
+        or document.id != identity.document_id
+        or document.source_id != identity.source_id
+        or document.created_at != capture.transaction_time
+        or ledger.get_capture_document_resolution(identity.document_resolution_id) is None
+    ):
+        raise ValueError("INCOMPLETE_CLOSURE: committed update capture disagrees.")
+    relations = ledger.list_document_revision_relations_to(document.id)
+    if len(relations) != 1:
+        raise ValueError("INCOMPLETE_CLOSURE: committed update requires one parent.")
+    (relation,) = relations
+    earlier = ledger.get_document(relation.earlier_document_id)
+    if (
+        relation.later_document_id != document.id
+        or relation.relation_type is not DocumentRevisionType.UPDATES
+        or relation.recorded_at != capture.transaction_time
+        or earlier is None
+        or earlier.id != relation.earlier_document_id
+        or earlier.source_id != identity.source_id
+        or earlier.content_sha256 == identity.content_digest
+        or earlier.created_at > document.created_at
+    ):
+        raise ValueError("INCOMPLETE_CLOSURE: committed update parent disagrees.")
+    return relation
+
+
 def _require_complete_existing_closure(
     *,
     archive_store: ArchiveStore,
     ledger_repository: SourceFileLedger,
     raw_blob_id: str,
     raw_bytes: bytes,
+    task: ProcessingTaskFingerprint,
     representation_id: str,
     representation_provenance_activity_id: str,
 ) -> None:
@@ -679,6 +741,14 @@ def _require_complete_existing_closure(
     bundle = ledger_repository.get_document_representation_bundle(representation_id)
     if bundle is None:
         raise ValueError("INCOMPLETE_CLOSURE: DocumentRepresentationBundle is missing.")
+    representation = bundle.representation
+    if (
+        representation.id != representation_id
+        or representation.document_id != task.input_document_id
+        or representation.processing_task_fingerprint_id != task.id
+        or representation.input_blob_digest != task.input_digest
+    ):
+        raise ValueError("INCOMPLETE_CLOSURE: representation does not match its processing task.")
     provenance_activity = ledger_repository.get_provenance_activity(
         representation_provenance_activity_id
     )

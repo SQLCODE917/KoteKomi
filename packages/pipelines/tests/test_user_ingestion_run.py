@@ -41,6 +41,8 @@ from kotekomi_application.ingestion_inspection import (
 from kotekomi_domain import (
     AnalysisRunState,
     DocumentRepresentationBundle,
+    DocumentRevisionRelation,
+    DocumentRevisionType,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
     IngestionFailureCode,
@@ -185,6 +187,62 @@ def test_user_ingest_retry_creates_two_runs_and_reuses_capture(
     }
     assert len(sources) == 1
     assert len(documents) == 1
+
+
+def test_user_ingest_reuses_the_committed_markdown_revision_parent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_fixture_ingestion_config(tmp_path)
+    path = tmp_path / "versions.md"
+    command = ["--config", str(config), "ingest", str(path), "--url", SOURCE_URL]
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    run_ids: list[str] = []
+    for version in (1, 2, 2, 3, 2):
+        path.write_text(f"# Versions\n\nVersion {version}.\n")
+        assert main(command) == 0
+        first_line = capsys.readouterr().out.splitlines()[0]
+        run_ids.append(first_line.removeprefix("Ingestion run: "))
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        initial, update, retry, latest, historical_retry = (
+            ledger.get_ingestion_run(run_id) for run_id in run_ids
+        )
+        assert initial is not None and update is not None and latest is not None
+        assert initial.document_id is not None and update.document_id is not None
+        assert latest.document_id is not None
+        assert len(set(run_ids)) == 5
+        assert (
+            len(ledger.list_source_captures()) == len(ledger.list_document_representations()) == 3
+        )
+        assert initial.source_id == update.source_id == latest.source_id
+        for repeated in (retry, historical_retry):
+            assert repeated is not None and repeated.status is IngestionRunStatus.CAPTURED
+            assert repeated.document_id == update.document_id
+            assert repeated.representation_id == update.representation_id
+            assert repeated.provenance_activity_id == update.provenance_activity_id
+        relations = ledger.list_document_revision_relations()
+        assert {(edge.earlier_document_id, edge.later_document_id) for edge in relations} == {
+            (initial.document_id, update.document_id),
+            (update.document_id, latest.document_id),
+        }
+        wrong_parent = DocumentRevisionRelation(
+            id="drv_fixture_wrong_parent",
+            earlier_document_id=latest.document_id,
+            later_document_id=update.document_id,
+            relation_type=DocumentRevisionType.UPDATES,
+            basis="capture_request",
+        )
+        ledger.save_document_revision_relation(wrong_parent)
+
+    assert main(command) == 1
+    assert "The deposited source could not be captured." in capsys.readouterr().err
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        failed = ledger.list_ingestion_runs()[0]
+        assert failed.failure_code is IngestionFailureCode.SOURCE_CAPTURE_FAILED
+        assert failed.document_id is None
+        assert {edge.id: edge for edge in ledger.list_document_revision_relations()} == {
+            edge.id: edge for edge in (*relations, wrong_parent)
+        }
 
 
 def test_user_ingest_accepts_project_pdf_and_text_files(

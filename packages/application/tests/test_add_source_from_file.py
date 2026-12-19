@@ -216,6 +216,15 @@ class FakeLedgerRepository:
             if relation.earlier_document_id == document_id
         )
 
+    def list_document_revision_relations_to(
+        self, document_id: str
+    ) -> tuple[DocumentRevisionRelation, ...]:
+        return tuple(
+            relation
+            for relation in self.document_revision_relations.values()
+            if relation.later_document_id == document_id
+        )
+
     def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None:
         return self.provenance_activities.get(record_id)
 

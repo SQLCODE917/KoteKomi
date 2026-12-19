@@ -1658,6 +1658,13 @@ class SQLiteLedgerRepository:
             DOCUMENT_REVISION_RELATION_SPEC, "earlier_document_id", document_id
         )
 
+    def list_document_revision_relations_to(
+        self, document_id: str
+    ) -> tuple[DocumentRevisionRelation, ...]:
+        return self._list_for_owner(
+            DOCUMENT_REVISION_RELATION_SPEC, "later_document_id", document_id
+        )
+
     def save_news_rights_profile(self, record: NewsRightsProfile) -> None:
         self._save(NEWS_RIGHTS_PROFILE_SPEC, record)
 
