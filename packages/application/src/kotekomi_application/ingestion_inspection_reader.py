@@ -21,6 +21,7 @@ from kotekomi_application.context_planning import (
     load_context_manifest,
 )
 from kotekomi_application.hybrid_document_orchestration import (
+    HybridDocumentCoverageRecord,
     HybridDocumentCoverageReport,
     HybridDocumentLedger,
     HybridPipelinePolicyManifest,
@@ -218,7 +219,20 @@ def _load_completed_paragraph(
             "No completed receipt yet; use --phase --artifact-id --sha256 from the copied handle."
         )
     report = _read_inspection_coverage(run, ledger, archive)
-    return _load_covered_paragraph(input, run, report, ledger, archive)
+    coverage = next(
+        (r for r in report.records if r.paragraph_node_id == input.paragraph_node_id), None
+    )
+    if coverage is None:
+        raise ValueError("Paragraph does not belong to this ingestion.")
+    return _load_covered_paragraph(
+        coverage,
+        run,
+        report,
+        ledger,
+        archive,
+        state_root=input.state_root,
+        archive_root=input.archive_root,
+    )
 
 
 def load_run_inspection_paragraphs(
@@ -250,24 +264,19 @@ def _load_covered_run_paragraphs(
     if run.ingestion_change_set_id is None:
         raise ValueError(f"IngestionRun {run.id} has no completed Hybrid coverage report.")
     report = _read_inspection_coverage(run, ledger, archive)
-    if not report.records:
-        return ()
     # Pin the Run's expected policy once. Each receipt still checks the Archive bytes.
     manifest = _read_inspection_policy(report, archive)
     paragraphs: list[ParagraphInput] = []
     source_bundle: DocumentRepresentationBundle | None = None
     for record in report.records:
         paragraph = _load_covered_paragraph(
-            InspectParagraphInput(
-                ingestion_run_id=run.id,
-                paragraph_node_id=record.paragraph_node_id,
-                state_root=state_root,
-                archive_root=archive_root,
-            ),
+            record,
             run,
             report,
             ledger,
             archive,
+            state_root=state_root,
+            archive_root=archive_root,
             manifest=manifest,
             source_bundle=source_bundle,
         )
@@ -432,42 +441,33 @@ def _read_inspection_coverage(
 
 
 def _load_covered_paragraph(
-    input: InspectParagraphInput,
+    coverage: HybridDocumentCoverageRecord,
     run: IngestionRun,
     report: HybridDocumentCoverageReport,
     ledger: InspectionLedger,
     archive: IngestionObservabilityArchive,
     *,
+    state_root: str,
+    archive_root: str | None,
     manifest: HybridPipelinePolicyManifest | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphInput:
-    coverage = next(
-        (r for r in report.records if r.paragraph_node_id == input.paragraph_node_id), None
-    )
-    if coverage is None:
-        raise ValueError("Paragraph does not belong to this ingestion.")
     raw_receipt = archive.read_hybrid_paragraph_receipt(coverage.receipt_id)
     if hashlib.sha256(raw_receipt).hexdigest() != coverage.receipt_sha256:
         raise ValueError("Paragraph receipt digest does not match coverage.")
     receipt = hybrid_paragraph_receipt_from_bytes(raw_receipt)
     if manifest is None:
         manifest = _read_inspection_policy(report, archive)
-    if (
-        receipt.id != coverage.receipt_id
-        or receipt.status != coverage.status
-        or manifest.representation_id != report.representation_id
-    ):
+    if receipt.id != coverage.receipt_id or receipt.status != coverage.status:
         raise ValueError("Coverage receipt or manifest identity mismatch.")
-    work = next(
-        (w for w in manifest.work_items if w.paragraph_node_id == input.paragraph_node_id), None
-    )
-    if work is None:
+    work = manifest.work_items[coverage.ordinal]
+    if work.paragraph_node_id != coverage.paragraph_node_id:
         raise ValueError("Paragraph does not belong to the policy manifest.")
     validated = validate_hybrid_paragraph_receipt(
         receipt, manifest, work, ledger, archive, source_bundle=source_bundle
     )
     context = InspectionContext(
-        run.id, input.state_root, receipt.id, manifest.id, report.id, input.archive_root
+        run.id, state_root, receipt.id, manifest.id, report.id, archive_root
     )
     return _paragraph_input(validated, context, coverage.ordinal, archive)
 
@@ -515,8 +515,13 @@ def _read_inspection_policy(
     if hashlib.sha256(payload).hexdigest() != report.policy_manifest_sha256:
         raise ValueError("Coverage policy digest mismatch.")
     manifest = hybrid_pipeline_policy_manifest_from_bytes(payload)
-    if manifest.id != report.policy_manifest_id:
+    if (
+        manifest.id != report.policy_manifest_id
+        or manifest.representation_id != report.representation_id
+    ):
         raise ValueError("Coverage receipt or manifest identity mismatch.")
+    if report.required_paragraph_count != manifest.selected_node_count:
+        raise ValueError("Hybrid coverage count does not match the policy manifest.")
     return manifest
 
 

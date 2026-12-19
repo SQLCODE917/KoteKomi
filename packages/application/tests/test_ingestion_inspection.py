@@ -17,6 +17,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
     HybridDocumentArchive,
     HybridDocumentClosureInput,
+    HybridDocumentCoverageReport,
     HybridDocumentLedger,
     HybridParagraphStageRecord,
     HybridStageDisposition,
@@ -33,6 +34,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     load_hybrid_document_coverage_report,
 )
 from kotekomi_application.hybrid_mention_interpretation import hybrid_extraction_preview_from_bytes
+from kotekomi_application.ingestion_change_sets import build_ingestion_change_set_record
 from kotekomi_application.ingestion_debug_summary import SnapshotOperation, build_debug_summary
 from kotekomi_application.ingestion_inspection import (
     ArtifactHandle,
@@ -58,9 +60,9 @@ from kotekomi_domain import (
     AnalysisRun,
     DocumentRepresentationBundle,
     IngestionChangeSet,
+    IngestionChangeSetOrigin,
     IngestionRun,
 )
-from kotekomi_domain.models import JsonValue
 
 from packages.application.tests.test_hybrid_document_orchestration import (
     _plan,  # pyright: ignore[reportPrivateUsage]
@@ -301,9 +303,9 @@ class ScopedLedger(_PlanningLedger):
         return self.change_set if record_id == self.change_set.id else None
 
 
-def closed_fixture() -> tuple[ScopedLedger, ScopedArchive]:
-    import json
-
+def closed_fixture(
+    *, coverage_order: tuple[int, ...] | None = None
+) -> tuple[ScopedLedger, ScopedArchive]:
     ledger, archive = ScopedLedger(), ScopedArchive()
     plan = _plan(_policy_input(), ledger, archive)
     from kotekomi_application.hybrid_mention_interpretation import (
@@ -354,6 +356,17 @@ def closed_fixture() -> tuple[ScopedLedger, ScopedArchive]:
         ledger=cast(HybridDocumentLedger, ledger),
         archive=cast(HybridDocumentArchive, archive),
     )
+    if coverage_order is not None:
+        report = HybridDocumentCoverageReport.from_records(
+            policy_manifest_id=report.policy_manifest_id,
+            policy_manifest_sha256=report.policy_manifest_sha256,
+            representation_id=report.representation_id,
+            records=tuple(
+                report.records[index].model_copy(update={"ordinal": ordinal})
+                for ordinal, index in enumerate(coverage_order)
+            ),
+        )
+        archive.reports[report.id] = canonical_hybrid_document_coverage_report_bytes(report)
     base = _complete_ledger("a" * 64)
     assert base.analysis and base.change_set
     ledger.analysis = AnalysisRun.model_validate_json(
@@ -364,28 +377,16 @@ def closed_fixture() -> tuple[ScopedLedger, ScopedArchive]:
             }
         ).model_dump_json()
     )
-    data: dict[str, JsonValue] = {
-        "ingestion_run_id": base.runs[0].id,
-        "analysis_run_id": ledger.analysis.id,
-        "representation_id": ledger.bundle.representation.id,
-        "coverage_report_digest": hashlib.sha256(
+    ledger.change_set = build_ingestion_change_set_record(
+        closed_at=base.change_set.closed_at,
+        ingestion_run_id=base.runs[0].id,
+        analysis_run_id=ledger.analysis.id,
+        representation_id=ledger.bundle.representation.id,
+        coverage_report_digest=hashlib.sha256(
             canonical_hybrid_document_coverage_report_bytes(report)
         ).hexdigest(),
-        "proposed_change_ids": [],
-        "analysis_origin": "executed",
-    }
-    digest = hashlib.sha256(
-        json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    ledger.change_set = IngestionChangeSet.model_validate_json(
-        json.dumps(
-            {
-                **base.change_set.model_dump(mode="json"),
-                **data,
-                "id": f"ics_{digest[:24]}",
-                "change_set_digest": digest,
-            }
-        )
+        proposed_change_ids=(),
+        analysis_origin=IngestionChangeSetOrigin.EXECUTED,
     )
     ledger.run = IngestionRun.model_validate_json(
         base.runs[0]
@@ -400,6 +401,28 @@ def closed_fixture() -> tuple[ScopedLedger, ScopedArchive]:
     )
     archive.receipt_reads.clear()
     return ledger, archive
+
+
+@pytest.mark.parametrize(
+    ("order", "diagnostic"),
+    [
+        ((), "coverage count does not match"),
+        ((0,), "coverage count does not match"),
+        ((1, 0), "Paragraph does not belong to the policy manifest"),
+    ],
+    ids=["empty", "incomplete", "reordered"],
+)
+def test_run_lookup_refuses_coverage_outside_the_pinned_policy_scope(
+    order: tuple[int, ...], diagnostic: str
+) -> None:
+    ledger, archive = closed_fixture(coverage_order=order)
+    with pytest.raises(ValueError, match=diagnostic):
+        load_run_inspection_paragraphs(
+            ledger.run.id,
+            "/local/state",
+            cast(InspectionLedger, ledger),
+            cast(IngestionObservabilityArchive, archive),
+        )
 
 
 def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() -> None:
