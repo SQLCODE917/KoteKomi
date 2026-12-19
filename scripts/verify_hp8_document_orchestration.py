@@ -31,6 +31,7 @@ from kotekomi_application import (
     hybrid_pipeline_policy_manifest_from_bytes,
     hybrid_reference_preview_from_bytes,
     paragraph_source_segments,
+    read_hybrid_stage_output,
     standing_fact_plan_from_bytes,
 )
 from kotekomi_application.candidate_wiki import (
@@ -457,16 +458,8 @@ def _stage_output(
 ) -> JsonObject:
     if output_id is None:
         raise ValueError("Executed HP-8 stage has no output identity.")
-    readers = {
-        HybridStageId.HP1_MENTIONS: archive.read_hybrid_extraction_preview,
-        HybridStageId.HP2_REFERENCES: archive.read_hybrid_reference_preview,
-        HybridStageId.HP3_GROUNDING: archive.read_hybrid_entity_grounding_preview,
-        HybridStageId.HP4_EVENT_TRIGGERS: archive.read_hybrid_event_trigger_preview,
-        HybridStageId.HP6_EVENT_SEMANTICS: archive.read_hybrid_event_semantics_preview,
-        HybridStageId.HP7_PROPOSAL_PLAN: archive.read_hybrid_proposal_plan,
-        HybridStageId.HP10_STANDING_FACTS: archive.read_standing_fact_plan,
-    }
-    return cast(JsonObject, json.loads(readers[stage_id](output_id)))
+    payload, _ = read_hybrid_stage_output(stage_id, output_id, archive)
+    return cast(JsonObject, json.loads(payload))
 
 
 def _front_half_evaluation(paragraphs: list[JsonObject]) -> FrontHalfEvaluationReport:

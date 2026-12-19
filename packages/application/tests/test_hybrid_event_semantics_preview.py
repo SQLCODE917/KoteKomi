@@ -51,6 +51,7 @@ from kotekomi_application import (
     canonical_hybrid_event_semantics_preview_bytes,
     canonical_hybrid_event_trigger_preview_bytes,
     generation_parameters_digest,
+    hybrid_event_trigger_preview_from_bytes,
     load_hybrid_proposal_plan,
     model_identity_snapshot_digest,
     run_hybrid_event_semantics_preview,
@@ -814,8 +815,11 @@ class _Archive:
             ArchiveObject(f"fixture/event-trigger-previews/{preview.id}.json", len(payload)),
         )
 
-    def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes:
-        return self.trigger_previews[preview_id]
+    def read_hybrid_event_trigger_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventTriggerPreview]:
+        payload = self.trigger_previews[preview_id]
+        return payload, hybrid_event_trigger_preview_from_bytes(payload)
 
     def put_hybrid_event_semantics_preview(
         self,
@@ -1030,10 +1034,10 @@ def test_proposal_replay_uses_the_trigger_checked_by_hp6(monkeypatch: pytest.Mon
     replacement = canonical_hybrid_event_trigger_preview_bytes(wrong_trigger)
     read = archive.read_hybrid_event_trigger_preview
 
-    def read_then_replace(preview_id: str) -> bytes:
-        payload = read(preview_id)
+    def read_then_replace(preview_id: str) -> tuple[bytes, HybridEventTriggerPreview]:
+        evidence = read(preview_id)
         archive.trigger_previews[preview_id] = replacement
-        return payload
+        return evidence
 
     monkeypatch.setattr(archive, "read_hybrid_event_trigger_preview", read_then_replace)
     assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan

@@ -371,7 +371,7 @@ class LocalArchiveStore:
             preview_id,
             hybrid_entity_grounding_preview_from_bytes,
             identity_error="Stored HybridEntityGroundingPreview failed canonical validation.",
-        )
+        )[0]
 
     def put_hybrid_event_trigger_preview(
         self,
@@ -390,7 +390,9 @@ class LocalArchiveStore:
             "HybridEventTriggerPreview",
         )
 
-    def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes:
+    def read_hybrid_event_trigger_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventTriggerPreview]:
         return self._read_canonical_hybrid_evidence(
             _HYBRID_STAGE_DIRECTORIES[HybridStageId.HP4_EVENT_TRIGGERS],
             preview_id,
@@ -423,7 +425,7 @@ class LocalArchiveStore:
             preview_id,
             hybrid_event_semantics_preview_from_bytes,
             identity_error="Stored HybridEventSemanticsPreview failed canonical validation.",
-        )
+        )[0]
 
     def put_hybrid_proposal_plan(
         self,
@@ -448,7 +450,7 @@ class LocalArchiveStore:
             plan_id,
             hybrid_proposal_plan_from_bytes,
             identity_error="Stored HybridProposalPlan failed canonical validation.",
-        )
+        )[0]
 
     def put_standing_fact_plan(
         self,
@@ -473,7 +475,7 @@ class LocalArchiveStore:
             plan_id,
             standing_fact_plan_from_bytes,
             identity_error="Stored Standing Fact Plan failed canonical validation.",
-        )
+        )[0]
 
     def put_hybrid_pipeline_policy_manifest(
         self,
@@ -498,7 +500,7 @@ class LocalArchiveStore:
             manifest_id,
             hybrid_pipeline_policy_manifest_from_bytes,
             identity_error="Stored Hybrid Pipeline Policy failed canonical validation.",
-        )
+        )[0]
 
     def put_hybrid_paragraph_receipt(
         self,
@@ -523,7 +525,7 @@ class LocalArchiveStore:
             receipt_id,
             hybrid_paragraph_receipt_from_bytes,
             identity_error="Stored Paragraph Receipt failed canonical validation.",
-        )
+        )[0]
 
     def put_hybrid_document_coverage_report(
         self,
@@ -548,7 +550,7 @@ class LocalArchiveStore:
             report_id,
             hybrid_document_coverage_report_from_bytes,
             identity_error="Stored Hybrid coverage report failed canonical validation.",
-        )
+        )[0]
 
     def put_document_entity_reconciliation_preview(
         self,
@@ -573,7 +575,7 @@ class LocalArchiveStore:
             preview_id,
             document_entity_reconciliation_preview_from_bytes,
             identity_error="Stored HP-9 Preview failed canonical validation.",
-        )
+        )[0]
 
     def put_reconciled_document_proposal_plan(
         self,
@@ -598,7 +600,7 @@ class LocalArchiveStore:
             plan_id,
             reconciled_document_proposal_plan_from_bytes,
             identity_error="Stored HP-9 Document Plan failed canonical validation.",
-        )
+        )[0]
 
     def find_hybrid_document_coverage_report_by_sha256(self, expected_sha256: str) -> str | None:
         if re.fullmatch(r"[a-f0-9]{64}", expected_sha256) is None:
@@ -716,20 +718,21 @@ class LocalArchiveStore:
             size_bytes=len(content),
         )
 
-    def _read_canonical_hybrid_evidence(
+    def _read_canonical_hybrid_evidence[T: _IdentifiedHybridEvidence](
         self,
         relative_dir: Path,
         record_id: str,
-        decode: Callable[[bytes], _IdentifiedHybridEvidence],
+        decode: Callable[[bytes], T],
         *,
         identity_error: str,
-    ) -> bytes:
+    ) -> tuple[bytes, T]:
         """Read evidence through a decoder that checks the raw canonical encoding."""
         relative_path = relative_dir / f"{_validate_archive_id(record_id)}.json"
         payload = self._absolute_path(relative_path).read_bytes()
-        if decode(payload).id != record_id:
+        evidence = decode(payload)
+        if evidence.id != record_id:
             raise ValueError(identity_error)
-        return payload
+        return payload, evidence
 
     def _put_hybrid_evidence(
         self,

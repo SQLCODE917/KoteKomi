@@ -77,7 +77,6 @@ from kotekomi_application.hybrid_event_triggers import (
     canonical_hybrid_event_trigger_preview_bytes,
     event_trigger_expression_range,
     event_trigger_id,
-    hybrid_event_trigger_preview_from_bytes,
     hybrid_event_trigger_preview_sha256,
     select_event_head_candidates,
 )
@@ -162,7 +161,11 @@ class HybridEventTriggerLedger(StagedExtractionLedger, ContextPlanningLedger, Pr
 
 
 class HybridEventTriggerArchive(Protocol):
-    def read_hybrid_event_trigger_preview(self, preview_id: str) -> bytes: ...
+    def read_hybrid_event_trigger_preview(
+        self, preview_id: str
+    ) -> tuple[bytes, HybridEventTriggerPreview]:
+        """Return the exact Archive bytes and their canonically validated Preview."""
+        ...
 
     def read_hybrid_entity_grounding_preview(self, preview_id: str) -> bytes: ...
 
@@ -295,8 +298,7 @@ def load_hybrid_event_trigger_preview(
     archive: HybridEventTriggerArchive,
 ) -> HybridEventTriggerPreview:
     """Reload one canonical trigger Preview and verify its complete parent chain."""
-    payload = archive.read_hybrid_event_trigger_preview(preview_id)
-    preview = hybrid_event_trigger_preview_from_bytes(payload)
+    _, preview = archive.read_hybrid_event_trigger_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("Event-trigger Preview identity does not match its path.")
     grounding_payload = archive.read_hybrid_entity_grounding_preview(preview.parent_preview_id)

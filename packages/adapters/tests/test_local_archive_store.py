@@ -351,9 +351,10 @@ def test_hybrid_event_trigger_archive_validates_and_preserves_immutable_bytes(
     assert created.object.relative_path == expected_path
     assert store.ingestion_evidence_path("hp4_event_triggers", preview.id) == expected_path
     assert reused.disposition is ArchivePutDisposition.REUSED
-    assert reopened.read_hybrid_event_trigger_preview(preview.id) == payload
+    assert reopened.read_hybrid_event_trigger_preview(preview.id) == (payload, preview)
 
     for conflicting, read_error in (
+        (b" " + payload, "HybridEventTriggerPreview does not use canonical encoding"),
         (other_payload, "Stored HybridEventTriggerPreview failed canonical validation"),
         (b"different bytes", "HybridEventTriggerPreview is not valid JSON"),
     ):
