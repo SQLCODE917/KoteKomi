@@ -17,7 +17,10 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.quoted_reporting import continued_quotation_attribution
+from kotekomi_application.quoted_reporting import (
+    continued_quotation_attribution,
+    quoted_reporting_arguments,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     select_source_grounded_constituents,
@@ -186,36 +189,80 @@ def test_later_quote_requires_reviewed_subject_value_and_speaker(
     )
 
 
-def test_intervening_narration_blocks_continued_quote_attribution() -> None:
-    source = (
-        "'Progress,' said Jamie Gade. The release adds context. 'Goals build upon existing work.'"
-    )
-    tokens = _tokens_from_specs(
+@pytest.mark.parametrize(
+    ("intervening", "quotation", "adjacent"),
+    [
+        pytest.param(
+            "The release adds context. ",
+            "'Goals build upon existing work.'",
+            False,
+            id="narration-before-opening",
+        ),
+        pytest.param(
+            "'Goals build upon existing work.' The release adds context. ",
+            "'Goals build upon existing work.'",
+            False,
+            id="same-words-after-first-block-closes",
+        ),
+        pytest.param(
+            "",
+            "'Early steps are underway. Goals build upon the county's existing work.'",
+            True,
+            id="straight-apostrophe-inside-adjacent-quote",
+        ),
+        pytest.param(
+            "",
+            "‘Early steps are underway. Goals build upon the county’s existing work.’",
+            True,
+            id="typographic-apostrophe-inside-adjacent-quote",
+        ),
+    ],
+)
+def test_continued_attribution_stays_inside_the_first_adjacent_quote(
+    intervening: str, quotation: str, adjacent: bool
+) -> None:
+    source = "'Progress,' said Jamie Gade. " + intervening + quotation
+    reporting_tokens = _tokens_from_specs(
         source,
         (
             ("'", "'", "PUNCT", "punct", 2, "s1"),
-            ("Progress", "progress", "NOUN", "ccomp", 4, "s1"),
+            ("Progress", "progress", "NOUN", "ccomp", 5, "s1"),
             (",", ",", "PUNCT", "punct", 2, "s1"),
+            ("'", "'", "PUNCT", "punct", 2, "s1"),
             ("said", "say", "VERB", "root", None, "s1"),
-            ("Jamie", "Jamie", "PROPN", "nsubj", 4, "s1"),
-            ("Gade", "Gade", "PROPN", "flat", 5, "s1"),
-            (".", ".", "PUNCT", "punct", 4, "s1"),
-            ("Goals", "goal", "NOUN", "nsubj", 9, "s3"),
-            ("build", "build", "VERB", "root", None, "s3"),
-            ("upon", "upon", "ADP", "case", 12, "s3"),
-            ("existing", "existing", "ADJ", "amod", 12, "s3"),
-            ("work", "work", "NOUN", "obl", 9, "s3"),
+            ("Jamie", "Jamie", "PROPN", "nsubj", 5, "s1"),
+            ("Gade", "Gade", "PROPN", "flat", 6, "s1"),
+            (".", ".", "PUNCT", "punct", 5, "s1"),
         ),
     )
-
-    assert (
-        continued_quotation_attribution(
-            source_text=source,
-            event_head=tokens[8],
-            tokens=tokens,
-        )
-        is None
+    quote_start = len(source) - len(quotation)
+    event_start = quote_start + quotation.index("build")
+    event = EventEntityLinguisticToken(
+        token_id="t9",
+        text="build",
+        lemma="build",
+        part_of_speech="VERB",
+        dependency_relation="root",
+        start=event_start,
+        end=event_start + len("build"),
+        sentence_id="s3",
     )
+    tokens = (*reporting_tokens, event)
+    reported = quoted_reporting_arguments(
+        source_text=source, reporting_head=reporting_tokens[4], tokens=tokens
+    )
+    assert reported is not None
+
+    result = continued_quotation_attribution(source_text=source, event_head=event, tokens=tokens)
+    if adjacent:
+        assert result is not None
+        assert result.speaker == reported.speaker
+        assert result.carrier == reported.carrier
+        assert result.continuation == SourceRange(
+            start=quote_start, end=len(source), text=quotation
+        )
+    else:
+        assert result is None
 
 
 def _tokens() -> tuple[EventEntityLinguisticToken, ...]:

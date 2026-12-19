@@ -166,7 +166,15 @@ def _adjacent_quotation(
     closing = _QUOTE_PAIRS.get(opening)
     if closing is None:
         return None
-    end = source_text.find(closing, max(cursor + 1, containing_end))
+    end = source_text.find(closing, cursor + 1)
+    # Apostrophes inside words do not close the adjacent quotation.
+    while (
+        closing in {"'", "\u2019"}
+        and cursor < end < len(source_text) - 1
+        and source_text[end - 1].isalnum()
+        and source_text[end + 1].isalnum()
+    ):
+        end = source_text.find(closing, end + 1)
     if end < 0 or not cursor < containing_start < containing_end <= end:
         return None
     return SourceRange(start=cursor, end=end + 1, text=source_text[cursor : end + 1])
