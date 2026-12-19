@@ -61,6 +61,10 @@ def evaluate(root, models, budget):
         raise RuntimeError("private-test-marker")
     budget.reserve(16384, 2048)
     assert budget.reserved == 30_921_600
+    if os.environ["FAKE_BUDGET_STOP"] == "true":
+        budget.settle(400_000, 2048)
+        budget.reserve(16384, 2048)
+        raise AssertionError("A second reservation should not fit.")
     budget.settle(101, 1)
     inspect_run(root/"ledger.db", root/"archive", SimpleNamespace(
         ingestion_code=0, ingestion_run_id="igr_fixture", composition_error=None,
@@ -99,7 +103,8 @@ def test_gate_requires_one_forward_workflow_only_activation():
         head=after,
         parents=[before],
         checkpoint_parents=[guard.CHECKPOINT_BASE],
-        changed=[f"A\t{guard.WORKFLOW}"],
+        checkpoint_paths=guard.CHECKPOINT_PATHS,
+        changed=[f"M\t{guard.WORKFLOW}"],
         reviewed_template=TEMPLATE,
         head_workflow=TEMPLATE.replace(guard.MARKER, before.encode()),
     )
@@ -109,7 +114,8 @@ def test_gate_requires_one_forward_workflow_only_activation():
         {"event": event | {"before": after}},
         {"event": event | {"forced": True}},
         {"head_workflow": TEMPLATE},
-        {"changed": [f"A\t{guard.WORKFLOW}", "M\tscripts/evaluate_release.py"]},
+        {"changed": [f"M\t{guard.WORKFLOW}", "M\tscripts/evaluate_release.py"]},
+        {"checkpoint_paths": [f"M\t{guard.WORKFLOW}"]},
         {"checkpoint_parents": [before]},
         {"ref": "refs/heads/main"},
     ):
@@ -117,15 +123,16 @@ def test_gate_requires_one_forward_workflow_only_activation():
 
 
 @pytest.mark.parametrize(
-    ("key_present", "provider_failure", "expected_status", "expected_exit"),
+    ("key_present", "provider_failure", "budget_stop", "expected_status", "expected_exit"),
     [
-        (True, False, "complete", 0),
-        (False, False, "setup_failed", 1),
-        (True, True, "provider_failed", 1),
+        (True, False, False, "complete", 0),
+        (False, False, False, "setup_failed", 1),
+        (True, True, False, "provider_failed", 1),
+        (True, False, True, "budget_stopped", 1),
     ],
 )
 def test_exact_inline_launcher_offline(
-    tmp_path, key_present, provider_failure, expected_status, expected_exit
+    tmp_path, key_present, provider_failure, budget_stop, expected_status, expected_exit
 ):
     baseline = tmp_path / "baseline"
     (baseline / "scripts").mkdir(parents=True)
@@ -146,6 +153,8 @@ def test_exact_inline_launcher_offline(
         "RELEASE_MODELS": str(tmp_path),
         "PYTHONPATH": str(tripwire),
         "FAKE_PROVIDER_FAILURE": str(provider_failure).lower(),
+        "FAKE_BUDGET_STOP": str(budget_stop).lower(),
+        "PRIOR_BOUND_UNITS": "100000000",
     }
     if key_present:
         env["OPENAI_API_KEY"] = "synthetic-test-only"
@@ -165,6 +174,8 @@ def test_exact_inline_launcher_offline(
     assert row["status"] == expected_status
     if expected_status == "provider_failed":
         assert row["provider_reason"] == "service_unavailable"
+    if expected_status == "budget_stopped":
+        assert row["completed"] == 1 and row["in_flight_units"] == 0
     if expected_status == "complete":
         assert row == {
             "status": "complete",
@@ -180,9 +191,9 @@ def test_exact_inline_launcher_offline(
 @pytest.mark.parametrize(
     ("state", "step", "expected_status", "expected_bound"),
     [
-        (None, "failure", "measurement_unreported", 100_000_000),
-        (None, "skipped", "setup_failed", 100_000_000),
-        ("provider_failed", "failure", "provider_failed", 100_000_000),
+        (None, "failure", "measurement_unreported", 50_000_000),
+        (None, "skipped", "setup_failed", 50_000_000),
+        ("provider_failed", "failure", "provider_failed", 50_000_000),
         ("complete", "success", "complete", 8_025),
     ],
 )
@@ -190,7 +201,7 @@ def test_uncredentialed_opaque_receipt_export(
     tmp_path, monkeypatch, state, step, expected_status, expected_bound
 ):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("PRIOR_BOUND_UNITS", "0")
+    monkeypatch.setenv("PRIOR_BOUND_UNITS", "100000000")
     monkeypatch.setattr(
         exporter,
         "summarize",
@@ -217,5 +228,7 @@ def test_uncredentialed_opaque_receipt_export(
     evidence = json.loads(raw)
     assert evidence["status"] == expected_status
     assert evidence["worst_case_units"] == expected_bound
+    assert evidence["prior_bound_units"] == 100_000_000
+    assert evidence["cumulative_baseline_bound_units"] == 100_000_000 + expected_bound
     if state == "complete":
         assert evidence["result"]["target"] is None  # Business result, not provider failure.

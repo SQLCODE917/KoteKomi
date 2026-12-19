@@ -287,7 +287,8 @@ PROVIDER_REASONS = frozenset(
 
 
 def export(root: Path, output: Path, step_outcome: str) -> None:
-    reservation = reservation_limit(int(os.environ["PRIOR_BOUND_UNITS"]))
+    prior = int(os.environ["PRIOR_BOUND_UNITS"])
+    reservation = reservation_limit(prior)
     evidence = None
     tested_sha = None
     status = "measurement_unreported"
@@ -351,6 +352,8 @@ def export(root: Path, output: Path, step_outcome: str) -> None:
         "settled_units": used,
         "worst_case_units": worst,
         "attempt_cap_units": reservation,
+        "prior_bound_units": prior,
+        "cumulative_baseline_bound_units": prior + worst,
     }
     partial = output.with_suffix(".tmp")
     partial.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")

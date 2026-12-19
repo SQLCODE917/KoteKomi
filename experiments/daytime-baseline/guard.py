@@ -9,7 +9,16 @@ import subprocess
 from pathlib import Path
 
 BASE = "05948b3cfa354c4009eb10650007f23c8f75179f"
-CHECKPOINT_BASE = "90c20867fd544ab5f231a786dfa8732a5c205ed3"
+CHECKPOINT_BASE = "1dc4bc8374a90179c345f07856c7cd92f488f1da"
+CHECKPOINT_PATHS = [
+    f"M\t{path}"
+    for path in (
+        "experiments/daytime-baseline/export_evidence.py",
+        "experiments/daytime-baseline/guard.py",
+        "experiments/daytime-baseline/test_split.py",
+        "experiments/daytime-baseline/workflow.yml.in",
+    )
+]
 REPOSITORY = "SQLCODE917/KoteKomi"
 REF = "refs/heads/refactor/ingestion-2026-12-19-daytime"
 WORKFLOW = ".github/workflows/daytime-public-pdf.yml"
@@ -19,10 +28,10 @@ USD = 100_000_000
 
 
 def reservation_limit(prior_bound: int | None) -> int:
-    # The reviewed manifest for this particular baseline has no earlier attempt.
-    if type(prior_bound) is not int or prior_bound != 0:
-        raise ValueError("The baseline requires a verified unused baseline allocation.")
-    return min(USD, 150_000_000, 5 * USD - prior_bound - 150_000_000 - 2 * USD)
+    # Carry the entire booking for Actions run 50492907239.
+    if type(prior_bound) is not int or prior_bound != USD:
+        raise ValueError("The original one-dollar baseline booking must be retained.")
+    return min(150_000_000 - prior_bound, 5 * USD - prior_bound - 150_000_000 - 2 * USD)
 
 
 def authorized_transition(
@@ -36,6 +45,7 @@ def authorized_transition(
     head: str,
     parents: list[str],
     checkpoint_parents: list[str],
+    checkpoint_paths: list[str],
     changed: list[str],
     reviewed_template: bytes,
     head_workflow: bytes,
@@ -53,7 +63,8 @@ def authorized_transition(
         and all(event.get(flag) is False for flag in ("forced", "created", "deleted"))
         and parents == [reviewed_parent]
         and checkpoint_parents == [CHECKPOINT_BASE]
-        and changed == [f"A\t{WORKFLOW}"]
+        and checkpoint_paths == CHECKPOINT_PATHS
+        and changed == [f"M\t{WORKFLOW}"]
         and reviewed_template.count(MARKER) == 1
         and head_workflow == reviewed_template.replace(MARKER, reviewed_parent.encode("ascii"))
     )
@@ -90,6 +101,11 @@ def main() -> None:
         head=head,
         parents=git(carrier, "show", "-s", "--format=%P", "HEAD").decode().split(),
         checkpoint_parents=git(carrier, "show", "-s", "--format=%P", parent).decode().split(),
+        checkpoint_paths=git(
+            carrier, "diff", "--name-status", "--no-renames", CHECKPOINT_BASE, parent
+        )
+        .decode()
+        .splitlines(),
         changed=git(carrier, "diff", "--name-status", "--no-renames", parent, head)
         .decode()
         .splitlines(),
