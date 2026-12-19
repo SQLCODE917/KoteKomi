@@ -112,9 +112,9 @@ A missing configured Archive is an error.
 `--ingestion-run <igr_...>` selects one stored run. Full replay requires committed document
 coverage. While the original worker is running, a second reader can open a paragraph that
 already has a Run-bound receipt with `--ingestion-run <igr_...> --paragraph <n>`.
-That read shows a saved paragraph from the active Run. The original terminal still owns
-its worker and quitting that terminal cancels unfinished ingestion.
-`--paragraph <n>` and `--delay <seconds>` behave as above.
+That read opens the verified paragraph directly. A positive `--delay` plays its saved
+phases in sequence. The original terminal still owns its worker and quitting that
+terminal cancels unfinished ingestion.
 
 The live screen shows a `composition` section for every Event that realized a trigger.
 Press `w` to switch between the annotated body and the scrollable output pane.

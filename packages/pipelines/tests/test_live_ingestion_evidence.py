@@ -258,6 +258,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
     run_id = process.request.ingestion_run_id
     app = ObservedReplay(process.run, mode="ingestion", cancel=process.cancel)
     copied_summary = tmp_path / "copied-witness.json"
+    copied_second_summary = tmp_path / "copied-second-witness.json"
     terminals = ExitStack()
 
     def reopen(*selection: str) -> subprocess.CompletedProcess[str]:
@@ -363,6 +364,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     active_reopen.stdout
                 )
                 assert "paragraph 1/3 · complete" in active_reopen.stdout
+                assert "paragraph 1/3 · replaying" not in active_reopen.stdout
                 assert second.profile.text not in active_reopen.stdout
                 terminal, reader = terminals.enter_context(
                     _open_replay_terminal(tmp_path, copied_summary)
@@ -380,13 +382,14 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                 )
 
                 by_number = await asyncio.to_thread(
-                    reopen, "--ingestion-run", run_id, "--paragraph", "1"
+                    reopen, "--ingestion-run", run_id, "--paragraph", "1", "--delay", "0.001"
                 )
                 assert by_number.returncode == 0, by_number.stderr
                 assert (
                     "Saved paragraph only (Ledger recorded the Run as running)" in by_number.stdout
                 )
                 assert first.profile.text in by_number.stdout
+                assert "paragraph 1/3 · replaying" in by_number.stdout
 
                 for rejected_run, ordinal in ((other_id, "1"), (run_id, "2")):
                     refused = await asyncio.to_thread(
@@ -478,6 +481,24 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                     f"IngestionRun: {run_id}",
                     f"SHA-256: {mention_stage.output_sha256}",
                 )
+                await pilot.press("right_square_bracket", "n")
+                assert app.current == 1 and app.selected_keys[1] == second_record.key
+                assert all(line in inspector() for line in second_witness)
+                await pilot.press("c")
+                second_copy = DebugSummary.model_validate_json(app.clipboard)
+                assert second_copy.selected_record_id == second_record.record_id
+                assert second_copy.context is not None
+                assert second_copy.context.receipt_id == second_link.receipt_id
+                copied_second_summary.write_text(app.clipboard, encoding="utf-8")
+                await pilot.press("left_square_bracket")
+                assert app.current == 0 and app.selected_keys[0] == selected
+                active_second = await asyncio.to_thread(
+                    reopen, "--witness-summary", str(copied_second_summary)
+                )
+                assert active_second.returncode == 0, active_second.stderr
+                assert f'Witness {second_record.record_id} · 0:5 "Caleb"' in active_second.stdout
+                assert "paragraph 2/3 · complete" in active_second.stdout
+                assert "paragraph 2/3 · replaying" not in active_second.stdout
                 os.write(terminal, b"]")
                 await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 2/3")
                 os.write(terminal, b"n")
@@ -522,11 +543,19 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             await asyncio.to_thread(_expect_terminal, terminal, "Paragraph 2/3", *second_witness)
             os.write(terminal, b"q")
             assert await asyncio.to_thread(reader.wait, 5) == 0
-            with _open_replay_terminal(tmp_path, copied_summary) as (opened, reopened_reader):
+            with _open_replay_terminal(tmp_path, copied_second_summary) as (
+                opened,
+                reopened_reader,
+            ):
                 await asyncio.to_thread(
-                    _expect_terminal, opened, "Replay of saved results complete", *witness
+                    _expect_terminal, opened, "Replay of saved results complete", *second_witness
                 )
-                await asyncio.to_thread(_browse_two_paragraphs, opened, *witness)
+                os.write(opened, b"[")
+                await asyncio.to_thread(
+                    _expect_terminal, opened, "Paragraph 1/3", first.profile.text
+                )
+                os.write(opened, b"]")
+                await asyncio.to_thread(_expect_terminal, opened, "Paragraph 2/3", *second_witness)
                 os.write(opened, b"q")
                 assert await asyncio.to_thread(reopened_reader.wait, 5) == 0
             assert ledger.read_bytes() == settled_ledger_bytes

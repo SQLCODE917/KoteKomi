@@ -264,6 +264,13 @@ def replay_paragraphs(
         on_snapshot: Callable[[ParagraphSnapshot], None], out: TextIO | None = None
     ) -> int:
         if saved_view is not None:
+            if out is not None:
+                selected = next(
+                    snapshot
+                    for snapshot in saved_view.snapshots
+                    if snapshot.ordinal == saved_view.selected_ordinal
+                )
+                _write_plain_snapshot(selected, out)
             return int(any(snapshot.error is not None for snapshot in saved_view.snapshots))
         presenter = create_inspection_session(
             ledger_path,
@@ -378,12 +385,24 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             paragraphs = load_paragraph_inputs(
                 storage.ledger_path, storage.archive_path, ingestion_run_id=run_id
             )
-        if summary is not None:
-            snapshots = (
-                _project_saved_paragraphs(storage.ledger_path, storage.archive_path, paragraphs)
-                if running_document_total is None and not args.plain and _is_interactive(sys.stdout)
-                else ()
+        active_checkpoint = running_document_total is not None and args.delay == 0
+        settled_witness = (
+            running_document_total is None
+            and summary is not None
+            and not args.plain
+            and _is_interactive(sys.stdout)
+        )
+        snapshots = (
+            _project_saved_paragraphs(
+                storage.ledger_path,
+                storage.archive_path,
+                paragraphs,
+                running_document_total=running_document_total,
             )
+            if active_checkpoint or settled_witness
+            else ()
+        )
+        if summary is not None:
             ordinal, witness = resolve_copied_witness(
                 summary,
                 paragraphs,
@@ -392,8 +411,9 @@ def _replay_existing(state_root: Path, args: argparse.Namespace) -> int:
             if select_ordinal is not None and select_ordinal != ordinal:
                 raise ValueError("The copied witness belongs to a different paragraph.")
             select_ordinal = ordinal
-            if snapshots:
-                saved_view = SavedParagraphView(snapshots, ordinal)
+        if snapshots:
+            assert select_ordinal is not None
+            saved_view = SavedParagraphView(snapshots, select_ordinal)
     except (OSError, ValueError, sqlite3.Error) as error:
         raise SystemExit(f"cannot replay existing state root {state_root}: {error}") from error
 
