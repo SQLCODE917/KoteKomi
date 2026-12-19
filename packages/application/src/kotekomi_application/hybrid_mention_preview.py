@@ -136,13 +136,10 @@ class HybridMentionPreviewResult:
 @dataclass(frozen=True)
 class _InterpretationExecution:
     representative_candidate_id: str
-    extraction_task_id: str
     model_run_id: str
-    trace_id: str
+    trace: ExtractionStageTrace
     draft: MentionInterpretationDraft | None
-    status: ExtractionStageStatus
-    output_payload: dict[str, JsonValue]
-    diagnostics: tuple[str, ...]
+    reusable_output: dict[str, JsonValue]
 
 
 @dataclass(frozen=True)
@@ -698,20 +695,15 @@ def run_hybrid_mention_preview(
         if _candidate_has_reference_marker(candidate, observations_by_id):
             continue
         reuse_key = (candidate.source_segment_id, candidate.text)
-        reused = interpretation_executions.get(reuse_key)
-        if reused is not None:
-            ordinal = next_ordinal[candidate.source_segment_id]
-            next_ordinal[candidate.source_segment_id] += 1
-            trace_diagnostics = (
+        ordinal = next_ordinal[candidate.source_segment_id]
+        execution = interpretation_executions.get(reuse_key)
+        if execution is not None:
+            original_trace = execution.trace
+            reuse_diagnostics = (
                 ()
-                if reused.status is ExtractionStageStatus.COMPLETED
-                else tuple(sorted({*reused.diagnostics, "interpretation_reused_failure"}))
+                if original_trace.status is ExtractionStageStatus.COMPLETED
+                else tuple(sorted({*original_trace.diagnostics, "interpretation_reused_failure"}))
             )
-            output_payload = {
-                **reused.output_payload,
-                "reused_from_candidate_id": reused.representative_candidate_id,
-                "reused_from_trace_id": reused.trace_id,
-            }
             trace = build_extraction_stage_trace(
                 trace_run_id=trace_runs[candidate.source_segment_id],
                 ordinal=ordinal,
@@ -720,9 +712,11 @@ def run_hybrid_mention_preview(
                 producer_id="kotekomi_application",
                 source_segment_id=candidate.source_segment_id,
                 source_text_sha256=candidate.source_text_sha256,
-                parent_trace_ids=(reused.trace_id,),
-                input_record_ids=tuple(sorted((candidate.id, reused.representative_candidate_id))),
-                execution_record_ids=(reused.extraction_task_id, reused.model_run_id),
+                parent_trace_ids=(original_trace.id,),
+                input_record_ids=tuple(
+                    sorted((candidate.id, execution.representative_candidate_id))
+                ),
+                execution_record_ids=original_trace.execution_record_ids,
                 configuration={
                     "ontology_card_sha256": card_digest,
                     "reuse_policy_id": "same_segment_exact_text_v1",
@@ -732,150 +726,139 @@ def run_hybrid_mention_preview(
                     "candidate_source_label": source_label_by_id[candidate.source_segment_id],
                     "candidate_text": candidate.text,
                 },
-                output_payload=output_payload,
-                status=reused.status,
-                diagnostics=trace_diagnostics,
+                output_payload={
+                    **execution.reusable_output,
+                    "reused_from_candidate_id": execution.representative_candidate_id,
+                    "reused_from_trace_id": original_trace.id,
+                },
+                status=original_trace.status,
+                diagnostics=reuse_diagnostics,
             )
-            traces.append(trace)
-            if reused.status is ExtractionStageStatus.COMPLETED:
-                assert reused.draft is not None
-                interpretations.append(
-                    resolve_mention_interpretation(
-                        draft=reused.draft,
-                        candidate_labels={"c1": candidate},
-                        source_segment_ids=segment_ids,
-                        model_run_id=reused.model_run_id,
-                        trace_id=trace.id,
-                    )
+            if reuse_diagnostics:
+                diagnostics.append(
+                    f"interpretation_reused_failure:{candidate.id}:{execution.model_run_id}"
+                )
+        else:
+            local_input = _interpretation_task_input(
+                candidate,
+                source_label_by_id[candidate.source_segment_id],
+                ontology_card_bytes,
+                card_digest,
+            )
+            outcome = run_bounded_extraction(
+                BoundedExtractionInput(
+                    source_id=source.id,
+                    document_id=document.id,
+                    representation_id=command.representation_id,
+                    context_manifest_id=interpretation_manifest.id,
+                    prompt_bytes=interpretation_prompt_bytes,
+                    execution_spec=_execution_spec(
+                        interpretation_manifest,
+                        model_runtime,
+                        command.generation_parameters,
+                        interpretation_schema,
+                        local_input,
+                    ),
+                    validator_version="hybrid_mention_interpretation_validator_v1",
+                    task_type="hybrid_mention_interpretation",
+                    input_candidate_ids=(candidate.id,),
+                    task_local_input=local_input,
+                ),
+                ledger,
+                archive,
+                model_runtime,
+                model_run_id_factory,
+                tokenizer,
+                interpretation_registry,
+            )
+            extraction_task_ids.append(outcome.extraction_task.id)
+            model_run_ids.append(outcome.model_run.id)
+            status = ExtractionStageStatus.COMPLETED
+            trace_diagnostics: tuple[str, ...] = ()
+            output_payload: dict[str, JsonValue] = {
+                "model_run_status": outcome.model_run.status.value
+            }
+            draft = outcome.mention_interpretation_draft
+            if draft is None:
+                status = ExtractionStageStatus.FAILED
+                trace_diagnostics = ("interpretation_output_unavailable",)
+                diagnostics.append(f"interpretation_failed:{candidate.id}:{outcome.model_run.id}")
+            elif draft.candidate_label != "c1":
+                status = ExtractionStageStatus.FAILED
+                trace_diagnostics = ("interpretation_candidate_label_unknown",)
+                diagnostics.append(
+                    f"interpretation_mapping_failed:{candidate.id}:{outcome.model_run.id}"
+                )
+            elif draft.support_segment_label not in segment_ids:
+                status = ExtractionStageStatus.FAILED
+                trace_diagnostics = ("interpretation_support_label_unknown",)
+                diagnostics.append(
+                    f"interpretation_mapping_failed:{candidate.id}:{outcome.model_run.id}"
                 )
             else:
-                failed_interpretations += 1
-                diagnostics.append(
-                    f"interpretation_reused_failure:{candidate.id}:{reused.model_run_id}"
+                output_payload.update(
+                    {
+                        "referentiality": draft.referentiality.value,
+                        "contextual_kind": draft.contextual_kind.value,
+                        "discourse_role": draft.discourse_role.value,
+                        "support_label": draft.support_segment_label,
+                    }
                 )
-            continue
-        local_input = _interpretation_task_input(
-            candidate,
-            source_label_by_id[candidate.source_segment_id],
-            ontology_card_bytes,
-            card_digest,
-        )
-        outcome = run_bounded_extraction(
-            BoundedExtractionInput(
-                source_id=source.id,
-                document_id=document.id,
-                representation_id=command.representation_id,
-                context_manifest_id=interpretation_manifest.id,
-                prompt_bytes=interpretation_prompt_bytes,
-                execution_spec=_execution_spec(
-                    interpretation_manifest,
-                    model_runtime,
-                    command.generation_parameters,
-                    interpretation_schema,
-                    local_input,
+            trace = build_extraction_stage_trace(
+                trace_run_id=trace_runs[candidate.source_segment_id],
+                ordinal=ordinal,
+                stage_id="mention_interpretation",
+                stage_version="hybrid_mention_interpretation_v1",
+                producer_id="qwen2.5",
+                source_segment_id=candidate.source_segment_id,
+                source_text_sha256=candidate.source_text_sha256,
+                parent_trace_ids=(
+                    boundary_result.parent_trace_by_candidate.get(
+                        candidate.id,
+                        reconciliation_trace_by_segment[candidate.source_segment_id],
+                    ),
                 ),
-                validator_version="hybrid_mention_interpretation_validator_v1",
-                task_type="hybrid_mention_interpretation",
-                input_candidate_ids=(candidate.id,),
-                task_local_input=local_input,
-            ),
-            ledger,
-            archive,
-            model_runtime,
-            model_run_id_factory,
-            tokenizer,
-            interpretation_registry,
-        )
-        extraction_task_ids.append(outcome.extraction_task.id)
-        model_run_ids.append(outcome.model_run.id)
-        ordinal = next_ordinal[candidate.source_segment_id]
+                input_record_ids=(candidate.id,),
+                execution_record_ids=(outcome.extraction_task.id, outcome.model_run.id),
+                configuration={"ontology_card_sha256": card_digest},
+                input_payload={
+                    "candidate_label": "c1",
+                    "candidate_source_label": source_label_by_id[candidate.source_segment_id],
+                    "candidate_text": candidate.text,
+                    "model_visible_input": (
+                        interpretation_manifest.rendered_input + b"\n\n[task]\n" + local_input
+                    ).decode("utf-8"),
+                },
+                output_payload={
+                    **output_payload,
+                    "raw_output_sha256": outcome.model_run.output_digest,
+                },
+                status=status,
+                diagnostics=trace_diagnostics,
+            )
+            execution = _InterpretationExecution(
+                representative_candidate_id=candidate.id,
+                model_run_id=outcome.model_run.id,
+                trace=trace,
+                draft=draft,
+                reusable_output=output_payload,
+            )
+            interpretation_executions[reuse_key] = execution
         next_ordinal[candidate.source_segment_id] += 1
-        status = ExtractionStageStatus.COMPLETED
-        trace_diagnostics: tuple[str, ...] = ()
-        output_payload: dict[str, JsonValue] = {"model_run_status": outcome.model_run.status.value}
-        draft = outcome.mention_interpretation_draft
-        if draft is None:
-            status = ExtractionStageStatus.FAILED
-            trace_diagnostics = ("interpretation_output_unavailable",)
-            failed_interpretations += 1
-            diagnostics.append(f"interpretation_failed:{candidate.id}:{outcome.model_run.id}")
-        elif draft.candidate_label != "c1":
-            status = ExtractionStageStatus.FAILED
-            trace_diagnostics = ("interpretation_candidate_label_unknown",)
-            failed_interpretations += 1
-            diagnostics.append(
-                f"interpretation_mapping_failed:{candidate.id}:{outcome.model_run.id}"
-            )
-        elif draft.support_segment_label not in segment_ids:
-            status = ExtractionStageStatus.FAILED
-            trace_diagnostics = ("interpretation_support_label_unknown",)
-            failed_interpretations += 1
-            diagnostics.append(
-                f"interpretation_mapping_failed:{candidate.id}:{outcome.model_run.id}"
-            )
-        else:
-            output_payload.update(
-                {
-                    "referentiality": draft.referentiality.value,
-                    "contextual_kind": draft.contextual_kind.value,
-                    "discourse_role": draft.discourse_role.value,
-                    "support_label": draft.support_segment_label,
-                }
-            )
-        trace = build_extraction_stage_trace(
-            trace_run_id=trace_runs[candidate.source_segment_id],
-            ordinal=ordinal,
-            stage_id="mention_interpretation",
-            stage_version="hybrid_mention_interpretation_v1",
-            producer_id="qwen2.5",
-            source_segment_id=candidate.source_segment_id,
-            source_text_sha256=candidate.source_text_sha256,
-            parent_trace_ids=(
-                boundary_result.parent_trace_by_candidate.get(
-                    candidate.id,
-                    reconciliation_trace_by_segment[candidate.source_segment_id],
-                ),
-            ),
-            input_record_ids=(candidate.id,),
-            execution_record_ids=(outcome.extraction_task.id, outcome.model_run.id),
-            configuration={"ontology_card_sha256": card_digest},
-            input_payload={
-                "candidate_label": "c1",
-                "candidate_source_label": source_label_by_id[candidate.source_segment_id],
-                "candidate_text": candidate.text,
-                "model_visible_input": (
-                    interpretation_manifest.rendered_input + b"\n\n[task]\n" + local_input
-                ).decode("utf-8"),
-            },
-            output_payload={
-                **output_payload,
-                "raw_output_sha256": outcome.model_run.output_digest,
-            },
-            status=status,
-            diagnostics=trace_diagnostics,
-        )
         traces.append(trace)
-        interpretation_executions[reuse_key] = _InterpretationExecution(
-            representative_candidate_id=candidate.id,
-            extraction_task_id=outcome.extraction_task.id,
-            model_run_id=outcome.model_run.id,
-            trace_id=trace.id,
-            draft=draft,
-            status=status,
-            output_payload=output_payload,
-            diagnostics=trace_diagnostics,
-        )
-        if status is ExtractionStageStatus.COMPLETED:
-            assert draft is not None
+        if trace.status is ExtractionStageStatus.COMPLETED:
+            assert execution.draft is not None
             interpretations.append(
                 resolve_mention_interpretation(
-                    draft=draft,
+                    draft=execution.draft,
                     candidate_labels={"c1": candidate},
                     source_segment_ids=segment_ids,
-                    model_run_id=outcome.model_run.id,
+                    model_run_id=execution.model_run_id,
                     trace_id=trace.id,
                 )
             )
+        else:
+            failed_interpretations += 1
     unresolved_boundary_ids = unresolved_mention_candidate_ids(decisions, adjudications)
     diagnostics.extend(
         f"boundary_adjudication_unresolved:{candidate_id}"

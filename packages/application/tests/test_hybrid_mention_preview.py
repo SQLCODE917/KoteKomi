@@ -765,8 +765,9 @@ def test_same_segment_equal_literals_share_one_interpretation_execution() -> Non
     ]
     assert len(result.preview.candidates) == 2
     assert len(interpretation_requests) == 1
-    assert len(result.preview.interpretations) == 2
-    assert len({item.candidate_id for item in result.preview.interpretations}) == 2
+    occurrences = {
+        candidate.id: (candidate.start, candidate.end) for candidate in result.preview.candidates
+    }
     assert len({item.model_run_id for item in result.preview.interpretations}) == 1
     reuse_trace = next(
         trace for trace in result.preview.traces if trace.stage_id == "mention_interpretation_reuse"
@@ -774,11 +775,12 @@ def test_same_segment_equal_literals_share_one_interpretation_execution() -> Non
     original_trace = next(
         trace for trace in result.preview.traces if trace.id == reuse_trace.parent_trace_ids[0]
     )
+    assert {
+        item.trace_id: occurrences[item.candidate_id] for item in result.preview.interpretations
+    } == {original_trace.id: (4, 18), reuse_trace.id: (23, 37)}
     assert reuse_trace.producer_id == "kotekomi_application"
     assert reuse_trace.input["candidate_text"] == "European Union"
-    assert reuse_trace.output["reused_from_candidate_id"] in {
-        item.candidate_id for item in result.preview.interpretations
-    }
+    assert reuse_trace.output["reused_from_candidate_id"] == original_trace.input_record_ids[0]
     assert reuse_trace.output["reused_from_trace_id"] == original_trace.id
     assert reuse_trace.execution_record_ids == original_trace.execution_record_ids
 
@@ -823,7 +825,10 @@ def test_same_segment_interpretation_failure_is_recorded_once_and_reused() -> No
     ]
     assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
     assert len(interpretation_requests) == 1
-    assert len(interpretation_traces) == 2
+    assert [trace.diagnostics for trace in interpretation_traces] == [
+        ("interpretation_output_unavailable",),
+        ("interpretation_output_unavailable", "interpretation_reused_failure"),
+    ]
     assert {trace.status.value for trace in interpretation_traces} == {"failed"}
     assert len({trace.execution_record_ids for trace in interpretation_traces}) == 1
     assert result.preview.interpretations == ()
