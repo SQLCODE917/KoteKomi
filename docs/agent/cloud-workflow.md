@@ -68,18 +68,9 @@ The operator decides meaning, UAT acceptance and merge.
 
 ## Closeout
 
-Use the existing handoff to compare one consequential decision with the evidence available at the time.
+Use the [retrospective in the existing handoff](long-running-operations.md#retrospective).
 When evaluating grouped pushes, compare push count, hosted jobs or runner time, and the delay from local verification to a recoverable remote checkpoint.
-If the task taught nothing reusable, close it without changing guidance.
-Treat a justified departure from the suggested sequence as evidence, not a failure.
 Preserve authorization, provenance and release gates.
-
-Fix the underlying tool, code or fixture when that addresses the cause.
-Keep a one-off lesson with the task.
-Update shared guidance only for a likely recurrence or a serious failure worth preventing.
-Replace the smallest existing instruction that needs to change.
-Name the situation, the better default, when to depart from it and a check that could disprove the improvement.
-Do not require a separate retrospective form or approval step.
 
 This guide preserves the current instructions from the
 [pinned source revision](https://github.com/SQLCODE917/KoteKomi/blob/160735011ba3a1dd07ffc2e1828969a15d5520e9/docs/agent/cloud-workflow.md)

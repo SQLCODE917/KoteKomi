@@ -43,6 +43,10 @@ Substitute external responses at existing Ports or tool boundaries without repla
 Assert observable meaning, state, and effects rather than private decomposition or incidental ordering.
 An unchanged function can still be affected by changed imports, initialization, shared state, or cleanup ownership.
 
+For changes to ingestion coverage or its validation, pair two checks in the first focused run.
+Replay a valid policy-ordered subset of retained paragraphs through the real reader.
+Exercise closure separately and verify it rejects incomplete coverage.
+
 Ask: what plausible incorrect implementation could pass this test while violating its acceptance claim?
 Strengthen the proof only when that counterexample defeats the claim.
 An unrelated timeout must not satisfy a provider-failure assertion, and a fresh export must not stand in for rebuilding existing output.

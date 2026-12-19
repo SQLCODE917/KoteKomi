@@ -27,10 +27,14 @@ Access to a secret grants no additional authority.
    Before the first expensive offline suite, preflight the pinned dependencies and model assets its scope requires.
    Include the declared Docling layout or TableFormer assets only when the suite exercises them.
    If an input is missing, record the environment blocker, provision the approved pinned input and rerun the same scope.
+   Split local checks that accumulate large fixtures into serial groups with separate scratch directories.
+   Compare collected pytest node IDs so the groups cover the original selection exactly once.
 2. Start once. Retain the exact tested SHA, environment profile, command or workflow, and outcome.
    Report failures and skips separately with their reasons. Keep JUnit output if the runner emits it.
    Record the run identifier for jobs that provide one.
    Use ordinary logs outside the checkout or the GitHub run link.
+   Preserve raw logs and test results outside each group's scratch directory before reclaiming its disposable state.
+   Retain the pinned assets for subsequent groups.
 3. Prefer a completion notification or a blocking wait with a timeout.
    If only status queries exist, use spaced checks with backoff under the same deadline.
    Continue independent work while waiting. Avoid busy loops.
@@ -52,6 +56,23 @@ If only the operator can access a machine or input, isolate that step.
 Supply the exact command, expected paths, success criteria and a bounded status check.
 Request only the missing result or access, then resume verification yourself.
 Keep secrets and private Source text out of the handoff.
+
+## Retrospective
+
+For every task lasting more than one hour, include a brief retrospective in the existing handoff.
+Use raw logs, test results, or run links to ground consequential decisions, surprises, and rework.
+Compare decisions with the evidence available at the time and explain justified deviations.
+Keep unresolved hypotheses separate from findings and name the evidence that would resolve them.
+
+For each proposed action, name the owner, give Fibonacci points and the main complexity driver, and state a pass or fail criterion.
+Record adopted changes in Git and link each action to its disposition in Git or the existing repository backlog.
+
+Re-evaluate the guidance you used. Keep, rewrite, consolidate, relocate, or remove it.
+Keep each instruction in one authoritative home and link to it where needed.
+Fix the underlying tool, code, or fixture when that addresses the cause. Keep one-off lessons with the task.
+Change shared guidance for likely recurrences or serious failures worth preventing.
+Replace the smallest instruction that needs to change and state when to depart from the new default.
+Close without changing guidance when the evidence supports keeping it.
 
 ## Durable Evidence
 
