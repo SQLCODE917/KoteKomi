@@ -44,7 +44,7 @@ from kotekomi_application.composition_inspection import (
     CompositionSourceDigestMismatchError,
     EventCompositionBinding,
 )
-from kotekomi_application.coordinated_subjects import explicit_subject_group
+from kotekomi_application.coordinated_subjects import SubjectMember, explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
@@ -391,23 +391,21 @@ def _build_event_review_packet(
     members = group.members if group and subject_range == group.phrase else ()
     if coordinated and not members:
         preview_hold = "unsupported_coordination"
-    subject_spans: set[tuple[int, int]] = set()
+    review_subjects = members
     name = None
-    if members:
-        for member in members:
-            subject_spans.add((member.phrase.start, member.phrase.end))
-            subject_spans.add((member.name_start, member.phrase.end))
-    elif subject_range is not None:
-        subject_spans.add((subject_range.start, subject_range.end))
+    if not members and subject_range is not None:
         name = name_after_honorific(subject_range, artifact.tokens)
-        if name is not None:
-            subject_spans.add((name.start, name.end))
+        review_subjects = (
+            SubjectMember(subject_range, name.start if name is not None else subject_range.start),
+        )
     candidates = tuple(
         sorted(
             (
                 ReviewCandidateIdentity(
                     **candidate.model_dump(),
-                    subject_role=(candidate.start, candidate.end) in subject_spans,
+                    subject_role=any(
+                        member.matches(candidate.start, candidate.end) for member in review_subjects
+                    ),
                 )
                 for candidate in ingested_grounding_candidates(
                     text=paragraph.text,

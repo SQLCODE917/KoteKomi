@@ -203,6 +203,11 @@ def test_joint_review(
 
     packet = command("event-packet")
     assert [m["text"] for m in packet["subject_members"]] == list(names)
+    assert [
+        (candidate["exact_text"], candidate["start"], candidate["end"])
+        for candidate in packet["candidates"]
+        if candidate["subject_role"]
+    ] == [(name, text.index(name), text.index(name) + len(name)) for name in names]
     assert packet["statement"]["text"] == text[:-1]
     assert packet["trigger"]["text"] == ("progress" if verb == "made" else verb)
     if verb in ("led", "made"):

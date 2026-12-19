@@ -20,6 +20,7 @@ class SubjectMember:
     name_start: int
 
     def matches(self, start: int, end: int) -> bool:
+        """Match the full phrase or its complete name at this Source occurrence."""
         return start in (self.phrase.start, self.name_start) and end == self.phrase.end
 
 

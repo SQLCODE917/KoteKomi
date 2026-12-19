@@ -15,6 +15,7 @@ from kotekomi_domain import (
 )
 from kotekomi_domain.models import JsonValue, ReviewedEventParticipant
 
+from kotekomi_application.coordinated_subjects import SubjectMember
 from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
     EventReviewPacket,
@@ -150,7 +151,6 @@ def bind_event_participants(
     event_id = source_grounded_event_record_id(review.event_id)
     if assertion.qualifiers.get("event_id") != event_id:
         raise EventConstructionReviewError("The composed Event differs from the review.")
-    spans: list[tuple[tuple[int, ...], int]]
     if review.recipient:
         roles = packet.recipient_candidate
         if (
@@ -161,10 +161,10 @@ def bind_event_participants(
         ):
             raise EventConstructionReviewError("The composed recipient differs from the review.")
         subject = roles.subject_range
-        spans = [
-            ((subject.start, packet.subject_name_start or subject.start), subject.end),
-            ((roles.name.start,), roles.name.end),
-        ]
+        expected_names = (
+            SubjectMember(subject, packet.subject_name_start or subject.start),
+            SubjectMember(roles.name, roles.name.start),
+        )
     else:
         if (
             assertion.subject_value != packet.subject_text
@@ -174,12 +174,11 @@ def bind_event_participants(
             raise EventConstructionReviewError(
                 "The composed subject differs from the reviewed participants."
             )
-        spans = [((m.phrase.start, m.name_start), m.phrase.end) for m in packet.subject_members]
-    for (starts, end), ref in zip(spans, review.participants, strict=True):
+        expected_names = packet.subject_members
+    for name, ref in zip(expected_names, review.participants, strict=True):
         evidence = _reviewed_participant_evidence(packet, ref, ledger)
-        if (
-            evidence.start_char - packet.node_start_char not in starts
-            or evidence.end_char - packet.node_start_char != end
+        if not name.matches(
+            evidence.start_char - packet.node_start_char, evidence.end_char - packet.node_start_char
         ):
             raise EventConstructionReviewError(
                 "The reviewed occurrence no longer matches this participant."
