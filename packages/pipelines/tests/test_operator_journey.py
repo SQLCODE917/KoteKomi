@@ -244,8 +244,21 @@ def test_review_packet_rejects_an_event_from_another_run(journey: Journey) -> No
     ids=("wrong-event", "stale-source"),
 )
 def test_packet_refuses_a_misbound_saved_hold(
-    journey: Journey, changes: dict[str, str], diagnostic: str
+    tmp_path: Path, terminal_journey: Journey, changes: dict[str, str], diagnostic: str
 ) -> None:
+    journey = Journey(tmp_path)
+    journey.state.mkdir()
+    journey.archive = terminal_journey.archive
+    journey.run_id = terminal_journey.run_id
+    journey.event_id = terminal_journey.event_id
+    shutil.copy2(terminal_journey.ledger, journey.ledger)
+    for directory in ("token-artifacts", "composition-outcomes"):
+        shutil.copytree(terminal_journey.state / directory, journey.state / directory)
+
+    def archive_bytes() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in journey.archive.rglob("*") if path.is_file()}
+
+    original_archive = archive_bytes()
     store = CompositionOutcomeStore(journey.state / "composition-outcomes")
     saved = store.load(journey.event_id)
     assert saved.hold_reason == journey.packet().hold_reason == "assertion_inputs_unavailable"
@@ -258,6 +271,7 @@ def test_packet_refuses_a_misbound_saved_hold(
 
     assert journey.ledger.read_bytes() == original_ledger
     assert path.read_bytes() == original_record
+    assert archive_bytes() == original_archive
 
 
 def test_decision_refuses_token_evidence_changed_after_candidate_selection(
