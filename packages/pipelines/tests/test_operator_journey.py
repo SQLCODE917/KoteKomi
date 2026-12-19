@@ -362,7 +362,7 @@ def test_conflicting_decision_is_rejected(journey: Journey) -> None:
 
 
 def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) -> None:
-    """IRA-04: recomposition proposes one Assertion and replay shows it."""
+    """IRA-04: replay shows one pending Assertion, including after a stale readback."""
     packet = journey.packet()
     review = journey.decide(packet)
     record = journey.recompose()
@@ -383,9 +383,8 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
     assert record.supporting_object_span is not None
     assert record.supporting_object_span.text == "Plan"
 
-    annotations = CompositionOutcomeStore(journey.state / "composition-outcomes").annotations(
-        (journey.event_id,)
-    )
+    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
+    annotations = store.annotations((journey.event_id,))
     assert [item.status for item in annotations] == ["composed"]
     assert annotations[0].span is not None
     assert annotations[0].span.text == "HealthyJoCo"
@@ -404,6 +403,16 @@ def test_recomposition_proposes_assertion_and_replay_shows_it(journey: Journey) 
     assert statement_target.exact_text == (
         "HealthyJoCo is excited to share the Community Health Improvement Plan"
     )
+
+    store.save(record.model_copy(update={"source_text_sha256": "0" * 64}))
+    with pytest.raises(
+        EventConstructionReviewError, match="source digest differs from the paragraph"
+    ):
+        journey.packet()
+    assert journey.recompose() == record == store.load(journey.event_id)
+    assert journey.assertion_proposals() == proposals
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        assert repository.list_assertions() == ()
 
 
 def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
@@ -460,28 +469,6 @@ def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
     assert journey.assertion_proposals() == []
     outcome = CompositionOutcomeStore(journey.state / "composition-outcomes").load(journey.event_id)
     assert outcome.status is EventCompositionStatus.HELD
-
-
-def test_recomposition_retry_keeps_one_proposal(journey: Journey) -> None:
-    """Explicit recomposition restores stale readback and keeps one pending proposal."""
-    packet = journey.packet()
-    journey.decide(packet)
-    first = journey.recompose()
-    store = CompositionOutcomeStore(journey.state / "composition-outcomes")
-    store.save(first.model_copy(update={"source_text_sha256": "0" * 64}))
-    with pytest.raises(
-        EventConstructionReviewError, match="source digest differs from the paragraph"
-    ):
-        journey.packet()
-    second = journey.recompose()
-
-    assert first.assertion is not None and second.assertion is not None
-    assert first == second == store.load(journey.event_id)
-    (proposal,) = journey.assertion_proposals()
-    assert proposal.review_status.value == "pending"
-    assert proposal.proposed_json["stable_label"] == first.assertion.id
-    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
-        assert repository.list_assertions() == ()
 
 
 def test_recomposition_without_a_review_keeps_the_hold(journey: Journey) -> None:

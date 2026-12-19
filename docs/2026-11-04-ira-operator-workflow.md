@@ -201,7 +201,7 @@ Scope: this is one source-grounded **proposed** Assertion for one Event. The Ass
 | IRA-03-C | `test_decision_rejects_a_candidate_outside_the_packet`, `test_conflicting_decision_is_rejected` |
 | IRA-04-A/B/C | `test_recomposition_proposes_assertion_and_replay_shows_it` |
 | IRA-04-D | the pending `Assertion` ProposedChange assertions in the same test |
-| IRA-04-E | `test_recomposition_retry_keeps_one_proposal` |
+| IRA-04-E | `test_recomposition_proposes_assertion_and_replay_shows_it` |
 | IRA-05-A/B | the whole file runs normal ingestion with no seeded outcomes and no Connection Gold |
 | IRA-05-C | operator handoff below; human-run result outstanding |
 
