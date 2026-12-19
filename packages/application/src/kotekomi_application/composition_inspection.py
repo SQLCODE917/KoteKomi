@@ -54,6 +54,21 @@ class EventCompositionBinding:
         verify_composition_source_digest(self.source_text_sha256, source_text_sha256)
 
 
+@dataclass(frozen=True)
+class CompositionInspection:
+    """An outcome and the display values resolved against its exact source spans."""
+
+    outcome: CompositionAnnotation
+    spans: tuple[Span, ...]
+    subject: str | None
+    object_value: JsonValue
+    recipient_span: Span | None
+
+    @property
+    def key(self) -> str:
+        return f"composition:{self.outcome.event_id}"
+
+
 def validate_composition_outcome_handle(path: str, sha256: str) -> None:
     """Validate the same relative file handle in inspection and copied summaries."""
     parsed = PurePosixPath(path)
@@ -98,13 +113,13 @@ def enrich_composition_annotation(
     )
 
 
-def composition_inspection_records(
+def composition_inspections(
     profile: ParagraphAnnotationProfile,
-) -> tuple[InspectionRecord, ...]:
-    """Resolve each composition into one record shared by all inspection outputs."""
+) -> tuple[CompositionInspection, ...]:
+    """Resolve and validate saved Composition evidence for the Viewer and copied summaries."""
     events = {event.event_id: event for event in profile.events}
     digest = hashlib.sha256(profile.text.encode()).hexdigest()
-    records: list[InspectionRecord] = []
+    inspections: list[CompositionInspection] = []
     for item in sorted(
         profile.composition, key=lambda item: (item.status != "composed", item.event_id)
     ):
@@ -168,9 +183,8 @@ def composition_inspection_records(
                 raise ValueError("Composition inspection span lies outside the paragraph.")
             if profile.text[span.start : span.end] != span.text:
                 raise ValueError("Composition inspection span differs from authoritative text.")
-        data: dict[str, JsonValue] = {"event_id": item.event_id, "status": item.status}
-        related_ids = [item.event_id]
-        record_id = item.event_id
+        subject = None
+        object_value: JsonValue = None
         if item.status == "composed":
             assertion = item.assertion
             if (
@@ -181,18 +195,53 @@ def composition_inspection_records(
                 raise ValueError(
                     "Composed inspection requires an Assertion and both argument spans."
                 )
+            subject = item.subject_name or item.span.text
+            object_value = (
+                assertion.object_value
+                if assertion.object_entity_id is None
+                else item.object_span.text
+                if item.object_span
+                else None
+            )
+        elif item.status == "held":
+            if item.assertion is not None or not item.hold_reason:
+                raise ValueError("Held inspection requires a reason and no Assertion.")
+        else:
+            raise ValueError("Unknown composition inspection status.")
+        if item.outcome_path is not None or item.outcome_sha256 is not None:
+            validate_composition_outcome_handle(item.outcome_path or "", item.outcome_sha256 or "")
+        inspections.append(
+            CompositionInspection(
+                outcome=item,
+                spans=spans,
+                subject=subject,
+                object_value=object_value,
+                recipient_span=recipient_span,
+            )
+        )
+    return tuple(inspections)
+
+
+def composition_inspection_records(
+    profile: ParagraphAnnotationProfile,
+) -> tuple[InspectionRecord, ...]:
+    """Serialize the validated Composition projection for inspection summaries."""
+    records: list[InspectionRecord] = []
+    for inspection in composition_inspections(profile):
+        item = inspection.outcome
+        data: dict[str, JsonValue] = {"event_id": item.event_id, "status": item.status}
+        related_ids = [item.event_id]
+        record_id = item.event_id
+        assertion = item.assertion
+        if assertion is not None:
             record_id = assertion.id
             data.update(
                 {
                     "assertion_status": assertion.status.value,
-                    "subject": item.subject_name or item.span.text,
+                    "subject": inspection.subject,
                     "subject_entity_id": assertion.subject_entity_id,
                     "predicate": assertion.predicate,
-                    "object": assertion.object_value
-                    if assertion.object_entity_id is None
-                    else item.object_span.text
-                    if item.object_span
-                    else None,
+                    "object": inspection.object_value,
                     "object_entity_id": assertion.object_entity_id,
                     "epistemic_scope": assertion.epistemic_scope.value,
                     "source_authority": assertion.source_authority.value,
@@ -206,8 +255,8 @@ def composition_inspection_records(
                     ],
                 }
             )
-            if recipient_span:
-                data["recipient"] = recipient_span.text
+            if inspection.recipient_span is not None:
+                data["recipient"] = inspection.recipient_span.text
                 data["recipient_id"] = assertion.qualifiers["recipient_id"]
                 related_ids.extend(
                     (
@@ -217,28 +266,22 @@ def composition_inspection_records(
                 )
             related_ids.extend((*assertion.source_ids, *assertion.evidence_target_ids))
             related_ids.extend(identity for identity, _status in item.proposal_handles)
-        elif item.status == "held":
-            if item.assertion is not None or not item.hold_reason:
-                raise ValueError("Held inspection requires a reason and no Assertion.")
+        else:
             data.update(
                 {
                     "hold_reason": item.hold_reason,
                     "unavailable_reference": item.unavailable_reference,
                 }
             )
-        else:
-            raise ValueError("Unknown composition inspection status.")
-        if item.outcome_path is not None or item.outcome_sha256 is not None:
-            sha = item.outcome_sha256 or ""
-            validate_composition_outcome_handle(item.outcome_path or "", sha)
-            data.update({"outcome_path": item.outcome_path, "outcome_sha256": sha})
+        if item.outcome_path is not None:
+            data.update({"outcome_path": item.outcome_path, "outcome_sha256": item.outcome_sha256})
         records.append(
             InspectionRecord(
-                key=f"composition:{item.event_id}",
+                key=inspection.key,
                 stage=COMPOSITION_LAYER,
                 record_id=record_id,
-                record_type="Assertion" if item.assertion is not None else "EventCompositionHold",
-                spans=spans,
+                record_type="Assertion" if assertion is not None else "EventCompositionHold",
+                spans=inspection.spans,
                 data=data,
                 related_ids=tuple(related_ids),
             )

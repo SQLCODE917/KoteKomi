@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from kotekomi_application.composition_inspection import (
     COMPOSITION_LAYER,
     INSPECTION_LAYERS,
-    composition_inspection_records,
+    composition_inspections,
 )
 from kotekomi_application.ingestion_inspection import (
     STAGE_ORDER,
@@ -183,51 +183,55 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 )
             result.append(Annotation(key, stage, span, label, details, related))
     compositions: list[Annotation] = []
-    for record in composition_inspection_records(profile):
-        data = record.data
-        composition = next(
-            item for item in profile.composition if item.event_id == data["event_id"]
-        )
-        if record.record_type == "Assertion":
-            assert composition.assertion is not None
-            evidence_ids = ", ".join(composition.assertion.evidence_target_ids)
+    for inspection in composition_inspections(profile):
+        composition = inspection.outcome
+        assertion = composition.assertion
+        if assertion is not None:
+            evidence_ids = ", ".join(assertion.evidence_target_ids)
             proposal_ids = ", ".join(identity for identity, _status in composition.proposal_handles)
             reviews = (
                 ", ".join(status for _identity, status in composition.proposal_handles)
                 or "no proposal recorded"
             )
-            statement = f"{data['subject']} → {data['predicate']}"
-            if data["object"] is not None:
-                statement += f" → {data['object']}"
-            label = f"Assertion · {data['assertion_status']} · {statement}"
+            statement = f"{inspection.subject} → {assertion.predicate}"
+            if inspection.object_value is not None:
+                statement += f" → {inspection.object_value}"
+            label = f"Assertion · {assertion.status.value} · {statement}"
             details = (
-                f"Assertion: {record.record_id}\n"
+                f"Assertion: {assertion.id}\n"
                 f"{statement}\n"
-                f"Assertion state: {data['assertion_status']}\nReview: {reviews}\n"
-                f"Event: {data['event_id']}\n"
+                f"Assertion state: {assertion.status.value}\nReview: {reviews}\n"
+                f"Event: {composition.event_id}\n"
                 f"Evidence: {evidence_ids}\n"
                 f"Proposals: {proposal_ids or 'none'}\n"
-                f"Subject identity: {data['subject_entity_id'] or 'source value'}\n"
-                f"Scope: {data['epistemic_scope']}\n"
-                f"Source authority: {data['source_authority']}\n"
-                f"Attribution basis: {data['attribution_basis']}\n"
-                f"Qualifiers: {json.dumps(data['qualifiers'], ensure_ascii=False)}\n"
+                f"Subject identity: {assertion.subject_entity_id or 'source value'}\n"
+                f"Scope: {assertion.epistemic_scope.value}\n"
+                f"Source authority: {assertion.source_authority.value}\n"
+                f"Attribution basis: {assertion.attribution_basis.value}\n"
+                f"Qualifiers: {json.dumps(assertion.qualifiers, ensure_ascii=False)}\n"
             )
         else:
-            label = f"Composition held · {data['hold_reason']}"
-            details = f"Event: {record.record_id}\nHold: {data['hold_reason']}\n"
-            if data["unavailable_reference"] is not None:
-                details += f"Missing reference: {data['unavailable_reference']}\n"
+            label = f"Composition held · {composition.hold_reason}"
+            details = f"Event: {composition.event_id}\nHold: {composition.hold_reason}\n"
+            if composition.unavailable_reference is not None:
+                details += f"Missing reference: {composition.unavailable_reference}\n"
         details += "\nLinked source spans:\n" + "\n".join(
             f'{span.start}:{span.end} "{span.text}"'
-            for span in sorted(record.spans, key=lambda s: s.start)
+            for span in sorted(inspection.spans, key=lambda s: s.start)
         )
         if composition.outcome_path is not None:
             details += (
                 f"\n\nOutcome: {composition.outcome_path}\nSHA-256: {composition.outcome_sha256}"
             )
         compositions.append(
-            Annotation(record.key, record.stage, record.spans[0], label, details, record.spans[1:])
+            Annotation(
+                inspection.key,
+                COMPOSITION_LAYER,
+                inspection.spans[0],
+                label,
+                details,
+                inspection.spans[1:],
+            )
         )
     return (*compositions, *result)
 

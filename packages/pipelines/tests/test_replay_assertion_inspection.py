@@ -174,7 +174,13 @@ def capture(
 def test_copy_contains_compact_assertion_review_evidence_and_file_handles(
     status: ReviewStatus,
 ) -> None:
-    copied = capture(reviewed_profile(status))
+    profile = reviewed_profile(status)
+    row = next(item for item in profile_annotations(profile) if item.stage == COMPOSITION_LAYER)
+    assert "Assertion state: proposed" in row.details
+    assert f"Review: {status.value}" in row.details
+    assert f"Outcome: composition-outcomes/{EVENT}.json" in row.details
+
+    copied = capture(profile)
     raw = copied.clipboard_json()
     assert DebugSummary.model_validate_json(raw) == copied
     assert copied.selected_record_id == "ast_inspection"
@@ -240,8 +246,11 @@ def test_invalid_composition_bindings_fail(corruption: str) -> None:
         item = replace(item, event_id="sge_other")
     else:
         item = replace(item, outcome_path="../outside.json")
+    invalid = replace(profile, composition=(item,))
     with pytest.raises(ValueError):
-        capture(replace(profile, composition=(item,)))
+        capture(invalid)
+    with pytest.raises(ValueError):
+        profile_annotations(invalid)
 
 
 def test_held_event_is_selectable_and_copied_without_assertion() -> None:
