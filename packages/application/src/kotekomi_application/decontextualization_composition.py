@@ -1330,6 +1330,7 @@ def build_decontextualized_proposition(
     modality = _modality(dependents)
 
     carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
+    continued = None
     if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
         continued = (
             exact_arguments.continued_attribution
@@ -1361,7 +1362,16 @@ def build_decontextualized_proposition(
         )
     else:
         assert carrier is not None
-        reporter = _resolve_entity(carrier, entities)
+        if continued is None:
+            reporter = _resolve_entity(carrier, entities)
+        else:
+            # The carrier can contain other entities beside the exact speaker.
+            reporters = {
+                entity.entity_id
+                for entity in entities
+                if continued.speaker in entity.accepted_source_occurrences
+            }
+            reporter = next(iter(reporters)) if len(reporters) == 1 else None
         if reporter is None:
             return _held(
                 event_id,

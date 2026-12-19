@@ -33,6 +33,7 @@ from kotekomi_domain import (
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
+    Organization,
     ProvenanceActivity,
     RepresentationAnalyzability,
     SourceAuthority,
@@ -277,6 +278,30 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
                 provenance_activity_id="prv_reviewed_speaker",
             )
         )
+        if case.trigger == "build":
+            # An accepted Organization in the carrier is distinct from its quoted speaker.
+            name = "Social Determinants of Health"
+            start = packet.node_start_char + case.source.index(name)
+            repository.save_organization(Organization(id="org_health_program", name=name))
+            repository.save_evidence_target(
+                speaker_target.model_copy(
+                    update={
+                        "id": "etg_carrier_organization",
+                        "start_char": start,
+                        "end_char": start + len(name),
+                        "exact_text": name,
+                    }
+                )
+            )
+            repository.save_identity_occurrence(
+                IdentityOccurrence(
+                    id="ioc_health_program",
+                    identity_id="org_health_program",
+                    evidence_target_id="etg_carrier_organization",
+                    identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+                    provenance_activity_id="prv_reviewed_speaker",
+                )
+            )
     base = ["--config", str(journey.config), "review"]
     event = ["--run", journey.run_id, "--event", journey.event_id]
     assert cli.main(base + ["event-packet"] + event) == 0

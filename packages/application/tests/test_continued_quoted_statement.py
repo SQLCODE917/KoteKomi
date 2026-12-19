@@ -90,26 +90,43 @@ def test_later_quote_review_treats_the_selected_object_as_content_not_time() -> 
 
 
 @pytest.mark.parametrize(
-    ("reviewed_subject", "accepted_speaker", "expected_hold"),
+    ("reviewed_subject", "accepted_speaker", "accepted_other", "expected_hold"),
     [
         pytest.param(
             False,
             True,
+            None,
             DecontextualizationHoldReason.SUBJECT_UNAVAILABLE,
             id="speaker-alone-does-not-authorize-subject",
         ),
         pytest.param(
             True,
             False,
+            None,
             DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
             id="subject-alone-does-not-authorize-speaker",
         ),
-        pytest.param(True, True, None, id="both-reviewed-inputs-preserve-attribution"),
+        pytest.param(
+            True,
+            False,
+            "carrier_organization",
+            DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
+            id="another-entity-in-the-carrier-is-not-the-speaker",
+        ),
+        pytest.param(
+            True,
+            True,
+            "same_speaker_span",
+            DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
+            id="competing-identities-at-exact-speaker-span-remain-ambiguous",
+        ),
+        pytest.param(True, True, None, None, id="both-reviewed-inputs-preserve-attribution"),
     ],
 )
 def test_later_quote_requires_reviewed_subject_value_and_speaker(
     reviewed_subject: bool,
     accepted_speaker: bool,
+    accepted_other: str | None,
     expected_hold: DecontextualizationHoldReason | None,
 ) -> None:
     tokens = _tokens()
@@ -155,6 +172,22 @@ def test_later_quote_requires_reviewed_subject_value_and_speaker(
         ),
         rationale="The quoted subject is a source value, not an Actor or Organization.",
     )
+    entities = (speaker,) if accepted_speaker else ()
+    if accepted_other == "same_speaker_span":
+        entities += (speaker.model_copy(update={"entity_id": "act_ambiguous_speaker"}),)
+    elif accepted_other == "carrier_organization":
+        name = "Social Determinants of Health"
+        start = SOURCE.index(name)
+        entities += (
+            DecontextualizationEntityRef(
+                entity_id="org_health_program",
+                entity_kind="organization",
+                canonical_name=name,
+                accepted_source_occurrences=(
+                    SourceRange(start=start, end=start + len(name), text=name),
+                ),
+            ),
+        )
 
     proposition = build_decontextualized_proposition(
         event_id=EVENT_ID,
@@ -165,7 +198,7 @@ def test_later_quote_requires_reviewed_subject_value_and_speaker(
         trigger_head_start=head.start,
         trigger_head_end=head.end,
         tokens=tokens,
-        entities=(speaker,) if accepted_speaker else (),
+        entities=entities,
         subject_value_authorizations=(subject_authorization,) if reviewed_subject else (),
     )
 
