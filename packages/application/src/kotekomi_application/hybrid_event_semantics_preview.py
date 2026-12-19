@@ -1457,7 +1457,6 @@ def _build_segment_evidence(
     text_view = next(item for item in bundle.text_views if item.id == node.text_view_id)
     start = node.start_char + segment.start_char
     end = node.start_char + segment.end_char
-    created_at = datetime.now(UTC)
     target = EvidenceTarget(
         id=_id(
             "etg",
@@ -1481,28 +1480,14 @@ def _build_segment_evidence(
         suffix_text=text_view.text[end : min(len(text_view.text), end + 32)],
         node_ids=(node.id,),
         pdf_region_ids=node.source_region_ids,
-        created_at=created_at,
+        created_at=datetime.now(UTC),
     )
-    existing = ledger.get_evidence_target(target.id)
-    if existing is not None:
-        if _without_time(existing) != _without_time(target):
-            raise ValueError("HP-6 conflicts with an existing SourceSegment EvidenceTarget.")
-        target = existing
-    validate_evidence_target_record(target, ledger)
-    attempt = EvidenceValidationAttempt(
-        id=_id("eva", target.id, HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR),
-        evidence_target_id=target.id,
-        target_digest=canonical_evidence_target_digest(target),
-        validator_version=HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR,
-        status=EvidenceValidationAttemptStatus.SUCCEEDED,
-        attempted_at=created_at,
+    return _validate_evidence_records(
+        target,
+        ledger,
+        target_conflict="HP-6 conflicts with an existing SourceSegment EvidenceTarget.",
+        attempt_conflict="HP-6 conflicts with an existing evidence validation attempt.",
     )
-    existing_attempt = ledger.get_evidence_validation_attempt(attempt.id)
-    if existing_attempt is not None:
-        if _without_time(existing_attempt) != _without_time(attempt):
-            raise ValueError("HP-6 conflicts with an existing evidence validation attempt.")
-        attempt = existing_attempt
-    return target, attempt
 
 
 def _construct_event(
@@ -1853,17 +1838,16 @@ def _build_exact_span_evidence(
     text_view = next(item for item in context.bundle.text_views if item.id == support.text_view_id)
     start = support.start_char + local_start
     end = support.start_char + local_end
-    target_id = _id(
-        "etg",
-        context.parent.representation_id,
-        text_view.id,
-        segment.segment_id,
-        str(start),
-        str(end),
-        text,
-    )
     target = EvidenceTarget(
-        id=target_id,
+        id=_id(
+            "etg",
+            context.parent.representation_id,
+            text_view.id,
+            segment.segment_id,
+            str(start),
+            str(end),
+            text,
+        ),
         source_id=support.source_id,
         document_id=support.document_id,
         representation_id=support.representation_id,
@@ -1881,25 +1865,42 @@ def _build_exact_span_evidence(
         table_selector=support.table_selector,
         created_at=support.created_at,
     )
+    return _validate_evidence_records(
+        target,
+        ledger,
+        target_conflict="evidence_target_identity_conflict",
+        attempt_conflict="evidence_attempt_identity_conflict",
+    )
+
+
+def _validate_evidence_records(
+    target: EvidenceTarget,
+    ledger: HybridEventSemanticsLedger,
+    *,
+    target_conflict: str,
+    attempt_conflict: str,
+) -> tuple[EvidenceTarget, EvidenceValidationAttempt]:
+    """Check one HP-6 target and reuse only matching saved evidence."""
+    # Keep the caller's attempt time when reusing a target's older creation time.
+    attempted_at = target.created_at
     existing = ledger.get_evidence_target(target.id)
     if existing is not None:
         if _without_time(existing) != _without_time(target):
-            raise ValueError("evidence_target_identity_conflict")
+            raise ValueError(target_conflict)
         target = existing
     validate_evidence_target_record(target, ledger)
-    attempt_id = _id("eva", target.id, HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR)
     attempt = EvidenceValidationAttempt(
-        id=attempt_id,
+        id=_id("eva", target.id, HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR),
         evidence_target_id=target.id,
         target_digest=canonical_evidence_target_digest(target),
         validator_version=HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR,
         status=EvidenceValidationAttemptStatus.SUCCEEDED,
-        attempted_at=support.created_at,
+        attempted_at=attempted_at,
     )
     existing_attempt = ledger.get_evidence_validation_attempt(attempt.id)
     if existing_attempt is not None:
         if _without_time(existing_attempt) != _without_time(attempt):
-            raise ValueError("evidence_attempt_identity_conflict")
+            raise ValueError(attempt_conflict)
         attempt = existing_attempt
     return target, attempt
 
