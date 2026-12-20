@@ -46,6 +46,13 @@ unknown to the gate.
 CI provisions platform tooling before each shard whose plan entry declares `needs_pdf_tools=true` and before a local full gate (Ubuntu `poppler-utils` + `qpdf`, Python 3.12, `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`). The `fast` job installs no platform tooling.
 CI installs PDF tools using explicit Ubuntu Noble archive and security sources with the Ubuntu archive signing key.
 Fresh package indexes and an empty additional-source directory keep the runner's Azure mirror configuration out of this installation.
+Each PDF shard provisions fresh Heron and TableFormer snapshots at the commits in
+[`scripts/ci_docling_snapshots.json`](../scripts/ci_docling_snapshots.json).
+The setup verifies the full file inventory and SHA-256 values, keeps Docling's revision aliases local,
+and checks the assets again before pytest. The shard runs with Hugging Face offline and a network namespace
+with loopback only. A snapshot mismatch stops the job before conversion. Update the inventory together with
+any model revision change and verify both the Johnson County release and the NIST table checks.
+The fast smoke selection and local CLI continue to use their existing setup.
 APT update and installation use the same source options, bounded retries, and connection timeouts.
 An index download failure stops the job before installation or verification.
 
