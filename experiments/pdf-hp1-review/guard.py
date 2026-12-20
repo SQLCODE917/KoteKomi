@@ -9,9 +9,9 @@ from pathlib import Path
 
 from binding import BASE
 
-CORRECTION = "4622a9357005b159186756c09fccb9dd37fe16c7"
+CORRECTION = "0383443a86b54dbd62a37aad123dd412ae4b3604"
 REPO = "SQLCODE917/KoteKomi"
-REF = "refs/heads/probe/pdf-hp1-corrected-2026-12-19"
+REF = "refs/heads/probe/pdf-hp1-key-rotation-2026-12-20"
 ACTIVE = ".github/workflows/paid-pdf-hp1-corrected.yml"
 TEMPLATE = "experiments/pdf-hp1-review/paid-workflow.yml.in"
 MARKER = b"@REVIEWED_PARENT@"

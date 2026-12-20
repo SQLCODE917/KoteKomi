@@ -1,7 +1,7 @@
 name: One reviewed public PDF HP-1 activation
 on:
   push:
-    branches: [probe/pdf-hp1-corrected-2026-12-19]
+    branches: [probe/pdf-hp1-key-rotation-2026-12-20]
     paths: [.github/workflows/paid-pdf-hp1-corrected.yml]
 permissions:
   contents: read
@@ -9,7 +9,7 @@ jobs:
   occurrence:
     if: >-
       github.repository == 'SQLCODE917/KoteKomi' &&
-      github.ref == 'refs/heads/probe/pdf-hp1-corrected-2026-12-19' &&
+      github.ref == 'refs/heads/probe/pdf-hp1-key-rotation-2026-12-20' &&
       github.run_attempt == 1 && github.event.before == '@REVIEWED_PARENT@' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
