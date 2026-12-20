@@ -307,12 +307,20 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     )
     assert "run: ./scripts/verify.sh fast-smoke" in fast_job
     assert "apt-get" not in fast_job, "the fast job must not install PDF tools"
+    assert "ci_docling_assets.py" not in fast_job, "the fast job needs no model snapshots"
 
     shard_job = _job_block(workflow, "shard")
     assert './scripts/verify.sh shard "${{ matrix.shard }}"' in shard_job
     assert "steps.shard_plan.outputs.needs_pdf_tools == 'true'" in shard_job, (
         "the workflow installs PDF tools only when the shard plan declares them"
     )
+    assert "ci_docling_assets.py" in shard_job
+    assert "unshare --net" in shard_job
+    assert (
+        "- name: Run the pytest shard without PDF tooling\n"
+        "        if: steps.shard_plan.outputs.needs_pdf_tools == 'false'\n"
+        '        run: ./scripts/verify.sh shard "${{ matrix.shard }}"'
+    ) in shard_job
 
     aggregate_job = _job_block(workflow, "verify")
     assert "name: verify" in aggregate_job, "the aggregate result keeps its stable name"

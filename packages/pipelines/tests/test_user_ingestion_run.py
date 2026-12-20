@@ -130,6 +130,7 @@ def _copy_saved_pdf_checkpoint(saved: SavedPdfCheckpoint, tmp_path: Path) -> Pat
             "IncompleteSnapshotError",
             "code=pdf_parser_failure failure_type=IncompleteSnapshotError",
         ),
+        ("pdf_parser_failure", "ValueError", "code=pdf_parser_failure failure_type=ValueError"),
         ("/private/code", "Injected\n/private/body", "code=unrecognized failure_type=unrecognized"),
     ),
 )

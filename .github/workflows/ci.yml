@@ -89,7 +89,27 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Run the pytest shard
+      - name: Provision and verify pinned Docling snapshots
+        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
+        run: |
+          uv sync --frozen
+          .venv/bin/python -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" provision
+      - name: Run the PDF pytest shard without external networking
+        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
+        shell: bash
+        run: |
+          sudo -n /usr/bin/unshare --net -- /usr/bin/bash -euc '
+            /usr/sbin/ip link set lo up
+            user="$1"
+            shift
+            exec /usr/sbin/runuser -u "$user" -- /usr/bin/env "$@"
+          ' _ "$USER" PATH="$PATH" HOME="$HOME" UV_NO_SYNC=1 UV_OFFLINE=1 \
+            KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE" \
+            GITHUB_SHA="$GITHUB_SHA" RUNNER_OS="$RUNNER_OS" CI=true \
+            "$PWD/.venv/bin/python" -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" run \
+            ./scripts/verify.sh shard "${{ matrix.shard }}"
+      - name: Run the pytest shard without PDF tooling
+        if: steps.shard_plan.outputs.needs_pdf_tools == 'false'
         run: ./scripts/verify.sh shard "${{ matrix.shard }}"
 
   verify:
