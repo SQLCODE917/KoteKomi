@@ -1962,6 +1962,14 @@ def _assertion_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
     predicate = _phrase_predicate(assertion.predicate)
     if assertion.object_entity_id is not None:
         return f"{subject} {predicate} {_record_name(assertion.object_entity_id, name_lookup)}."
+    if assertion.object_value is not None:
+        value = assertion.object_value
+        literal = (
+            value
+            if isinstance(value, str) and value.strip()
+            else json.dumps(value, ensure_ascii=False, sort_keys=True)
+        )
+        return _sentence(f"{subject} {predicate} {literal}")
     return f"{subject} {predicate}."
 
 
@@ -1980,7 +1988,7 @@ def _briefing_assertion_text(assertion: Assertion, name_lookup: _NameLookup) -> 
 
 
 def _source_report_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
-    return f"Source report: {_source_report_body(assertion, name_lookup)}."
+    return _sentence(f"Source report: {_source_report_body(assertion, name_lookup)}")
 
 
 def _source_report_body(assertion: Assertion, name_lookup: _NameLookup) -> str:
@@ -1994,19 +2002,19 @@ def _attributed_statement_text(assertion: Assertion, name_lookup: _NameLookup) -
         else "Attributed statement"
     )
     if assertion.attributed_to_id is None:
-        return f"{prefix}: {_source_report_body(assertion, name_lookup)}."
-    return (
+        return _sentence(f"{prefix}: {_source_report_body(assertion, name_lookup)}")
+    return _sentence(
         f"{prefix} by {_record_name(assertion.attributed_to_id, name_lookup)}: "
-        f"{_source_report_body(assertion, name_lookup)}."
+        f"{_source_report_body(assertion, name_lookup)}"
     )
 
 
 def _causal_explanation_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
-    return f"Causal explanation: {_source_report_body(assertion, name_lookup)}."
+    return _sentence(f"Causal explanation: {_source_report_body(assertion, name_lookup)}")
 
 
 def _world_state_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
-    return f"World assertion: {_source_report_body(assertion, name_lookup)}."
+    return _sentence(f"World assertion: {_source_report_body(assertion, name_lookup)}")
 
 
 def _strip_source_report_prefix(text: str) -> str:
@@ -2024,7 +2032,7 @@ def _strip_source_report_prefix(text: str) -> str:
 
 
 def _inference_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
-    return f"Inference: {_inference_body(assertion, name_lookup)}."
+    return _sentence(f"Inference: {_inference_body(assertion, name_lookup)}")
 
 
 def _inference_body(assertion: Assertion, name_lookup: _NameLookup) -> str:

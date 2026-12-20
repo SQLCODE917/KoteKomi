@@ -149,11 +149,49 @@ class FakeBriefingLedger:
         self.briefings[record.id] = record
 
 
-def test_generate_briefing_creates_markdown_briefing_and_provenance() -> None:
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    (
+        (None, "The rollout was delayed."),
+        ({"object_value": False}, "Anthropic delayed rollout false."),
+        ({"object_value": 0}, "Anthropic delayed rollout 0."),
+        ({"object_value": ""}, 'Anthropic delayed rollout "".'),
+        ({"object_value": "the release!"}, "Anthropic delayed rollout the release!"),
+        (
+            {
+                "predicate": "advised",
+                "object_entity_id": "org_commerce_department",
+                "object_value": None,
+            },
+            "Anthropic advised Commerce Department.",
+        ),
+        (
+            {
+                "assertion_type": AssertionType.REPORTED_OBSERVATION,
+                "predicate": "took_charge",
+                "object_value": None,
+                "qualifiers": {
+                    "predicate_review_id": "ecr_took_charge",
+                    "predicate_phrase": "took charge",
+                    "polarity": "affirmed",
+                    "modality": "actual",
+                },
+            },
+            "Anthropic took charge.",
+        ),
+    ),
+)
+def test_generate_briefing_creates_markdown_briefing_and_provenance(
+    changes: dict[str, object] | None, expected: str
+) -> None:
     source = source_fixture(updated_at=BEFORE)
     document = document_fixture(updated_at=BEFORE)
     evidence_target = evidence_target_fixture(created_at=BEFORE)
     assertion = source_assertion_fixture(updated_at=BEFORE)
+    if changes is not None:
+        assertion = Assertion.model_validate(
+            {**assertion.model_dump(), "current_assessment": "", **changes}
+        )
     analytic_assertion = analytic_assertion_fixture(updated_at=BEFORE)
     relationship = relationship_fixture(updated_at=BEFORE)
     argument_edge = argument_edge_fixture(created_at=BEFORE)
@@ -211,11 +249,15 @@ def test_generate_briefing_creates_markdown_briefing_and_provenance() -> None:
     assert renderer.calls[0].citation_registry == registry
     narrative = renderer.calls[0].narrative
     assert len(narrative.what_changed) == 1
-    assert narrative.what_changed[0].text == "Source report: The rollout was delayed."
+    assert narrative.what_changed[0].text == f"Source report: {expected}"
     assert narrative.what_changed[0].citation_numbers == (1,)
     what_changed_citation = resolve_briefing_citation(
         registry,
         narrative.what_changed[0].citation_numbers[0],
+    )
+    assert (
+        what_changed_citation.summary
+        == f"The article states that {expected[0].lower()}{expected[1:]}"
     )
     assert what_changed_citation.assertion_ids == (assertion.id,)
     assert what_changed_citation.source_ids == (source.id,)
@@ -240,7 +282,7 @@ def test_generate_briefing_creates_markdown_briefing_and_provenance() -> None:
     assert narrative.reference_appendix.analytic_trace[0].finding == (
         "Anthropic and Commerce Department share a release-governance outcome."
     )
-    assert narrative.reference_appendix.analytic_trace[0].support == "The rollout was delayed."
+    assert narrative.reference_appendix.analytic_trace[0].support == expected
     assert narrative.reference_appendix.analytic_trace[0].relation == "supports"
     collection_gap_text = "\n".join(gap.text for gap in narrative.collection_gaps)
     assert (

@@ -1,10 +1,24 @@
 import json
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
+from kotekomi_application import read_briefing_citation_registry
+from kotekomi_application.evidence_targets import ensure_evidence_target
+from kotekomi_domain import (
+    Assertion,
+    AssertionStatus,
+    AssertionType,
+    AttributionBasis,
+    EpistemicScope,
+    EvidenceTarget,
+    ProvenanceActivity,
+    SourceAuthority,
+    TextViewKind,
+)
 from kotekomi_pipelines.cli import main
 
 FIXTURE_PATH = (
@@ -283,6 +297,103 @@ def test_source_add_file_ingests_project_pdf_fixture(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["status"] == "reused"
+
+    plan_url = "www.healthyjoco.com"
+    exact_text = f"The full plan is available at {plan_url}."
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        bundle = repository.get_document_representation_bundle(representations[0].id)
+        assert bundle is not None
+        (view,) = (item for item in bundle.text_views if item.kind is TextViewKind.LOGICAL)
+        start = view.text.index(exact_text)
+        end = start + len(exact_text)
+        (node,) = (
+            item
+            for item in bundle.nodes
+            if item.node_type == "paragraph"
+            and item.text_view_id == view.id
+            and item.start_char <= start < end <= item.end_char
+        )
+        evidence = EvidenceTarget(
+            id="etg_plan_availability",
+            source_id=source.id,
+            document_id=bundle.representation.document_id,
+            representation_id=bundle.representation.id,
+            text_view_id=view.id,
+            text_view_digest=view.content_digest,
+            start_char=start,
+            end_char=end,
+            exact_text=exact_text,
+            normalization_policy=view.normalization_policy,
+            node_ids=(node.id,),
+            pdf_region_ids=node.source_region_ids,
+        )
+        ensure_evidence_target(evidence, repository)
+        acceptance = ProvenanceActivity(
+            id="prv_plan_availability_review",
+            activity_type="fixture_review",
+            agent="test_operator",
+            input_ids=(evidence.id,),
+            output_ids=("ast_plan_availability",),
+        )
+        assertion = Assertion(
+            id="ast_plan_availability",
+            assertion_type=AssertionType.SOURCE_CLAIM,
+            epistemic_scope=EpistemicScope.SOURCE_REPORT,
+            subject_value="The full plan",
+            predicate="is_available_at",
+            object_value=plan_url,
+            status=AssertionStatus.REPORTED,
+            source_authority=SourceAuthority.UNKNOWN,
+            attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+            source_ids=(source.id,),
+            evidence_target_ids=(evidence.id,),
+            provenance_activity_ids=(acceptance.id,),
+        )
+        repository.save_provenance_activity(acceptance)
+        repository.save_assertion(assertion)
+        accepted = repository.list_accepted_canonical_records()
+        provenance = repository.list_provenance_activities()
+
+    briefing_result = subprocess.run(
+        [
+            str(Path(sys.executable).with_name("kotekomi")),
+            "--config",
+            str(config_path),
+            "briefing",
+            "generate",
+            "--title",
+            "Plan availability",
+            "--ledger-path",
+            str(ledger_path),
+            "--archive-path",
+            str(archive_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert briefing_result.returncode == 0, briefing_result.stderr
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        (briefing,) = repository.list_briefings()
+        assert briefing.assertion_ids == (assertion.id,)
+        assert repository.list_accepted_canonical_records() == accepted
+        assert repository.list_model_runs() == ()
+        activity = repository.get_provenance_activity(briefing.provenance_activity_id)
+        assert activity is not None and activity.activity_type == "briefing_generation"
+        assert set(item.id for item in repository.list_provenance_activities()) == {
+            activity.id,
+            *(item.id for item in provenance),
+        }
+
+    archive = LocalArchiveStore(archive_path)
+    registry = read_briefing_citation_registry(briefing_id=briefing.id, archive_store=archive)
+    (citation,) = (item for item in registry.citations if item.assertion_ids == (assertion.id,))
+    claim = f"Source report: {exact_text}"
+    assert f"{claim}[{citation.number}]" in archive.read_briefing_markdown(briefing.id)
+    assert citation.summary == claim
+    assert citation.source_ids == (source.id,)
+    assert citation.document_ids == (evidence.document_id,)
+    assert citation.evidence_target_ids == (evidence.id,)
 
 
 def test_source_add_file_ingests_openable_encrypted_pdf(
