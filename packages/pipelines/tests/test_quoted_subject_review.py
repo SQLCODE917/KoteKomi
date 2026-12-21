@@ -6,16 +6,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import dataclass, replace
 from io import StringIO
 from pathlib import Path
+from typing import Any
 
 import pytest
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParserConfig
 from kotekomi_application import (
     EventCompositionStatus,
     EventConstructionReviewError,
+    EventReviewPacket,
     LinguisticAnalysis,
     LinguisticAnalysisInput,
     LinguisticToken,
@@ -24,12 +28,15 @@ from kotekomi_application import (
     ReviewProposedChangeInput,
     UniversalPartOfSpeech,
     edit_proposed_change,
+    read_briefing_citation_registry,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
 from kotekomi_domain import (
     Actor,
     AttributionBasis,
+    Briefing,
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
@@ -40,6 +47,7 @@ from kotekomi_domain import (
 )
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import record_review_decision
+from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.adapters.tests.test_pdf_production_path import (
@@ -53,6 +61,7 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     ChosenAnalyzer,
     install_ingestion_fixtures,
+    named_mentions,
 )
 from packages.pipelines.tests.test_operator_journey import NOW, Journey
 
@@ -73,6 +82,7 @@ class QuotationAnalyzer(ChosenAnalyzer):
     """Fixed dependencies for the same source used by the Application regression."""
 
     def __init__(self, case: Quotation) -> None:
+        super().__init__()
         self.case = case
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
@@ -427,3 +437,224 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         with pytest.raises(ValueError, match="remove the quoted value review"):
             edit_proposed_change(approval, repository)
         assert repository.list_assertions() == ()
+
+
+def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Exercise the real PDF, review commands and a fresh Briefing process."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    case = Quotation(
+        build.SOURCE,
+        build._tokens(),
+        "build",
+        build.SUBJECT,
+        "build",
+        "build",
+        "build_upon",
+        build.OBJECT,
+    )
+    analyzer = QuotationAnalyzer(case)
+    install_ingestion_fixtures(
+        monkeypatch, analyzer=analyzer, subjects=("Jamie Gade",), event_verb=("said", "build")
+    )
+    original_propose = _FixtureMentionProposer.propose
+
+    def propose(
+        proposer: _FixtureMentionProposer, proposal_input: MentionProposalInput
+    ) -> MentionProposalBatch:
+        if "Jamie Gade" in proposal_input.source_segments[0].exact_text:
+            return named_mentions(("Jamie Gade",), proposal_input)
+        return original_propose(proposer, proposal_input)
+
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    journey = Journey(tmp_path)
+    journey.prepare()
+    stderr = StringIO()
+    ingest = run_ingestion_workflow(
+        config_path=journey.config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/quotation",
+        stdout=StringIO(),
+        stderr=stderr,
+    )
+    assert ingest.ingestion_code == 0, stderr.getvalue()
+    assert ingest.ingestion_run_id
+    journey.run_id = ingest.ingestion_run_id
+    base = ["--config", str(journey.config)]
+    packets: dict[str, EventReviewPacket] = {}
+    for outcome in ingest.composition_records:
+        journey.event_id = outcome.event_id
+        packet = journey.packet()
+        trigger = packet.source_text[packet.trigger_start : packet.trigger_end]
+        if trigger in ("said", "build"):
+            packets[trigger] = packet
+            if len(packets) == 2:
+                break
+
+    def review_command(action: str, event_id: str, *options: str) -> dict[str, Any]:
+        assert (
+            cli.main(
+                [
+                    *base,
+                    "review",
+                    action,
+                    "--run",
+                    journey.run_id,
+                    "--event",
+                    event_id,
+                    *options,
+                ]
+            )
+            == 0
+        )
+        return json.loads(capsys.readouterr().out)
+
+    def decide(
+        event_id: str, text: str, start: int, predicate: str, basis: str, *options: str
+    ) -> dict[str, Any]:
+        return review_command(
+            "decide",
+            event_id,
+            "--candidate-text",
+            text,
+            "--candidate-start",
+            str(start),
+            "--predicate",
+            predicate,
+            "--assertion-type",
+            "reported_observation",
+            "--source-authority",
+            "secondary",
+            "--attribution-basis",
+            basis,
+            "--reviewer",
+            "operator",
+            *options,
+        )
+
+    said = packets["said"]
+    speaker_start = 1202 - said.node_start_char
+    decide(
+        said.event_id,
+        "Jamie Gade",
+        speaker_start,
+        "say",
+        "direct_document",
+        "--identity-kind",
+        "actor",
+        "--identity",
+        "new:Jamie Gade",
+    )
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        (occurrence,) = repository.list_identity_occurrences()
+        speaker = repository.get_evidence_target(occurrence.evidence_target_id)
+        actor = repository.get_actor(occurrence.identity_id)
+    assert actor is not None and actor.name == "Jamie Gade"
+    assert speaker is not None
+    assert (speaker.start_char, speaker.end_char, speaker.exact_text) == (1202, 1212, "Jamie Gade")
+
+    quote = packets["build"]
+    offered = review_command("event-packet", quote.event_id)
+    assert offered["quoted_reporter_occurrence_ids"] == [occurrence.id]
+    decide(
+        quote.event_id,
+        offered["subject"]["text"],
+        offered["subject"]["start"],
+        "build_upon",
+        "quoted_statement",
+        "--reporter-occurrence",
+        occurrence.id,
+    )
+    composed = review_command("recompose", quote.event_id)
+    assert composed["status"] == "composed" and composed["hold_reason"] is None, composed
+    assert review_command("recompose", quote.event_id) == composed
+    (proposal,) = journey.assertion_proposals()
+    assert proposal.review_status.value == "pending"
+
+    def briefing(title: str, *options: str) -> Briefing:
+        completed = subprocess.run(
+            [
+                str(Path(sys.executable).with_name("kotekomi")),
+                *base,
+                "briefing",
+                "generate",
+                "--title",
+                title,
+                *options,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        with sqlite_ledger_transaction(journey.ledger) as repository:
+            (result,) = (item for item in repository.list_briefings() if item.title == title)
+        return result
+
+    baseline = briefing("Pending quotation")
+    assert actor.id in baseline.actor_ids
+    assert actor.updated_at < baseline.generated_at
+    assert not baseline.assertion_ids
+    expected_statement = f"{build.SUBJECT} build {build.OBJECT}"
+    archive = LocalArchiveStore(journey.archive)
+    assert expected_statement not in archive.read_briefing_markdown(baseline.id)
+    assert (
+        cli.main(
+            [
+                *base,
+                "review",
+                "approve",
+                "--proposed-change-id",
+                proposal.id,
+                "--reviewer",
+                "operator",
+                "--canonical-predicate",
+                "build_upon",
+            ]
+        )
+        == 0
+    )
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        (assertion,) = repository.list_assertions()
+        (statement_id,) = assertion.evidence_target_ids
+        statement = repository.get_evidence_target(statement_id)
+        accepted = repository.list_accepted_canonical_records()
+        reviews = repository.list_event_construction_reviews()
+        occurrences = repository.list_identity_occurrences()
+    assert assertion.id == composed["assertion_id"]
+    assert assertion.attributed_to_id == actor.id
+    assert assertion.epistemic_scope.value == "source_report"
+    assert statement is not None
+    assert (statement.start_char, statement.end_char, statement.exact_text) == (
+        1357,
+        1473,
+        expected_statement,
+    )
+
+    published = briefing("Approved quotation", "--previous-briefing-id", baseline.id)
+    assert published.previous_briefing_id == baseline.id
+    assert published.assertion_ids == (assertion.id,)
+    markdown = archive.read_briefing_markdown(published.id)
+    registry = read_briefing_citation_registry(briefing_id=published.id, archive_store=archive)
+    (citation,) = (item for item in registry.citations if item.assertion_ids == (assertion.id,))
+    claim = f"Source report: Jamie Gade said, “{expected_statement}”."
+    changed = markdown.split("## What Changed", 1)[1].split("## Judgment Basis", 1)[0]
+    assert markdown.count(expected_statement) == 1, markdown
+    assert f"{claim}[{citation.number}]" in changed
+    assert "Quotation attributed to Jamie Gade. See What Changed." in markdown
+    assert "build upon upon" not in markdown
+    assert published.actor_ids == (actor.id,)
+    assert citation.summary == claim
+    assert citation.actor_ids == (actor.id,)
+    assert citation.source_ids == (statement.source_id,)
+    assert citation.document_ids == (statement.document_id,)
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        assert citation.evidence_target_ids == tuple(sorted((speaker.id, statement.id)))
+        assert repository.get_evidence_target(speaker.id) == speaker
+        assert repository.get_evidence_target(statement.id) == statement
+        assert repository.list_accepted_canonical_records() == accepted
+        assert repository.list_event_construction_reviews() == reviews
+        assert repository.list_identity_occurrences() == occurrences

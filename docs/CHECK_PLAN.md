@@ -56,6 +56,13 @@ The fast smoke selection and local CLI continue to use their existing setup.
 APT update and installation use the same source options, bounded retries, and connection timeouts.
 An index download failure stops the job before installation or verification.
 
+## Reviewed quotations in Briefings
+
+Run `uv run pytest packages/pipelines/tests/test_quoted_subject_review.py -k incremental` with the offline Docling assets.
+Generate a baseline while the quotation is pending and approve it before the incremental Briefing.
+Check the exact statement and speaker in What Changed and resolve both EvidenceTargets through the saved citation registry.
+The accepted Assertion retains its statement EvidenceTarget.
+
 ## 1. Domain checks
 - run `uv run pytest packages/domain/tests`
 - run `uv run pyright`

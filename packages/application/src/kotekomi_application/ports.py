@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
@@ -222,6 +222,7 @@ class BriefingRenderInput:
     argument_edges: tuple[ArgumentEdge, ...]
     evidence_targets: tuple[EvidenceTarget, ...]
     analytic_inference_assertion_ids: tuple[str, ...]
+    citation_summary_overrides: dict[int, str] = field(default_factory=lambda: dict[int, str]())
 
 
 @dataclass(frozen=True)

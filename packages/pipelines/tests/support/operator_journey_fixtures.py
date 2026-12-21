@@ -190,7 +190,7 @@ def install_ingestion_analysis_fixtures(
     monkeypatch: pytest.MonkeyPatch,
     *,
     analyzer: ChosenAnalyzer,
-    event_verb: str = VERB,
+    event_verb: str | tuple[str, ...] = VERB,
     subjects: tuple[str, ...] = (),
 ) -> None:
     """Supply deterministic analyzer and model responses for a fixture ingestion."""
@@ -199,13 +199,14 @@ def install_ingestion_analysis_fixtures(
 
     monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
     original = FixtureModelTaskRuntime.run_model_task
+    verbs = (event_verb,) if isinstance(event_verb, str) else event_verb
 
     def patched(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         response = original(runtime, task)
         schema = task.execution_spec.schema_id
         rendered = task.rendered_input
         chosen: bytes | None = None
-        if schema == "event_verb_role_text_v1" and event_verb.encode() in rendered:
+        if schema == "event_verb_role_text_v1" and any(verb.encode() in rendered for verb in verbs):
             chosen = b"E"
         elif schema == "event_binary_semantic_text_v1" and b"standing similarity" in rendered:
             chosen = b"N"
@@ -233,7 +234,7 @@ def install_ingestion_fixtures(
     *,
     subjects: tuple[str, ...] = (SUBJECT,),
     analyzer: ChosenAnalyzer | None = None,
-    event_verb: str = VERB,
+    event_verb: str | tuple[str, ...] = VERB,
 ) -> None:
     """Install the operator-journey analyzer, linker, and model responses."""
     from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources

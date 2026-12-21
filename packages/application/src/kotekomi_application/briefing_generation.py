@@ -47,6 +47,7 @@ from kotekomi_application.ports import (
     BriefingRenderInput,
     StagedArchiveObject,
 )
+from kotekomi_application.quoted_subject_review import ReviewedQuotation, load_reviewed_quotation
 
 HASH_ID_LENGTH = 24
 BRIEFING_GENERATION_ACTIVITY = "briefing_generation"
@@ -102,7 +103,7 @@ def generate_briefing(
     boundary = previous_briefing.generated_at if previous_briefing is not None else None
     indexes = _record_indexes(ledger_repository.list_accepted_canonical_records())
     selected_ids = _changed_record_ids(indexes, boundary)
-    _close_context(selected_ids, indexes)
+    quotations = _close_context(selected_ids, indexes, ledger_repository)
     selected_records = _selected_records(indexes, selected_ids)
 
     briefing_id = deterministic_briefing_id(
@@ -110,9 +111,10 @@ def generate_briefing(
         generated_at=generation_input.generated_at,
         previous_briefing_id=previous_briefing.id if previous_briefing is not None else None,
     )
-    narrative, citation_registry = _build_briefing_narrative(
+    narrative, citation_registry, citation_summary_overrides = _build_briefing_narrative(
         briefing_id=briefing_id,
         selected_records=selected_records,
+        quotations=quotations,
     )
     provenance_activity_id = deterministic_briefing_provenance_activity_id(
         briefing_id=briefing_id,
@@ -125,6 +127,7 @@ def generate_briefing(
         previous_briefing_id=previous_briefing.id if previous_briefing is not None else None,
         narrative=narrative,
         citation_registry=citation_registry,
+        citation_summary_overrides=citation_summary_overrides,
         entities=selected_records.entities,
         actors=selected_records.actors,
         organizations=selected_records.organizations,
@@ -517,7 +520,12 @@ def _changed_record_ids(indexes: _RecordIndexes, boundary: datetime | None) -> _
     return selected_ids
 
 
-def _close_context(selected_ids: _SelectedIds, indexes: _RecordIndexes) -> None:
+def _close_context(
+    selected_ids: _SelectedIds,
+    indexes: _RecordIndexes,
+    ledger: BriefingGenerationLedger,
+) -> dict[str, ReviewedQuotation]:
+    quotations: dict[str, ReviewedQuotation] = {}
     changed = True
     while changed:
         changed = False
@@ -603,6 +611,20 @@ def _close_context(selected_ids: _SelectedIds, indexes: _RecordIndexes) -> None:
                     assertion.object_entity_id,
                     assertion.id,
                 )
+            if assertion_id not in quotations:
+                quotation = load_reviewed_quotation(assertion, ledger)
+                if quotation is not None:
+                    quotations[assertion_id] = quotation
+                    changed |= _add_entity_reference(
+                        selected_ids, indexes, quotation.speaker_id, assertion.id
+                    )
+                    changed |= _add_required(
+                        selected_ids.evidence_target_ids,
+                        indexes.evidence_targets,
+                        quotation.speaker.id,
+                        "EvidenceTarget",
+                        assertion.id,
+                    )
             for source_id in assertion.source_ids:
                 changed |= _add_required(
                     selected_ids.source_ids,
@@ -704,6 +726,8 @@ def _close_context(selected_ids: _SelectedIds, indexes: _RecordIndexes) -> None:
                     argument_edge.id,
                 )
 
+    return quotations
+
 
 def _selected_records(indexes: _RecordIndexes, selected_ids: _SelectedIds) -> _SelectedRecords:
     entities = _records_for_ids(indexes.entities, selected_ids.entity_ids)
@@ -763,11 +787,13 @@ def _build_briefing_narrative(
     *,
     briefing_id: str,
     selected_records: _SelectedRecords,
-) -> tuple[BriefingNarrative, BriefingCitationRegistry]:
+    quotations: dict[str, ReviewedQuotation],
+) -> tuple[BriefingNarrative, BriefingCitationRegistry, dict[int, str]]:
     assertions_by_id = {record.id: record for record in selected_records.assertions}
     argument_edges_by_id = {record.id: record for record in selected_records.argument_edges}
     evidence_targets_by_id = {record.id: record for record in selected_records.evidence_targets}
     name_lookup = _NameLookup(
+        quotations=quotations,
         entities={record.id: record.canonical_name for record in selected_records.entities},
         actors={record.id: record.name for record in selected_records.actors},
         organizations={record.id: record.name for record in selected_records.organizations},
@@ -778,6 +804,7 @@ def _build_briefing_narrative(
         briefing_id=briefing_id,
         assertions_by_id=assertions_by_id,
         evidence_targets_by_id=evidence_targets_by_id,
+        name_lookup=name_lookup,
     )
     outcome = _top_outcome(selected_records.outcomes)
     executive_judgment, judgment_basis = _executive_judgment_and_basis(
@@ -830,7 +857,7 @@ def _build_briefing_narrative(
             citation_builder,
         ),
     )
-    return narrative, citation_builder.registry()
+    return narrative, citation_builder.registry(), citation_builder.summary_overrides
 
 
 class _CitationBuilder:
@@ -840,12 +867,15 @@ class _CitationBuilder:
         briefing_id: str,
         assertions_by_id: dict[str, Assertion],
         evidence_targets_by_id: dict[str, EvidenceTarget],
+        name_lookup: _NameLookup,
     ) -> None:
+        self._name_lookup = name_lookup
         self._briefing_id = briefing_id
         self._assertions_by_id = assertions_by_id
         self._evidence_targets_by_id = evidence_targets_by_id
         self._citations: list[BriefingCitation] = []
         self._numbers_by_identity: dict[str, int] = {}
+        self.summary_overrides: dict[int, str] = {}
 
     def registry(self) -> BriefingCitationRegistry:
         return BriefingCitationRegistry(
@@ -854,14 +884,36 @@ class _CitationBuilder:
         )
 
     def source_assertion(self, assertion: Assertion, summary: str) -> int:
-        return self._add(
+        quotation = self._name_lookup.quotations.get(assertion.id)
+        if quotation is None:
+            actor_ids: tuple[str, ...] = ()
+            organization_ids: tuple[str, ...] = ()
+            evidence_target_ids = assertion.evidence_target_ids
+        else:
+            actor_ids = (
+                (quotation.speaker_id,) if quotation.speaker_id in self._name_lookup.actors else ()
+            )
+            organization_ids = (
+                (quotation.speaker_id,)
+                if quotation.speaker_id in self._name_lookup.organizations
+                else ()
+            )
+            evidence_target_ids = (quotation.statement.id, quotation.speaker.id)
+            summary = _reviewed_quote_claim(quotation, self._name_lookup)
+        number = self._add(
             label="Source-backed Assertion",
             summary=summary,
             confidence_label=_confidence_label(assertion.world_truth_confidence),
             assertion_ids=(assertion.id,),
             source_ids=assertion.source_ids,
-            evidence_target_ids=assertion.evidence_target_ids,
+            actor_ids=actor_ids,
+            organization_ids=organization_ids,
+            evidence_target_ids=evidence_target_ids,
         )
+        if quotation is not None:
+            speaker = _record_name(quotation.speaker_id, self._name_lookup)
+            self.summary_overrides[number] = f"Quotation attributed to {speaker}. See What Changed."
+        return number
 
     def analytic_inference(
         self,
@@ -1080,6 +1132,7 @@ class _CitationBuilder:
 
 @dataclass(frozen=True)
 class _NameLookup:
+    quotations: dict[str, ReviewedQuotation]
     entities: dict[str, str]
     actors: dict[str, str]
     organizations: dict[str, str]
@@ -1321,6 +1374,8 @@ def _sharp_confidence_text(
 
 
 def _article_statement_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
+    if assertion.id in name_lookup.quotations:
+        return _source_report_text(assertion, name_lookup)
     text = _assertion_text(assertion, name_lookup).strip().removesuffix(".")
     replacements = (
         ("The Source reports that ", "The article states that "),
@@ -1376,6 +1431,11 @@ def _what_changed(
     name_lookup: _NameLookup,
     citation_builder: _CitationBuilder,
 ) -> tuple[BriefingNarrativeSentence, ...]:
+    sentences: list[BriefingNarrativeSentence] = []
+    for assertion_id, quotation in sorted(name_lookup.quotations.items()):
+        text = _reviewed_quote_claim(quotation, name_lookup)
+        citation = citation_builder.source_assertion(assertions_by_id[assertion_id], text)
+        sentences.append(BriefingNarrativeSentence(text=text, citation_numbers=(citation,)))
     if outcome is None:
         if not assertions_by_id:
             return (
@@ -1384,17 +1444,11 @@ def _what_changed(
                 ),
             )
         first_assertion = assertions_by_id[sorted(assertions_by_id)[0]]
-        return (
-            BriefingNarrativeSentence(
-                text=_briefing_assertion_text(first_assertion, name_lookup),
-                citation_numbers=(
-                    citation_builder.source_assertion(
-                        first_assertion,
-                        _briefing_assertion_text(first_assertion, name_lookup),
-                    ),
-                ),
-            ),
-        )
+        if first_assertion.id not in name_lookup.quotations:
+            text = _briefing_assertion_text(first_assertion, name_lookup)
+            citation = citation_builder.source_assertion(first_assertion, text)
+            sentences.append(BriefingNarrativeSentence(text=text, citation_numbers=(citation,)))
+        return tuple(sentences)
 
     supporting_assertions = tuple(
         assertions_by_id[assertion_id]
@@ -1407,8 +1461,9 @@ def _what_changed(
             key=lambda record: record.id,
         )
     )
-    sentences: list[BriefingNarrativeSentence] = []
     for assertion in source_backed_assertions[:2]:
+        if assertion.id in name_lookup.quotations:
+            continue
         text = _briefing_assertion_text(assertion, name_lookup)
         sentences.append(
             BriefingNarrativeSentence(
@@ -1951,7 +2006,16 @@ def _linked_outcome_names(outcome: Outcome, name_lookup: _NameLookup) -> str:
     return _join_names(tuple(name for name in names if name))
 
 
+def _reviewed_quote_claim(quotation: ReviewedQuotation, name_lookup: _NameLookup) -> str:
+    speaker = _record_name(quotation.speaker_id, name_lookup)
+    return f"Source report: {speaker} said, “{quotation.statement.exact_text}”."
+
+
 def _assertion_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
+    quotation = name_lookup.quotations.get(assertion.id)
+    if quotation is not None:
+        speaker = _record_name(quotation.speaker_id, name_lookup)
+        return f"{speaker} made the quoted statement"
     if assertion.current_assessment:
         return _humanize_record_ids(assertion.current_assessment, name_lookup)
     subject = (
