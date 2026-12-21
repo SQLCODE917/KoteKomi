@@ -7,12 +7,15 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol, runtime_checkable
 
 from kotekomi_domain import (
+    Assertion,
     AssertionType,
     AttributionBasis,
     EventConstructionReview,
     EvidenceTarget,
+    IdentityOccurrence,
     ProvenanceActivity,
     SourceAuthority,
 )
@@ -226,3 +229,67 @@ def replay_quoted_subject(
         source_range=subject,
         rationale="Operator approved this exact quoted subject as a non-entity value.",
     )
+
+
+@runtime_checkable
+class QuotedReviewEvidence(Protocol):
+    def get_event_construction_review(self, record_id: str) -> EventConstructionReview | None: ...
+    def get_evidence_target(self, record_id: str) -> EvidenceTarget | None: ...
+    def get_identity_occurrence(self, record_id: str) -> IdentityOccurrence | None: ...
+
+
+@dataclass(frozen=True)
+class ReviewedQuotation:
+    speaker_id: str
+    speaker: EvidenceTarget
+    statement: EvidenceTarget
+
+
+def load_reviewed_quotation(assertion: Assertion, ledger: object) -> ReviewedQuotation | None:
+    """Resolve the Statement and speaker from the bound review and occurrence."""
+    review_id = assertion.qualifiers.get("quoted_value_review_id")
+    if review_id is None:
+        return None
+    if not isinstance(review_id, str) or not isinstance(ledger, QuotedReviewEvidence):
+        raise ValueError("A quoted value requires a stored review.")
+    review = ledger.get_event_construction_review(review_id)
+    if (
+        review is None
+        or review.id != review_id
+        or review.quoted_reporter is None
+        or review.quoted_subject_value is None
+        or assertion.attributed_to_id != review.quoted_reporter.identity_id
+        or assertion.subject_value != review.quoted_subject_value
+        or assertion.subject_entity_id is not None
+        or assertion.predicate != review.predicate
+        or assertion.attribution_basis != review.attribution_basis
+        or assertion.assertion_type != review.assertion_type
+        or assertion.source_authority != review.source_authority
+        or assertion.source_ids != (review.source_id,)
+        or assertion.evidence_target_ids != (review.statement_evidence_target_id,)
+    ):
+        raise ValueError("The quoted Assertion differs from its review.")
+    reporter = review.quoted_reporter
+    occurrence = ledger.get_identity_occurrence(reporter.occurrence_id)
+    subject = ledger.get_evidence_target(review.evidence_target_id)
+    statement = ledger.get_evidence_target(review.statement_evidence_target_id)
+    speaker = ledger.get_evidence_target(reporter.evidence_target_id)
+    if (
+        occurrence is None
+        or occurrence.identity_id != reporter.identity_id
+        or occurrence.evidence_target_id != reporter.evidence_target_id
+        or subject is None
+        or statement is None
+        or speaker is None
+        or subject.exact_text != assertion.subject_value
+        or subject.start_char < statement.start_char
+        or subject.end_char > statement.end_char
+        or speaker.end_char > statement.start_char
+        or any(
+            (target.source_id, target.document_id, target.representation_id, target.text_view_id)
+            != (review.source_id, review.document_id, review.representation_id, review.text_view_id)
+            for target in (subject, statement, speaker)
+        )
+    ):
+        raise ValueError("The quoted Assertion no longer has its reviewed evidence.")
+    return ReviewedQuotation(reporter.identity_id, speaker, statement)

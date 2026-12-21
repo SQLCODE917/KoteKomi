@@ -203,6 +203,16 @@ The Ledger repository keeps using `list_accepted_canonical_records`.
 
 ## 10. Behavior & Domain Rules
 
+### Reviewed quotations
+
+For an accepted Source report with a quoted value review, use that review to resolve the exact statement and speaker occurrence.
+Include the speaker's current Ledger name and the Archive-backed statement text in the Briefing.
+Select the speaker and both EvidenceTargets as context for the new Assertion, even when the speaker was already known at the previous Briefing.
+What Changed prints the exact quotation once, and the other Markdown sections refer to it by citation number.
+The saved source citation carries the full statement and links the speaker EvidenceTarget and statement EvidenceTarget.
+The accepted Assertion retains its single statement EvidenceTarget.
+A pending proposal stays outside the Briefing, and generic Source reports still use their structured subject, predicate and object.
+
 `Executive Judgment` states one primary conclusion.
 
 `What Changed` states observed developments from source-backed accepted Assertions and Outcomes.

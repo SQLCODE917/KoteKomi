@@ -162,9 +162,10 @@ def _citation_register_section(render_input: BriefingRenderInput) -> list[str]:
     lines.append("|---:|---|---|---:|")
     for citation in render_input.citation_registry.citations:
         citation_type = _citation_type_label(citation.label, citation.is_analytic_inference)
+        summary = render_input.citation_summary_overrides.get(citation.number, citation.summary)
         lines.append(
             f"| [{citation.number}] | {citation_type} | "
-            f"{_citation_summary(citation.summary)} | "
+            f"{_citation_summary(summary)} | "
             f"{citation.confidence_label} |"
         )
     return [*lines, ""]
