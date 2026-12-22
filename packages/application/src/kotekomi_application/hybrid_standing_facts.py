@@ -905,7 +905,9 @@ def run_hybrid_standing_fact_plan(
                 changes_by_record_id.setdefault(record_id, change)
             proposal_ids = tuple(sorted(change.id for change in new_changes.values()))
         disposition = StandingFactDisposition.HELD if reasons else StandingFactDisposition.PROPOSED
-        event_alternatives = _existing_events(matching_triggers[draft.id], context)
+        event_alternatives = _existing_events(
+            matching_triggers[draft.id], context.event_alternatives_by_trigger
+        )
         qualification_id = (
             semantic.qualification.id
             if semantic is not None and semantic.qualification is not None
@@ -1058,7 +1060,7 @@ def load_standing_fact_plan(
         if decision.event_alternatives:
             draft = drafts_by_id[decision.draft_id]
             if decision.event_alternatives != _existing_events(
-                _draft_trigger_ids(draft, context), context
+                _draft_trigger_ids(draft, context), context.event_alternatives_by_trigger
             ):
                 raise ValueError("Standing Fact Event alternatives disagree with parent evidence.")
     validate_planned_proposed_changes(plan.proposed_changes, ledger, error_label="HP-10")
@@ -1728,15 +1730,12 @@ def _draft_trigger_ids(draft: StandingFactDraft, context: _SourceContext) -> tup
 
 
 def _existing_events(
-    trigger_ids: tuple[str, ...], context: _SourceContext
+    trigger_ids: tuple[str, ...],
+    alternatives_by_trigger: Mapping[str, StandingFactEventAlternative],
 ) -> tuple[StandingFactEventAlternative, ...]:
     return tuple(
         sorted(
-            (
-                context.event_alternatives_by_trigger[key]
-                for key in trigger_ids
-                if key in context.event_alternatives_by_trigger
-            ),
+            (alternatives_by_trigger[key] for key in trigger_ids if key in alternatives_by_trigger),
             key=lambda item: item.event_id,
         )
     )
@@ -1814,7 +1813,9 @@ def _standing_fact_source_hold_reasons(
             draft.object_text,
         ):
             reasons.add(StandingFactHoldReason.SOURCE_SPAN_MISMATCH)
-        elif _cuts_quotation_boundary(source_text, draft.object_start, draft.object_end):
+        elif _cuts_quotation_boundary(
+            source_text, draft.object_start, draft.object_end, relation_start=draft.relation_start
+        ):
             reasons.add(StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY)
         elif (
             draft.object_selector.startswith('"')
@@ -1840,7 +1841,9 @@ def _standing_fact_source_hold_reasons(
     return tuple(sorted(reasons, key=lambda item: item.value))
 
 
-def _cuts_quotation_boundary(source: str, start: int | None, end: int | None) -> bool:
+def _cuts_quotation_boundary(
+    source: str, start: int | None, end: int | None, *, relation_start: int
+) -> bool:
     if start is None or end is None:
         return False
     for match in _DOUBLE_QUOTATION.finditer(source):
@@ -1849,7 +1852,8 @@ def _cuts_quotation_boundary(source: str, start: int | None, end: int | None) ->
             continue
         if start <= left and right <= end:
             continue
-        if start <= left + 1 or end >= right - 1:
+        # An object inside quotes that begin after the relation selects part of a quoted value.
+        if relation_start <= left or start <= left + 1 or end >= right - 1:
             return True
     return source[max(0, start - 1) : start] in {'"', "“"} or source[end : end + 1] in {'"', "”"}
 

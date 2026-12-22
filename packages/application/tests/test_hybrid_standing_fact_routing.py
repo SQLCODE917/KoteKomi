@@ -28,6 +28,9 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
     parse_standing_fact_output,
 )
 from kotekomi_application.hybrid_standing_facts import (
+    StandingFactEventAlternative,
+    _existing_events,  # pyright: ignore[reportPrivateUsage]
+    _intersecting_trigger_ids,  # pyright: ignore[reportPrivateUsage]
     _task_input,  # pyright: ignore[reportPrivateUsage]
     admits_standing_fact_source_value_subject,
     build_standing_fact_assertion,
@@ -171,6 +174,39 @@ def test_explicit_quoted_literal_does_not_drop_a_qualifier() -> None:
     assert standing_fact_source_hold_reasons(draft, source) == (
         StandingFactHoldReason.INCOMPLETE_OR_WRONG_ARGUMENTS,
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "selector", "reasons"),
+    [
+        ("Nora is “not ready yet”.", "o4", (StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY,)),
+        (
+            "Nora is not “yet ready today”.",
+            "o5",
+            (StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY,),
+        ),
+        ("Nora is ready; Eli said “not quite yet”.", "o3", ()),
+        ("Eli said “Nora is ready and Eli agreed”.", "o5", ()),
+    ],
+    ids=("interior-negation", "omitted-negation", "independent-clause", "quoted-statement"),
+)
+def test_literal_selection_respects_the_boundary_of_its_own_quotation(
+    source: str, selector: str, reasons: tuple[StandingFactHoldReason, ...]
+) -> None:
+    subject = source.index("Nora")
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=source_occurrences(derive_source_copy_view(source)),
+        candidates_by_label={"c1": _candidate(source, start=subject, end=subject + 4)},
+        proposal=StandingFactProposal(
+            "c1", "o4" if subject else "o2", StandingFactObjectKind.LITERAL, selector
+        ),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+    assert draft.object_text == "ready"
+    assert standing_fact_source_hold_reasons(draft, source) == reasons
 
 
 @pytest.mark.parametrize("spacing", [" ", "  "], ids=["exact-copy", "collapsed-copy"])
@@ -346,6 +382,40 @@ def test_event_route_owns_a_standing_relation_that_overlaps_its_trigger() -> Non
     )
 
     assert reasons == (StandingFactHoldReason.EVENT_ROUTE_REQUIRED,)
+
+
+def test_event_hold_retains_both_overlapping_alternatives_without_selecting_one() -> None:
+    source = "Nora announced and scheduled two meetings."
+    draft = _draft(
+        source=source,
+        relation="announced and scheduled",
+        object_literal="two meetings",
+        subject_text="Nora",
+        relation_start=5,
+    )
+    alternatives = tuple(
+        StandingFactEventAlternative(
+            trigger_id="etd_" + digit * 24,
+            event_id="evt_" + digit * 24,
+            expression_evidence_target_id="etg_" + digit * 24,
+        )
+        for digit in "abc"
+    )
+    ranges = tuple(
+        (source.index(word), source.index(word) + len(word), event.trigger_id)
+        for word, event in zip(("scheduled", "announced", "meetings"), alternatives, strict=True)
+    )
+
+    assert standing_fact_source_hold_reasons(draft, source, event_trigger_ranges=ranges) == (
+        StandingFactHoldReason.EVENT_ROUTE_REQUIRED,
+    )
+    assert (
+        _existing_events(
+            _intersecting_trigger_ids(draft, ranges),
+            {item.trigger_id: item for item in alternatives},
+        )
+        == alternatives[:2]
+    )
 
 
 def test_standing_relation_selector_reconstructs_exact_authoritative_characters() -> None:
