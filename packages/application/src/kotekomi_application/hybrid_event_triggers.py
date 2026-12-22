@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Literal, Self, cast
 
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.context_planning import SourceSegment
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageTrace,
     validate_extraction_stage_trace_chain,
@@ -23,6 +25,7 @@ from kotekomi_application.linguistic_analysis import (
 )
 from kotekomi_application.nominalization_analysis import NominalizationAnalysis
 from kotekomi_application.source_occurrences import SourceOccurrence
+from kotekomi_application.source_ranges import SourceRange
 
 HYBRID_EVENT_TRIGGER_POLICY_ID = "hybrid_event_trigger_v18"
 EVENT_HEAD_CANDIDATE_POLICY_ID = "stanza_verb_qanom_noun_v1"
@@ -374,6 +377,31 @@ def event_trigger_grounding_error(trigger: EventTriggerDraft, source_text: str) 
     if source_text[trigger.head_start : trigger.head_end] != trigger.head_text:
         return "head_text_mismatch"
     return None
+
+
+def validated_event_trigger_segment(
+    trigger: EventTriggerDraft, segments: Mapping[str, SourceSegment]
+) -> SourceSegment:
+    segment = segments.get(trigger.source_segment_id)
+    if segment is None:
+        raise ValueError("Event trigger references an unknown SourceSegment.")
+    error = event_trigger_grounding_error(trigger, segment.exact_text)
+    if error is not None:
+        raise ValueError(f"Event trigger SourceSegment evidence disagrees: {error}.")
+    return segment
+
+
+def event_trigger_paragraph_ranges(
+    trigger: EventTriggerDraft, segments: Mapping[str, SourceSegment]
+) -> tuple[SourceRange, SourceRange]:
+    """Bind a trigger once before projecting its expression and head into paragraph coordinates."""
+    offset = validated_event_trigger_segment(trigger, segments).start_char
+    return (
+        SourceRange(start=offset + trigger.start, end=offset + trigger.end, text=trigger.text),
+        SourceRange(
+            start=offset + trigger.head_start, end=offset + trigger.head_end, text=trigger.head_text
+        ),
+    )
 
 
 def event_trigger_expression_range(

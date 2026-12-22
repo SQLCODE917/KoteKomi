@@ -11,7 +11,7 @@ from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragrap
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
-    event_trigger_grounding_error,
+    event_trigger_paragraph_ranges,
 )
 from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
 from kotekomi_application.source_ranges import SourceRange
@@ -106,12 +106,7 @@ def ingestion_event_inputs(
             or event.head_text != trigger.head_text
         ):
             raise ValueError("Event and trigger source evidence disagree.")
-        segment = segments.get(trigger.source_segment_id)
-        if segment is None:
-            raise ValueError("Event trigger references an unknown SourceSegment.")
-        grounding_error = event_trigger_grounding_error(trigger, segment.exact_text)
-        if grounding_error is not None:
-            raise ValueError(f"Event trigger SourceSegment evidence disagrees: {grounding_error}.")
+        expression, head = event_trigger_paragraph_ranges(trigger, segments)
         inputs.append(
             IngestionEventInput(
                 event_id=event.id,
@@ -119,36 +114,9 @@ def ingestion_event_inputs(
                 source_text_sha256=event.source_text_sha256,
                 text_view_id=text_view_id,
                 node_start_char=node_start_char,
-                trigger=_paragraph_range(
-                    source_text=source_text,
-                    segment_start=segment.start_char,
-                    start=trigger.start,
-                    end=trigger.end,
-                    expected_text=trigger.text,
-                ),
-                trigger_head=_paragraph_range(
-                    source_text=source_text,
-                    segment_start=segment.start_char,
-                    start=trigger.head_start,
-                    end=trigger.head_end,
-                    expected_text=trigger.head_text,
-                ),
+                trigger=expression,
+                trigger_head=head,
                 trigger_label=trigger.event_type_label,
             )
         )
     return tuple(inputs)
-
-
-def _paragraph_range(
-    *,
-    source_text: str,
-    segment_start: int,
-    start: int,
-    end: int,
-    expected_text: str,
-) -> SourceRange:
-    paragraph_start = segment_start + start
-    paragraph_end = segment_start + end
-    if source_text[paragraph_start:paragraph_end] != expected_text:
-        raise ValueError("Event trigger range disagrees with its paragraph.")
-    return SourceRange(start=paragraph_start, end=paragraph_end, text=expected_text)

@@ -69,7 +69,7 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
-from kotekomi_application.hybrid_event_triggers import event_trigger_grounding_error
+from kotekomi_application.hybrid_event_triggers import validated_event_trigger_segment
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
 )
@@ -1120,9 +1120,7 @@ def _load_context(
     event_trigger_ranges: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     segments_by_id = {segment_ids[segment.label]: segment for segment in segments}
     for trigger in hp4.triggers:
-        segment = segments_by_id.get(trigger.source_segment_id)
-        if segment is None or event_trigger_grounding_error(trigger, segment.exact_text):
-            raise ValueError("HP-10 trigger disagrees with exact SourceSegment evidence.")
+        validated_event_trigger_segment(trigger, segments_by_id)
         event_trigger_ranges[trigger.source_segment_id].append(
             (trigger.start, trigger.end, trigger.id)
         )
