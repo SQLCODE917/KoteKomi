@@ -186,14 +186,10 @@ class OpenAIModelRuntime:
         self, route: str, envelope: type[T], payload: dict[str, object] | None = None
     ) -> T:
         if self._budget and self._budget.stopped:
-            raise ModelRuntimeResponseError("OpenAI experiment stopped.")
-        try:
-            return self._validated_request(route, envelope, payload)
-        except ModelRuntimeError as error:
-            if self._budget:
-                self._budget.stopped = True
-                self._budget.failure = str(error)
-            raise
+            raise ModelRuntimeResponseError(
+                "OpenAI experiment stopped.", safe_failure_message=self._budget.failure
+            )
+        return self._validated_request(route, envelope, payload)
 
     def _validated_request[T: _Envelope](
         self, route: str, envelope: type[T], payload: dict[str, object] | None
@@ -210,7 +206,7 @@ class OpenAIModelRuntime:
                     f"http_429:{reason}",
                     f"OpenAI returned HTTP 429 during {operation} ({reason}).",
                 )
-            if status in {401, 403, 404}:
+            if status in {401, 403, 404, 503}:
                 raise self._provider_error(
                     operation,
                     f"http_{status}",
@@ -219,7 +215,7 @@ class OpenAIModelRuntime:
             if status != 200:
                 raise self._provider_error(
                     operation,
-                    "http_503" if status == 503 else "unexpected_http_status",
+                    "unexpected_http_status",
                     f"OpenAI returned an unexpected HTTP status during {operation}.",
                 )
             return envelope.model_validate_json(response.content)
@@ -267,7 +263,9 @@ class OpenAIModelRuntime:
     ) -> ModelRuntimeError:
         if self._budget:
             self._budget.provider_failure = OpenAIProviderFailure(phase, category)
-        return error_type(message)
+            self._budget.failure = message
+            self._budget.stopped = True
+        return error_type(message, safe_failure_message=message)
 
     def check_readiness(self) -> ModelRuntimeStatus:
         try:
@@ -393,8 +391,6 @@ class OpenAIModelRuntime:
             },
         )
         if response.model != OPENAI_MODEL or response.usage.output_tokens > limit:
-            if self._budget:
-                self._budget.stopped = True
             raise self._provider_error(
                 "generation",
                 "response_limits",
