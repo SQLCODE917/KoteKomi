@@ -125,6 +125,8 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
+    HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
+    HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     PROPOSER_CONTEXTUAL_KINDS,
     HybridPreviewStatus,
@@ -222,7 +224,7 @@ from kotekomi_pipelines.model_runtime import (
 _PROMPT_NAMES = (
     "hybrid_mention_occurrence_selection_v2.md",
     "hybrid_mention_boundary_adjudication_v2.md",
-    "hybrid_mention_interpretation_task_v2.md",
+    f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md",
     "hybrid_mention_ontology_card_v1.md",
     "semantic_reference_challenge_v4.md",
     "semantic_reference_candidate_validation_v1.md",
@@ -775,7 +777,7 @@ def _run_paragraph(
             boundary_adjudication_prompt_bytes=prompts[
                 "hybrid_mention_boundary_adjudication_v2.md"
             ],
-            interpretation_prompt_bytes=prompts["hybrid_mention_interpretation_task_v2.md"],
+            interpretation_prompt_bytes=prompts[f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md"],
             ontology_card_bytes=prompts["hybrid_mention_ontology_card_v1.md"],
         )
     stages.append(_stage(HybridStageId.HP1_MENTIONS, hp1))
@@ -1032,7 +1034,7 @@ def _policy_input(
         "hybrid_mention_boundary_adjudication_text_v2"
     )
     mention_interpretation_schema = HybridMentionInterpretationTaskSchemaRegistry().resolve(
-        "hybrid_mention_interpretation_text_v2"
+        HYBRID_MENTION_INTERPRETATION_SCHEMA_ID
     )
     schema_bytes = {
         mention_proposal_schema.schema_id: mention_proposal_schema.canonical_schema_bytes,

@@ -212,11 +212,10 @@ def install_ingestion_analysis_fixtures(
             chosen = b"N"
         elif schema == "event_binary_semantic_text_v1":
             chosen = b"Y"
-        elif schema == "hybrid_mention_interpretation_text_v2" and any(
+        elif schema == "hybrid_mention_interpretation_text_v3" and any(
             b"candidate_text: " + name.encode() in rendered for name in subjects
         ):
             chosen = (
-                b"candidate: c1\n"
                 b"referentiality: specific_entity\n"
                 b"contextual_kind: organization\n"
                 b"discourse_role: actor\n"

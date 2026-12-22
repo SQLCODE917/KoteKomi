@@ -29,10 +29,10 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
     MentionInterpretationDraft,
+    build_mention_interpretation,
     fuse_mention_observations,
     observation_from_proposal,
     reconcile_mention_boundaries,
-    resolve_mention_interpretation,
 )
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines.front_half_stage_local import (
@@ -175,16 +175,15 @@ def test_stage_local_evaluation_accepts_source_bound_focus_mention() -> None:
         output_payload={},
         status=ExtractionStageStatus.COMPLETED,
     )
-    interpretation = resolve_mention_interpretation(
+    interpretation = build_mention_interpretation(
         draft=MentionInterpretationDraft(
-            "c1",
             Referentiality.SPECIFIC_ENTITY,
             ContextualKind.ORGANIZATION,
             DiscourseRole.ACTOR,
             "s1",
         ),
-        candidate_labels={"c1": candidate},
-        source_segment_ids={"s1": source_segment_id},
+        candidate=candidate,
+        support_segment_id=source_segment_id,
         model_run_id="mrn_fixture",
         trace_id=interpretation_trace.id,
     )

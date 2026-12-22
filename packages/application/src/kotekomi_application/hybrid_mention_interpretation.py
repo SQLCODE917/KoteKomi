@@ -49,7 +49,8 @@ from kotekomi_application.source_occurrences import source_occurrences
 HYBRID_MENTION_BOUNDARY_POLICY_ID = "hybrid_mention_boundary_v2"
 HYBRID_MENTION_PREVIEW_POLICY_ID = "hybrid_mention_preview_v3"
 HYBRID_MENTION_PROPOSAL_SCHEMA_ID = "hybrid_mention_occurrence_selection_text_v1"
-HYBRID_MENTION_INTERPRETATION_SCHEMA_ID = "hybrid_mention_interpretation_text_v2"
+HYBRID_MENTION_INTERPRETATION_SCHEMA_ID = "hybrid_mention_interpretation_text_v3"
+HYBRID_MENTION_INTERPRETATION_PROMPT_ID = "hybrid_mention_interpretation_task_v3"
 
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
 _ID_PATTERN = r"^[a-z]+_[a-f0-9]{24}$"
@@ -235,7 +236,7 @@ class MentionBoundaryDecision(BaseModel):
 
 
 class MentionInterpretation(BaseModel):
-    """One model judgment mapped from task-local labels to source identities."""
+    """One model judgment associated with its bound candidate and exact support."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -558,7 +559,6 @@ class MentionProposalAbstention:
 
 @dataclass(frozen=True)
 class MentionInterpretationDraft:
-    candidate_label: str
     referentiality: Referentiality
     contextual_kind: ContextualKind
     discourse_role: DiscourseRole
@@ -985,22 +985,26 @@ def parse_mention_proposal_output(
 def parse_mention_interpretation_output(raw_output: bytes) -> MentionInterpretationDraft:
     text = _strict_utf8_lines(raw_output, "Mention interpretation")
     lines = text.splitlines()
-    expected_keys = ("candidate", "referentiality", "contextual_kind", "discourse_role", "support")
+    expected_keys = ("referentiality", "contextual_kind", "discourse_role", "support")
     if len(lines) != len(expected_keys):
-        raise ValueError("Mention interpretation output must contain exactly five lines.")
+        raise ValueError("Mention interpretation output must contain exactly four lines.")
     values: dict[str, str] = {}
     for line, expected_key in zip(lines, expected_keys, strict=True):
         key, separator, value = line.partition(": ")
         if not separator or key != expected_key or not value:
             raise ValueError("Mention interpretation fields or field order are invalid.")
         values[key] = value
+    support_label = values["support"]
+    if (support_label[0], support_label[-1]) in {("[", "]"), ("<", ">")}:
+        support_label = support_label[1:-1]
+    if re.fullmatch(r"s[1-9][0-9]*", support_label) is None:
+        raise ValueError("Mention interpretation support requires one SourceSegment label.")
     try:
         return MentionInterpretationDraft(
-            candidate_label=values["candidate"],
             referentiality=Referentiality(values["referentiality"]),
             contextual_kind=ContextualKind(values["contextual_kind"]),
             discourse_role=DiscourseRole(values["discourse_role"]),
-            support_segment_label=values["support"],
+            support_segment_label=support_label,
         )
     except ValueError as error:
         raise ValueError("Mention interpretation contains an unknown label value.") from error
@@ -1017,11 +1021,10 @@ def mention_proposal_schema_bytes() -> bytes:
 
 def mention_interpretation_schema_bytes() -> bytes:
     return (
-        b"candidate: c1\n"
         b"referentiality: <allowed Referentiality value>\n"
         b"contextual_kind: <allowed ContextualKind value>\n"
         b"discourse_role: <allowed DiscourseRole value>\n"
-        b"support: <sN>\n"
+        b"support: <one visible SourceSegment label, optionally in square or angle brackets>\n"
     )
 
 
@@ -1043,20 +1046,14 @@ def _parse_mention_proposal_line(line: str) -> MentionOccurrenceSelection:
     return MentionOccurrenceSelection(segment, first_occurrence_id, last_occurrence_id)
 
 
-def resolve_mention_interpretation(
+def build_mention_interpretation(
     *,
     draft: MentionInterpretationDraft,
-    candidate_labels: dict[str, MentionCandidate],
-    source_segment_ids: dict[str, str],
+    candidate: MentionCandidate,
+    support_segment_id: str,
     model_run_id: str,
     trace_id: str,
 ) -> MentionInterpretation:
-    candidate = candidate_labels.get(draft.candidate_label)
-    if candidate is None:
-        raise ValueError("Mention interpretation references an unknown candidate label.")
-    support_segment_id = source_segment_ids.get(draft.support_segment_label)
-    if support_segment_id is None:
-        raise ValueError("Mention interpretation references an unknown support label.")
     interpretation_id = _id(
         "mit",
         candidate.id,

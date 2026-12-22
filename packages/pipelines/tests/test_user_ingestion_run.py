@@ -343,7 +343,7 @@ def test_user_ingest_accepts_project_pdf_and_text_files(
     assert "paragraph_hypothesis_segment_v3" not in context_prompt_ids
     assert context_prompt_ids >= {
         "hybrid_mention_occurrence_selection_v2",
-        "hybrid_mention_interpretation_task_v2",
+        "hybrid_mention_interpretation_task_v3",
     }
     assert (
         main(

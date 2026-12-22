@@ -46,6 +46,8 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_BOUNDARY_POLICY_ID,
+    HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
+    HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     HYBRID_MENTION_PROPOSAL_SCHEMA_ID,
     PROPOSER_CONTEXTUAL_KINDS,
@@ -59,6 +61,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionObservation,
     PreviewStore,
     build_hybrid_extraction_preview,
+    build_mention_interpretation,
     canonical_hybrid_extraction_preview_bytes,
     canonical_mention_proposal_input_bytes,
     fuse_mention_observations,
@@ -67,7 +70,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     map_occurrence_selections_to_observations,
     observation_from_proposal,
     reconcile_mention_boundaries,
-    resolve_mention_interpretation,
     run_recorded_mention_proposer,
 )
 from kotekomi_application.mention_proposer import (
@@ -139,6 +141,7 @@ class _InterpretationExecution:
     model_run_id: str
     trace: ExtractionStageTrace
     draft: MentionInterpretationDraft | None
+    support_segment_id: str | None
     reusable_output: dict[str, JsonValue]
 
 
@@ -211,7 +214,7 @@ def run_hybrid_mention_preview(
     )
     proposal_schema = proposal_registry.resolve(HYBRID_MENTION_PROPOSAL_SCHEMA_ID)
     boundary_schema = boundary_registry.resolve(HYBRID_MENTION_BOUNDARY_ADJUDICATION_SCHEMA_ID)
-    interpretation_schema = interpretation_registry.resolve("hybrid_mention_interpretation_text_v2")
+    interpretation_schema = interpretation_registry.resolve(HYBRID_MENTION_INTERPRETATION_SCHEMA_ID)
     unit = create_analysis_unit_from_retrieval_selection(
         RetrievalSelectionAnalysisUnitInput(
             representation_id=command.representation_id,
@@ -253,11 +256,11 @@ def run_hybrid_mention_preview(
         ContextManifestInput(
             analysis_unit=unit,
             model_profile=command.model_profile,
-            prompt_id="hybrid_mention_interpretation_task_v2",
+            prompt_id=HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
             prompt_bytes=interpretation_prompt_bytes,
             schema_id=interpretation_schema.schema_id,
             schema_bytes=interpretation_schema.canonical_schema_bytes,
-            renderer_version="hybrid_mention_interpretation_context_v2",
+            renderer_version="hybrid_mention_interpretation_context_v3",
             evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
             source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
         ),
@@ -759,7 +762,7 @@ def run_hybrid_mention_preview(
                         interpretation_schema,
                         local_input,
                     ),
-                    validator_version="hybrid_mention_interpretation_validator_v1",
+                    validator_version="hybrid_mention_interpretation_validator_v2",
                     task_type="hybrid_mention_interpretation",
                     input_candidate_ids=(candidate.id,),
                     task_local_input=local_input,
@@ -779,17 +782,14 @@ def run_hybrid_mention_preview(
                 "model_run_status": outcome.model_run.status.value
             }
             draft = outcome.mention_interpretation_draft
+            support_segment_id = (
+                segment_ids.get(draft.support_segment_label) if draft is not None else None
+            )
             if draft is None:
                 status = ExtractionStageStatus.FAILED
                 trace_diagnostics = ("interpretation_output_unavailable",)
                 diagnostics.append(f"interpretation_failed:{candidate.id}:{outcome.model_run.id}")
-            elif draft.candidate_label != "c1":
-                status = ExtractionStageStatus.FAILED
-                trace_diagnostics = ("interpretation_candidate_label_unknown",)
-                diagnostics.append(
-                    f"interpretation_mapping_failed:{candidate.id}:{outcome.model_run.id}"
-                )
-            elif draft.support_segment_label not in segment_ids:
+            elif support_segment_id is None:
                 status = ExtractionStageStatus.FAILED
                 trace_diagnostics = ("interpretation_support_label_unknown",)
                 diagnostics.append(
@@ -808,7 +808,7 @@ def run_hybrid_mention_preview(
                 trace_run_id=trace_runs[candidate.source_segment_id],
                 ordinal=ordinal,
                 stage_id="mention_interpretation",
-                stage_version="hybrid_mention_interpretation_v1",
+                stage_version="hybrid_mention_interpretation_v2",
                 producer_id="qwen2.5",
                 source_segment_id=candidate.source_segment_id,
                 source_text_sha256=candidate.source_text_sha256,
@@ -822,7 +822,6 @@ def run_hybrid_mention_preview(
                 execution_record_ids=(outcome.extraction_task.id, outcome.model_run.id),
                 configuration={"ontology_card_sha256": card_digest},
                 input_payload={
-                    "candidate_label": "c1",
                     "candidate_source_label": source_label_by_id[candidate.source_segment_id],
                     "candidate_text": candidate.text,
                     "model_visible_input": (
@@ -841,18 +840,19 @@ def run_hybrid_mention_preview(
                 model_run_id=outcome.model_run.id,
                 trace=trace,
                 draft=draft,
+                support_segment_id=support_segment_id,
                 reusable_output=output_payload,
             )
             interpretation_executions[reuse_key] = execution
         next_ordinal[candidate.source_segment_id] += 1
         traces.append(trace)
         if trace.status is ExtractionStageStatus.COMPLETED:
-            assert execution.draft is not None
+            assert execution.draft is not None and execution.support_segment_id is not None
             interpretations.append(
-                resolve_mention_interpretation(
+                build_mention_interpretation(
                     draft=execution.draft,
-                    candidate_labels={"c1": candidate},
-                    source_segment_ids=segment_ids,
+                    candidate=candidate,
+                    support_segment_id=execution.support_segment_id,
                     model_run_id=execution.model_run_id,
                     trace_id=trace.id,
                 )
@@ -1442,7 +1442,6 @@ def _interpretation_task_input(
 ) -> bytes:
     return (
         b"task: interpret_mention\n"
-        + b"candidate: c1\n"
         + f"candidate_source: {source_segment_label}\n".encode()
         + f"candidate_text: {candidate.text}\n".encode()
         + f"ontology_card_sha256: {card_digest}\n".encode()

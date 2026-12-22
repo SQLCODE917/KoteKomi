@@ -26,6 +26,9 @@ from kotekomi_application import (
     model_identity_snapshot_digest,
 )
 from kotekomi_application.hybrid_event_trigger_preview import BOUNDED_ANSWER_MAX_OUTPUT_TOKENS
+from kotekomi_application.hybrid_mention_interpretation import (
+    HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
+)
 
 from kotekomi_pipelines.config import ModelExecutionConfig
 
@@ -101,7 +104,7 @@ class FixtureModelTaskRuntime:
         ):
             raw_output = b"abstain: fixture_no_mentions\n"
         elif (
-            task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v2"
+            task.execution_spec.schema_id == HYBRID_MENTION_INTERPRETATION_SCHEMA_ID
             and task.task_type == "hybrid_mention_interpretation"
         ):
             support_label = next(
@@ -110,7 +113,6 @@ class FixtureModelTaskRuntime:
                 if line.startswith("candidate_source: ")
             )
             raw_output = (
-                "candidate: c1\n"
                 "referentiality: anaphoric\n"
                 "contextual_kind: unclear\n"
                 "discourse_role: other\n"
