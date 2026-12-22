@@ -47,6 +47,7 @@ from kotekomi_application.context_planning import (
     create_analysis_unit_from_retrieval_selection,
     derive_source_copy_view,
     paragraph_source_segments,
+    source_copy_view,
     verify_context_manifest,
 )
 from kotekomi_application.evidence_targets import (
@@ -129,6 +130,7 @@ from kotekomi_application.staged_model_extraction import (
     run_bounded_extraction,
 )
 
+STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v4"
 HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v6"
 HYBRID_STANDING_FACT_SCHEMA_ID = "hybrid_standing_fact_text_v3"
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
@@ -1206,7 +1208,11 @@ def _build_manifest(
             prompt_bytes=prompt_bytes,
             schema_id=schema.schema_id,
             schema_bytes=schema.canonical_schema_bytes,
-            renderer_version="hybrid_standing_fact_context_v3",
+            renderer_version=(
+                STANDING_FACT_PROPOSAL_CONTEXT_VERSION
+                if task_type == "hybrid_standing_fact_proposal"
+                else "hybrid_standing_fact_context_v3"
+            ),
             evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
             source_segment_policy_id=PARAGRAPH_SEGMENT_V3,
         ),
@@ -1272,10 +1278,17 @@ def _task_input(
     lines = [
         "task: propose_standing_facts",
         f"target_source_segment: {segment.label}",
-        f"source_segment_text_json: {json.dumps(segment.exact_text, ensure_ascii=False)}",
-        "candidate_catalog:",
-        "label | occurrence | exact_source_text | resolved_name | kind | role",
     ]
+    if source_copy_view(segment.exact_text) != segment.exact_text:
+        lines.append(
+            f"source_segment_text_json: {json.dumps(segment.exact_text, ensure_ascii=False)}"
+        )
+    lines.extend(
+        (
+            "candidate_catalog:",
+            "label | occurrence | exact_source_text | resolved_name | kind | role",
+        )
+    )
     lines.extend(
         " | ".join(
             (

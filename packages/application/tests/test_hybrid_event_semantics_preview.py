@@ -562,13 +562,14 @@ class _Runtime:
                 return configured
         if task_type not in {"event_verb_role", "event_noun_inventory"}:
             return b"N"
-        source = value_after("Sentence as a JSON string:")
         before_label = (
             "Text before the marked verb as a JSON string:"
             if target_label.startswith("Marked verb")
             else "Text before the marked noun as a JSON string:"
         )
         before = value_after(before_label)
+        after = value_after(before_label.replace("before", "after"))
+        source = before + target + after
         occurrence_id = next(
             item.occurrence_id
             for item in source_occurrences(source)
@@ -1665,6 +1666,44 @@ def test_trigger_discovery_retains_distinct_publication_and_characterization_eve
         "wrote",
         "describing",
     ]
+
+
+def test_single_target_prompt_keeps_the_exact_repeated_verb_without_sentence_reprint() -> None:
+    paragraph = "Míra spoke, then Tom spoke again."
+    target = next(
+        item for item in source_occurrences(paragraph) if item.start == paragraph.rindex("spoke")
+    )
+    runtime = _Runtime(
+        mentions=(),
+        trigger_output=f"event: {target.occurrence_id} | speak\n".encode(),
+        semantic_output=b"",
+    )
+    _, _, hp4 = _run_to_triggers(
+        f"Events\n{paragraph}",
+        (),
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"spoke": UniversalPartOfSpeech.VERB}),
+    )
+
+    assert [(item.head_start, item.head_end) for item in hp4.preview.triggers] == [
+        (target.start, target.end)
+    ]
+    inputs = [
+        request.rendered_input
+        for request in runtime.requests
+        if request.task_type == "event_verb_role"
+    ]
+    assert len(inputs) == 2
+    assert all(payload.count(paragraph.encode()) == 1 for payload in inputs)
+    assert all(b"Sentence as a JSON string:" not in payload for payload in inputs)
+    before = json.dumps(paragraph[: target.start], ensure_ascii=False)
+    after = json.dumps(paragraph[target.end :], ensure_ascii=False)
+    assert any(
+        f"Text before the marked verb as a JSON string:\n{before}\n"
+        f"Text after the marked verb as a JSON string:\n{after}\n".encode()
+        in payload
+        for payload in inputs
+    )
 
 
 def test_internal_occurrence_ids_are_not_exposed_to_model_tasks() -> None:

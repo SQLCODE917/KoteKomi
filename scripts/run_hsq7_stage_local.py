@@ -75,6 +75,7 @@ from kotekomi_application.hybrid_event_trigger_model_output import (
 from kotekomi_application.hybrid_event_trigger_preview import (
     EVENT_BINARY_SEMANTIC_SCHEMA_ID,
     EVENT_HEAD_JUDGMENT_SCHEMA_ID,
+    EVENT_SINGLE_TARGET_CONTEXT_VERSION,
     EVENT_VERB_ROLE_SCHEMA_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
     HybridEventTriggerArchive,
@@ -99,7 +100,11 @@ from kotekomi_application.hybrid_mention_interpretation import (
     mention_interpretation_schema_bytes,
     mention_proposal_schema_bytes,
 )
-from kotekomi_application.hybrid_mention_preview import HybridMentionArchive, HybridMentionLedger
+from kotekomi_application.hybrid_mention_preview import (
+    MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
+    HybridMentionArchive,
+    HybridMentionLedger,
+)
 from kotekomi_application.hybrid_reference_preview import (
     HybridReferenceArchive,
     HybridReferenceLedger,
@@ -1521,6 +1526,8 @@ def _experiment_contract() -> dict[str, object]:
         "semantic_reference": SEMANTIC_REFERENCE_POLICY_ID,
         "event_trigger": HYBRID_EVENT_TRIGGER_POLICY_ID,
         "event_trigger_reconciliation": TRIGGER_RECONCILIATION_POLICY_ID,
+        "event_single_target_context": EVENT_SINGLE_TARGET_CONTEXT_VERSION,
+        "mention_boundary_adjudication_context": MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
     }
     return {
         "experiment_id": "hsq_event_routed_stanza_qanom_v1",

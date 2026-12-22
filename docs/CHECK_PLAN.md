@@ -369,6 +369,14 @@ Verify archived results without contextual predictions retain their evidence IDs
 - Run `uv run pytest packages/pipelines/tests/test_ingestion_workflow.py -q`; require a deterministic post-capture Composition failure to reopen through `kotekomi ingestions composition` with every realized Event reported missing, no analyzer, no new IngestionRun, and unchanged Ledger and Archive hashes; require two runs with reused paragraph receipts to share an Event ID and the earlier run to report the newer saved outcome.
 - A pre-change trace at specification commit `a743404ff4455c5f2e84bda73b54d49d8a564d46` must show `kotekomi ingestions composition` rejected with exit code 2 while the retained run already exposes 167 realized Events and its current saved outcomes.
 
+## Classifier input trimming
+
+Run the focused event-trigger, mention-preview, and standing-fact routing tests.
+Check that single-target event tasks retain their marked text and both flanks, including for repeated words.
+Check that boundary tasks name the exact labeled SourceSegment and retain the candidate catalog and output prefixes.
+Check that standing-fact proposal tasks keep their exact text field when the context copy normalizes whitespace.
+Paired event tasks and standing-fact qualification keep their existing inputs and answer contracts.
+
 ## Extraction runtime profiles
 
 Run the offline checks from the repository root.

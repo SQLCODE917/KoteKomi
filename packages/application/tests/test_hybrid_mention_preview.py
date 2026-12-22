@@ -1070,15 +1070,27 @@ def test_failed_residual_judgment_cannot_veto_exact_possessor_boundary() -> None
 
 
 def test_boundary_line_rejections_preserve_the_valid_sibling() -> None:
-    result = _run(
-        FixtureLedger(paragraph_text="Amodei wrote an op-ed."),
-        FixtureArchive(),
-        FixtureProposer(proposal_spans=("Amodei", "Amodei wrote")),
-        FixtureModelRuntime(
-            proposal_abstains=True,
-            boundary_output=b"c1 | complete\ncandidate c2 | incomplete\nc9 | incomplete\n",
-        ),
+    source = "Mira wrote an op-ed."
+    runtime = FixtureModelRuntime(
+        proposal_abstains=True,
+        boundary_output=b"c1 | complete\ncandidate c2 | incomplete\nc9 | incomplete\n",
     )
+    result = _run(
+        FixtureLedger(paragraph_text=source),
+        FixtureArchive(),
+        FixtureProposer(proposal_spans=("Mira", "Mira wrote")),
+        runtime,
+    )
+    request = next(
+        item
+        for item in runtime.requests
+        if item.task_type == "hybrid_mention_boundary_adjudication"
+    )
+    assert request.rendered_input.count(source.encode()) == 1
+    assert b"SOURCE SEGMENT: s1\n" + source.encode() in request.rendered_input
+    assert b"source_segment: s1" in request.rendered_input
+    assert b'c1 | "Mira"\nc2 | "Mira wrote"' in request.rendered_input
+    assert b"required_output_prefixes:\nc1 |\nc2 |" in request.rendered_input
 
     adjudication = result.preview.boundary_adjudications[0]
     trace = next(item for item in result.preview.traces if item.id == adjudication.trace_id)
