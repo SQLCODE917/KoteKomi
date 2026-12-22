@@ -379,23 +379,17 @@ def event_trigger_grounding_error(trigger: EventTriggerDraft, source_text: str) 
     return None
 
 
-def validated_event_trigger_segment(
+def event_trigger_paragraph_ranges(
     trigger: EventTriggerDraft, segments: Mapping[str, SourceSegment]
-) -> SourceSegment:
+) -> tuple[SourceRange, SourceRange]:
+    """Bind a trigger once before projecting its expression and head into paragraph coordinates."""
     segment = segments.get(trigger.source_segment_id)
     if segment is None:
         raise ValueError("Event trigger references an unknown SourceSegment.")
     error = event_trigger_grounding_error(trigger, segment.exact_text)
     if error is not None:
         raise ValueError(f"Event trigger SourceSegment evidence disagrees: {error}.")
-    return segment
-
-
-def event_trigger_paragraph_ranges(
-    trigger: EventTriggerDraft, segments: Mapping[str, SourceSegment]
-) -> tuple[SourceRange, SourceRange]:
-    """Bind a trigger once before projecting its expression and head into paragraph coordinates."""
-    offset = validated_event_trigger_segment(trigger, segments).start_char
+    offset = segment.start_char
     return (
         SourceRange(start=offset + trigger.start, end=offset + trigger.end, text=trigger.text),
         SourceRange(

@@ -28,10 +28,13 @@ from kotekomi_application import (
     HybridEventSemanticsPreview,
     HybridParagraphReceipt,
     HybridParagraphStatus,
+    LinguisticAnalysis,
+    LinguisticAnalysisInput,
     ModelTaskRequest,
     ModelTaskResponse,
     PdfParseInput,
     PdfProcessingError,
+    UniversalPartOfSpeech,
     canonical_hybrid_paragraph_receipt_bytes,
     hybrid_document_coverage_report_from_bytes,
     hybrid_event_semantics_preview_from_bytes,
@@ -39,6 +42,11 @@ from kotekomi_application import (
     hybrid_pipeline_policy_manifest_from_bytes,
 )
 from kotekomi_application.context_planning import load_context_manifest
+from kotekomi_application.hybrid_standing_facts import (
+    StandingFactDisposition,
+    StandingFactHoldReason,
+    standing_fact_plan_from_bytes,
+)
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphStageProgress,
     ParagraphInput,
@@ -55,6 +63,9 @@ from kotekomi_domain import (
     IngestionRunStatus,
 )
 from kotekomi_pipelines.cli import ingest_user_file, main
+from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 from kotekomi_pipelines.replay_reader.live import create_inspection_session
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
@@ -194,6 +205,195 @@ def test_user_ingest_auto_initializes_storage_and_records_history(
         f"{captured_row.split(chr(9), maxsplit=1)[0]}\t[CAPTURED]\t"
     )
     assert history.out.count("\t") == 3
+
+
+def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_fact(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_file = FIXTURE_PATH.with_name("event-standing-routing.pdf")
+    config = ["--config", str(write_fixture_ingestion_config(tmp_path))]
+    default_analyze = _FixtureLinguisticAnalyzer.analyze
+    default_run = FixtureModelTaskRuntime.run_model_task
+
+    def analyze(
+        self: _FixtureLinguisticAnalyzer, request: LinguisticAnalysisInput
+    ) -> LinguisticAnalysis:
+        analysis = default_analyze(self, request)
+        called = next((token for token in analysis.tokens if token.text == "called"), None)
+        if called is None:
+            return analysis
+        return replace(
+            analysis,
+            tokens=tuple(
+                replace(
+                    token,
+                    part_of_speech=UniversalPartOfSpeech.VERB,
+                    lemma="call",
+                    dependency_relation="root",
+                    head_token_id=None,
+                )
+                if token == called
+                else replace(
+                    token,
+                    dependency_relation={"officials": "nsubj", "project": "obj"}.get(
+                        token.text, "dep"
+                    ),
+                    head_token_id=called.token_id,
+                )
+                for token in analysis.tokens
+            ),
+        )
+
+    def run(self: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = default_run(self, task)
+        if task.execution_spec.schema_id == "event_verb_role_text_v1":
+            return replace(reply, raw_output=b"E")
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(
+                reply,
+                raw_output=(
+                    b"fact: o1-o2 | o3-o5 | literal | o6-o7\n"
+                    b"fact: o9 | o10-o13 | literal | o13-o15\n"
+                    b"fact: o17 | o18 | literal | o19-o20"
+                ),
+            )
+        if task.task_type == "hybrid_standing_fact_qualification":
+            if (
+                b'complete_proposition_json: "supporters applauded the decision."'
+                in task.rendered_input
+            ):
+                return replace(reply, raw_output=b"outcome: event_not_standing\nreason: An action.")
+            assert (
+                b'complete_proposition_json: "The plan is available at River Hall."'
+                in task.rendered_input
+            )
+            return replace(
+                reply,
+                raw_output=b"outcome: supported_standing_fact\nreason: A stated availability.",
+            )
+        return reply
+
+    monkeypatch.setattr(_FixtureLinguisticAnalyzer, "analyze", analyze)
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", run)
+    assert main([*config, "ingest", str(source_file), "--url", "https://example.test/routing"]) == 0
+    assert capsys.readouterr().err == ""
+
+    state = tmp_path / "state"
+    extraction = state / "archive" / "extraction"
+    (receipt_file,) = (extraction / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(receipt_file.read_bytes())
+    stage = receipt.stages[-1]
+    assert stage.stage_id.value == "hp10_standing_facts"
+    archive = LocalArchiveStore(state / "archive")
+    semantics_stage = next(
+        item for item in receipt.stages if item.stage_id.value == "hp6_event_semantics"
+    )
+    assert semantics_stage.output_id is not None
+    _, semantics = archive.read_hybrid_event_semantics_preview(semantics_stage.output_id)
+    (source_event,) = semantics.source_grounded_events
+    assert semantics.semantic_events == ()
+    assert stage.output_id is not None and stage.output_sha256 is not None
+    encoded = archive.read_standing_fact_plan(stage.output_id)
+    plan = standing_fact_plan_from_bytes(encoded)
+    drafts = {draft.id: draft for draft in plan.drafts}
+    decisions = {drafts[decision.draft_id].relation_label: decision for decision in plan.decisions}
+    held = decisions['called the project "a']
+    assert held.disposition is StandingFactDisposition.HELD
+    assert set(held.reason_codes) == {
+        StandingFactHoldReason.EVENT_ROUTE_REQUIRED,
+        StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY,
+        StandingFactHoldReason.PROPOSITION_NOT_SOURCE_ORDERED,
+    }
+    assert held.qualification_id is None and held.proposed_change_ids == ()
+    assert drafts[held.draft_id].object_text == "a fresh start"
+    (alternative,) = held.event_alternatives
+    assert alternative.trigger_id == source_event.trigger_id
+    independent = decisions["is available at"]
+    assert independent.disposition is StandingFactDisposition.PROPOSED
+    assert independent.event_alternatives == ()
+    unknown_event = decisions["applauded"]
+    assert unknown_event.reason_codes == (StandingFactHoldReason.EVENT_ROUTE_REQUIRED,)
+    assert unknown_event.qualification_id is not None and unknown_event.event_alternatives == ()
+    assert {draft.source_segment_id for draft in plan.drafts} == {
+        drafts[held.draft_id].source_segment_id
+    }
+
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (ingestion,) = ledger.list_ingestion_runs()
+        assert ingestion.ingestion_change_set_id is not None
+        changes = ledger.list_proposed_changes()
+        (event,) = [x for x in changes if x.proposed_json["record_type"] == "Event"]
+        (assertion,) = [x for x in changes if x.proposed_json["record_type"] == "Assertion"]
+        assert event.proposed_json["stable_label"] == alternative.event_id
+        lineage = event.proposed_json["hybrid_lineage"]
+        assert isinstance(lineage, dict)
+        assert lineage["event_trigger_id"] == alternative.trigger_id
+        assert {change.review_status.value for change in (event, assertion)} == {"pending"}
+        reconciliation = assertion.proposed_json["identity_reconciliation"]
+        assert isinstance(reconciliation, dict)
+        assert reconciliation["parent_proposed_change_id"] in independent.proposed_change_ids
+        record = assertion.proposed_json["record"]
+        assert isinstance(record, dict)
+        assert (record["subject_value"], record["relation_label"], record["object_value"]) == (
+            "The plan",
+            "is available at",
+            "River Hall",
+        )
+        links = assertion.proposed_json["evidence_links"]
+        assert isinstance(links, list)
+        (link,) = links
+        assert isinstance(link, dict)
+        target_id, attempt_id = link["evidence_target_id"], link["validation_attempt_id"]
+        assert isinstance(target_id, str) and isinstance(attempt_id, str)
+        support = ledger.get_evidence_target(target_id)
+        assert support is not None
+        assert support.exact_text.startswith("The plan is available at River Hall,")
+        validation = ledger.get_evidence_validation_attempt(attempt_id)
+        assert validation is not None and validation.evidence_target_id == support.id
+        expression = ledger.get_evidence_target(alternative.expression_evidence_target_id)
+        assert expression is not None and expression.exact_text == "called"
+        bundle = ledger.get_document_representation_bundle(expression.representation_id)
+        assert bundle is not None
+        view = next(view for view in bundle.text_views if view.id == expression.text_view_id)
+        assert (expression.start_char, expression.end_char) == (
+            view.text.index("called"),
+            view.text.index("called") + 6,
+        )
+        assert ledger.list_assertions() == ()
+        assert ledger.get_event(alternative.event_id) is None
+
+    assert (
+        main(
+            [
+                *config,
+                "ingestions",
+                "paragraph",
+                ingestion.id,
+                "--node",
+                receipt.paragraph_node_id,
+                "--phase",
+                stage.stage_id.value,
+                "--artifact-id",
+                plan.id,
+                "--sha256",
+                stage.output_sha256,
+            ]
+        )
+        == 0
+    )
+    evidence = json.loads(capsys.readouterr().out)
+    assert evidence["binding"] == "receipt"
+    assert next(item for item in evidence["evidence"]["decisions"] if item["id"] == held.id)[
+        "event_alternatives"
+    ] == [alternative.model_dump(mode="json")]
+    assert archive.read_standing_fact_plan(plan.id) == encoded
+
+    assert main([*config, "ingestions", "composition", ingestion.id, "--format", "json"]) == 0
+    (outcome,) = json.loads(capsys.readouterr().out)["events"]
+    assert outcome["status"] == "held"
+    assert outcome["hold_reason"] == "assertion_inputs_unavailable"
 
 
 @pytest.mark.parametrize("relocated", [False, True], ids=["same-path", "relocated"])

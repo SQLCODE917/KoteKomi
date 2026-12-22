@@ -69,7 +69,7 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
-from kotekomi_application.hybrid_event_triggers import validated_event_trigger_segment
+from kotekomi_application.hybrid_event_triggers import event_trigger_paragraph_ranges
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
 )
@@ -671,7 +671,7 @@ def run_hybrid_standing_fact_plan(
                     schema,
                     task_input,
                 ),
-                validator_version="hybrid_standing_fact_output_v3",
+                validator_version="hybrid_standing_fact_output_v4",
                 task_type="hybrid_standing_fact_proposal",
                 input_candidate_ids=tuple(x.candidate.id for x in candidates),
                 task_local_input=task_input,
@@ -1119,10 +1119,30 @@ def _load_context(
         raise ValueError("HP-10 MentionCandidate references an unknown SourceSegment.")
     event_trigger_ranges: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     segments_by_id = {segment_ids[segment.label]: segment for segment in segments}
+    events_by_trigger = {
+        event.trigger_id: event for event in replayed_parent.source_grounded_events
+    }
+    alternatives: dict[str, StandingFactEventAlternative] = {}
     for trigger in hp4.triggers:
-        validated_event_trigger_segment(trigger, segments_by_id)
+        expression, _ = event_trigger_paragraph_ranges(trigger, segments_by_id)
         event_trigger_ranges[trigger.source_segment_id].append(
             (trigger.start, trigger.end, trigger.id)
+        )
+        event = events_by_trigger.get(trigger.id)
+        if event is None:
+            continue
+        target = replayed_parent.evidence_by_id[event.mention.expression_evidence_target_id]
+        if (
+            target.representation_id != parent.representation_id
+            or target.text_view_id != view.id
+            or target.start_char != node.start_char + expression.start
+            or target.end_char != node.start_char + expression.end
+        ):
+            raise ValueError("HP-10 Event expression EvidenceTarget disagrees with its trigger.")
+        alternatives[trigger.id] = StandingFactEventAlternative(
+            trigger_id=trigger.id,
+            event_id=source_grounded_event_id(event.id),
+            expression_evidence_target_id=target.id,
         )
     return _SourceContext(
         parent_plan=parent,
@@ -1139,14 +1159,7 @@ def _load_context(
         event_trigger_ranges={
             segment_id: tuple(sorted(values)) for segment_id, values in event_trigger_ranges.items()
         },
-        event_alternatives_by_trigger={
-            event.trigger_id: StandingFactEventAlternative(
-                trigger_id=event.trigger_id,
-                event_id=source_grounded_event_id(event.id),
-                expression_evidence_target_id=event.mention.expression_evidence_target_id,
-            )
-            for event in replayed_parent.source_grounded_events
-        },
+        event_alternatives_by_trigger=alternatives,
     )
 
 
