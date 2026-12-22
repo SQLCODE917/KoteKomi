@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import uuid
 from typing import Literal
 
 import httpx
@@ -24,6 +25,10 @@ from kotekomi_application import (
     ModelTaskResponse,
     generation_parameters_digest,
     model_identity_snapshot_digest,
+)
+from kotekomi_application.token_measurement import (
+    observe_token_measurement,
+    token_measurement_purpose,
 )
 from kotekomi_domain import ModelInputAdmissionStatus
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -145,6 +150,7 @@ class OpenAIModelRuntime:
         self._budget = budget
         self._transport = transport
         self._counts: dict[str, int] = {}
+        self._measurement_scope = uuid.uuid4().hex
 
     @property
     def tokenizer_id(self) -> str:
@@ -313,20 +319,41 @@ class OpenAIModelRuntime:
             raise ModelRuntimeResponseError("OpenAI input must be UTF-8.") from None
 
     def count_tokens(self, rendered_input: bytes) -> int:
-        digest = hashlib.sha256(rendered_input).hexdigest()
-        if digest not in self._counts:
-            count = self._request("/responses/input_tokens", _Count, self._input(rendered_input))
+        count, _ = self._measure_input(rendered_input)
+        return count
+
+    def _measure_input(self, logical_input: bytes) -> tuple[int, str]:
+        payload = self._input(logical_input)
+        formatted = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        formatted_digest = hashlib.sha256(formatted).hexdigest()
+        cached = self._counts.get(formatted_digest)
+
+        def count_exact() -> int:
+            if cached is not None:
+                return cached
+            return self._request("/responses/input_tokens", _Count, payload).input_tokens
+
+        count = observe_token_measurement(
+            count_exact,
+            runtime="openai",
+            scope=self._measurement_scope,
+            model_instance=OPENAI_MODEL,
+            tokenizer_id=self.tokenizer_id,
+            format_identity=_TEMPLATE,
+            logical_digest=hashlib.sha256(logical_input).hexdigest(),
+            measured_digest=formatted_digest,
+            cache="hit" if cached is not None else "miss",
+        )
+        if cached is None:
             if len(self._counts) >= 128:
                 self._counts.pop(next(iter(self._counts)))
-            self._counts[digest] = count.input_tokens
-        return self._counts[digest]
+            self._counts[formatted_digest] = count
+        return count, formatted_digest
 
     def inspect_model_input(self, request: ModelInputInspectionRequest) -> ModelInputMeasurement:
         if request.model_identity != self.configured_identity:
             raise ModelRuntimeResponseError("OpenAI inspection identity mismatch.")
-        formatted = json.dumps(
-            self._input(request.logical_input), sort_keys=True, separators=(",", ":")
-        ).encode()
+        count, formatted_digest = self._measure_input(request.logical_input)
         return ModelInputMeasurement(
             model_identity_digest=model_identity_snapshot_digest(self.configured_identity),
             runtime_identity="openai",
@@ -334,8 +361,8 @@ class OpenAIModelRuntime:
             tokenizer_id=self.tokenizer_id,
             prompt_template_identity=_TEMPLATE,
             logical_input_digest=request.logical_input_digest,
-            formatted_input_digest=hashlib.sha256(formatted).hexdigest(),
-            formatted_input_token_count=self.count_tokens(request.logical_input),
+            formatted_input_digest=formatted_digest,
+            formatted_input_token_count=count,
             loaded_context_limit=_CONTEXT_LIMIT,
         )
 
@@ -364,9 +391,10 @@ class OpenAIModelRuntime:
             or admission.reserved_output_tokens != self.max_output_tokens
         ):
             raise ModelRuntimeResponseError("OpenAI task does not match a ready admission.")
-        measurement = self.inspect_model_input(
-            ModelInputInspectionRequest(spec.model_identity, task.rendered_input, digest)
-        )
+        with token_measurement_purpose("generation_recheck"):
+            measurement = self.inspect_model_input(
+                ModelInputInspectionRequest(spec.model_identity, task.rendered_input, digest)
+            )
         if (
             measurement.model_identity_digest != admission.model_identity_digest
             or measurement.runtime_identity != admission.runtime_identity

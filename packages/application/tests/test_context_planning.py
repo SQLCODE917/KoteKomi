@@ -295,6 +295,32 @@ def _nonheading_parent_bundle() -> DocumentRepresentationBundle:
     )
 
 
+def test_ready_manifest_reuses_fit_count_and_verification_counts_independently() -> None:
+    class RecordingTokenizer(ExactWhitespaceTokenizer):
+        def __init__(self) -> None:
+            self.inputs: list[bytes] = []
+
+        def count_tokens(self, rendered_input: bytes) -> int:
+            self.inputs.append(rendered_input)
+            return super().count_tokens(rendered_input)
+
+    ledger = FakeContextPlanningLedger()
+    unit = plan_analysis_units(
+        AnalysisUnitPlanningInput(ledger.bundle.representation.id, "fixture-policy", "extract"),
+        ledger,
+    ).units[0]
+    tokenizer = RecordingTokenizer()
+    request = _manifest_input(unit, limit=256)
+    manifest = build_context_manifest(request, ledger, tokenizer).manifest
+
+    assert manifest.status is ContextManifestStatus.READY
+    assert tokenizer.inputs.count(manifest.rendered_input) == 1
+    verify_context_manifest(
+        manifest.id, ledger, tokenizer, request.prompt_bytes, request.schema_bytes
+    )
+    assert tokenizer.inputs.count(manifest.rendered_input) == 2
+
+
 def test_context_planner_includes_required_definition_and_excludes_furniture() -> None:
     ledger = FakeContextPlanningLedger()
     plan = plan_analysis_units(

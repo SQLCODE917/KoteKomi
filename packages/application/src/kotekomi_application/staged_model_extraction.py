@@ -107,6 +107,7 @@ from kotekomi_application.semantic_reference_validation_model_output import (
 from kotekomi_application.source_grounded_proposition_model_output import (
     PropositionFragmentAnswer,
 )
+from kotekomi_application.token_measurement import token_measurement_purpose
 
 HASH_ID_LENGTH = 24
 
@@ -2688,13 +2689,14 @@ def admit_model_input(
 ) -> ModelInputAdmission:
     """Inspect and decide capacity for one complete logical model request."""
     logical_input_digest = hashlib.sha256(request.logical_input).hexdigest()
-    measurement = model_runtime.inspect_model_input(
-        ModelInputInspectionRequest(
-            model_identity=request.model_identity,
-            logical_input=request.logical_input,
-            logical_input_digest=logical_input_digest,
+    with token_measurement_purpose("admission"):
+        measurement = model_runtime.inspect_model_input(
+            ModelInputInspectionRequest(
+                model_identity=request.model_identity,
+                logical_input=request.logical_input,
+                logical_input_digest=logical_input_digest,
+            )
         )
-    )
     expected_identity_digest = model_identity_snapshot_digest(request.model_identity)
     if measurement.model_identity_digest != expected_identity_digest:
         raise ValueError("Model input measurement identity does not match the execution spec.")

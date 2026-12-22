@@ -376,6 +376,9 @@ uv run pytest packages/adapters/tests/test_openai_model_runtime.py packages/pipe
 The offline ingestion regression injects HTTP 503 during generation and verifies the original cause through a fresh `ingestions show` process.
 It also verifies the earlier paragraph checkpoint and outstanding reservation, with zero subsequent HTTP requests.
 
+Verify the measurement trace and single fit count with the offline OpenAI, LM Studio, and context-planning suites.
+Check cache hits and misses, failure and cancellation, exact formatting identity, unchanged request guards, and independent manifest verification.
+
 For an opt-in live test, supply `OPENAI_API_KEY` to the test process and run `uv run python -I scripts/check_openai_extraction.py`.
 The check sends one synthetic verb question for token counting and at most one generation with a 512-token admission ceiling and a 16-token output limit.
 Require the pinned model, a usage receipt and `verb_role=EVENT`.

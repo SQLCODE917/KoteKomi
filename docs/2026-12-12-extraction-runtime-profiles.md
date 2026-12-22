@@ -23,7 +23,7 @@ The model snapshot and generation settings distinguish execution records across 
 The OpenAI Adapter reads `OPENAI_API_KEY` from the process environment and accepts only the official HTTPS endpoint.
 Readiness checks the pinned model through the Models API.
 Token counting sends the rendered input to `/v1/responses/input_tokens`, even when the budget later blocks generation.
-The Adapter caches up to 128 counts by input digest for the lifetime of the runtime.
+The Adapter caches up to 128 counts by exact count-envelope digest for the lifetime of the runtime.
 The formatted digest identifies the public model and input envelope.
 OpenAI controls its internal template.
 The receipt records actual response usage separately from admission estimates.
@@ -40,6 +40,26 @@ For HTTP 429, diagnostics name the failed operation and a recognized [OpenAI err
 A specific code takes precedence over the broader error type.
 The Adapter reports `unknown` when it cannot identify a safe reason and never prints the provider message.
 Check the indicated credit or spending limit before rerunning a quota failure.
+
+## Token measurement diagnostics
+
+Enable DEBUG on the `kotekomi.token_measurement` logger to inspect token counts.
+For example, run the normal CLI with the dedicated logger enabled:
+
+```bash
+uv run python -c 'import logging; from kotekomi_pipelines.cli import entrypoint; logging.basicConfig(format="%(message)s"); logging.getLogger("kotekomi.token_measurement").setLevel(logging.DEBUG); entrypoint()' --config kotekomi.toml ingest example.pdf --url https://example.test/source
+```
+
+Each JSON diagnostic identifies the purpose, runtime scope, model, tokenizer and format.
+It records digests of the logical and measured inputs, status, cache disposition and count elapsed time.
+The diagnostic excludes input text, provider response details and credentials.
+A cache miss with an error does not establish that an HTTP request was sent.
+
+Context planning uses the fit measurement when saving the same rendered bytes.
+Independent manifest verification still measures those bytes again.
+OpenAI retains its bounded runtime-local cache and guards each provider request.
+LM Studio still uses its loaded SDK tokenizer and separately measures the model-formatted request.
+The offline production-path probe found no repeated HTTP count envelope, so there is no cross-runtime cache.
 
 ## Verification and rollback
 
