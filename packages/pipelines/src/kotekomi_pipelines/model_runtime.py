@@ -29,6 +29,7 @@ from kotekomi_application.hybrid_event_trigger_preview import BOUNDED_ANSWER_MAX
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
 )
+from kotekomi_application.hybrid_standing_fact_model_output import STANDING_FACT_SCHEMA_ID
 
 from kotekomi_pipelines.config import ModelExecutionConfig
 
@@ -124,7 +125,7 @@ class FixtureModelTaskRuntime:
             raw_output = b"S"
         elif task.execution_spec.schema_id == "event_binary_semantic_text_v1":
             raw_output = b"N"
-        elif task.execution_spec.schema_id == "hybrid_standing_fact_text_v3":
+        elif task.execution_spec.schema_id == STANDING_FACT_SCHEMA_ID:
             raw_output = b"abstain: fixture_no_standing_fact\n"
         elif task.execution_spec.schema_id == "constituent_selection_label_v1":
             raw_output = b"NONE"

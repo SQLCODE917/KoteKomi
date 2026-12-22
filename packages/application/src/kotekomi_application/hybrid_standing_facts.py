@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -93,6 +94,8 @@ from kotekomi_application.hybrid_proposed_changes import (
     validate_planned_proposed_changes,
 )
 from kotekomi_application.hybrid_standing_fact_model_output import (
+    STANDING_FACT_LITERAL_SELECTOR_PATTERN,
+    STANDING_FACT_SCHEMA_ID,
     StandingFactObjectKind,
     StandingFactProposal,
     StandingFactProposalBatch,
@@ -130,10 +133,11 @@ from kotekomi_application.staged_model_extraction import (
     run_bounded_extraction,
 )
 
-STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v4"
+STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
 HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v6"
-HYBRID_STANDING_FACT_SCHEMA_ID = "hybrid_standing_fact_text_v3"
+HYBRID_STANDING_FACT_SCHEMA_ID = STANDING_FACT_SCHEMA_ID
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
+_DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
 HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID = "standing_fact_qualification_text_v1"
 HYBRID_STANDING_FACT_QUALIFICATION_PROMPT_ID = "hybrid_standing_fact_qualification_v1"
 HYBRID_STANDING_FACT_EVIDENCE_VALIDATOR = "hybrid_standing_fact_evidence_v1"
@@ -155,6 +159,7 @@ class StandingFactHoldReason(StrEnum):
     UNKNOWN_ENTITY_OBJECT = "unknown_entity_object"
     SELF_RELATION = "self_relation"
     LITERAL_NOT_IN_SOURCE = "literal_not_in_source"
+    PARTIAL_QUOTATION_BOUNDARY = "partial_quotation_boundary"
     PROPOSITION_NOT_SOURCE_ORDERED = "proposition_not_source_ordered"
     QUALIFICATION_AMBIGUOUS = "qualification_ambiguous"
     QUALIFICATION_MISSING = "qualification_missing"
@@ -194,10 +199,7 @@ class StandingFactDraft(BaseModel):
     relation_start: Annotated[int, Field(ge=0)]
     relation_end: Annotated[int, Field(gt=0)]
     object_kind: StandingFactObjectKind
-    object_selector: Annotated[
-        str,
-        Field(pattern=r"^(?:c[1-9][0-9]*|o[1-9][0-9]*(?:-o[1-9][0-9]*)?)$"),
-    ]
+    object_selector: Annotated[str, Field(min_length=1)]
     object_mapping: StandingFactObjectMapping
     object_text: Annotated[str, Field(min_length=1)]
     object_start: Annotated[int, Field(ge=0)] | None = None
@@ -230,14 +232,12 @@ class StandingFactDraft(BaseModel):
             raise ValueError("StandingFactDraft subject range does not match its text.")
         if self.object_kind is StandingFactObjectKind.LITERAL and self.object_candidate_id:
             raise ValueError("A literal Standing Fact cannot name an object candidate.")
-        if (
-            self.object_kind is StandingFactObjectKind.LITERAL
-            and not self.object_selector.startswith("o")
+        if self.object_kind is StandingFactObjectKind.LITERAL and not re.fullmatch(
+            STANDING_FACT_LITERAL_SELECTOR_PATTERN, self.object_selector
         ):
             raise ValueError("A literal Standing Fact requires a source-occurrence selector.")
-        if (
-            self.object_kind is StandingFactObjectKind.ENTITY
-            and not self.object_selector.startswith("c")
+        if self.object_kind is StandingFactObjectKind.ENTITY and not re.fullmatch(
+            r"c[1-9][0-9]*", self.object_selector
         ):
             raise ValueError("An entity Standing Fact requires a candidate selector.")
         object_values = (self.object_start, self.object_end)
@@ -1382,16 +1382,29 @@ def build_standing_fact_draft(
     )
     object_span = None
     if proposal.object_kind is StandingFactObjectKind.LITERAL:
-        selected_object_span = _resolve_standing_fact_source_span(
+        selector = proposal.object_selector
+        explicit_quote = selector.startswith('"') and selector.endswith('"')
+        object_span = _resolve_standing_fact_source_span(
             source_text,
             occurrences,
-            proposal.object_selector,
+            selector[1:-1] if explicit_quote else selector,
         )
-        object_span, object_mapping = _complete_post_relation_literal_object_span(
-            source_text,
-            relation,
-            selected_object_span,
-        )
+        if explicit_quote:
+            start, end = object_span.start - 1, object_span.end + 1
+            if not any(
+                match.span() == (start, end) for match in _DOUBLE_QUOTATION.finditer(source_text)
+            ):
+                raise ValueError("unmatched_explicit_quotation_boundary")
+            object_span = StandingFactRelationSpan(
+                start=start, end=end, text=source_text[start:end]
+            )
+            object_mapping = StandingFactObjectMapping.EXACT_SELECTOR
+        else:
+            object_span, object_mapping = _complete_post_relation_literal_object_span(
+                source_text,
+                relation,
+                object_span,
+            )
     else:
         object_mapping = StandingFactObjectMapping.EXACT_SELECTOR
     subject_text = (
@@ -1525,7 +1538,7 @@ def _complete_post_relation_literal_object_span(
     while start < selected_object.start and source_text[start].isspace():
         start += 1
     omitted_prefix = source_text[start : selected_object.start]
-    if not omitted_prefix or any(mark in omitted_prefix for mark in (";", ".", "!", "?")):
+    if not omitted_prefix or any(mark in omitted_prefix for mark in ';.!?"“”'):
         return selected_object, StandingFactObjectMapping.EXACT_SELECTOR
     return (
         StandingFactRelationSpan(
@@ -1688,6 +1701,14 @@ def standing_fact_source_hold_reasons(
             draft.object_text,
         ):
             reasons.add(StandingFactHoldReason.SOURCE_SPAN_MISMATCH)
+        elif _cuts_quotation_boundary(source_text, draft.object_start, draft.object_end):
+            reasons.add(StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY)
+        elif (
+            draft.object_selector.startswith('"')
+            and draft.object_start is not None
+            and source_text[draft.relation_end : draft.object_start].strip()
+        ):
+            reasons.add(StandingFactHoldReason.INCOMPLETE_OR_WRONG_ARGUMENTS)
     if (
         draft.subject_end is not None
         and draft.object_start is not None
@@ -1707,6 +1728,20 @@ def standing_fact_source_hold_reasons(
     ):
         reasons.add(StandingFactHoldReason.EVENT_ROUTE_REQUIRED)
     return tuple(sorted(reasons, key=lambda item: item.value))
+
+
+def _cuts_quotation_boundary(source: str, start: int | None, end: int | None) -> bool:
+    if start is None or end is None:
+        return False
+    for match in _DOUBLE_QUOTATION.finditer(source):
+        left, right = match.span()
+        if not _ranges_overlap((left, right), (start, end)):
+            continue
+        if start <= left and right <= end:
+            continue
+        if start <= left + 1 or end >= right - 1:
+            return True
+    return source[max(0, start - 1) : start] in {'"', "“"} or source[end : end + 1] in {'"', "”"}
 
 
 def _source_span_matches(

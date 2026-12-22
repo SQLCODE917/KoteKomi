@@ -52,7 +52,7 @@ It can therefore flatten events or substitute an incomplete subject.
 - SFA-APP-11: A literal object is selected through a supplied SourceOccurrence range; Qwen does not transcribe its text or offsets.
 - SFA-APP-12: KoteKomi rejects a relation range that overlaps a MentionCandidate instead of repairing or qualifying the malformed proposal.
 - SFA-APP-13: KoteKomi constructs a CompleteProposition from the source-bound subject, relation, and object ranges so source grammar is retained without duplicate text.
-- SFA-APP-14: When Qwen supplies only a terminal source anchor for a post-relation literal object, KoteKomi deterministically completes the literal from the relation boundary through that anchor, unless a clause boundary intervenes.
+- SFA-APP-14: Post-relation terminal-anchor completion stops at clause and double quotation boundaries. A literal selector in double quotes, such as `"o4-o6"`, includes only a matching pair of straight or curly double quotes immediately outside the selected source words. KoteKomi holds an unmarked partial quotation or a selected quotation that leaves intervening words outside the literal. Overlapping argument ranges remain invalid.
 
 ## Proposed Architecture
 

@@ -9,6 +9,9 @@ from enum import StrEnum
 _LOCAL_CANDIDATE = re.compile(r"^c[1-9][0-9]*$")
 _LOCAL_OCCURRENCE_RANGE = re.compile(r"^o[1-9][0-9]*(?:-o[1-9][0-9]*)?$")
 _LOCAL_SUBJECT = re.compile(r"^(?:c[1-9][0-9]*|o[1-9][0-9]*(?:-o[1-9][0-9]*)?)$")
+_OCCURRENCE = r"o[1-9][0-9]*(?:-o[1-9][0-9]*)?"
+STANDING_FACT_LITERAL_SELECTOR_PATTERN = rf'^(?:{_OCCURRENCE}|"{_OCCURRENCE}")$'
+STANDING_FACT_SCHEMA_ID = "hybrid_standing_fact_text_v4"
 
 
 class StandingFactObjectKind(StrEnum):
@@ -83,7 +86,7 @@ def standing_fact_schema_bytes() -> bytes:
         b"<supplied oN[-oN] relation selector> | entity | cN\n"
         b"fact: <cN or supplied oN[-oN] subject selector> | "
         b"<supplied oN[-oN] relation selector> | literal | "
-        b"<supplied oN[-oN] object selector>\n"
+        b'<oN[-oN] or "oN[-oN]">\n'
         b"... one line per distinct standing fact\n\n"
         b"or\n\n"
         b"abstain: <non-empty reason>\n"
@@ -107,8 +110,8 @@ def _parse_fact_line(line: str) -> StandingFactProposal:
         raise ValueError("object kind must be entity or literal") from error
     if kind is StandingFactObjectKind.ENTITY and not _LOCAL_CANDIDATE.fullmatch(object_selector):
         raise ValueError("entity object must use one local candidate label")
-    if kind is StandingFactObjectKind.LITERAL and not _LOCAL_OCCURRENCE_RANGE.fullmatch(
-        object_selector
+    if kind is StandingFactObjectKind.LITERAL and not re.fullmatch(
+        STANDING_FACT_LITERAL_SELECTOR_PATTERN, object_selector
     ):
         raise ValueError("literal object must use one source-occurrence range")
     return StandingFactProposal(subject, relation_selector, kind, object_selector)

@@ -24,6 +24,8 @@ from kotekomi_application.hybrid_mention_interpretation import (
 from kotekomi_application.hybrid_standing_fact_model_output import (
     StandingFactObjectKind,
     StandingFactProposal,
+    StandingFactProposalBatch,
+    parse_standing_fact_output,
 )
 from kotekomi_application.hybrid_standing_facts import (
     _task_input,  # pyright: ignore[reportPrivateUsage]
@@ -124,6 +126,51 @@ def test_overlapping_literal_that_cuts_a_quotation_is_held_without_repair() -> N
         "proposition_not_source_ordered",
         "partial_quotation_boundary",
     }
+
+
+@pytest.mark.parametrize("marks", [('"', '"'), ("“", "”"), ("“", '"')])
+def test_explicit_quoted_literal_requires_the_exact_source_pair(marks: tuple[str, str]) -> None:
+    left, right = marks
+    source = f"Nora is {left}ready{right}."
+    parsed = parse_standing_fact_output(b'fact: c1 | o2 | literal | "o3"')
+    assert isinstance(parsed, StandingFactProposalBatch)
+    assert not parsed.rejections
+
+    def build() -> StandingFactDraft:
+        return build_standing_fact_draft(
+            source_segment_id="seg_fixture",
+            source_text=source,
+            occurrences=source_occurrences(derive_source_copy_view(source)),
+            candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+            proposal=parsed.proposals[0],
+            extraction_task_id="ext_fixture",
+            model_run_id="mrn_fixture",
+        )
+
+    if marks == ("“", '"'):
+        with pytest.raises(ValueError, match="unmatched_explicit_quotation_boundary"):
+            build()
+        return
+    draft = build()
+    assert (draft.object_start, draft.object_end, draft.object_text) == (8, 15, source[8:15])
+    assert standing_fact_source_hold_reasons(draft, source) == ()
+
+
+def test_explicit_quoted_literal_does_not_drop_a_qualifier() -> None:
+    source = "Nora is not “ready”."
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=source_occurrences(derive_source_copy_view(source)),
+        candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+        proposal=StandingFactProposal("c1", "o2", StandingFactObjectKind.LITERAL, '"o4"'),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+    assert draft.object_text == "“ready”"
+    assert standing_fact_source_hold_reasons(draft, source) == (
+        StandingFactHoldReason.INCOMPLETE_OR_WRONG_ARGUMENTS,
+    )
 
 
 @pytest.mark.parametrize("spacing", [" ", "  "], ids=["exact-copy", "collapsed-copy"])

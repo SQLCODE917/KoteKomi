@@ -133,7 +133,7 @@ def test_standing_fact_prompt_uses_source_choices_without_gold_leakage() -> None
     assert "The occurrence location distinguishes candidates whose names repeat." in prompt
     assert "select the complete phrase as a literal object" in prompt
     assert "select the smallest contiguous relation range" in prompt.casefold()
-    assert "literal | <supplied oN[-oN] object selector>" in prompt
+    assert 'literal | <oN[-oN] or "oN[-oN]">' in prompt
     assert "Northstar's policy mirrors Rivera's views on exports" in prompt
     assert "Anthropic" not in prompt
     assert "Amodei" not in prompt
