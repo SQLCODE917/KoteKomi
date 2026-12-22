@@ -101,6 +101,31 @@ def test_relation_that_consumes_object_mentions_is_held_before_qualification() -
     assert StandingFactHoldReason.PROPOSITION_NOT_SOURCE_ORDERED in reasons
 
 
+def test_overlapping_literal_that_cuts_a_quotation_is_held_without_repair() -> None:
+    source = "Nora called the plan “a fresh start”."
+    occurrences = source_occurrences(derive_source_copy_view(source))
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=occurrences,
+        candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+        proposal=StandingFactProposal("c1", "o2-o5", StandingFactObjectKind.LITERAL, "o5-o7"),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+
+    assert (draft.relation_start, draft.relation_end, draft.relation_label) == (
+        5,
+        23,
+        "called the plan “a",
+    )
+    assert (draft.object_start, draft.object_end, draft.object_text) == (22, 35, "a fresh start")
+    assert {reason.value for reason in standing_fact_source_hold_reasons(draft, source)} == {
+        "proposition_not_source_ordered",
+        "partial_quotation_boundary",
+    }
+
+
 @pytest.mark.parametrize("spacing", [" ", "  "], ids=["exact-copy", "collapsed-copy"])
 def test_standing_fact_catalog_retains_json_only_when_the_context_differs(spacing: str) -> None:
     source = f"The plan is{spacing}available at example.test."
