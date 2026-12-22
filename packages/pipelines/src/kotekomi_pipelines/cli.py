@@ -208,6 +208,9 @@ from kotekomi_application.candidate_wiki import (
     select_candidate_ingestion,
     select_candidate_ingestions,
 )
+from kotekomi_application.hybrid_mention_interpretation import (
+    HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
+)
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
@@ -2823,7 +2826,9 @@ def preview_hybrid_mentions(
         / "hybrid_mention_boundary_adjudication_v2.md"
     ).read_bytes()
     interpretation_prompt_bytes = (
-        Path(__file__).resolve().parents[4] / "prompts" / "hybrid_mention_interpretation_task_v2.md"
+        Path(__file__).resolve().parents[4]
+        / "prompts"
+        / f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md"
     ).read_bytes()
     ontology_card_bytes = (
         Path(__file__).resolve().parents[4] / "prompts" / "hybrid_mention_ontology_card_v1.md"

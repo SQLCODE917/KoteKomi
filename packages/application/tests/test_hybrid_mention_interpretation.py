@@ -29,6 +29,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionOccurrenceSelectionBatch,
     Referentiality,
     build_hybrid_extraction_preview,
+    build_mention_interpretation,
     canonical_hybrid_extraction_preview_bytes,
     fuse_mention_observations,
     hybrid_extraction_preview_from_bytes,
@@ -38,7 +39,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     parse_mention_interpretation_output,
     parse_mention_proposal_output,
     reconcile_mention_boundaries,
-    resolve_mention_interpretation,
 )
 from kotekomi_application.mention_proposer import MentionProposal
 
@@ -76,18 +76,19 @@ def test_malformed_proposal_line_does_not_erase_a_valid_line() -> None:
     ]
 
 
-def test_interpretation_contract_separates_three_dimensions() -> None:
+@pytest.mark.parametrize("support", [b"s2", b"[s2]"])
+def test_interpretation_contract_separates_three_dimensions(support: bytes) -> None:
     draft = parse_mention_interpretation_output(
-        b"candidate: c1\n"
         b"referentiality: specific_entity\n"
         b"contextual_kind: organization\n"
         b"discourse_role: origin\n"
-        b"support: s2\n"
+        b"support: " + support + b"\n"
     )
 
     assert draft.referentiality is Referentiality.SPECIFIC_ENTITY
     assert draft.contextual_kind is ContextualKind.ORGANIZATION
     assert draft.discourse_role is DiscourseRole.ORIGIN
+    assert draft.support_segment_label == "s2"
 
 
 def test_boundary_judgment_parser_preserves_valid_siblings_and_rejects_bad_lines() -> None:
@@ -268,17 +269,16 @@ def test_every_valid_interpretation_label_combination_maps_to_source_identity() 
     ):
         draft = parse_mention_interpretation_output(
             (
-                "candidate: c1\n"
                 f"referentiality: {referentiality.value}\n"
                 f"contextual_kind: {contextual_kind.value}\n"
                 f"discourse_role: {discourse_role.value}\n"
                 "support: s1\n"
             ).encode()
         )
-        mapped = resolve_mention_interpretation(
+        mapped = build_mention_interpretation(
             draft=draft,
-            candidate_labels={"c1": candidate},
-            source_segment_ids={"s1": segment_id},
+            candidate=candidate,
+            support_segment_id=segment_id,
             model_run_id="mrn_interpretation",
             trace_id=trace.id,
         )
@@ -290,30 +290,37 @@ def test_every_valid_interpretation_label_combination_maps_to_source_identity() 
 
 
 @pytest.mark.parametrize(
-    "raw_output",
+    ("raw_output", "reason"),
     [
-        b"candidate: c1\nreferentiality: specific_entity\n",
         (
-            b"candidate: c1\n"
-            b"referentiality: specific_entity\n"
-            b"contextual_kind: organization\n"
-            b"discourse_role: origin\n"
-            b"support: s1\n"
-            b"explanation: extra\n"
+            b"referentiality: specific_entity\ncontextual_kind: organization\n"
+            b"discourse_role: decision_maker\n",
+            "exactly four lines",
         ),
         (
-            b"candidate: c1\n"
-            b"contextual_kind: organization\n"
-            b"referentiality: specific_entity\n"
-            b"discourse_role: origin\n"
-            b"support: s1\n"
+            b"candidate: c1\nreferentiality: specific_entity\ncontextual_kind: organization\n"
+            b"discourse_role: origin\nsupport: [s1]\n",
+            "exactly four lines",
+        ),
+        (
+            b"contextual_kind: organization\nreferentiality: specific_entity\n"
+            b"discourse_role: origin\nsupport: s1\n",
+            "field order",
+        ),
+        (
+            b"referentiality: specific_entity\ncontextual_kind: organization\n"
+            b"discourse_role: decision_maker\nsupport: s1\n",
+            "unknown label value",
+        ),
+        (
+            b"referentiality: specific_entity\ncontextual_kind: organization\n"
+            b"discourse_role: origin\nsupport: [s1\n",
+            "one SourceSegment label",
         ),
     ],
 )
-def test_interpretation_contract_rejects_missing_extra_or_reordered_fields(
-    raw_output: bytes,
-) -> None:
-    with pytest.raises(ValueError):
+def test_interpretation_contract_rejects_malformed_output(raw_output: bytes, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
         parse_mention_interpretation_output(raw_output)
 
 
@@ -433,7 +440,7 @@ def test_terminal_possessive_selects_only_the_base_source_boundary() -> None:
     assert [item.text for item in selected] == ["Anthropic"]
 
 
-def test_preview_is_canonical_and_interpretation_maps_only_local_labels() -> None:
+def test_preview_is_canonical_with_bound_candidate_and_support() -> None:
     source = "The European Union issued guidance."
     segment_id = "seg_eu"
     observations = map_occurrence_selections_to_observations(
@@ -474,16 +481,15 @@ def test_preview_is_canonical_and_interpretation_maps_only_local_labels() -> Non
         execution_record_ids=("ext_1", "mrn_interpretation", "mrn_proposal"),
     )
     draft = parse_mention_interpretation_output(
-        b"candidate: c1\n"
         b"referentiality: specific_entity\n"
         b"contextual_kind: organization\n"
         b"discourse_role: origin\n"
         b"support: s1\n"
     )
-    interpretation = resolve_mention_interpretation(
+    interpretation = build_mention_interpretation(
         draft=draft,
-        candidate_labels={"c1": candidates[0]},
-        source_segment_ids={"s1": segment_id},
+        candidate=candidates[0],
+        support_segment_id=segment_id,
         model_run_id="mrn_interpretation",
         trace_id=trace.id,
     )
@@ -505,21 +511,3 @@ def test_preview_is_canonical_and_interpretation_maps_only_local_labels() -> Non
 
     assert hybrid_extraction_preview_from_bytes(payload) == preview
     assert hybrid_extraction_preview_sha256(preview) == hashlib.sha256(payload).hexdigest()
-
-    with pytest.raises(ValueError, match="unknown candidate"):
-        resolve_mention_interpretation(
-            draft=draft,
-            candidate_labels={"c2": candidates[0]},
-            source_segment_ids={"s1": segment_id},
-            model_run_id="mrn_interpretation",
-            trace_id=trace.id,
-        )
-
-    with pytest.raises(ValueError, match="unknown support"):
-        resolve_mention_interpretation(
-            draft=draft,
-            candidate_labels={"c1": candidates[0]},
-            source_segment_ids={"s2": segment_id},
-            model_run_id="mrn_interpretation",
-            trace_id=trace.id,
-        )

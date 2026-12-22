@@ -41,9 +41,9 @@ from kotekomi_application import (
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
+    build_mention_interpretation,
     fuse_mention_observations,
     observation_from_proposal,
-    resolve_mention_interpretation,
 )
 from kotekomi_application.semantic_reference_challenge_model_output import (
     SemanticReferenceChallengeSelection,
@@ -766,9 +766,8 @@ def _parent_preview(
         )
         traces.append(trace)
         interpretations.append(
-            resolve_mention_interpretation(
+            build_mention_interpretation(
                 draft=MentionInterpretationDraft(
-                    candidate_label="c1",
                     referentiality=(
                         Referentiality.ANAPHORIC
                         if candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
@@ -778,8 +777,8 @@ def _parent_preview(
                     discourse_role=DiscourseRole.ACTOR,
                     support_segment_label="s1",
                 ),
-                candidate_labels={"c1": candidate},
-                source_segment_ids={"s1": candidate.source_segment_id},
+                candidate=candidate,
+                support_segment_id=candidate.source_segment_id,
                 model_run_id=model_run_id,
                 trace_id=trace.id,
             )

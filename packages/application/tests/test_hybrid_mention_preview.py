@@ -23,6 +23,7 @@ from kotekomi_application import (
     effective_mention_candidate_ids,
     run_hybrid_mention_preview,
 )
+from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
 from kotekomi_application.hybrid_mention_preview import (
     HybridMentionArchive,
     HybridMentionLedger,
@@ -414,6 +415,7 @@ class FixtureModelRuntime:
         proposal_output: bytes | None = None,
         invalid_interpretation: bool = False,
         interpretation_referentiality: str = "specific_entity",
+        interpretation_support: str = "s1",
         boundary_output: bytes = b"c1 | complete\n",
         boundary_fails: bool = False,
     ) -> None:
@@ -424,6 +426,7 @@ class FixtureModelRuntime:
         self.proposal_output = proposal_output
         self.invalid_interpretation = invalid_interpretation
         self.interpretation_referentiality = interpretation_referentiality
+        self.interpretation_support = interpretation_support
         self.boundary_output = boundary_output
         self.boundary_fails = boundary_fails
         self._identity = ModelIdentitySnapshot(
@@ -489,11 +492,10 @@ class FixtureModelRuntime:
                 b"candidate: c1\nreferentiality: specific_entity\n"
                 if self.invalid_interpretation
                 else (
-                    b"candidate: c1\n"
-                    + f"referentiality: {self.interpretation_referentiality}\n".encode()
+                    f"referentiality: {self.interpretation_referentiality}\n".encode()
                     + b"contextual_kind: organization\n"
                     b"discourse_role: origin\n"
-                    b"support: s1\n"
+                    + f"support: {self.interpretation_support}\n".encode()
                 )
             )
         else:
@@ -560,14 +562,14 @@ def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change(
     assert b"ontology_guideline_card" in runtime.requests[1].rendered_input
     assert {item.execution_spec.schema_id for item in runtime.requests} == {
         "hybrid_mention_occurrence_selection_text_v1",
-        "hybrid_mention_interpretation_text_v2",
+        "hybrid_mention_interpretation_text_v3",
     }
     assert {
         str(cast(dict[str, object], item.payload["integrity"])["prompt_id"])
         for item in ledger.manifests.values()
     } >= {
         "hybrid_mention_occurrence_selection_v2",
-        "hybrid_mention_interpretation_task_v2",
+        "hybrid_mention_interpretation_task_v3",
     }
     proposal_traces = [
         trace for trace in result.preview.traces if trace.stage_id == "mention_proposal"
@@ -789,10 +791,13 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> 
     paragraph = "The European Union and Council issued guidance. European Union responded."
     ledger = FixtureLedger(paragraph_text=paragraph)
     runtime = FixtureModelRuntime(
-        proposal_output=(b"mention: s1 | o2 | o3\nmention: s1 | o5 | o5\nmention: s2 | o1 | o2\n")
+        proposal_output=b"mention: s1 | o2 | o3\nmention: s1 | o5 | o5\nmention: s2 | o1 | o2\n",
+        interpretation_support="[s2]",
     )
 
-    result = _run(ledger, FixtureArchive(), FixtureProposer(), runtime)
+    archive = FixtureArchive()
+    proposer = FixtureProposer()
+    result = _run(ledger, archive, proposer, runtime)
 
     interpretation_requests = [
         request
@@ -801,6 +806,30 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> 
     ]
     assert len(result.preview.candidates) == 3
     assert len(interpretation_requests) == 3
+    tasks = tuple(
+        item
+        for item in ledger.extraction_tasks.values()
+        if item.task_type == "hybrid_mention_interpretation"
+    )
+    assert {item.input_candidate_ids for item in tasks} == {
+        (candidate.id,) for candidate in result.preview.candidates
+    }
+    assert all(b"candidate: c1" not in task.rendered_input for task in interpretation_requests)
+    paragraph_node_id = result.preview.paragraph_node_id
+    own, supporting = (
+        hybrid_source_segment_id(result.preview.representation_id, paragraph_node_id, segment)
+        for segment in proposer.inputs[0].source_segments
+    )
+    candidate = next(item for item in result.preview.candidates if item.source_segment_id == own)
+    selected = next(
+        item for item in result.preview.interpretations if item.candidate_id == candidate.id
+    )
+    assert selected.support_segment_id == supporting != candidate.source_segment_id
+    raw = archive.model_outputs[selected.model_run_id]
+    assert raw.endswith(b"support: [s2]\n")
+    run = ledger.model_runs[selected.model_run_id]
+    assert run.output_digest == hashlib.sha256(raw).hexdigest()
+    assert run.execution_receipt is not None
     assert all(trace.stage_id != "mention_interpretation_reuse" for trace in result.preview.traces)
 
 
@@ -837,7 +866,6 @@ def test_same_segment_interpretation_failure_is_recorded_once_and_reused() -> No
 @pytest.mark.parametrize(
     ("field", "reason"),
     [
-        (b"candidate: c2", "interpretation_candidate_label_unknown"),
         (b"support: s99", "interpretation_support_label_unknown"),
         (b"contextual_kind: invented", "interpretation_output_unavailable"),
     ],

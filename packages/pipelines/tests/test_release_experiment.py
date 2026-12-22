@@ -6,13 +6,8 @@ from pathlib import Path
 import pytest
 from kotekomi_adapters.openai_budget import OpenAIExperimentBudget
 from kotekomi_application.hybrid_entity_grounding import EntityLinkingInput, EntityLinkMention
-from kotekomi_application.hybrid_mention_interpretation import (
-    ContextualKind,
-    DiscourseRole,
-    Referentiality,
-)
 
-from scripts.evaluate_release import NoLinks, answer_instructions, main
+from scripts.evaluate_release import NoLinks, main
 
 
 def test_no_match_preserves_both_occurrences() -> None:
@@ -33,17 +28,6 @@ def test_no_match_preserves_both_occurrences() -> None:
     assert [item.candidate_id for item in evidence] == [m.candidate_id for m in request.mentions]
     assert [(item.start, item.end) for item in evidence] == [(0, 4), (17, 21)]
     assert all(item.returned_text == "NIST" and not item.candidates for item in evidence)
-
-
-def test_experiment_offers_only_parser_choices_and_the_current_support() -> None:
-    for label in ("s1", "s12"):
-        assert answer_instructions(label).decode().splitlines()[-5:] == [
-            "candidate: c1",
-            f"referentiality: [{'|'.join(Referentiality)}]",
-            f"contextual_kind: [{'|'.join(ContextualKind)}]",
-            f"discourse_role: [{'|'.join(DiscourseRole)}]",
-            f"support: {label}",
-        ]
 
 
 def test_experiment_route_is_one_bounded_push_with_the_prior_cost_carried_forward() -> None:

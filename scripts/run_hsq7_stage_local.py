@@ -91,6 +91,7 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_BOUNDARY_POLICY_ID,
+    HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
     HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     HYBRID_MENTION_PROPOSAL_SCHEMA_ID,
@@ -1490,7 +1491,9 @@ def _prompts() -> dict[str, bytes]:
         "boundary_adjudication": (
             prompt_root / "hybrid_mention_boundary_adjudication_v2.md"
         ).read_bytes(),
-        "interpretation": (prompt_root / "hybrid_mention_interpretation_task_v2.md").read_bytes(),
+        "interpretation": (
+            prompt_root / f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md"
+        ).read_bytes(),
         "ontology": (prompt_root / "hybrid_mention_ontology_card_v1.md").read_bytes(),
         "reference_selection": (prompt_root / "semantic_reference_challenge_v4.md").read_bytes(),
         "reference_validation": (

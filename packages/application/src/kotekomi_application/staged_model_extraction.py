@@ -79,6 +79,7 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
     parse_boundary_candidate_judgments,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
+    HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     MentionInterpretationDraft,
     MentionOccurrenceSelectionBatch,
     MentionProposalAbstention,
@@ -593,7 +594,7 @@ class HybridMentionProposalTaskSchemaRegistry:
 class HybridMentionInterpretationTaskSchemaRegistry:
     """The pinned output contract for one contextual mention judgment."""
 
-    schema_id = "hybrid_mention_interpretation_text_v2"
+    schema_id = HYBRID_MENTION_INTERPRETATION_SCHEMA_ID
 
     def resolve(self, schema_id: str) -> PinnedTaskSchema:
         if schema_id != self.schema_id:
@@ -1161,7 +1162,7 @@ def run_bounded_extraction(
                 output_digest=output_digest,
                 execution_receipt=response.execution_receipt,
                 outcome_metadata={
-                    "contract": "hybrid_mention_interpretation_text_v2",
+                    "contract": HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
                     "referentiality": parsed.referentiality.value,
                     "contextual_kind": parsed.contextual_kind.value,
                     "discourse_role": parsed.discourse_role.value,

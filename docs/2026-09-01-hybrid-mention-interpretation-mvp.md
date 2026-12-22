@@ -142,7 +142,7 @@ The operation creates execution records but does not change accepted intelligenc
 ### Mention interpretation
 
 - HM-INT-01: The Pipeline creates one bounded task for each selected or uncontested MentionCandidate.
-- HM-INT-02: The task receives one task-local candidate label and exact source text.
+- HM-INT-02: The task receives one bound candidate and its exact source text.
 - HM-INT-03: The task receives the SourceSegment that contains the candidate.
 - HM-INT-04: The task receives structural context from the verified ContextManifest.
 - HM-INT-05: The task receives no Ledger ID, Archive path, source offset, or external entity ID.
@@ -150,7 +150,7 @@ The operation creates execution records but does not change accepted intelligenc
 - HM-INT-07: The model selects one ContextualKind value.
 - HM-INT-08: The model selects one DiscourseRole value.
 - HM-INT-09: The model selects one visible SourceSegment as its contextual support.
-- HM-INT-10: The Application Layer maps the task-local label to the MentionCandidate ID.
+- HM-INT-10: The Application Layer binds each result to the MentionCandidate recorded on its ExtractionTask.
 - HM-INT-11: The Application Layer maps the support label to an exact SourceSegment.
 - HM-INT-12: The Application Layer rejects unknown labels and extra fields.
 - HM-INT-13: Invalid model output creates no MentionInterpretation.
@@ -476,17 +476,19 @@ abstain: <non-empty reason>
 
 The Application Layer maps each literal expression only inside its named SourceSegment.
 
-The Qwen2.5 interpretation task returns exactly five lines:
+The unary interpretation task returns exactly four lines:
 
 ```text
-candidate: c1
 referentiality: <allowed Referentiality value>
 contextual_kind: <allowed ContextualKind value>
 discourse_role: <allowed DiscourseRole value>
 support: <sN>
 ```
 
+The v3 task binds the candidate before execution and retains support as a model choice among the visible SourceSegments.
+The output can cite one bare or bracketed support label.
 The Application Layer rejects a different line order, an unknown value, or another line.
+Saved v2 previews and ModelRuns retain their mapped interpretations and original response bytes.
 
 ### Proposer execution records
 

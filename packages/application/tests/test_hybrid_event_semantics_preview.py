@@ -498,7 +498,6 @@ class _Runtime:
                 ),
             )
             output = (
-                "candidate: c1\n"
                 f"referentiality: {referentiality}\n"
                 f"contextual_kind: {contextual_kind}\n"
                 f"discourse_role: {discourse_role}\n"

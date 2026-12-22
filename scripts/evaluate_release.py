@@ -23,7 +23,6 @@ from kotekomi_adapters import (
 from kotekomi_adapters.openai_budget import ONE_DOLLAR, OpenAIExperimentBudget
 from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL, OpenAIModelRuntime
 from kotekomi_adapters.sqlite_knowledge_graph_retrieval import SQLiteKnowledgeGraphRetrievalAdapter
-from kotekomi_application import hybrid_mention_preview
 from kotekomi_application import knowledge_graph_retrieval as graph
 from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkerEvidence,
@@ -34,11 +33,7 @@ from kotekomi_application.hybrid_entity_grounding import (
     HybridEntityGroundingPreview,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
-    ContextualKind,
-    DiscourseRole,
     HybridExtractionPreview,
-    MentionCandidate,
-    Referentiality,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_pipelines import cli, model_runtime
@@ -58,34 +53,6 @@ PDF = Path(
 )
 DIGEST = "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
 NAMES = ("Johnson County Public Health", "Danielle Pettit-Majewski", "Jamie Gade", "HealthyJoCo")
-
-
-_original_input = hybrid_mention_preview._interpretation_task_input
-
-
-def constrained_input(
-    candidate: MentionCandidate,
-    source_segment_label: str,
-    ontology_card_bytes: bytes,
-    card_digest: str,
-) -> bytes:
-    original = _original_input(candidate, source_segment_label, ontology_card_bytes, card_digest)
-    return original + answer_instructions(source_segment_label)
-
-
-def answer_instructions(source_segment_label: str) -> bytes:
-    return (
-        "\n\nReturn exactly five plain text lines in this order. "
-        "Copy the first and last lines literally. Replace each bracketed list with "
-        "one listed value, without brackets, pipes, quotes or explanation. "
-        "Use unclear for an uncertain judgment. A label, date, or list of distinct names "
-        "alone does not establish a single specific entity.\n"
-        "candidate: c1\n"
-        f"referentiality: [{'|'.join(Referentiality)}]\n"
-        f"contextual_kind: [{'|'.join(ContextualKind)}]\n"
-        f"discourse_role: [{'|'.join(DiscourseRole)}]\n"
-        f"support: {source_segment_label}\n"
-    ).encode()
 
 
 class NoLinks:
@@ -311,12 +278,7 @@ def main() -> None:
         budget.limit = min(budget.limit, 19_000_000)
         outcome = "evaluation_failed"
         models = Path(os.environ["RELEASE_MODELS"]).resolve()
-        # Keep the accepted #50 parser instructions and exercise the production
-        # quoted-reporting boundary in one disposable Ledger.
-        with (
-            TemporaryDirectory() as temp,
-            patch.object(hybrid_mention_preview, "_interpretation_task_input", constrained_input),
-        ):
+        with TemporaryDirectory() as temp:
             emit(arm="quoted_reporting_arguments")
             evaluate(Path(temp), models, budget)
             if budget.completed:
