@@ -995,7 +995,7 @@ def parse_mention_interpretation_output(raw_output: bytes) -> MentionInterpretat
             raise ValueError("Mention interpretation fields or field order are invalid.")
         values[key] = value
     support_label = values["support"]
-    if support_label.startswith("[") and support_label.endswith("]"):
+    if (support_label[0], support_label[-1]) in {("[", "]"), ("<", ">")}:
         support_label = support_label[1:-1]
     if re.fullmatch(r"s[1-9][0-9]*", support_label) is None:
         raise ValueError("Mention interpretation support requires one SourceSegment label.")
@@ -1024,7 +1024,7 @@ def mention_interpretation_schema_bytes() -> bytes:
         b"referentiality: <allowed Referentiality value>\n"
         b"contextual_kind: <allowed ContextualKind value>\n"
         b"discourse_role: <allowed DiscourseRole value>\n"
-        b"support: <one visible SourceSegment label, sN or [sN]>\n"
+        b"support: <one visible SourceSegment label, optionally in square or angle brackets>\n"
     )
 
 

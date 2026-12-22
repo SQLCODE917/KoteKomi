@@ -787,12 +787,13 @@ def test_same_segment_equal_literals_share_one_interpretation_execution() -> Non
     assert reuse_trace.execution_record_ids == original_trace.execution_record_ids
 
 
-def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> None:
+@pytest.mark.parametrize("support", ["[s2]", "<s2>"])
+def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries(support: str) -> None:
     paragraph = "The European Union and Council issued guidance. European Union responded."
     ledger = FixtureLedger(paragraph_text=paragraph)
     runtime = FixtureModelRuntime(
         proposal_output=b"mention: s1 | o2 | o3\nmention: s1 | o5 | o5\nmention: s2 | o1 | o2\n",
-        interpretation_support="[s2]",
+        interpretation_support=support,
     )
 
     archive = FixtureArchive()
@@ -826,7 +827,7 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries() -> 
     )
     assert selected.support_segment_id == supporting != candidate.source_segment_id
     raw = archive.model_outputs[selected.model_run_id]
-    assert raw.endswith(b"support: [s2]\n")
+    assert raw.endswith(f"support: {support}\n".encode())
     run = ledger.model_runs[selected.model_run_id]
     assert run.output_digest == hashlib.sha256(raw).hexdigest()
     assert run.execution_receipt is not None
@@ -867,6 +868,7 @@ def test_same_segment_interpretation_failure_is_recorded_once_and_reused() -> No
     ("field", "reason"),
     [
         (b"support: s99", "interpretation_support_label_unknown"),
+        (b"support: <s99>", "interpretation_support_label_unknown"),
         (b"contextual_kind: invented", "interpretation_output_unavailable"),
     ],
 )

@@ -486,7 +486,8 @@ support: <sN>
 ```
 
 The v3 task binds the candidate before execution and retains support as a model choice among the visible SourceSegments.
-The output can cite one bare or bracketed support label.
+The output can cite one visible support label in the form `sN`, `[sN]`, or `<sN>`.
+The parser requires matching delimiters when the label has brackets.
 The Application Layer rejects a different line order, an unknown value, or another line.
 Saved v2 previews and ModelRuns retain their mapped interpretations and original response bytes.
 

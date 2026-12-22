@@ -76,7 +76,7 @@ def test_malformed_proposal_line_does_not_erase_a_valid_line() -> None:
     ]
 
 
-@pytest.mark.parametrize("support", [b"s2", b"[s2]"])
+@pytest.mark.parametrize("support", [b"s2", b"[s2]", b"<s2>"])
 def test_interpretation_contract_separates_three_dimensions(support: bytes) -> None:
     draft = parse_mention_interpretation_output(
         b"referentiality: specific_entity\n"
@@ -89,6 +89,32 @@ def test_interpretation_contract_separates_three_dimensions(support: bytes) -> N
     assert draft.contextual_kind is ContextualKind.ORGANIZATION
     assert draft.discourse_role is DiscourseRole.ORIGIN
     assert draft.support_segment_label == "s2"
+
+
+def test_angle_support_with_legacy_echo_still_requires_explicit_replay_adaptation() -> None:
+    unary = (
+        b"referentiality: specific_entity\ncontextual_kind: organization\n"
+        b"discourse_role: actor\nsupport: <s2>\n"
+    )
+    legacy = b"candidate: c1\n" + unary
+    with pytest.raises(ValueError, match="exactly four lines"):
+        parse_mention_interpretation_output(legacy)
+
+    assert (
+        parse_mention_interpretation_output(
+            legacy.removeprefix(b"candidate: c1\n")
+        ).support_segment_label
+        == "s2"
+    )
+
+
+@pytest.mark.parametrize("support", [b"<s2]", b"[s2>", b"<s2", b"s2>", b"<<s2>>"])
+def test_interpretation_rejects_mixed_and_unpaired_support_delimiters(support: bytes) -> None:
+    with pytest.raises(ValueError, match="one SourceSegment label"):
+        parse_mention_interpretation_output(
+            b"referentiality: specific_entity\ncontextual_kind: organization\n"
+            b"discourse_role: actor\nsupport: " + support + b"\n"
+        )
 
 
 def test_boundary_judgment_parser_preserves_valid_siblings_and_rejects_bad_lines() -> None:
