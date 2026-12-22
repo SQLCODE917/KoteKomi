@@ -32,6 +32,9 @@ The Adapter checks the admitted task before sending a generation request.
 It rejects redirects, incomplete output, unexpected model identities and unsupported settings.
 Each HTTP operation has a deadline.
 Failures expose a bounded diagnostic and never trigger an implicit retry or provider switch.
+When a provider failure stops a budgeted run, later dispatch refusals carry the original safe diagnostic.
+An IngestionRun that exits during automatic extraction records that cause and its completion time.
+Committed paragraph checkpoints and the outstanding generation reservation remain available.
 
 For HTTP 429, diagnostics name the failed operation and a recognized [OpenAI error code](https://developers.openai.com/api/docs/guides/error-codes).
 A specific code takes precedence over the broader error type.

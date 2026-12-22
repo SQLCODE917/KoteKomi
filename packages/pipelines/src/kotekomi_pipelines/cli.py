@@ -102,6 +102,7 @@ from kotekomi_application import (
     ListModelRunLogsResult,
     ModelResourceId,
     ModelRunLogEntry,
+    ModelRuntimeError,
     ModelRuntimeStatus,
     NewsDeliveryEnvelope,
     NewsIngestInput,
@@ -948,6 +949,11 @@ def entrypoint() -> None:
     except ValueError as error:
         print(f"Error: {error}", file=sys.stderr)
         exit_code = 2
+    except ModelRuntimeError as error:
+        print(
+            error.safe_failure_message or "The model runtime could not complete.", file=sys.stderr
+        )
+        exit_code = 1
     raise SystemExit(exit_code)
 
 
@@ -2761,14 +2767,15 @@ def run_user_ingestion(
             model_run_id_factory=Uuid4ModelRunIdFactory(),
         )
         captured = extraction.closure.ingestion_run
-    except (OSError, sqlite3.Error, ValueError):
+    except (ModelRuntimeError, OSError, sqlite3.Error, ValueError) as error:
+        diagnostic = error.safe_failure_message if isinstance(error, ModelRuntimeError) else None
         return _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
             failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
             failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
-            safe_failure_message="Automatic extraction could not complete.",
+            safe_failure_message=diagnostic or "Automatic extraction could not complete.",
             normalized_source_url=normalized_source_url,
             source_id=source_id,
             document_id=document_id,

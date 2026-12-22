@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from traceback import format_exception
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
 from kotekomi_adapters.openai_budget import OpenAIExperimentBudget
 from kotekomi_adapters.openai_model_runtime import OPENAI_MODEL, OpenAIModelRuntime
 from kotekomi_application import (
@@ -19,7 +23,12 @@ from kotekomi_application import (
     ModelRuntimeUnavailableError,
     generation_parameters_digest,
 )
-from kotekomi_pipelines.config import load_config
+from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
+from kotekomi_pipelines import cli, hybrid_document_ingestion, model_runtime
+from kotekomi_pipelines.config import PipelineConfig, load_config
+from kotekomi_pipelines.hybrid_document_ingestion import (
+    _RuntimeResources,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_pipelines.model_runtime import (
     build_model_runtime_readiness,
     build_model_task_runtime,
@@ -27,6 +36,10 @@ from kotekomi_pipelines.model_runtime import (
     short_answer_limit,
 )
 
+from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import (
+    _serialize_pdf,  # pyright: ignore[reportPrivateUsage]
+    _stream,  # pyright: ignore[reportPrivateUsage]
+)
 from scripts.check_openai_extraction import main, smoke_config, synthetic_task
 from scripts.evaluate_release import main as release_main
 
@@ -423,3 +436,153 @@ def test_evaluator_handoff_refuses_before_first_provider_request(
     assert evidence["actual_billed_usd"] is None
     for marker in ("test-only", "sensitive-prior-value", "/private-test-model-path"):
         assert marker not in captured.out and marker not in str(raised.value)
+
+
+def test_ingest_saves_provider_failure_after_the_budget_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path = tmp_path / "ingest.toml"
+    ledger_path = tmp_path / "ledger.db"
+    archive_path = tmp_path / "archive"
+    config_path.write_text(
+        f'ledger_path = "{ledger_path}"\narchive_path = "{archive_path}"\n'
+        'runtime_profile = "openai"\n'
+        '[processing]\nrepresentation_policy_version = "deposited-source-v1"\n'
+    )
+    source = tmp_path / "synthetic.pdf"
+    source.write_bytes(
+        _serialize_pdf(
+            (
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources 5 0 R /Contents 6 0 R >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources 5 0 R /Contents 7 0 R >>",
+                b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+                _stream(b"BT /F1 12 Tf 70 720 Td (Clear skies make the morning bright.) Tj ET"),
+                _stream(b"BT /F1 12 Tf 70 720 Td (Rain arrives. The afternoon stays cool.) Tj ET"),
+            )
+        )
+    )
+    budget = OpenAIExperimentBudget()
+    reservation_at_failure: list[int] = []
+    checkpoints_before_failure: tuple[IngestionParagraphCheckpoint, ...] = ()
+    routes: list[str] = []
+
+    def local_resources(
+        config: PipelineConfig, runtime: model_runtime.ExecutableModelRuntime
+    ) -> _RuntimeResources:
+        return _RuntimeResources(
+            replace(config, model_execution=replace(config.model_execution, adapter="fixture")),
+            runtime,
+        )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal checkpoints_before_failure
+        route = request.url.path
+        routes.append(route)
+        assert not reservation_at_failure, "The stopped experiment sent another HTTP request."
+        payload = json.loads(request.content)
+        if route == "/v1/responses/input_tokens":
+            return httpx.Response(
+                200, json={"object": "response.input_tokens", "input_tokens": 100}
+            )
+        assert route == "/v1/responses"
+        task = payload["input"]
+        if "Rain arrives." in task:
+            assert "occurrence" in task
+            reservation_at_failure.append(budget.reserved)
+            with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+                (running,) = repository.list_ingestion_runs()
+                checkpoints_before_failure = repository.list_ingestion_paragraph_checkpoints(
+                    running.id
+                )
+            return httpx.Response(503, text="private-provider-body")
+        answer = "N" if "Return exactly one character: E or N." in task else "abstain: fixture"
+        response = _completed()
+        response["output"] = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer}],
+            }
+        ]
+        return httpx.Response(200, json=response)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    monkeypatch.setattr(
+        model_runtime,
+        "OpenAIModelRuntime",
+        partial(OpenAIModelRuntime, budget=budget, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(hybrid_document_ingestion, "_RuntimeResources", local_resources)
+
+    def ready(_config: PipelineConfig) -> SimpleNamespace:
+        return SimpleNamespace(ready=True)
+
+    monkeypatch.setattr(cli, "inspect_configured_model_resources", ready)
+
+    base = ["--config", str(config_path)]
+    assert cli.main([*base, "ingest", str(source), "--url", "https://example.test/synthetic"]) == 1
+    output = capsys.readouterr()
+    assert "OpenAI returned HTTP 503 during generation." in output.err
+    assert "private-provider-body" not in output.err
+    assert budget.stopped and budget.reserved > 0
+    assert reservation_at_failure == [budget.reserved]
+    assert budget.provider_failure is not None
+    assert (budget.provider_failure.phase, budget.provider_failure.category) == (
+        "generation",
+        "http_503",
+    )
+    assert routes[-1] == "/v1/responses"
+
+    archive = LocalArchiveStore(archive_path)
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+        (run,) = repository.list_ingestion_runs()
+        assert run.status.value == "error"
+        assert run.failure_stage is not None and run.failure_stage.value == "automatic_extraction"
+        assert (
+            run.failure_code is not None and run.failure_code.value == "automatic_extraction_failed"
+        )
+        assert run.safe_failure_message == "OpenAI returned HTTP 503 during generation."
+        assert run.completed_at is not None and run.completed_at >= run.started_at
+        (capture,) = repository.list_source_captures()
+        assert run.source_id == capture.source_id
+        assert archive.read_raw_source(capture.blob_id) == source.read_bytes()
+        assert run.document_id and run.representation_id and run.provenance_activity_id
+        checkpoints = repository.list_ingestion_paragraph_checkpoints(run.id)
+        assert checkpoints == checkpoints_before_failure
+        (checkpoint,) = checkpoints
+        assert checkpoint.ordinal == 0
+        assert archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+        (failed,) = (
+            item for item in repository.list_model_runs() if item.status.value == "runtime_failed"
+        )
+        task = repository.get_extraction_task(failed.extraction_task_id)
+        assert task is not None and task.task_type == "hybrid_mention_proposal"
+        assert failed.error_message == run.safe_failure_message
+
+    monkeypatch.delenv("OPENAI_API_KEY")
+    readback = subprocess.run(
+        [
+            str(Path(sys.executable).with_name("kotekomi")),
+            *base,
+            "ingestions",
+            "show",
+            run.id,
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert readback.returncode == 0, readback.stderr
+    saved = json.loads(readback.stdout)
+    assert saved["status"] == "error"
+    assert saved["completed_at"] is not None
+    assert saved["failure_stage"] == "automatic_extraction"
+    assert saved["failure_code"] == "automatic_extraction_failed"
+    assert saved["safe_failure_message"] == run.safe_failure_message

@@ -12,6 +12,10 @@ from kotekomi_application.ports import ModelRuntimeStatus
 class ModelRuntimeError(RuntimeError):
     """Base failure raised by a ModelRuntime Adapter."""
 
+    def __init__(self, message: str, *, safe_failure_message: str | None = None) -> None:
+        super().__init__(message)
+        self.safe_failure_message = safe_failure_message
+
 
 class ModelRuntimeUnavailableError(ModelRuntimeError):
     """The configured model server cannot be reached."""
