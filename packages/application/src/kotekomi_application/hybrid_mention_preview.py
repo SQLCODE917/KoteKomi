@@ -93,6 +93,8 @@ from kotekomi_application.staged_model_extraction import (
     run_bounded_extraction,
 )
 
+MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION = "hybrid_mention_boundary_adjudication_context_v3"
+
 
 class HybridMentionLedger(StagedExtractionLedger, Protocol):
     def get_document(self, record_id: str) -> Document | None: ...
@@ -637,7 +639,7 @@ def run_hybrid_mention_preview(
                 prompt_bytes=boundary_adjudication_prompt_bytes,
                 schema_id=boundary_schema.schema_id,
                 schema_bytes=boundary_schema.canonical_schema_bytes,
-                renderer_version="hybrid_mention_boundary_adjudication_context_v2",
+                renderer_version=MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
                 evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
                 source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
             ),
@@ -960,7 +962,6 @@ def _run_boundary_adjudications(
         task_input, candidate_labels = _boundary_adjudication_task_input(
             candidates=semantic_candidates,
             source_segment_label=source_label_by_id[decision.source_segment_id],
-            source_text=source_text,
         )
         blocked_reason: str | None = None
         if len(semantic_candidates) > MAX_BOUNDARY_ADJUDICATION_CANDIDATES:
@@ -1114,13 +1115,11 @@ def _boundary_adjudication_task_input(
     *,
     candidates: tuple[MentionCandidate, ...],
     source_segment_label: str,
-    source_text: str,
 ) -> tuple[bytes, dict[str, MentionCandidate]]:
     labels = {f"c{index}": item for index, item in enumerate(candidates, start=1)}
     lines = [
         "task: judge_mention_boundary_completeness",
         f"source_segment: {source_segment_label}",
-        f"source_text_json: {json.dumps(source_text, ensure_ascii=False)}",
         "candidate_catalog:",
     ]
     lines.extend(

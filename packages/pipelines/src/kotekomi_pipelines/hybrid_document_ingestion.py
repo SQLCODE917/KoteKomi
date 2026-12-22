@@ -113,6 +113,7 @@ from kotekomi_application.hybrid_event_trigger_model_output import (
 from kotekomi_application.hybrid_event_trigger_preview import (
     EVENT_BINARY_SEMANTIC_SCHEMA_ID,
     EVENT_HEAD_JUDGMENT_SCHEMA_ID,
+    EVENT_SINGLE_TARGET_CONTEXT_VERSION,
     EVENT_VERB_ROLE_SCHEMA_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
     HybridEventTriggerCommand,
@@ -132,6 +133,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HybridPreviewStatus,
 )
 from kotekomi_application.hybrid_mention_preview import (
+    MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
     HybridMentionPreviewCommand,
     HybridMentionPreviewResult,
     run_hybrid_mention_preview,
@@ -156,6 +158,7 @@ from kotekomi_application.hybrid_standing_facts import (
     HYBRID_STANDING_FACT_POLICY_ID,
     HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID,
     HYBRID_STANDING_FACT_SCHEMA_ID,
+    STANDING_FACT_PROPOSAL_CONTEXT_VERSION,
     HybridStandingFactCommand,
     run_hybrid_standing_fact_plan,
 )
@@ -1097,6 +1100,9 @@ def _policy_input(
         )
     )
     for policy_id in (
+        EVENT_SINGLE_TARGET_CONTEXT_VERSION,
+        MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
+        STANDING_FACT_PROPOSAL_CONTEXT_VERSION,
         HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
         HYBRID_MENTION_PREVIEW_POLICY_ID,
         HYBRID_REFERENCE_POLICY_ID,

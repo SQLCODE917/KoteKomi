@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
+import pytest
 from kotekomi_application import (
     StandingFactDraft,
     StandingFactHoldReason,
@@ -13,6 +15,7 @@ from kotekomi_application import (
     standing_fact_candidate_occurrence_selector,
     standing_fact_source_hold_reasons,
 )
+from kotekomi_application.context_planning import SourceSegment
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
@@ -23,6 +26,7 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
     StandingFactProposal,
 )
 from kotekomi_application.hybrid_standing_facts import (
+    _task_input,  # pyright: ignore[reportPrivateUsage]
     admits_standing_fact_source_value_subject,
     build_standing_fact_assertion,
 )
@@ -95,6 +99,20 @@ def test_relation_that_consumes_object_mentions_is_held_before_qualification() -
 
     assert StandingFactHoldReason.RELATION_OVERLAPS_MENTION in reasons
     assert StandingFactHoldReason.PROPOSITION_NOT_SOURCE_ORDERED in reasons
+
+
+@pytest.mark.parametrize("spacing", [" ", "  "], ids=["exact-copy", "collapsed-copy"])
+def test_standing_fact_catalog_retains_json_only_when_the_context_differs(spacing: str) -> None:
+    source = f"The plan is{spacing}available at example.test."
+    segment = SourceSegment("s2", 0, len(source), source)
+    occurrences = source_occurrences(derive_source_copy_view(source))
+    input_bytes = _task_input(segment, (), occurrences)
+
+    assert b"target_source_segment: s2" in input_bytes
+    assert b"word_catalog:" in input_bytes
+    assert b"o4 | available" in input_bytes
+    source_field = f"source_segment_text_json: {json.dumps(source, ensure_ascii=False)}".encode()
+    assert (source_field in input_bytes) == (spacing == "  ")
 
 
 def test_candidate_occurrence_locator_disambiguates_repeated_names() -> None:

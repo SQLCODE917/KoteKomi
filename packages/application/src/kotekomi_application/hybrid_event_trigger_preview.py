@@ -122,6 +122,14 @@ EVENT_HEAD_JUDGMENT_SCHEMA_ID = "event_head_judgment_text_v2"
 EVENT_VERB_ROLE_SCHEMA_ID = "event_verb_role_text_v1"
 EVENT_BINARY_SEMANTIC_SCHEMA_ID = "event_binary_semantic_text_v1"
 BOUNDED_ANSWER_MAX_OUTPUT_TOKENS = 2
+EVENT_SINGLE_TARGET_CONTEXT_VERSION = "event_single_target_context_v2"
+_PAIRED_NOUN_ROUTES = frozenset(
+    {
+        EventSemanticRoute.NOUN_DEPENDENT_KIND,
+        EventSemanticRoute.NOUN_GOVERNOR_DISTINCT,
+        EventSemanticRoute.NOUN_REACTION,
+    }
+)
 TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v4"
 _EVENT_TYPE_LABEL = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+){0,3}$"
 _SUPPORT_VERBS = frozenset(
@@ -1016,7 +1024,11 @@ def _run_route(
             unit=unit,
             profile=command.model_profile,
             prompt_id=f"event_{route.value}_v1",
-            renderer_version=f"event_{route.value}_context_v1",
+            renderer_version=(
+                f"event_{route.value}_context_v1"
+                if route in _PAIRED_NOUN_ROUTES
+                else EVENT_SINGLE_TARGET_CONTEXT_VERSION
+            ),
             prompt_bytes=prompt_bytes,
             schema=schema,
             ledger=ledger,
@@ -1129,11 +1141,7 @@ def _route_task_input(
     other: LinguisticToken | None,
 ) -> bytes:
     target_kind = "verb" if candidate.part_of_speech is UniversalPartOfSpeech.VERB else "noun"
-    if route in {
-        EventSemanticRoute.NOUN_DEPENDENT_KIND,
-        EventSemanticRoute.NOUN_GOVERNOR_DISTINCT,
-        EventSemanticRoute.NOUN_REACTION,
-    }:
+    if route in _PAIRED_NOUN_ROUTES:
         if other is None or other.part_of_speech is not UniversalPartOfSpeech.VERB:
             raise ValueError(f"{route.value} requires one governing verb.")
         lines = [
@@ -1145,9 +1153,8 @@ def _route_task_input(
             json.dumps(candidate.text, ensure_ascii=False),
         ]
     else:
+        # The selected SourceSegment already contains this exact source copy.
         lines = [
-            "Sentence as a JSON string:",
-            json.dumps(source_text, ensure_ascii=False),
             f"Marked {target_kind} as a JSON string:",
             json.dumps(candidate.text, ensure_ascii=False),
             f"Text before the marked {target_kind} as a JSON string:",
