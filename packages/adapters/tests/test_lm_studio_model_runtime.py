@@ -959,3 +959,39 @@ def test_sse_terminal_failure_preserves_runtime_error_message() -> None:
             payload={"stream": True},
             deadline_seconds=10.0,
         )
+
+
+def test_local_token_trace_distinguishes_raw_format_and_loaded_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeSdkClient([FakeSdkModel(), FakeSdkModel(identifier="fixture-other")])
+    logical = b"private fixture input"
+    digest = hashlib.sha256(logical).hexdigest()
+    caplog.set_level("DEBUG", logger="kotekomi.token_measurement")
+    with patch("kotekomi_adapters.lm_studio_model_runtime.lms.Client", return_value=client):
+        for model in client.models:
+            inspector = LMStudioSdkInputInspector(
+                endpoint="http://127.0.0.1:1234/v1", model=model.identifier
+            )
+            assert inspector.count_tokens(logical) == len(logical)
+            measurement = inspector.inspect(
+                ModelInputInspectionRequest(
+                    ModelIdentitySnapshot(
+                        model.identifier, None, "lm_studio", inspector.tokenizer_id
+                    ),
+                    logical,
+                    digest,
+                )
+            )
+            assert measurement.formatted_input_token_count > len(logical)
+
+    raw, formatted, other_raw, other_formatted = [
+        json.loads(record.message) for record in caplog.records
+    ]
+    assert raw["logical_input_sha256"] == formatted["logical_input_sha256"] == digest
+    assert raw["measured_input_sha256"] != formatted["measured_input_sha256"]
+    assert raw["format_identity"] != formatted["format_identity"]
+    assert raw["model_sha256"] == formatted["model_sha256"] != other_raw["model_sha256"]
+    assert other_raw["model_sha256"] == other_formatted["model_sha256"]
+    assert all(item["cache"] == "uncached" for item in (raw, formatted, other_raw, other_formatted))
+    assert "private fixture input" not in caplog.text

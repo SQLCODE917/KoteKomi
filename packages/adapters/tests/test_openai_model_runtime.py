@@ -1,9 +1,14 @@
 """Offline provider boundary checks."""
 
+import hashlib
+import json
+from asyncio import CancelledError
+
 import httpx
 import pytest
 from kotekomi_adapters.openai_model_runtime import OPENAI_ENDPOINT, OPENAI_MODEL, OpenAIModelRuntime
 from kotekomi_application import ModelRuntimeResponseError
+from kotekomi_application.token_measurement import token_measurement_purpose
 
 
 def _runtime(transport: httpx.MockTransport) -> OpenAIModelRuntime:
@@ -84,3 +89,74 @@ def test_token_count_429_reports_only_known_reasons(
         runtime.count_tokens(b"sample")
     assert str(raised.value) == f"OpenAI returned HTTP 429 during token counting ({expected})."
     assert calls == ["/v1/responses/input_tokens"]
+
+
+def test_token_measurements_distinguish_digest_scope_and_cache_hits(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-credential-marker")
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 0})
+
+    transport = httpx.MockTransport(respond)
+    first = _runtime(transport)
+    logical = b"private fixture prompt"
+    caplog.set_level("DEBUG", logger="kotekomi.token_measurement")
+    with token_measurement_purpose("planning_fit"):
+        assert first.count_tokens(logical) == 0
+    with token_measurement_purpose("manifest_verification"):
+        assert first.count_tokens(logical) == 0
+    assert first.count_tokens(logical + b"!") == 0
+    assert _runtime(transport).count_tokens(logical) == 0
+    records = [json.loads(record.message) for record in caplog.records]
+    assert [item["cache"] for item in records] == ["miss", "hit", "miss", "miss"]
+    assert [item["purpose"] for item in records] == [
+        "planning_fit",
+        "manifest_verification",
+        "direct",
+        "direct",
+    ]
+    assert len(calls) == 3
+    original, repeat, different, fresh = records
+    assert original["logical_input_sha256"] == hashlib.sha256(logical).hexdigest()
+    assert original["scope"] == repeat["scope"] == different["scope"] != fresh["scope"]
+    digest = original["measured_input_sha256"]
+    assert digest == repeat["measured_input_sha256"] == fresh["measured_input_sha256"]
+    assert digest != different["measured_input_sha256"]
+    formatted = json.dumps(
+        json.loads(calls[0].content), sort_keys=True, separators=(",", ":")
+    ).encode()
+    assert digest == hashlib.sha256(formatted).hexdigest()
+    assert "private fixture prompt" not in caplog.text
+    assert "fixture-credential-marker" not in caplog.text
+
+
+def test_cancelled_measurement_is_not_cached_or_logged_as_success(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = 0
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CancelledError
+        return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 44})
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    caplog.set_level("DEBUG", logger="kotekomi.token_measurement")
+    runtime = _runtime(httpx.MockTransport(respond))
+    with pytest.raises(CancelledError):
+        runtime.count_tokens(b"cancel then retry")
+    assert runtime.count_tokens(b"cancel then retry") == 44
+    assert runtime.count_tokens(b"cancel then retry") == 44
+    records = [json.loads(record.message) for record in caplog.records]
+    assert [(item["cache"], item["status"], item["tokens"]) for item in records] == [
+        ("miss", "cancelled", None),
+        ("miss", "measured", 44),
+        ("hit", "measured", 44),
+    ]
+    assert calls == 2

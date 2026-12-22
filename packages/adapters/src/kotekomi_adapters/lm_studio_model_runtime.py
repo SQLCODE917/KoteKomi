@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import uuid
 from typing import Protocol, cast
 from urllib.parse import urlsplit
 
@@ -22,6 +23,10 @@ from kotekomi_application import (
     ModelTokenAlternative,
     generation_parameters_digest,
     model_identity_snapshot_digest,
+)
+from kotekomi_application.token_measurement import (
+    observe_token_measurement,
+    token_measurement_purpose,
 )
 from kotekomi_domain.models import JsonValue
 
@@ -59,6 +64,7 @@ class LMStudioSdkInputInspector:
 
     def __init__(self, *, endpoint: str, model: str) -> None:
         self._model_name = model
+        self._measurement_scope = uuid.uuid4().hex
         try:
             self._client = lms.Client(_sdk_api_host(endpoint))
         except lms.LMStudioError as error:
@@ -72,12 +78,41 @@ class LMStudioSdkInputInspector:
 
     def count_tokens(self, logical_input: bytes) -> int:
         try:
-            model, _ = self._loaded_model()
-            return model.count_tokens(logical_input.decode("utf-8"))
+            model, instance = self._loaded_model()
+            digest = hashlib.sha256(logical_input).hexdigest()
+            return self._measure(
+                model,
+                instance,
+                logical_input.decode("utf-8"),
+                "lm_studio_raw_utf8_v1",
+                digest,
+                digest,
+            )
         except UnicodeDecodeError as error:
             raise ModelRuntimeResponseError("LM Studio input must be UTF-8.") from error
         except lms.LMStudioError as error:
             raise ModelRuntimeResponseError("LM Studio SDK tokenization failed.") from error
+
+    def _measure(
+        self,
+        model: lms.LLM,
+        instance: str,
+        text: str,
+        format_identity: str,
+        logical_digest: str,
+        measured_digest: str,
+    ) -> int:
+        return observe_token_measurement(
+            lambda: model.count_tokens(text),
+            runtime=ADAPTER_NAME,
+            scope=self._measurement_scope,
+            model_instance=instance,
+            tokenizer_id=self.tokenizer_id,
+            format_identity=format_identity,
+            logical_digest=logical_digest,
+            measured_digest=measured_digest,
+            cache="uncached",
+        )
 
     def get_loaded_context_limit(self) -> int:
         try:
@@ -96,17 +131,24 @@ class LMStudioSdkInputInspector:
             logical_text = request.logical_input.decode("utf-8")
             formatted_input = model.apply_prompt_template(logical_text)
             prompt_template_probe = model.apply_prompt_template(_PROMPT_TEMPLATE_PROBE)
+            format_identity = "sha256:" + hashlib.sha256(prompt_template_probe.encode()).hexdigest()
+            formatted_digest = hashlib.sha256(formatted_input.encode()).hexdigest()
             return ModelInputMeasurement(
                 model_identity_digest=model_identity_snapshot_digest(request.model_identity),
                 runtime_identity=ADAPTER_NAME,
                 model_instance_id=model_instance_id,
                 tokenizer_id=self.tokenizer_id,
-                prompt_template_identity=(
-                    "sha256:" + hashlib.sha256(prompt_template_probe.encode()).hexdigest()
-                ),
+                prompt_template_identity=format_identity,
                 logical_input_digest=request.logical_input_digest,
-                formatted_input_digest=hashlib.sha256(formatted_input.encode()).hexdigest(),
-                formatted_input_token_count=model.count_tokens(formatted_input),
+                formatted_input_digest=formatted_digest,
+                formatted_input_token_count=self._measure(
+                    model,
+                    model_instance_id,
+                    formatted_input,
+                    format_identity,
+                    request.logical_input_digest,
+                    formatted_digest,
+                ),
                 loaded_context_limit=model.get_context_length(),
             )
         except UnicodeDecodeError as error:
@@ -267,9 +309,11 @@ class LMStudioModelRuntime:
         if task.execution_spec.model_identity != self.configured_identity:
             raise ModelRuntimeResponseError("LM Studio task identity does not match configuration.")
         generation_parameters = _generation_parameters_payload(task, self.max_output_tokens)
+        with token_measurement_purpose("generation_recheck"):
+            measurement = self.inspect_model_input(_inspection_request(task))
         _require_ready_admission(
             task,
-            self.inspect_model_input(_inspection_request(task)),
+            measurement,
             configured_context_limit=self.context_tokens,
             configured_output_reserve=self.max_output_tokens,
         )

@@ -22,6 +22,11 @@ from kotekomi_domain import (
 )
 from kotekomi_domain.models import JsonValue
 
+from kotekomi_application.token_measurement import (
+    TokenMeasurementPurpose,
+    token_measurement_purpose,
+)
+
 HASH_ID_LENGTH = 24
 PARAGRAPH_FOCUS_SPLIT_V1 = "paragraph_focus_split_v1"
 FOCUS_NODE_EVIDENCE_SELECTION_V1 = "focus_node_evidence_v1"
@@ -69,6 +74,13 @@ class ContextTokenizer(Protocol):
     def tokenizer_id(self) -> str: ...
 
     def count_tokens(self, rendered_input: bytes) -> int: ...
+
+
+def _measure_context(
+    tokenizer: ContextTokenizer, rendered: bytes, purpose: TokenMeasurementPurpose
+) -> int:
+    with token_measurement_purpose(purpose):
+        return tokenizer.count_tokens(rendered)
 
 
 @dataclass(frozen=True)
@@ -585,7 +597,8 @@ def build_context_manifest(
         source_segment_policy_id=manifest_input.source_segment_policy_id,
         source_segment_label=manifest_input.analysis_unit.source_segment_label,
     )
-    if tokenizer.count_tokens(rendered_input) <= token_budget:
+    input_token_count = _measure_context(tokenizer, rendered_input, "planning_fit")
+    if input_token_count <= token_budget:
         excluded = tuple(
             ExcludedContextCandidate(candidate, "furniture_excluded")
             for candidate in candidates
@@ -599,6 +612,7 @@ def build_context_manifest(
                     selected=required,
                     excluded=excluded,
                     rendered_input=rendered_input,
+                    input_token_count=input_token_count,
                     segments=segments,
                     status=ContextManifestStatus.READY,
                     evidence_candidates=evidence_candidates,
@@ -631,6 +645,7 @@ def build_context_manifest(
                         for candidate in candidates
                     ),
                     rendered_input=b"",
+                    input_token_count=_measure_context(tokenizer, b"", "planning_empty"),
                     segments=(),
                     status=ContextManifestStatus.SPLIT,
                     split_strategy_id=PARAGRAPH_FOCUS_SPLIT_V1,
@@ -808,7 +823,7 @@ def _candidate(
         priority=priority,
         dependency_path=dependency_path,
         source_node_ids=(node.id,),
-        estimated_tokens=tokenizer.count_tokens(rendered),
+        estimated_tokens=_measure_context(tokenizer, rendered, "planning_candidate"),
     )
 
 
@@ -1198,6 +1213,7 @@ def _blocked_outcome(
             selected=(),
             excluded=tuple(ExcludedContextCandidate(candidate, reason) for candidate in candidates),
             rendered_input=b"",
+            input_token_count=_measure_context(tokenizer, b"", "planning_empty"),
             segments=(),
             status=ContextManifestStatus.CONTEXT_BUDGET_BLOCKED,
             blocked_reason=reason,
@@ -1213,6 +1229,7 @@ def _manifest(
     selected: tuple[ContextCandidate, ...],
     excluded: tuple[ExcludedContextCandidate, ...],
     rendered_input: bytes,
+    input_token_count: int,
     segments: tuple[RenderedContextSegment, ...],
     status: ContextManifestStatus,
     evidence_candidates: tuple[EvidenceCandidate, ...] = (),
@@ -1220,7 +1237,6 @@ def _manifest(
     child_analysis_unit_ids: tuple[str, ...] = (),
     blocked_reason: str | None = None,
 ) -> ContextManifest:
-    input_token_count = tokenizer.count_tokens(rendered_input)
     rendered_input_digest = hashlib.sha256(rendered_input).hexdigest()
     payload = {
         "analysis_unit_id": manifest_input.analysis_unit.id,
@@ -1489,7 +1505,7 @@ def verify_context_manifest(
     )
     if rendered != manifest.rendered_input or segments != manifest.rendered_segments:
         raise ValueError("ContextManifest rendered input or segment boundaries are corrupted.")
-    if tokenizer.count_tokens(rendered) != manifest.input_token_count:
+    if _measure_context(tokenizer, rendered, "manifest_verification") != manifest.input_token_count:
         raise ValueError("ContextManifest exact token count is corrupted.")
     budget = (
         manifest.model_context_limit
