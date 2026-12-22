@@ -24,8 +24,13 @@ from kotekomi_application.hybrid_mention_interpretation import (
 from kotekomi_application.hybrid_standing_fact_model_output import (
     StandingFactObjectKind,
     StandingFactProposal,
+    StandingFactProposalBatch,
+    parse_standing_fact_output,
 )
 from kotekomi_application.hybrid_standing_facts import (
+    StandingFactEventAlternative,
+    _existing_events,  # pyright: ignore[reportPrivateUsage]
+    _intersecting_trigger_ids,  # pyright: ignore[reportPrivateUsage]
     _task_input,  # pyright: ignore[reportPrivateUsage]
     admits_standing_fact_source_value_subject,
     build_standing_fact_assertion,
@@ -99,6 +104,109 @@ def test_relation_that_consumes_object_mentions_is_held_before_qualification() -
 
     assert StandingFactHoldReason.RELATION_OVERLAPS_MENTION in reasons
     assert StandingFactHoldReason.PROPOSITION_NOT_SOURCE_ORDERED in reasons
+
+
+def test_overlapping_literal_that_cuts_a_quotation_is_held_without_repair() -> None:
+    source = "Nora called the plan “a fresh start”."
+    occurrences = source_occurrences(derive_source_copy_view(source))
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=occurrences,
+        candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+        proposal=StandingFactProposal("c1", "o2-o5", StandingFactObjectKind.LITERAL, "o5-o7"),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+
+    assert (draft.relation_start, draft.relation_end, draft.relation_label) == (
+        5,
+        23,
+        "called the plan “a",
+    )
+    assert (draft.object_start, draft.object_end, draft.object_text) == (22, 35, "a fresh start")
+    assert {reason.value for reason in standing_fact_source_hold_reasons(draft, source)} == {
+        "proposition_not_source_ordered",
+        "partial_quotation_boundary",
+    }
+
+
+@pytest.mark.parametrize("marks", [('"', '"'), ("“", "”"), ("“", '"')])
+def test_explicit_quoted_literal_requires_the_exact_source_pair(marks: tuple[str, str]) -> None:
+    left, right = marks
+    source = f"Nora is {left}ready{right}."
+    parsed = parse_standing_fact_output(b'fact: c1 | o2 | literal | "o3"')
+    assert isinstance(parsed, StandingFactProposalBatch)
+    assert not parsed.rejections
+
+    def build() -> StandingFactDraft:
+        return build_standing_fact_draft(
+            source_segment_id="seg_fixture",
+            source_text=source,
+            occurrences=source_occurrences(derive_source_copy_view(source)),
+            candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+            proposal=parsed.proposals[0],
+            extraction_task_id="ext_fixture",
+            model_run_id="mrn_fixture",
+        )
+
+    if marks == ("“", '"'):
+        with pytest.raises(ValueError, match="unmatched_explicit_quotation_boundary"):
+            build()
+        return
+    draft = build()
+    assert (draft.object_start, draft.object_end, draft.object_text) == (8, 15, source[8:15])
+    assert standing_fact_source_hold_reasons(draft, source) == ()
+
+
+def test_explicit_quoted_literal_does_not_drop_a_qualifier() -> None:
+    source = "Nora is not “ready”."
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=source_occurrences(derive_source_copy_view(source)),
+        candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+        proposal=StandingFactProposal("c1", "o2", StandingFactObjectKind.LITERAL, '"o4"'),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+    assert draft.object_text == "“ready”"
+    assert standing_fact_source_hold_reasons(draft, source) == (
+        StandingFactHoldReason.INCOMPLETE_OR_WRONG_ARGUMENTS,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "selector", "reasons"),
+    [
+        ("Nora is “not ready yet”.", "o4", (StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY,)),
+        (
+            "Nora is not “yet ready today”.",
+            "o5",
+            (StandingFactHoldReason.PARTIAL_QUOTATION_BOUNDARY,),
+        ),
+        ("Nora is ready; Eli said “not quite yet”.", "o3", ()),
+        ("Eli said “Nora is ready and Eli agreed”.", "o5", ()),
+    ],
+    ids=("interior-negation", "omitted-negation", "independent-clause", "quoted-statement"),
+)
+def test_literal_selection_respects_the_boundary_of_its_own_quotation(
+    source: str, selector: str, reasons: tuple[StandingFactHoldReason, ...]
+) -> None:
+    subject = source.index("Nora")
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=source_occurrences(derive_source_copy_view(source)),
+        candidates_by_label={"c1": _candidate(source, start=subject, end=subject + 4)},
+        proposal=StandingFactProposal(
+            "c1", "o4" if subject else "o2", StandingFactObjectKind.LITERAL, selector
+        ),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+    assert draft.object_text == "ready"
+    assert standing_fact_source_hold_reasons(draft, source) == reasons
 
 
 @pytest.mark.parametrize("spacing", [" ", "  "], ids=["exact-copy", "collapsed-copy"])
@@ -274,6 +382,40 @@ def test_event_route_owns_a_standing_relation_that_overlaps_its_trigger() -> Non
     )
 
     assert reasons == (StandingFactHoldReason.EVENT_ROUTE_REQUIRED,)
+
+
+def test_event_hold_retains_both_overlapping_alternatives_without_selecting_one() -> None:
+    source = "Nora announced and scheduled two meetings."
+    draft = _draft(
+        source=source,
+        relation="announced and scheduled",
+        object_literal="two meetings",
+        subject_text="Nora",
+        relation_start=5,
+    )
+    alternatives = tuple(
+        StandingFactEventAlternative(
+            trigger_id="etd_" + digit * 24,
+            event_id="evt_" + digit * 24,
+            expression_evidence_target_id="etg_" + digit * 24,
+        )
+        for digit in "abc"
+    )
+    ranges = tuple(
+        (source.index(word), source.index(word) + len(word), event.trigger_id)
+        for word, event in zip(("scheduled", "announced", "meetings"), alternatives, strict=True)
+    )
+
+    assert standing_fact_source_hold_reasons(draft, source, event_trigger_ranges=ranges) == (
+        StandingFactHoldReason.EVENT_ROUTE_REQUIRED,
+    )
+    assert (
+        _existing_events(
+            _intersecting_trigger_ids(draft, ranges),
+            {item.trigger_id: item for item in alternatives},
+        )
+        == alternatives[:2]
+    )
 
 
 def test_standing_relation_selector_reconstructs_exact_authoritative_characters() -> None:

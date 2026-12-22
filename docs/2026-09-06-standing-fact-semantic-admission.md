@@ -46,13 +46,13 @@ It can therefore flatten events or substitute an incomplete subject.
 - SFA-APP-05: `event_not_standing` produces `event_route_required` without a standing ProposedChange.
 - SFA-APP-06: An unresolved reference holds the draft.
 - SFA-APP-07: An absent semantic subject holds the draft.
-- SFA-APP-08: A standing draft is held as `event_route_required` before model qualification only when its exact relation range overlaps an Event trigger in the same SourceSegment.
+- SFA-APP-08: A standing draft is held as `event_route_required` before model qualification only when its exact relation range overlaps an Event trigger in the same SourceSegment. When HP-7 already proposed the Event, the hold references its trigger, Event ID, and validated expression EvidenceTarget. The hold creates no additional ProposedChange.
 - SFA-APP-09: An independent standing fact remains eligible when another clause in the same SourceSegment contains one or more Events.
 - SFA-APP-10: Every model-visible candidate label includes its exact SourceOccurrence locator so repeated names are unambiguous.
 - SFA-APP-11: A literal object is selected through a supplied SourceOccurrence range; Qwen does not transcribe its text or offsets.
 - SFA-APP-12: KoteKomi rejects a relation range that overlaps a MentionCandidate instead of repairing or qualifying the malformed proposal.
 - SFA-APP-13: KoteKomi constructs a CompleteProposition from the source-bound subject, relation, and object ranges so source grammar is retained without duplicate text.
-- SFA-APP-14: When Qwen supplies only a terminal source anchor for a post-relation literal object, KoteKomi deterministically completes the literal from the relation boundary through that anchor, unless a clause boundary intervenes.
+- SFA-APP-14: Post-relation terminal-anchor completion stops at clause and double quotation boundaries. A literal selector in double quotes, such as `"o4-o6"`, includes only a matching pair of straight or curly double quotes immediately outside the selected source words. KoteKomi holds an unmarked partial quotation, including words selected entirely inside a quote that begins after the relation starts. It also holds a selected quotation that leaves intervening words outside the literal. Overlapping argument ranges remain invalid.
 
 ## Proposed Architecture
 

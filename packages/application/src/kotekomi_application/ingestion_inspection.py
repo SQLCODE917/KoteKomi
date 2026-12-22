@@ -35,7 +35,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
-from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_event_triggers import (
+    HybridEventTriggerPreview,
+    event_trigger_paragraph_ranges,
+)
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
 )
@@ -454,14 +457,12 @@ def _triggers(
 ) -> tuple[TriggerAnnotation, ...]:
     triggers: list[TriggerAnnotation] = []
     for trigger in preview.triggers:
-        segment = _resolve_segment(by_id, trigger.source_segment_id)
+        expression, head = event_trigger_paragraph_ranges(trigger, by_id)
         triggers.append(
             TriggerAnnotation(
                 trigger_id=trigger.id,
-                span=normalize_segment_span(segment=segment, start=trigger.start, end=trigger.end),
-                head_span=normalize_segment_span(
-                    segment=segment, start=trigger.head_start, end=trigger.head_end
-                ),
+                span=Span(expression.start, expression.end, expression.text),
+                head_span=Span(head.start, head.end, head.text),
                 label=trigger.event_type_label,
             )
         )
@@ -902,6 +903,10 @@ def inspection_records(
                 {
                     "disposition": decision.disposition.value,
                     "reason_codes": [r.value for r in decision.reason_codes],
+                    "event_alternatives": [
+                        cast(JsonValue, event.model_dump(mode="json"))
+                        for event in decision.event_alternatives
+                    ],
                     "span_roles": cast(
                         JsonValue,
                         ["relation"]

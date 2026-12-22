@@ -89,6 +89,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     parse_mention_proposal_output,
 )
 from kotekomi_application.hybrid_standing_fact_model_output import (
+    STANDING_FACT_SCHEMA_ID,
     StandingFactAbstention,
     StandingFactProposalBatch,
 )
@@ -1425,7 +1426,7 @@ def run_bounded_extraction(
                 output_digest=output_digest,
                 execution_receipt=response.execution_receipt,
                 outcome_metadata={
-                    "contract": "hybrid_standing_fact_text_v3",
+                    "contract": STANDING_FACT_SCHEMA_ID,
                     "proposal_count": len(parsed.proposals),
                     "rejected_line_count": len(parsed.rejections),
                 },
@@ -2617,7 +2618,7 @@ def _abstention_outcome_metadata(
     | StandingFactAbstention,
 ) -> dict[str, JsonValue]:
     if isinstance(output, StandingFactAbstention):
-        return {"contract": "hybrid_standing_fact_text_v3", "proposal_count": 0}
+        return {"contract": STANDING_FACT_SCHEMA_ID, "proposal_count": 0}
     if isinstance(output, MentionProposalAbstention):
         return {
             "contract": "hybrid_mention_occurrence_selection_text_v1",
