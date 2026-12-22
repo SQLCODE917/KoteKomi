@@ -69,6 +69,7 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
+from kotekomi_application.hybrid_event_triggers import event_trigger_grounding_error
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
 )
@@ -120,6 +121,7 @@ from kotekomi_application.semantic_proposition import (
     build_nli_observation,
     build_proposition_decision,
 )
+from kotekomi_application.source_grounded_events import source_grounded_event_id
 from kotekomi_application.source_occurrences import SourceOccurrence
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
@@ -328,6 +330,16 @@ class StandingFactQualification(BaseModel):
         return self
 
 
+class StandingFactEventAlternative(BaseModel):
+    """Reference to an existing HP-7 Event and its exact expression EvidenceTarget."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    trigger_id: Annotated[str, Field(pattern=r"^etd_[a-f0-9]{24}$")]
+    event_id: Annotated[str, Field(pattern=r"^evt_[a-f0-9]{24}$")]
+    expression_evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
+
+
 class StandingFactDecision(BaseModel):
     """One deterministic admission decision for one StandingFactDraft."""
 
@@ -340,6 +352,9 @@ class StandingFactDecision(BaseModel):
     proposition_decision_id: Annotated[str, Field(pattern=r"^pdc_[a-f0-9]{24}$")] | None = None
     reason_codes: tuple[StandingFactHoldReason, ...] = ()
     proposed_change_ids: tuple[Annotated[str, Field(pattern=r"^pcg_[a-f0-9]{24}$")], ...] = ()
+    event_alternatives: tuple[StandingFactEventAlternative, ...] = Field(
+        default=(), exclude_if=lambda items: not items
+    )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -355,14 +370,23 @@ class StandingFactDecision(BaseModel):
                 raise ValueError("A proposed Standing Fact requires semantic evidence and changes.")
         elif not self.reason_codes or self.proposed_change_ids:
             raise ValueError("A held Standing Fact requires reasons and no changes.")
-        expected = _id(
-            "sfdc",
+        _ordered_distinct(
+            "Standing Fact Event alternatives", tuple(x.event_id for x in self.event_alternatives)
+        )
+        if self.event_alternatives and (
+            StandingFactHoldReason.EVENT_ROUTE_REQUIRED not in self.reason_codes
+            or self.qualification_id is not None
+            or self.proposition_decision_id is not None
+        ):
+            raise ValueError("Standing Fact Event alternatives require a deterministic Event hold.")
+        expected = _decision_id(
             self.draft_id,
-            self.disposition.value,
-            self.qualification_id or "",
-            self.proposition_decision_id or "",
-            *(x.value for x in self.reason_codes),
-            *self.proposed_change_ids,
+            self.disposition,
+            self.qualification_id,
+            self.proposition_decision_id,
+            self.reason_codes,
+            self.proposed_change_ids,
+            self.event_alternatives,
         )
         if self.id != expected:
             raise ValueError("StandingFactDecision ID does not match its contents.")
@@ -529,6 +553,7 @@ class _SourceContext:
     segments: tuple[SourceSegment, ...]
     segment_ids: dict[str, str]
     event_trigger_ranges: dict[str, tuple[tuple[int, int, str], ...]]
+    event_alternatives_by_trigger: dict[str, StandingFactEventAlternative]
 
 
 @dataclass(frozen=True)
@@ -696,8 +721,10 @@ def run_hybrid_standing_fact_plan(
     candidates_by_id = {
         item.candidate.id: item for values in candidates_by_segment.values() for item in values
     }
+    matching_triggers = {draft.id: _draft_trigger_ids(draft, context) for draft in drafts}
     deterministic_reasons = {
-        draft.id: _hold_reasons(draft, context, candidates_by_segment) for draft in drafts
+        draft.id: _hold_reasons(draft, context, candidates_by_segment, matching_triggers[draft.id])
+        for draft in drafts
     }
     eligible_drafts = tuple(draft for draft in drafts if not deterministic_reasons[draft.id])
     qualification_manifest = (
@@ -878,6 +905,7 @@ def run_hybrid_standing_fact_plan(
                 changes_by_record_id.setdefault(record_id, change)
             proposal_ids = tuple(sorted(change.id for change in new_changes.values()))
         disposition = StandingFactDisposition.HELD if reasons else StandingFactDisposition.PROPOSED
+        event_alternatives = _existing_events(matching_triggers[draft.id], context)
         qualification_id = (
             semantic.qualification.id
             if semantic is not None and semantic.qualification is not None
@@ -897,6 +925,7 @@ def run_hybrid_standing_fact_plan(
                     proposition_decision_id,
                     reasons,
                     proposal_ids,
+                    event_alternatives,
                 ),
                 draft_id=draft.id,
                 disposition=disposition,
@@ -904,6 +933,7 @@ def run_hybrid_standing_fact_plan(
                 proposition_decision_id=proposition_decision_id,
                 reason_codes=reasons,
                 proposed_change_ids=proposal_ids,
+                event_alternatives=event_alternatives,
             )
         )
 
@@ -1023,6 +1053,14 @@ def load_standing_fact_plan(
         or context.reference_preview_sha256 != plan.reference_preview_sha256
     ):
         raise ValueError("Standing Fact Plan mention or reference lineage is stale.")
+    drafts_by_id = {draft.id: draft for draft in plan.drafts}
+    for decision in plan.decisions:
+        if decision.event_alternatives:
+            draft = drafts_by_id[decision.draft_id]
+            if decision.event_alternatives != _existing_events(
+                _draft_trigger_ids(draft, context), context
+            ):
+                raise ValueError("Standing Fact Event alternatives disagree with parent evidence.")
     validate_planned_proposed_changes(plan.proposed_changes, ledger, error_label="HP-10")
     return plan
 
@@ -1080,7 +1118,11 @@ def _load_context(
     if not candidate_segment_ids.issubset(segment_ids.values()):
         raise ValueError("HP-10 MentionCandidate references an unknown SourceSegment.")
     event_trigger_ranges: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    segments_by_id = {segment_ids[segment.label]: segment for segment in segments}
     for trigger in hp4.triggers:
+        segment = segments_by_id.get(trigger.source_segment_id)
+        if segment is None or event_trigger_grounding_error(trigger, segment.exact_text):
+            raise ValueError("HP-10 trigger disagrees with exact SourceSegment evidence.")
         event_trigger_ranges[trigger.source_segment_id].append(
             (trigger.start, trigger.end, trigger.id)
         )
@@ -1098,6 +1140,14 @@ def _load_context(
         segment_ids=segment_ids,
         event_trigger_ranges={
             segment_id: tuple(sorted(values)) for segment_id, values in event_trigger_ranges.items()
+        },
+        event_alternatives_by_trigger={
+            event.trigger_id: StandingFactEventAlternative(
+                trigger_id=event.trigger_id,
+                event_id=source_grounded_event_id(event.id),
+                expression_evidence_target_id=event.mention.expression_evidence_target_id,
+            )
+            for event in replayed_parent.source_grounded_events
         },
     )
 
@@ -1641,16 +1691,53 @@ def _hold_reasons(
     draft: StandingFactDraft,
     context: _SourceContext,
     candidates_by_segment: dict[str, tuple[_EligibleMention, ...]],
+    trigger_ids: tuple[str, ...],
 ) -> tuple[StandingFactHoldReason, ...]:
     segment = _segment_by_id(context, draft.source_segment_id)
-    return standing_fact_source_hold_reasons(
+    return _standing_fact_source_hold_reasons(
         draft,
         segment.exact_text,
-        event_trigger_ranges=context.event_trigger_ranges.get(draft.source_segment_id, ()),
+        trigger_ids=trigger_ids,
         mention_ranges=tuple(
             (item.candidate.start, item.candidate.end, item.candidate.id)
             for item in candidates_by_segment.get(draft.source_segment_id, ())
         ),
+    )
+
+
+def _draft_trigger_ids(draft: StandingFactDraft, context: _SourceContext) -> tuple[str, ...]:
+    source = _segment_by_id(context, draft.source_segment_id).exact_text
+    if not _source_span_matches(
+        source, draft.relation_start, draft.relation_end, draft.relation_label
+    ):
+        return ()
+    return _intersecting_trigger_ids(
+        draft, context.event_trigger_ranges.get(draft.source_segment_id, ())
+    )
+
+
+def _existing_events(
+    trigger_ids: tuple[str, ...], context: _SourceContext
+) -> tuple[StandingFactEventAlternative, ...]:
+    return tuple(
+        sorted(
+            (
+                context.event_alternatives_by_trigger[key]
+                for key in trigger_ids
+                if key in context.event_alternatives_by_trigger
+            ),
+            key=lambda item: item.event_id,
+        )
+    )
+
+
+def _intersecting_trigger_ids(
+    draft: StandingFactDraft, trigger_ranges: tuple[tuple[int, int, str], ...]
+) -> tuple[str, ...]:
+    return tuple(
+        trigger_id
+        for start, end, trigger_id in trigger_ranges
+        if _ranges_overlap((draft.relation_start, draft.relation_end), (start, end))
     )
 
 
@@ -1662,6 +1749,21 @@ def standing_fact_source_hold_reasons(
     mention_ranges: tuple[tuple[int, int, str], ...] = (),
 ) -> tuple[StandingFactHoldReason, ...]:
     """Apply only source and identity checks before independent semantic qualification."""
+    return _standing_fact_source_hold_reasons(
+        draft,
+        source_text,
+        trigger_ids=_intersecting_trigger_ids(draft, event_trigger_ranges),
+        mention_ranges=mention_ranges,
+    )
+
+
+def _standing_fact_source_hold_reasons(
+    draft: StandingFactDraft,
+    source_text: str,
+    *,
+    trigger_ids: tuple[str, ...],
+    mention_ranges: tuple[tuple[int, int, str], ...],
+) -> tuple[StandingFactHoldReason, ...]:
     reasons: set[StandingFactHoldReason] = set()
     if draft.subject_label.startswith("c") and draft.subject_candidate_id is None:
         reasons.add(StandingFactHoldReason.UNKNOWN_SUBJECT)
@@ -1722,10 +1824,7 @@ def standing_fact_source_hold_reasons(
         for mention_start, mention_end, _ in mention_ranges
     ):
         reasons.add(StandingFactHoldReason.RELATION_OVERLAPS_MENTION)
-    if any(
-        draft.relation_start < trigger_end and trigger_start < draft.relation_end
-        for trigger_start, trigger_end, _ in event_trigger_ranges
-    ):
+    if trigger_ids:
         reasons.add(StandingFactHoldReason.EVENT_ROUTE_REQUIRED)
     return tuple(sorted(reasons, key=lambda item: item.value))
 
@@ -2374,6 +2473,7 @@ def _decision_id(
     proposition_decision_id: str | None,
     reasons: tuple[StandingFactHoldReason, ...],
     proposal_ids: tuple[str, ...],
+    event_alternatives: tuple[StandingFactEventAlternative, ...],
 ) -> str:
     return _id(
         "sfdc",
@@ -2383,6 +2483,7 @@ def _decision_id(
         proposition_decision_id or "",
         *(x.value for x in reasons),
         *proposal_ids,
+        *(_canonical_json(item.model_dump(mode="json")) for item in event_alternatives),
     )
 
 

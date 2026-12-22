@@ -902,6 +902,10 @@ def inspection_records(
                 {
                     "disposition": decision.disposition.value,
                     "reason_codes": [r.value for r in decision.reason_codes],
+                    "event_alternatives": [
+                        cast(JsonValue, event.model_dump(mode="json"))
+                        for event in decision.event_alternatives
+                    ],
                     "span_roles": cast(
                         JsonValue,
                         ["relation"]

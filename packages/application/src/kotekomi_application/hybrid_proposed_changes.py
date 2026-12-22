@@ -260,6 +260,7 @@ class ReplayedHybridProposalPlan:
     bundle: DocumentRepresentationBundle
     source_id: str
     document_id: str
+    source_grounded_events: tuple[SourceGroundedEventDraft, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -729,7 +730,12 @@ def replay_hybrid_proposal_plan(
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
     return ReplayedHybridProposalPlan(
-        plan, lineage.triggers, lineage.bundle, lineage.source_id, lineage.document_id
+        plan,
+        lineage.triggers,
+        lineage.bundle,
+        lineage.source_id,
+        lineage.document_id,
+        lineage.preview.source_grounded_events,
     )
 
 
