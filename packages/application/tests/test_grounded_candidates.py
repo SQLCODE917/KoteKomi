@@ -1364,7 +1364,10 @@ def test_paragraph_hypothesis_v3_rejects_a_generic_organization_description() ->
     assert outcome.proposed_change_batch is None
 
 
-def test_hypothesis_faithfulness_verifier_publishes_only_accepted_claims() -> None:
+@pytest.mark.parametrize("verifier_wall_seconds", (1, -1), ids=("forward", "rollback"))
+def test_hypothesis_faithfulness_verifier_publishes_only_accepted_claims(
+    verifier_wall_seconds: int,
+) -> None:
     ledger = FakeGroundedCandidateLedger()
     archive = FakeModelOutputArchive()
     manifest = _hypothesis_manifest_for_staged_test(ledger)
@@ -1377,6 +1380,19 @@ def test_hypothesis_faithfulness_verifier_publishes_only_accepted_claims() -> No
         )
     )
 
+    verification_started = NOW + timedelta(seconds=3)
+    observed = verification_started + timedelta(seconds=verifier_wall_seconds)
+    clock = FixedModelRunClock(
+        (
+            NOW,
+            NOW + timedelta(seconds=1),
+            verification_started,
+            observed,
+            NOW + timedelta(seconds=5),
+            NOW + timedelta(seconds=6),
+        ),
+        (100.0, 101.0, 103.0, 103.25, 105.0, 106.0),
+    )
     outcome = run_bounded_extraction(
         BoundedExtractionInput(
             source_id=ledger.source.id,
@@ -1394,6 +1410,7 @@ def test_hypothesis_faithfulness_verifier_publishes_only_accepted_claims() -> No
         Uuid4ModelRunIdFactory(),
         FixtureTokenizer(),
         ParagraphHypothesisTaskSchemaRegistry(),
+        clock,
     )
 
     assert outcome.model_run.status is ModelRunStatus.SUCCEEDED
@@ -1405,6 +1422,18 @@ def test_hypothesis_faithfulness_verifier_publishes_only_accepted_claims() -> No
         run for run in ledger.model_runs.values() if run.task_metadata.get("verifies_model_run_id")
     ]
     assert len(verifier_runs) == 2
+    assert len(runtime.requests) == 3
+    first_verifier_run = verifier_runs[0]
+    assert first_verifier_run.started_at == verification_started
+    if verifier_wall_seconds < 0:
+        assert first_verifier_run.completed_at == verification_started + timedelta(milliseconds=250)
+        assert (
+            first_verifier_run.execution_diagnostics["observed_wall_completed_at"]
+            == observed.isoformat()
+        )
+    else:
+        assert first_verifier_run.completed_at == observed
+        assert "observed_wall_completed_at" not in first_verifier_run.execution_diagnostics
     assert all(archive.outputs[run.id] for run in verifier_runs)
     assert runtime.requests[1].task_type == "hypothesis_faithfulness_verification"
     assert b"Fixture Organization | partners with | Alpha" in runtime.requests[1].rendered_input
@@ -1699,13 +1728,17 @@ def test_staged_extraction_persists_exact_abstention_reason_on_model_run() -> No
         ModelRun.model_validate({**outcome.model_run.model_dump(), "abstention_reason": None})
 
 
-def test_staged_extraction_records_application_owned_execution_timing() -> None:
+@pytest.mark.parametrize("wall_seconds", (2, -1), ids=("forward", "rollback"))
+def test_staged_extraction_records_application_owned_execution_timing(
+    wall_seconds: int, caplog: pytest.LogCaptureFixture
+) -> None:
     ledger = FakeGroundedCandidateLedger()
     archive = FakeModelOutputArchive()
     manifest = _ready_manifest_for_staged_test(ledger)
-    completed_at = NOW + timedelta(seconds=2)
-    clock = FixedModelRunClock((NOW, completed_at), (100.0, 102.25))
-    raw_output = b"outcome: abstain\nreason: insufficient task-local evidence\n"
+    wall_completed_at = NOW + timedelta(seconds=wall_seconds)
+    clock = FixedModelRunClock((NOW, wall_completed_at), (100.0, 102.25))
+    raw_output = _valid_staged_output()
+    runtime = FakeModelTaskRuntime(raw_output, first_response_event_milliseconds=125)
 
     outcome = run_bounded_extraction(
         BoundedExtractionInput(
@@ -1719,20 +1752,37 @@ def test_staged_extraction_records_application_owned_execution_timing() -> None:
         ),
         ledger,
         archive,
-        FakeModelTaskRuntime(raw_output, first_response_event_milliseconds=125),
+        runtime,
         Uuid4ModelRunIdFactory(),
         FixtureTokenizer(),
         SemanticDraftTaskSchemaRegistry(),
         clock,
     )
 
-    assert outcome.model_run.started_at == NOW
-    assert outcome.model_run.completed_at == completed_at
-    assert outcome.model_run.execution_diagnostics == {
+    run = outcome.model_run
+    assert len(runtime.requests) == 1
+    assert run.status is ModelRunStatus.SUCCEEDED
+    assert run.execution_receipt is not None
+    assert ledger.model_runs == {run.id: run}
+    assert archive.outputs == {run.id: raw_output}
+    assert ModelRun.model_validate(run.model_dump()) == run
+    assert len(ledger.proposed_changes) == 2
+    assert run.started_at == NOW
+    if wall_seconds < 0:
+        assert run.completed_at == NOW + timedelta(milliseconds=2250)
+        assert "wall clock moved backwards" in caplog.text
+    else:
+        assert run.completed_at == wall_completed_at
+        assert "wall clock moved backwards" not in caplog.text
+    expected_diagnostics = {
         "elapsed_milliseconds": 2250,
         "deadline_milliseconds": 300000,
         "first_response_event_milliseconds": 125,
     }
+    diagnostics = dict(outcome.model_run.execution_diagnostics)
+    observed_diagnostic = diagnostics.pop("observed_wall_completed_at", None)
+    assert observed_diagnostic == (wall_completed_at.isoformat() if wall_seconds < 0 else None)
+    assert diagnostics == expected_diagnostics
     with pytest.raises(ValueError, match="execution diagnostics"):
         ModelRun.model_validate(
             {
@@ -1926,16 +1976,23 @@ def test_staged_extraction_classifies_runtime_and_archive_failures_truthfully(
         )
 
 
-def test_staged_extraction_records_task_deadline_without_partial_proposals() -> None:
+@pytest.mark.parametrize("wall_seconds", (300, -1), ids=("forward", "rollback"))
+def test_staged_extraction_records_task_deadline_without_partial_proposals(
+    wall_seconds: int,
+) -> None:
     ledger = FakeGroundedCandidateLedger()
+    archive = FakeModelOutputArchive()
     manifest = _ready_manifest_for_staged_test(ledger)
 
     class DeadlineRuntime(FakeModelTaskRuntime):
         def run_model_task(self, task: ModelTaskRequest) -> ModelTaskResponse:
+            self.requests.append(task)
             raise ModelRuntimeDeadlineExceeded(
                 "Model task exceeded its configured wall-clock deadline."
             )
 
+    runtime = DeadlineRuntime(_valid_staged_output())
+    clock = FixedModelRunClock((NOW, NOW + timedelta(seconds=wall_seconds)), (100.0, 400.0))
     outcome = run_bounded_extraction(
         BoundedExtractionInput(
             source_id=ledger.source.id,
@@ -1947,14 +2004,20 @@ def test_staged_extraction_records_task_deadline_without_partial_proposals() -> 
             validator_version="fixture-validator-v1",
         ),
         ledger,
-        FakeModelOutputArchive(),
-        DeadlineRuntime(_valid_staged_output()),
+        archive,
+        runtime,
         Uuid4ModelRunIdFactory(),
         FixtureTokenizer(),
         SemanticDraftTaskSchemaRegistry(),
+        clock,
     )
 
+    assert len(runtime.requests) == 1
+    assert ledger.model_runs == {outcome.model_run.id: outcome.model_run}
+    assert outcome.model_run.completed_at == NOW + timedelta(seconds=300)
     assert outcome.model_run.status is ModelRunStatus.RUNTIME_FAILED
+    assert outcome.model_run.error_code == "ModelRuntimeDeadlineExceeded"
+    assert archive.outputs == {}
     assert (
         outcome.model_run.error_message == "Model task exceeded its configured wall-clock deadline."
     )

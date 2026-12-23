@@ -5,11 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
 
@@ -34,6 +32,7 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
     MentionProposer,
 )
+from kotekomi_application.model_run_timing import ModelRunTiming
 from kotekomi_application.organization_mention_boundary_reconciliation import (
     reconcile_organization_mention_boundaries,
 )
@@ -616,12 +615,10 @@ def run_recorded_mention_proposer(
     )
     ledger.save_extraction_task(task)
     model_run_id = f"mrn_{uuid.uuid4().hex}"
-    started_at = datetime.now(UTC)
-    monotonic_started = time.monotonic()
+    timing = ModelRunTiming.start()
     try:
         batch = proposer.propose(proposal_input)
     except Exception as error:
-        completed_at = datetime.now(UTC)
         run = _specialized_model_run(
             model_run_id=model_run_id,
             task=task,
@@ -630,9 +627,7 @@ def run_recorded_mention_proposer(
             schema_digest=hashlib.sha256(schema_bytes).hexdigest(),
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.RUNTIME_FAILED,
-            started_at=started_at,
-            completed_at=completed_at,
-            elapsed_milliseconds=round((time.monotonic() - monotonic_started) * 1000),
+            timing=timing,
             error=error,
         )
         ledger.save_model_run(run)
@@ -652,7 +647,6 @@ def run_recorded_mention_proposer(
     try:
         archive.put_model_run_output(model_run_id, payload, output_digest)
     except Exception as error:
-        completed_at = datetime.now(UTC)
         run = _specialized_model_run(
             model_run_id=model_run_id,
             task=task,
@@ -661,15 +655,12 @@ def run_recorded_mention_proposer(
             schema_digest=hashlib.sha256(schema_bytes).hexdigest(),
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.OUTPUT_ARCHIVE_FAILED,
-            started_at=started_at,
-            completed_at=completed_at,
-            elapsed_milliseconds=round((time.monotonic() - monotonic_started) * 1000),
+            timing=timing,
             error=error,
             execution_receipt=execution_receipt,
         )
         ledger.save_model_run(run)
         return RecordedMentionProposalOutcome(task, run, None)
-    completed_at = datetime.now(UTC)
     run = _specialized_model_run(
         model_run_id=model_run_id,
         task=task,
@@ -678,9 +669,7 @@ def run_recorded_mention_proposer(
         schema_digest=hashlib.sha256(schema_bytes).hexdigest(),
         execution_spec_digest=execution_spec_digest,
         status=ModelRunStatus.SUCCEEDED,
-        started_at=started_at,
-        completed_at=completed_at,
-        elapsed_milliseconds=round((time.monotonic() - monotonic_started) * 1000),
+        timing=timing,
         output_digest=output_digest,
         execution_receipt=execution_receipt,
         outcome_metadata={
@@ -1170,14 +1159,13 @@ def _specialized_model_run(
     schema_digest: str,
     execution_spec_digest: str,
     status: ModelRunStatus,
-    started_at: datetime,
-    completed_at: datetime,
-    elapsed_milliseconds: int,
+    timing: ModelRunTiming,
     output_digest: str | None = None,
     execution_receipt: dict[str, JsonValue] | None = None,
     outcome_metadata: dict[str, JsonValue] | None = None,
     error: Exception | None = None,
 ) -> ModelRun:
+    completed_at, diagnostics = timing.finish(300_000)
     return ModelRun(
         id=model_run_id,
         extraction_task_id=task.id,
@@ -1194,13 +1182,9 @@ def _specialized_model_run(
         status=status,
         error_code=type(error).__name__ if error is not None else None,
         error_message=str(error) if error is not None else None,
-        started_at=started_at,
+        started_at=timing.started_at,
         completed_at=completed_at,
-        execution_diagnostics={
-            "elapsed_milliseconds": elapsed_milliseconds,
-            "deadline_milliseconds": 300_000,
-            "first_response_event_milliseconds": None,
-        },
+        execution_diagnostics=diagnostics,
         execution_receipt=execution_receipt,
         task_metadata={"authority": "derived_diagnostic"},
         outcome_metadata=outcome_metadata or {},

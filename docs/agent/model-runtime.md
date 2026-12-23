@@ -14,6 +14,7 @@ Support WSL/Ubuntu with NVIDIA GPU.
 Initial runtime Adapters:
 
 - llama-server on macOS Apple Silicon through `LlamaServerModelRuntime`
+- native llama-server on a local GPU through `LlamaServerModelRuntime` with explicit profile pins
 - Ollama on WSL/Ubuntu NVIDIA through `OllamaModelRuntime`
 - LM Studio through `LMStudioModelRuntime` for staged local extraction
 - OpenAI through `OpenAIModelRuntime` for opt-in staged extraction
@@ -32,7 +33,8 @@ not infer the operating system, GPU, server, or installed model.
 
 Staged extraction defaults to `lm-studio`.
 The `macbook` and `wsl-4090` profiles support status checks only.
-See [Extraction runtime profiles](../2026-12-12-extraction-runtime-profiles.md) for the provider boundary and the implications of sending Source text to OpenAI.
+An explicit native llama-server profile can also execute staged extraction.
+See [Extraction runtime profiles](../2026-12-12-extraction-runtime-profiles.md) for native launch requirements and the implications of sending Source text to OpenAI.
 The Pipeline resolves a profile into `ModelExecutionConfig` before it constructs an Adapter.
 A fixture-backed runtime is only an explicit test override; it is not a runtime fallback.
 
@@ -138,9 +140,10 @@ A boundary-miss Event holds a Gold fragment that has no exact-span constituent i
 
 ## Task Deadlines
 
-`ModelExecutionConfig.timeout_seconds` is a total wall-clock deadline for an
-executed model task. It is not an idle-read timeout that streaming output can
-extend.
+`ModelExecutionConfig.timeout_seconds` is a total wall-clock deadline for a
+generation phase. The phase budget covers all its HTTP exchanges and streaming
+output cannot extend it. Native llama-server uses separate phase budgets for
+readiness, input preparation and generation.
 
 The LM Studio task Adapter uses the streaming `/v1/responses` endpoint so it
 can enforce that deadline while the model is producing output. On expiry it
@@ -157,6 +160,12 @@ milliseconds, configured deadline milliseconds, and an optional first-response
 event latency. LM Studio supplies the last value from its SSE stream; a runtime
 without such an event records `null`. These diagnostics describe execution,
 not source evidence or model confidence.
+
+The Application Layer measures elapsed time with a monotonic clock. When the
+UTC clock moves backwards, it computes completion from the UTC start and the
+measured elapsed time. The durable ModelRun retains the actual observation as
+`observed_wall_completed_at` inside its execution diagnostics. The read-only
+diagnostics view continues to display the canonical completion time.
 
 Use `kotekomi model runs --format json` to inspect durable diagnostics. It is a
 read-only view and must not expose prompts, raw model output, or source text.

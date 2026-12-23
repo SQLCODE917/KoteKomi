@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretation,
     Referentiality,
 )
+from kotekomi_application.model_run_timing import UtcModelRunClock
 from kotekomi_domain import ModelRunStatus
 
 
@@ -313,25 +315,65 @@ def test_nil_is_explicit_and_cannot_name_an_external_identity() -> None:
         )
 
 
-def test_recorded_entity_linking_archives_raw_output_and_task_run_lineage() -> None:
+@pytest.mark.parametrize("wall_seconds", (2, -1), ids=("forward", "rollback"))
+@pytest.mark.parametrize(
+    ("error", "status", "raw"),
+    (
+        (None, ModelRunStatus.SUCCEEDED, b'{"status":"completed"}'),
+        (None, ModelRunStatus.OUTPUT_ARCHIVE_FAILED, b'{"status":"completed"}'),
+        (RuntimeError("resources unavailable"), ModelRunStatus.RUNTIME_FAILED, None),
+        (
+            EntityLinkingRuntimeResponseError(
+                "Pinned resources are unavailable.", b'{"status":"blocked"}'
+            ),
+            ModelRunStatus.RUNTIME_FAILED,
+            b'{"status":"blocked"}',
+        ),
+        (
+            EntityLinkingOutputError("Invalid response.", b'{"unexpected":"shape"}'),
+            ModelRunStatus.INVALID_OUTPUT,
+            b'{"unexpected":"shape"}',
+        ),
+    ),
+    ids=("response", "archive-error", "runtime-error", "worker-error", "invalid-response"),
+)
+def test_recorded_entity_linking_keeps_one_coherent_run(
+    wall_seconds: int,
+    error: Exception | None,
+    status: ModelRunStatus,
+    raw: bytes | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = datetime(2026, 9, 1, tzinfo=UTC)
+    observed = started + timedelta(seconds=wall_seconds)
+    timestamps = iter((started, observed))
+
+    monotonic = iter((100.0, 100.25))
+
+    def now(_clock: UtcModelRunClock) -> datetime:
+        return next(timestamps)
+
+    def monotonic_seconds(_clock: UtcModelRunClock) -> float:
+        return next(monotonic)
+
+    monkeypatch.setattr(UtcModelRunClock, "now", now)
+    monkeypatch.setattr(UtcModelRunClock, "monotonic_seconds", monotonic_seconds)
     source = "NIST worked."
     request = EntityLinkingInput(
         source_segment_id="src_fixture",
         source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
         source_text=source,
-        mentions=(
-            EntityLinkMention(
-                candidate_id="mnc_" + "1" * 24,
-                text="NIST",
-                start=0,
-                end=4,
-            ),
-        ),
+        mentions=(EntityLinkMention(candidate_id="mnc_" + "1" * 24, text="NIST", start=0, end=4),),
     )
-    raw_output = b'{"status":"completed"}'
-    linker = _FixtureLinker(raw_output=raw_output)
     ledger = _FixtureExecutionLedger()
     archive = _FixtureOutputArchive()
+    if status is ModelRunStatus.OUTPUT_ARCHIVE_FAILED:
+
+        def unavailable_archive(model_run_id: str, payload: bytes, expected_digest: str) -> object:
+            raise OSError("Archive unavailable")
+
+        monkeypatch.setattr(archive, "put_model_run_output", unavailable_archive)
+    linker = _FixtureLinker(raw_output=raw or b"", error=error)
 
     outcome = run_recorded_entity_linking(
         representation_id="rep_fixture",
@@ -344,120 +386,35 @@ def test_recorded_entity_linking_archives_raw_output_and_task_run_lineage() -> N
         archive=archive,
     )
 
-    assert outcome.model_run.status is ModelRunStatus.SUCCEEDED
+    run = outcome.model_run
+    assert linker.requests == [request]
     assert outcome.extraction_task.input_candidate_ids == (request.mentions[0].candidate_id,)
     assert ledger.tasks == [outcome.extraction_task]
-    assert ledger.runs == [outcome.model_run]
-    assert archive.outputs[outcome.model_run.id] == raw_output
-    assert outcome.model_run.execution_receipt is not None
-    assert outcome.model_run.execution_receipt["output_token_probabilities"] == []
-
-
-def test_recorded_entity_linking_preserves_runtime_failure_as_failed_model_run() -> None:
-    source = "NIST worked."
-    request = EntityLinkingInput(
-        source_segment_id="src_fixture",
-        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
-        source_text=source,
-        mentions=(
-            EntityLinkMention(
-                candidate_id="mnc_" + "1" * 24,
-                text="NIST",
-                start=0,
-                end=4,
-            ),
-        ),
-    )
-    ledger = _FixtureExecutionLedger()
-
-    outcome = run_recorded_entity_linking(
-        representation_id="rep_fixture",
-        context_manifest_id="ctx_fixture",
-        context_manifest_digest="a" * 64,
-        context_manifest_payload={"id": "ctx_fixture"},
-        request=request,
-        linker=_FixtureLinker(error=RuntimeError("resources unavailable")),
-        ledger=ledger,
-        archive=_FixtureOutputArchive(),
-    )
-
-    assert outcome.batch is None
-    assert outcome.model_run.status is ModelRunStatus.RUNTIME_FAILED
-    assert outcome.model_run.error_message == "resources unavailable"
-    assert ledger.runs == [outcome.model_run]
-
-
-def test_recorded_worker_failure_archives_its_typed_response() -> None:
-    source = "NIST worked."
-    request = EntityLinkingInput(
-        source_segment_id="src_fixture",
-        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
-        source_text=source,
-        mentions=(
-            EntityLinkMention(
-                candidate_id="mnc_" + "1" * 24,
-                text="NIST",
-                start=0,
-                end=4,
-            ),
-        ),
-    )
-    raw_output = b'{"failure":"resources_unavailable","status":"blocked"}'
-    ledger = _FixtureExecutionLedger()
-    archive = _FixtureOutputArchive()
-
-    outcome = run_recorded_entity_linking(
-        representation_id="rep_fixture",
-        context_manifest_id="ctx_fixture",
-        context_manifest_digest="a" * 64,
-        context_manifest_payload={"id": "ctx_fixture"},
-        request=request,
-        linker=_FixtureLinker(
-            error=EntityLinkingRuntimeResponseError("Pinned resources are unavailable.", raw_output)
-        ),
-        ledger=ledger,
-        archive=archive,
-    )
-
-    assert outcome.batch is None
-    assert outcome.model_run.status is ModelRunStatus.RUNTIME_FAILED
-    assert outcome.model_run.output_digest == hashlib.sha256(raw_output).hexdigest()
-    assert archive.outputs[outcome.model_run.id] == raw_output
-
-
-def test_recorded_invalid_output_is_quarantined_with_exact_raw_bytes() -> None:
-    source = "NIST worked."
-    request = EntityLinkingInput(
-        source_segment_id="src_fixture",
-        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
-        source_text=source,
-        mentions=(
-            EntityLinkMention(
-                candidate_id="mnc_" + "1" * 24,
-                text="NIST",
-                start=0,
-                end=4,
-            ),
-        ),
-    )
-    raw_output = b'{"unexpected":"shape"}'
-    ledger = _FixtureExecutionLedger()
-    archive = _FixtureOutputArchive()
-
-    outcome = run_recorded_entity_linking(
-        representation_id="rep_fixture",
-        context_manifest_id="ctx_fixture",
-        context_manifest_digest="a" * 64,
-        context_manifest_payload={"id": "ctx_fixture"},
-        request=request,
-        linker=_FixtureLinker(error=EntityLinkingOutputError("Invalid response.", raw_output)),
-        ledger=ledger,
-        archive=archive,
-    )
-
-    assert outcome.batch is None
-    assert outcome.model_run.status is ModelRunStatus.INVALID_OUTPUT
-    assert archive.outputs[outcome.model_run.id] == raw_output
+    assert ledger.runs == [run]
+    assert run.status is status
+    assert run.started_at == started
+    if wall_seconds >= 0:
+        assert run.completed_at == observed
+        assert "observed_wall_completed_at" not in run.execution_diagnostics
+    else:
+        assert run.completed_at == started + timedelta(milliseconds=250)
+        assert run.execution_diagnostics["observed_wall_completed_at"] == observed.isoformat()
+    if error is not None:
+        assert outcome.batch is None
+        assert run.error_code == type(error).__name__
+        assert run.error_message == str(error)
+    if status is ModelRunStatus.OUTPUT_ARCHIVE_FAILED:
+        assert archive.outputs == {}
+        assert run.error_code == "OSError"
+        assert run.execution_receipt is not None
+    elif raw is None:
+        assert archive.outputs == {}
+        assert run.execution_receipt is None
+    else:
+        assert archive.outputs == {run.id: raw}
+        assert run.output_digest == hashlib.sha256(raw).hexdigest()
+        assert run.execution_receipt is not None
+        assert run.execution_receipt["output_token_probabilities"] == []
 
 
 def _candidate(index: int, text: str) -> MentionCandidate:
@@ -541,8 +498,10 @@ class _FixtureLinker:
     def __init__(self, *, raw_output: bytes = b"", error: Exception | None = None) -> None:
         self.raw_output = raw_output
         self.error = error
+        self.requests: list[EntityLinkingInput] = []
 
     def link(self, request: EntityLinkingInput) -> EntityLinkingExecution:
+        self.requests.append(request)
         if self.error is not None:
             raise self.error
         mention = request.mentions[0]

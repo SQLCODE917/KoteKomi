@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
@@ -23,12 +23,17 @@ from kotekomi_application import (
     effective_mention_candidate_ids,
     run_hybrid_mention_preview,
 )
-from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
+from kotekomi_application.context_planning import SourceSegment
+from kotekomi_application.hybrid_mention_interpretation import (
+    hybrid_source_segment_id,
+    run_recorded_mention_proposer,
+)
 from kotekomi_application.hybrid_mention_preview import (
     HybridMentionArchive,
     HybridMentionLedger,
     HybridMentionPreviewResult,
 )
+from kotekomi_application.model_run_timing import UtcModelRunClock
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
 from kotekomi_application.staged_model_extraction import (
     generation_parameters_digest,
@@ -43,6 +48,7 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     ExtractionTask,
     ModelRun,
+    ModelRunStatus,
     ParseQualityReport,
     RepresentationAnalyzability,
     Source,
@@ -55,6 +61,79 @@ from kotekomi_domain import (
 NOW = datetime(2026, 9, 1, tzinfo=UTC)
 TEXT = "Institutions\nThe European Union issued guidance."
 PARAGRAPH_TEXT = "The European Union issued guidance."
+
+
+@pytest.mark.parametrize("wall_seconds", (2, -1), ids=("forward", "rollback"))
+@pytest.mark.parametrize(
+    "failure", (None, "runtime", "archive"), ids=("response", "runtime-error", "archive-error")
+)
+def test_recorded_mention_proposer_keeps_one_coherent_run(
+    wall_seconds: int, failure: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed = NOW + timedelta(seconds=wall_seconds)
+    timestamps = iter((NOW, observed))
+
+    monotonic = iter((100.0, 100.25))
+
+    def now(_clock: UtcModelRunClock) -> datetime:
+        return next(timestamps)
+
+    def monotonic_seconds(_clock: UtcModelRunClock) -> float:
+        return next(monotonic)
+
+    monkeypatch.setattr(UtcModelRunClock, "now", now)
+    monkeypatch.setattr(UtcModelRunClock, "monotonic_seconds", monotonic_seconds)
+    ledger = FixtureLedger()
+    archive = FixtureArchive()
+    proposer = FixtureProposer(fail=failure == "runtime")
+    if failure == "archive":
+
+        def unavailable_archive(model_run_id: str, payload: bytes, expected_digest: str) -> object:
+            raise OSError("Archive unavailable")
+
+        monkeypatch.setattr(archive, "put_model_run_output", unavailable_archive)
+    request = MentionProposalInput(
+        (SourceSegment("s1", 0, len(PARAGRAPH_TEXT), PARAGRAPH_TEXT),),
+        ("geopolitical_entity", "organization"),
+    )
+
+    outcome = run_recorded_mention_proposer(
+        representation_id=ledger.bundle.representation.id,
+        context_manifest_id="ctx_fixture",
+        context_manifest_digest="a" * 64,
+        context_manifest_payload={"id": "ctx_fixture"},
+        proposal_input=request,
+        proposer=proposer,
+        ledger=ledger,
+        archive=archive,
+    )
+
+    run = outcome.model_run
+    assert proposer.inputs == [request]
+    assert ledger.model_runs == {run.id: run}
+    assert run.started_at == NOW
+    if wall_seconds >= 0:
+        assert run.completed_at == observed
+        assert "observed_wall_completed_at" not in run.execution_diagnostics
+    else:
+        assert run.completed_at == NOW + timedelta(milliseconds=250)
+        assert run.execution_diagnostics["observed_wall_completed_at"] == observed.isoformat()
+    if failure == "runtime":
+        assert run.status is ModelRunStatus.RUNTIME_FAILED
+        assert run.error_code == "RuntimeError"
+        assert run.error_message == "GLiNER unavailable"
+        assert archive.model_outputs == {}
+    elif failure == "archive":
+        assert run.status is ModelRunStatus.OUTPUT_ARCHIVE_FAILED
+        assert run.error_code == "OSError"
+        assert run.error_message == "Archive unavailable"
+        assert run.execution_receipt is not None
+        assert archive.model_outputs == {}
+    else:
+        assert run.status is ModelRunStatus.SUCCEEDED
+        assert run.execution_receipt is not None
+        assert set(archive.model_outputs) == {run.id}
+        assert run.output_digest == hashlib.sha256(archive.model_outputs[run.id]).hexdigest()
 
 
 def test_reference_markers_are_discovered_from_authoritative_characters() -> None:

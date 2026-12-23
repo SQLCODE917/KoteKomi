@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from kotekomi_adapters.llama_server_model_runtime import LlamaServerNativeConfig
 from kotekomi_adapters.openai_model_runtime import OPENAI_ENDPOINT, OPENAI_MODEL
 from kotekomi_application import BuildIdentity, EmbeddingProfile
 
@@ -32,6 +33,7 @@ MODEL_RUNTIME_CONFIG_KEYS = frozenset(
         "timeout_seconds",
         "context_tokens",
         "max_output_tokens",
+        "llama_server_native",
     }
 )
 
@@ -45,6 +47,7 @@ class ModelExecutionConfig:
     context_tokens: int
     max_output_tokens: int
     profile_name: str | None = None
+    llama_server_native: LlamaServerNativeConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -625,8 +628,13 @@ def _validated_model_runtime(
     if adapter not in MODEL_RUNTIME_ADAPTERS:
         allowed = ", ".join(MODEL_RUNTIME_ADAPTERS)
         raise ValueError(f"Model runtime adapter must be one of: {allowed}.")
+    native = runtime.get("llama_server_native")
+    if native is not None and adapter != "llama_server":
+        raise ValueError("llama_server_native requires the llama_server adapter.")
+    native_config = _llama_server_native_config(native, config_base) if native is not None else None
     return ModelExecutionConfig(
         profile_name=profile_name,
+        llama_server_native=native_config,
         adapter=adapter,
         endpoint=_string_value(runtime, "endpoint"),
         model=_string_value(runtime, "model"),
@@ -657,14 +665,31 @@ def _apply_model_runtime_overrides(
     )
     if selected_timeout <= 0 or selected_context <= 0 or selected_output <= 0:
         raise ValueError("Model runtime numeric settings must be positive.")
+    if config.llama_server_native is not None and selected_adapter != "llama_server":
+        raise ValueError("Native llama-server profile cannot override its adapter.")
     return ModelExecutionConfig(
         profile_name=config.profile_name,
+        llama_server_native=config.llama_server_native,
         adapter=selected_adapter,
         endpoint=_override_string(endpoint, config.endpoint, "model_endpoint"),
         model=_override_string(model, config.model, "model_name"),
         timeout_seconds=selected_timeout,
         context_tokens=selected_context,
         max_output_tokens=selected_output,
+    )
+
+
+def _llama_server_native_config(value: object, base: Path) -> LlamaServerNativeConfig:
+    keys = {"weights_path", "weights_sha256", "template_sha256", "build_info"}
+    if not isinstance(value, dict) or value.keys() != keys:
+        raise ValueError(f"llama_server_native must contain exactly: {', '.join(sorted(keys))}.")
+    table = cast(dict[str, object], value)
+    path = Path(_string_value(table, "weights_path")).expanduser()
+    return LlamaServerNativeConfig(
+        weights_path=(base / path).resolve(),
+        weights_sha256=_string_value(table, "weights_sha256"),
+        template_sha256=_string_value(table, "template_sha256"),
+        build_info=_string_value(table, "build_info"),
     )
 
 

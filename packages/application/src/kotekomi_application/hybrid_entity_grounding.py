@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
@@ -36,6 +35,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionCandidate,
     Referentiality,
 )
+from kotekomi_application.model_run_timing import ModelRunTiming
 
 HYBRID_ENTITY_GROUNDING_POLICY_ID = "hybrid_entity_grounding_v3"
 ENTITY_LINK_SCHEMA_ID = "entity_linking_batch_v1"
@@ -748,8 +748,7 @@ def run_recorded_entity_linking(
     )
     ledger.save_extraction_task(task)
     model_run_id = f"mrn_{uuid.uuid4().hex}"
-    started_at = datetime.now(UTC)
-    monotonic_started = time.monotonic()
+    timing = ModelRunTiming.start()
     try:
         execution = linker.link(request)
     except EntityLinkingRuntimeResponseError as error:
@@ -762,8 +761,7 @@ def run_recorded_entity_linking(
             prompt_bytes=prompt_bytes,
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
-            started_at=started_at,
-            monotonic_started=monotonic_started,
+            timing=timing,
             ledger=ledger,
             archive=archive,
         )
@@ -777,8 +775,7 @@ def run_recorded_entity_linking(
             prompt_bytes=prompt_bytes,
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
-            started_at=started_at,
-            monotonic_started=monotonic_started,
+            timing=timing,
             ledger=ledger,
             archive=archive,
         )
@@ -791,8 +788,7 @@ def run_recorded_entity_linking(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.RUNTIME_FAILED,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             error=error,
         )
         ledger.save_model_run(run)
@@ -812,8 +808,7 @@ def run_recorded_entity_linking(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.OUTPUT_ARCHIVE_FAILED,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             execution_receipt=receipt,
             error=error,
         )
@@ -827,8 +822,7 @@ def run_recorded_entity_linking(
         schema_bytes=schema_bytes,
         execution_spec_digest=execution_spec_digest,
         status=ModelRunStatus.SUCCEEDED,
-        started_at=started_at,
-        elapsed_milliseconds=_elapsed_ms(monotonic_started),
+        timing=timing,
         output_digest=output_digest,
         execution_receipt=receipt,
         outcome_metadata={
@@ -851,8 +845,7 @@ def _record_failed_entity_linking_response(
     prompt_bytes: bytes,
     schema_bytes: bytes,
     execution_spec_digest: str,
-    started_at: datetime,
-    monotonic_started: float,
+    timing: ModelRunTiming,
     ledger: EntityGroundingExecutionLedger,
     archive: EntityGroundingOutputArchive,
 ) -> RecordedEntityLinkingOutcome:
@@ -869,8 +862,7 @@ def _record_failed_entity_linking_response(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.OUTPUT_ARCHIVE_FAILED,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             execution_receipt=receipt,
             error=archive_error,
         )
@@ -883,8 +875,7 @@ def _record_failed_entity_linking_response(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.RUNTIME_FAILED,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             output_digest=output_digest,
             execution_receipt=receipt,
             error=error,
@@ -903,8 +894,7 @@ def _record_invalid_entity_linking_output(
     prompt_bytes: bytes,
     schema_bytes: bytes,
     execution_spec_digest: str,
-    started_at: datetime,
-    monotonic_started: float,
+    timing: ModelRunTiming,
     ledger: EntityGroundingExecutionLedger,
     archive: EntityGroundingOutputArchive,
 ) -> RecordedEntityLinkingOutcome:
@@ -921,8 +911,7 @@ def _record_invalid_entity_linking_output(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.OUTPUT_ARCHIVE_FAILED,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             execution_receipt=receipt,
             error=archive_error,
         )
@@ -935,8 +924,7 @@ def _record_invalid_entity_linking_output(
             schema_bytes=schema_bytes,
             execution_spec_digest=execution_spec_digest,
             status=ModelRunStatus.INVALID_OUTPUT,
-            started_at=started_at,
-            elapsed_milliseconds=_elapsed_ms(monotonic_started),
+            timing=timing,
             output_digest=output_digest,
             execution_receipt=receipt,
             error=error,
@@ -954,13 +942,13 @@ def _entity_linking_model_run(
     schema_bytes: bytes,
     execution_spec_digest: str,
     status: ModelRunStatus,
-    started_at: datetime,
-    elapsed_milliseconds: int,
+    timing: ModelRunTiming,
     output_digest: str | None = None,
     execution_receipt: dict[str, JsonValue] | None = None,
     outcome_metadata: dict[str, JsonValue] | None = None,
     error: Exception | None = None,
 ) -> ModelRun:
+    completed_at, diagnostics = timing.finish(round(identity.timeout_seconds * 1000))
     return ModelRun(
         id=model_run_id,
         extraction_task_id=task.id,
@@ -977,13 +965,9 @@ def _entity_linking_model_run(
         status=status,
         error_code=type(error).__name__ if error is not None else None,
         error_message=str(error) if error is not None else None,
-        started_at=started_at,
-        completed_at=datetime.now(UTC),
-        execution_diagnostics={
-            "elapsed_milliseconds": elapsed_milliseconds,
-            "deadline_milliseconds": round(identity.timeout_seconds * 1000),
-            "first_response_event_milliseconds": None,
-        },
+        started_at=timing.started_at,
+        completed_at=completed_at,
+        execution_diagnostics=diagnostics,
         execution_receipt=execution_receipt,
         task_metadata={"authority": "derived_diagnostic"},
         outcome_metadata=outcome_metadata or {},
@@ -1003,10 +987,6 @@ def _execution_receipt(
         "output_token_count": len(output_bytes.decode()),
         "output_token_probabilities": [],
     }
-
-
-def _elapsed_ms(started: float) -> int:
-    return round((time.monotonic() - started) * 1000)
 
 
 def _ineligible(

@@ -393,6 +393,10 @@ It also verifies the earlier paragraph checkpoint and outstanding reservation, w
 Verify the measurement trace and single fit count with the offline OpenAI, LM Studio, and context-planning suites.
 Check cache hits and misses, failure and cancellation, exact formatting identity, unchanged request guards, and independent manifest verification.
 
+Run `uv run pytest packages/pipelines/tests/test_native_llama_server_runtime.py` for the native loopback contract.
+Check exact token admission and completion, one terminal ModelRun under UTC rollback,
+Archive readback on success, and bounded diagnostics without a response body on failure.
+
 For an opt-in live test, supply `OPENAI_API_KEY` to the test process and run `uv run python -I scripts/check_openai_extraction.py`.
 The check sends one synthetic verb question for token counting and at most one generation with a 512-token admission ceiling and a 16-token output limit.
 Require the pinned model, a usage receipt and `verb_role=EVENT`.
