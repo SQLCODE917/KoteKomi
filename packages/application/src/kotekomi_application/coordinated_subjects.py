@@ -10,6 +10,7 @@ from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
     direct_dependents,
+    is_additive_coordinator,
     source_exact_range,
 )
 
@@ -100,8 +101,7 @@ def explicit_subject_group(
                     cursor += 1
                 if (
                     len(separator) != 1
-                    or separator[0].text.casefold() != "and"
-                    or separator[0].dependency_relation != "cc"
+                    or not is_additive_coordinator(separator[0])
                     or separator[0].head_token_id != noun.token_id
                 ):
                     return None

@@ -733,6 +733,12 @@ def recompose_reviewed_event(
                 artifact.source_text_sha256,
                 DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
             )
+        if not packet.matches_reviewed_source_subject(review):
+            return EventCompositionRecord.held(
+                event_id,
+                artifact.source_text_sha256,
+                DecontextualizationHoldReason.SOURCE_SUBJECT_SCOPE_UNAVAILABLE.value,
+            )
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)
         if historical is not None:
@@ -996,6 +1002,17 @@ def validate_event_proposal_acceptance(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
+        if review.source_subject_option_id is not None:
+            packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            if not packet.matches_reviewed_source_subject(review):
+                raise EventConstructionReviewError(
+                    "The proposal's source subject scope is unavailable."
+                )
 
     return validate
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 from kotekomi_application import (
@@ -12,6 +13,7 @@ from kotekomi_application import (
     IdentityOccurrenceHoldReason,
     IdentityOccurrenceProposalInput,
     IngestedGroundingCandidate,
+    SourceRange,
     accept_identity_occurrence,
     propose_identity_occurrence,
 )
@@ -21,7 +23,10 @@ from kotekomi_application.hybrid_entity_grounding import (
     EntityLinkCandidateKind,
     LinkedEntityClassEvidence,
 )
-from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
+from kotekomi_application.identity_occurrence_acceptance import (
+    SourceSubjectReviewOption,
+    propose_reviewed_identity_occurrence,
+)
 from kotekomi_domain import (
     Actor,
     Document,
@@ -189,6 +194,18 @@ def test_nil_candidate_produces_a_typed_hold() -> None:
     with pytest.raises(IdentityOccurrenceHold) as error:
         propose_identity_occurrence(candidate, _proposal(), proposal_id="pcg_proposal", now=NOW)
     assert error.value.reason is IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE
+
+
+def test_source_subject_review_cannot_propose_from_a_bare_range() -> None:
+    bare_range = SourceRange(start=0, end=4, text="Mira")
+    with pytest.raises(IdentityOccurrenceHold, match="bound review option"):
+        propose_reviewed_identity_occurrence(
+            cast(SourceSubjectReviewOption, bare_range),
+            _proposal(),
+            node_start_char=0,
+            proposal_id="pcg_unverified",
+            now=NOW,
+        )
 
 
 def test_acceptance_commits_new_identity_atomically() -> None:

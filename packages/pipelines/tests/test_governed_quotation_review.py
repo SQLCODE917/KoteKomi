@@ -33,9 +33,11 @@ from kotekomi_pipelines.ingestion_token_artifact import (
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
+from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     ChosenAnalyzer,
     dependency_analysis,
+    install_ingestion_analysis_fixtures,
     install_ingestion_fixtures,
     named_mentions,
 )
@@ -123,6 +125,191 @@ def _ingest_reporting_pdf(
         packet = journey.packet()
         events[packet.source_text[packet.trigger_start : packet.trigger_end]] = item.event_id
     return journey, events
+
+
+@pytest.mark.parametrize(
+    ("prefix", "opening", "subject", "verb", "lemma", "ending", "expected_scope"),
+    [
+        ("", "", "Volunteers", "greeted", "greet", ".", True),
+        ("Officials said ", "", "Supporters", "applauded", "applaud", ".", False),
+        (
+            "Officials said visitors arrived and ",
+            "",
+            "Supporters",
+            "applauded",
+            "applaud",
+            ".",
+            False,
+        ),
+        ("", "may", "Supporters", "applaud", "applaud", ".", False),
+        ("", "will", "Supporters", "applaud", "applaud", ".", False),
+        ("", "did not", "Supporters", "applaud", "applaud", ".", False),
+        ("", "", "Supporters", "applauded", "applaud", "?", False),
+    ],
+    ids=(
+        "independent",
+        "attributed",
+        "opaque-conjunct",
+        "modal",
+        "prospective",
+        "negated",
+        "question",
+    ),
+)
+def test_source_only_review_checks_the_whole_predicate_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
+    opening: str,
+    subject: str,
+    verb: str,
+    lemma: str,
+    ending: str,
+    expected_scope: bool,
+) -> None:
+    text = f"{prefix}{subject} {opening + ' ' if opening else ''}{verb} the visitors{ending}"
+    pdf = tmp_path / "scope.pdf"
+    pdf.write_bytes(
+        _serialize_pdf(
+            (
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                _stream(f"BT /F1 14 Tf 72 720 Td ({text}) Tj ET\n".encode()),
+            )
+        )
+    )
+
+    class Analyzer(ChosenAnalyzer):
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            predicate = 2 + len(opening.split()) + len(prefix.split())
+            rows = (
+                [("Officials", "NOUN", "nsubj", 2), ("said", "VERB", "root", 0)] if prefix else []
+            )
+            relation = "ccomp" if prefix else "root"
+            if prefix.endswith("and "):
+                relation = "conj"
+                rows += [
+                    ("visitors", "NOUN", "nsubj", 4),
+                    ("arrived", "VERB", "ccomp", 2),
+                    ("and", "CCONJ", "cc", predicate),
+                ]
+            rows += [(subject, "NOUN", "nsubj", predicate)]
+            rows += [
+                (
+                    word,
+                    "ADV" if word == "not" else "AUX",
+                    "advmod" if word == "not" else "aux",
+                    predicate,
+                )
+                for word in opening.split()
+            ]
+            rows += [
+                (verb, "VERB", relation, 2 if prefix else 0),
+                ("the", "DET", "det", predicate + 2),
+                ("visitors", "NOUN", "obj", predicate),
+                (ending, "PUNCT", "punct", predicate),
+            ]
+            analysis = dependency_analysis(request.source_text, rows, lemma)
+            return replace(
+                analysis,
+                tokens=tuple(
+                    replace(token, lemma="say") if token.text == "said" else token
+                    for token in analysis.tokens
+                ),
+            )
+
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=Analyzer(), event_verb=verb)
+    journey = Journey(tmp_path)
+    journey.prepare()
+    ingestion = journey.ingest(source_file_path=pdf)
+    assert ingestion.ingestion_code == 0 and ingestion.ingestion_run_id
+    journey.run_id = ingestion.ingestion_run_id
+    for item in ingestion.composition_records:
+        journey.event_id = item.event_id
+        reopened = _fresh_review_cli(journey, "event-packet")
+        assert reopened.returncode == 0, reopened.stderr
+        packet = json.loads(reopened.stdout)
+        if packet["trigger"]["text"] == verb:
+            break
+    else:
+        pytest.fail("The synthetic Source did not produce the target Event.")
+    assert packet["subject"]["text"] == subject and packet["candidates"] == []
+    option = packet.get("source_subject_option")
+    assert (option is not None) == expected_scope
+    before = journey.ledger.read_bytes()
+    reviewed = _fresh_review_cli(
+        journey,
+        "decide",
+        "--candidate-text",
+        subject,
+        "--candidate-start",
+        str(len(prefix)),
+        "--source-subject-option",
+        option["id"] if option else "sro_missing",
+        "--identity-kind",
+        "actor",
+        "--identity",
+        f"new:{subject}",
+        "--predicate",
+        lemma,
+        "--assertion-type",
+        "reported_observation",
+        "--source-authority",
+        "secondary",
+        "--attribution-basis",
+        "direct_document",
+        "--reviewer",
+        "operator",
+    )
+    recomposed = _fresh_review_cli(journey, "recompose")
+    if expected_scope:
+        assert reviewed.returncode == recomposed.returncode == 0, (
+            reviewed.stderr,
+            recomposed.stderr,
+        )
+        reopened = _fresh_review_cli(journey, "event-packet")
+        assert reopened.returncode == 0, reopened.stderr
+        reopened_packet = json.loads(reopened.stdout)
+        assert reopened_packet["existing_review_id"] == json.loads(reviewed.stdout)["review_id"]
+        assert reopened_packet["source_subject_option"] == option
+        assert json.loads(recomposed.stdout)["status"] == "composed"
+        (proposal,) = journey.assertion_proposals()
+        record = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        assert proposal.review_status is ReviewStatus.PENDING
+        assert (record.relation_label, record.object_value) == (lemma, "the visitors")
+        with sqlite_ledger_transaction(journey.ledger, create=False) as ledger:
+            assert len(ledger.list_identity_occurrences()) == 1 and ledger.list_assertions() == ()
+            review = ledger.get_event_construction_review_for_event(journey.event_id)
+            assert review is not None and review.source_subject_option_id == option["id"]
+        stale = journey.copy_to(tmp_path / "obsolete-option")
+        with sqlite_ledger_transaction(stale.ledger, create=False) as ledger:
+            # Represent a saved review whose proof an updated scope policy no longer offers.
+            ledger.save_event_construction_review(
+                review.model_copy(update={"source_subject_option_id": "sro_" + "0" * 24})
+            )
+        snapshot = stale.ledger.read_bytes()
+        retry = _fresh_review_cli(stale, "recompose")
+        assert retry.returncode == 0, retry.stderr
+        assert json.loads(retry.stdout)["hold_reason"] == "source_subject_scope_unavailable"
+        refused = _fresh_review_command(
+            stale,
+            "approve",
+            "--proposed-change-id",
+            proposal.id,
+            "--reviewer",
+            "operator",
+            "--canonical-predicate",
+            lemma,
+        )
+        assert refused.returncode == 2 and "source subject scope is unavailable" in refused.stderr
+        assert stale.ledger.read_bytes() == snapshot
+    else:
+        assert reviewed.returncode == 2 and "does not match this Event" in reviewed.stderr
+        assert recomposed.returncode == 2 and "no approved construction review" in recomposed.stderr
+        assert journey.ledger.read_bytes() == before
 
 
 def test_review_cli_offers_the_source_local_response_subject_omitted_at_hp1(
@@ -225,6 +412,8 @@ def test_review_cli_offers_the_source_local_response_subject_omitted_at_hp1(
         ("t20", {"part_of_speech": "PRON"}),
         ("t23", {"dependency_relation": "nsubj"}),
         ("t23", {"dependency_relation": "conj", "head_token_id": "t20"}),
+        ("t3", {"dependency_relation": "aux", "head_token_id": "t11"}),
+        ("t10", {"dependency_relation": "dep"}),
     ):
         changed = tuple(
             token.model_copy(update=update) if token.token_id == token_id else token

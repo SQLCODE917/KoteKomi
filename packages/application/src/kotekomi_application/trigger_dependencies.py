@@ -39,6 +39,10 @@ def direct_dependents(
     )
 
 
+def is_additive_coordinator(token: EventEntityLinguisticToken) -> bool:
+    return token.dependency_relation == "cc" and token.text.casefold() == "and"
+
+
 def announcement_clauses(
     head: EventEntityLinguisticToken,
     dependents: tuple[EventEntityLinguisticToken, ...],

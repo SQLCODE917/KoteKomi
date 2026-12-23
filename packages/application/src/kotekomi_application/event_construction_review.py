@@ -37,6 +37,7 @@ from kotekomi_application.coordinated_subjects import SubjectMember
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     ObjectContentCompletion,
+    has_source_subject_report_scope,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.evidence_targets import ensure_evidence_target
@@ -44,14 +45,12 @@ from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceProposalInput,
     IngestedGroundingCandidate,
+    SourceSubjectReviewOption,
     accept_identity_occurrence,
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.multiword_predicates import reviewed_action_span
-from kotekomi_application.quoted_reporting import (
-    ContinuedQuotationAttribution,
-    is_unquoted_statement,
-)
+from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import direct_dependents
@@ -81,15 +80,6 @@ class ReviewCandidateIdentity(IngestedGroundingCandidate):
         """The packet's existing display label does not constitute a decision."""
         label = self.alternatives[0].label if self.alternatives else None
         return label or self.exact_text
-
-
-@dataclass(frozen=True)
-class SourceSubjectReviewOption:
-    """One source-local Actor occurrence available only for explicit Event review."""
-
-    id: str
-    occurrence: SourceRange
-    predicate_token_id: str
 
 
 @dataclass(frozen=True)
@@ -181,6 +171,12 @@ class EventReviewPacket:
             )
         return option
 
+    def matches_reviewed_source_subject(self, review: EventConstructionReview) -> bool:
+        option = self.source_subject_option
+        return review.source_subject_option_id is None or (
+            option is not None and option.id == review.source_subject_option_id
+        )
+
 
 def _source_subject_option_id(
     packet: EventReviewPacket, occurrence: SourceRange, predicate_token_id: str
@@ -216,13 +212,14 @@ def offer_source_subject_review(
     head: EventEntityLinguisticToken,
     tokens: tuple[EventEntityLinguisticToken, ...],
 ) -> SourceSubjectReviewOption | None:
-    """Offer the verified direct supporter response without asserting an identity."""
+    """Offer one exact nominal subject of a directly reported clause for explicit review."""
     if (
         head.part_of_speech != "VERB"
-        or head.lemma.casefold() != "applaud"
         or packet.relation_label != head.lemma.casefold()
         or (head.start, head.end) != (packet.trigger_start, packet.trigger_end)
         or packet.object_start is None
+        or packet.object_end is None
+        or packet.object_text is None
         or packet.subject_members
         or packet.unsupported_coordination
         or packet.subject_name_start is not None
@@ -241,13 +238,18 @@ def offer_source_subject_review(
     (subject,) = subjects
     if (
         subject.dependency_relation != "nsubj"
-        or subject.part_of_speech != "NOUN"
-        or subject.text.casefold() not in {"supporter", "supporters"}
+        or subject.part_of_speech not in {"NOUN", "PROPN"}
         or direct_dependents(subject, tokens)
         or (subject.start, subject.end, subject.text)
         != (packet.subject_start, packet.subject_end, packet.subject_text)
         or not subject.end <= head.start < head.end <= packet.object_start
-        or not is_unquoted_statement(packet.statement_start, packet.statement_end, tokens)
+        or not has_source_subject_report_scope(
+            packet.source_text,
+            head,
+            subject,
+            SourceRange(start=packet.object_start, end=packet.object_end, text=packet.object_text),
+            tokens,
+        )
     ):
         return None
     occurrence = SourceRange(start=subject.start, end=subject.end, text=subject.text)
@@ -656,9 +658,9 @@ def record_event_construction_decision(
     if decision.source_subject_option_id is not None:
         source_subject = packet.select_source_subject_option(
             decision.source_subject_option_id, decision.exact_text, decision.candidate_start
-        ).occurrence
+        )
         if (
-            decision.candidate_end != source_subject.end
+            decision.candidate_end != source_subject.occurrence.end
             or decision.predicate != packet.relation_label
             or decision.recipient is not None
             or packet.recipient_candidate is not None
@@ -729,8 +731,8 @@ def record_event_construction_decision(
             representation_id=packet.representation_id,
             text_view_id=packet.text_view_id,
             text_view_digest=packet.text_view_digest,
-            start_char=packet.node_start_char + candidate.start,
-            end_char=packet.node_start_char + candidate.end,
+            start_char=packet.node_start_char + choice.candidate_start,
+            end_char=packet.node_start_char + choice.candidate_end,
             exact_text=choice.exact_text,
             node_id=packet.paragraph_node_id,
         )
@@ -771,6 +773,7 @@ def record_event_construction_decision(
         document_id=packet.document_id,
         evidence_target_id=occurrence.evidence_target_id,
         statement_evidence_target_id=statement_target.id,
+        source_subject_option_id=source_subject.id if source_subject is not None else None,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,
         subject_identity_kind=occurrence.identity_kind,

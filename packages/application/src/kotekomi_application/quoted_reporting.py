@@ -44,6 +44,18 @@ def is_unquoted_statement(
     return not closing
 
 
+def has_adjacent_closing_quote(
+    source_text: str, start: int, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Find a closing delimiter immediately before a separately verified unquoted clause."""
+    return any(
+        token.text in _CLOSING_QUOTES
+        and token.end <= start
+        and source_text[token.end : start].isspace()
+        for token in tokens
+    )
+
+
 def _paired_quotation(
     opening: EventEntityLinguisticToken,
     closing: EventEntityLinguisticToken,

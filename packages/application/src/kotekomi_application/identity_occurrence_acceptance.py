@@ -218,6 +218,15 @@ class IdentityOccurrenceProposalInput:
     normalization_policy: str = "utf8_identity_v1"
 
 
+@dataclass(frozen=True)
+class SourceSubjectReviewOption:
+    """Exact subject proof supplied by a verified Event review packet."""
+
+    id: str
+    occurrence: SourceRange
+    predicate_token_id: str
+
+
 def _digest(*parts: str) -> str:
     return hashlib.sha256(":".join(parts).encode()).hexdigest()
 
@@ -244,7 +253,7 @@ def propose_identity_occurrence(
 
 
 def propose_reviewed_identity_occurrence(
-    occurrence: IngestedGroundingCandidate | SourceRange,
+    occurrence: IngestedGroundingCandidate | SourceSubjectReviewOption,
     proposal: IdentityOccurrenceProposalInput,
     *,
     node_start_char: int,
@@ -252,21 +261,28 @@ def propose_reviewed_identity_occurrence(
     now: datetime,
 ) -> ProposedChange:
     """Propose the occurrence explicitly chosen at the operator review boundary."""
-    grounded = isinstance(occurrence, IngestedGroundingCandidate)
-    exact_text = occurrence.exact_text if grounded else occurrence.text
+    match occurrence:
+        case SourceSubjectReviewOption(occurrence=span):
+            start, end, exact_text = span.start, span.end, span.text
+            basis = _SOURCE_LOCAL_ACTOR
+        case IngestedGroundingCandidate(eligibility=EntityGroundingEligibilityStatus.ELIGIBLE):
+            start, end, exact_text = occurrence.start, occurrence.end, occurrence.exact_text
+            basis = "operator"
+        case _:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
+                "The operator must select one eligible source occurrence or bound review option.",
+            )
     if (
-        (grounded and occurrence.eligibility is not EntityGroundingEligibilityStatus.ELIGIBLE)
-        or proposal.exact_text != exact_text
-        or proposal.start_char != node_start_char + occurrence.start
-        or proposal.end_char != node_start_char + occurrence.end
+        proposal.exact_text != exact_text
+        or proposal.start_char != node_start_char + start
+        or proposal.end_char != node_start_char + end
     ):
         raise IdentityOccurrenceHold(
             IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
             "The operator must select one eligible source occurrence.",
         )
-    return _identity_proposal(
-        proposal, proposal_id, now, "operator" if grounded else _SOURCE_LOCAL_ACTOR
-    )
+    return _identity_proposal(proposal, proposal_id, now, basis)
 
 
 def _identity_proposal(

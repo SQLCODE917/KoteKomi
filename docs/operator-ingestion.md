@@ -233,7 +233,8 @@ uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...
 ```
 
 When the packet offers a `source_subject_option`, review the exact occurrence and statement.
-The option is currently limited to an exact `supporter` or `supporters` subject of `applaud`.
+The option requires one exact nominal subject and a complete, unqualified direct report.
+Ambiguous roles, qualified predicates and attributed clauses stay on the held route.
 If the Source supports that participant, add `--source-subject-option <sro_...>` to
 the decision, use the option's text and start, and select `--identity-kind actor`
 with `--identity new:<exact text>`. The accepted Actor is scoped to that occurrence.
