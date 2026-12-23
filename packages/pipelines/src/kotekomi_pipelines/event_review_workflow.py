@@ -38,7 +38,7 @@ from kotekomi_application import (
     select_source_grounded_constituents,
     validate_packet_bindings,
 )
-from kotekomi_application.clause_content import derive_clause_content
+from kotekomi_application.clause_content import derive_clause_content, governed_action_source_ranges
 from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
     CompositionSourceDigestMismatchError,
@@ -52,7 +52,11 @@ from kotekomi_application.decontextualization_composition import (
 )
 from kotekomi_application.event_construction_review import (
     RENEW_EVENT_CONSTRUCTION_REVIEW,
+    GovernedActionEvidence,
     RenewalValidator,
+)
+from kotekomi_application.event_entity_connections import (
+    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.event_participants import (
     bind_event_participants,
@@ -65,9 +69,13 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
-from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
+from kotekomi_application.hybrid_event_semantics import (
+    EVENT_SCOPE_UNRESOLVED,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -240,7 +248,11 @@ def build_event_review_packet(
         event_id=event_id,
     )
     return _packet_from_evidence(
-        ledger_path, ingestion_run_id, evidence, include_saved_hold=include_saved_hold
+        ledger_path,
+        ingestion_run_id,
+        evidence,
+        include_saved_hold=include_saved_hold,
+        include_governed_action_evidence=True,
     )
 
 
@@ -250,6 +262,7 @@ def _packet_from_evidence(
     evidence: _EventReviewEvidence,
     *,
     include_saved_hold: bool,
+    include_governed_action_evidence: bool = False,
     ledger: SQLiteLedgerRepository | None = None,
 ) -> EventReviewPacket:
     context = _build_event_review_context(evidence)
@@ -267,6 +280,7 @@ def _packet_from_evidence(
         context=context,
         saved_hold=saved_hold,
         ledger=ledger,
+        include_governed_action_evidence=include_governed_action_evidence,
     )
 
 
@@ -359,6 +373,87 @@ def _build_event_review_context(evidence: _EventReviewEvidence) -> _EventReviewC
     )
 
 
+def _governed_action_evidence(
+    context: _EventReviewContext,
+    object_range: SourceRange | None,
+    source_id: str,
+    repository: SQLiteLedgerRepository,
+) -> GovernedActionEvidence | None:
+    scope = context.event.scope_prerequisite
+    if scope is None or object_range is None:
+        return None
+    paragraph = context.paragraph
+    bundle = paragraph.bundle
+    if bundle is None:
+        return None
+    semantics = paragraph.stage_outputs.get("hp6_event_semantics")
+    triggers = paragraph.stage_outputs.get("hp4_event_triggers")
+    if not isinstance(semantics, HybridEventSemanticsPreview) or not isinstance(
+        triggers, HybridEventTriggerPreview
+    ):
+        return None
+    draft = next(
+        (item for item in semantics.source_grounded_events if item.id == context.event.event_id),
+        None,
+    )
+    if draft is None:
+        return None
+    target = repository.get_evidence_target(draft.mention.support_evidence_target_id)
+    trace = next((item for item in triggers.traces if item.id == scope.trace_id), None)
+    if (
+        target is None
+        or trace is None
+        or trace.stage_id != "linguistic_analysis"
+        or trace.source_segment_id != draft.source_segment_id
+    ):
+        return None
+    start = target.start_char - paragraph.node_start_char
+    end = target.end_char - paragraph.node_start_char
+    text = target.exact_text
+    if (
+        target.source_id != source_id
+        or target.document_id != bundle.representation.document_id
+        or target.representation_id != paragraph.representation_id
+        or target.text_view_id != context.view.id
+        or target.text_view_digest != context.view.content_digest
+        or target.node_ids != (paragraph.paragraph_node_id,)
+        or not 0 <= start <= object_range.start < object_range.end <= end <= len(paragraph.text)
+        or paragraph.text[start:end] != text
+        or hashlib.sha256(text.encode()).hexdigest() != scope.source_text_sha256
+    ):
+        return None
+    parsed = event_entity_linguistic_evidence_from_trace(trace, source_text=text)
+    ranges = governed_action_source_ranges(
+        source_text=text,
+        tokens=parsed.tokens,
+        governor=scope.governor,
+        action=scope.action,
+        object_range=SourceRange(
+            start=object_range.start - start, end=object_range.end - start, text=object_range.text
+        ),
+    )
+    if ranges is None:
+        return None
+    controller, clause = (
+        SourceRange(start=start + span.start, end=start + span.end, text=span.text)
+        for span in ranges
+    )
+    if (
+        not clause.start
+        <= context.event.trigger_span.start
+        < context.event.trigger_span.end
+        <= clause.end
+    ):
+        return None
+    return GovernedActionEvidence(
+        scope_prerequisite_id=scope.id,
+        support_evidence_target_id=target.id,
+        controller=controller,
+        governing_clause=clause,
+        support=SourceRange(start=start, end=end, text=text),
+    )
+
+
 def _build_event_review_packet(
     *,
     ledger_path: Path,
@@ -366,6 +461,7 @@ def _build_event_review_packet(
     context: _EventReviewContext,
     saved_hold: str | None = None,
     ledger: SQLiteLedgerRepository | None = None,
+    include_governed_action_evidence: bool = False,
 ) -> EventReviewPacket:
     """Build a packet without reloading the command's validated ingestion inputs."""
     paragraph = context.paragraph
@@ -536,6 +632,11 @@ def _build_event_review_packet(
         if document is None:
             raise EventConstructionReviewError("The selected Event has no archived Document.")
         source_id = document.source_id
+        governed_action = (
+            _governed_action_evidence(context, object_range, source_id, repository)
+            if include_governed_action_evidence
+            else None
+        )
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
     hold_reason = quotation_hold or (
@@ -608,6 +709,7 @@ def _build_event_review_packet(
         candidates=candidates,
         accepted_identity_ids=accepted,
         scope_prerequisite=event.scope_prerequisite,
+        governed_action_evidence=governed_action,
         required_decisions=(
             ()
             if event.scope_prerequisite is not None

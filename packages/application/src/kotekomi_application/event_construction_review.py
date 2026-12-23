@@ -31,6 +31,7 @@ from kotekomi_domain.models import (
     ReviewedRecipient,
     complete_action_predicate,
 )
+from pydantic import BaseModel, ConfigDict
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.coordinated_subjects import SubjectMember
@@ -79,6 +80,18 @@ class ReviewCandidateIdentity(IngestedGroundingCandidate):
         return label or self.exact_text
 
 
+class GovernedActionEvidence(BaseModel):
+    """Source evidence for review of a governed action with unresolved scope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    scope_prerequisite_id: str
+    support_evidence_target_id: str
+    controller: SourceRange
+    governing_clause: SourceRange
+    support: SourceRange
+
+
 @dataclass(frozen=True)
 class EventReviewPacket:
     """One Event's review packet assembled from stored ingestion records."""
@@ -125,6 +138,7 @@ class EventReviewPacket:
     continued_quote: ContinuedQuotationAttribution | None = None
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
     scope_prerequisite: EventScopePrerequisite | None = None
+    governed_action_evidence: GovernedActionEvidence | None = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -195,6 +209,33 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         packet.trigger_end,
         packet.source_text[packet.trigger_start : packet.trigger_end],
     )
+    if packet.governed_action_evidence is not None:
+        evidence = packet.governed_action_evidence
+        scope = packet.scope_prerequisite
+        controller, clause, support = (
+            evidence.controller,
+            evidence.governing_clause,
+            evidence.support,
+        )
+        if (
+            scope is None
+            or scope.id != evidence.scope_prerequisite_id
+            or not (
+                support.start
+                <= clause.start
+                == controller.start
+                < controller.end
+                <= packet.trigger_start
+                < packet.trigger_end
+                <= clause.end
+                <= support.end
+            )
+        ):
+            raise EventConstructionReviewError(
+                "Governed action evidence does not match the held Event."
+            )
+        for span in (controller, clause, support):
+            _check_span(packet, span.start, span.end, span.text)
     if packet.subject_start is not None and packet.subject_end is not None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")

@@ -155,6 +155,23 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     assert receipt["governor"] == {"start": 8, "end": 18, "text": "threatened"}
     assert receipt["action"] == {"start": 22, "end": 27, "text": "close"}
     assert enclosed["required_decisions"] == []
+    evidence = enclosed["governed_action_evidence"]
+    assert evidence["scope_prerequisite_id"] == receipt["id"]
+    assert evidence["controller"] == {"start": 0, "end": 7, "text": "Leaders"}
+    assert evidence["governing_clause"] == {
+        "start": 0,
+        "end": 37,
+        "text": "Leaders threatened to close the depot",
+    }
+    assert (
+        evidence["support"]["text"]
+        == enclosed["source_text"][evidence["support"]["start"] : evidence["support"]["end"]]
+    )
+    assert enclosed["statement"]["text"] == "close the depot"
+    assert enclosed["subject"]["text"] is None
+    reopened = _fresh_review_cli(journey, "event-packet")
+    assert reopened.returncode == 0, reopened.stderr
+    assert json.loads(reopened.stdout) == enclosed
 
     other = run_ingestion_workflow(
         config_path=journey.config,
@@ -278,12 +295,10 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     hp6_id = lineage["hp6_preview_id"]
     assert isinstance(hp6_id, str)
     _, hp6 = LocalArchiveStore(journey.archive).read_hybrid_event_semantics_preview(hp6_id)
-    (scope,) = (
-        draft.scope_prerequisite
-        for draft in hp6.source_grounded_events
-        if draft.id == journey.event_id
-    )
+    (draft,) = (draft for draft in hp6.source_grounded_events if draft.id == journey.event_id)
+    scope = draft.scope_prerequisite
     assert scope is not None and scope.model_dump(mode="json") == receipt
+    assert evidence["support_evidence_target_id"] == draft.mention.support_evidence_target_id
     replacement = tmp_path / "event.json"
     replacement.write_text(json.dumps(proposal.proposed_json["record"]))
     for action, extra in (("approve", ()), ("edit", ("--accepted-record-json", str(replacement)))):
@@ -337,6 +352,7 @@ def test_governed_action_requires_resolved_scope_before_event_review(
         assert opened.returncode == 0, opened.stderr
         packet = json.loads(opened.stdout)
         assert "scope_prerequisite" not in packet
+        assert "governed_action_evidence" not in packet
         candidate = next(item for item in packet["candidates"] if item["exact_text"] == name)
         review = _fresh_review_cli(
             journey,
