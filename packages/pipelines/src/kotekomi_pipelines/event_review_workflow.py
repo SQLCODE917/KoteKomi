@@ -58,6 +58,7 @@ from kotekomi_application.event_participants import (
     bind_event_participants,
     validate_reviewed_subject_occurrence,
 )
+from kotekomi_application.event_review_readiness import EventReviewReadiness, event_review_readiness
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     EvidenceValidationInput,
@@ -164,18 +165,63 @@ def _paragraph_event(
     paragraphs: Sequence[ParagraphInput], event_id: str
 ) -> tuple[ParagraphInput | None, tuple[IngestionEventInput, ...], IngestionEventInput | None]:
     for paragraph in paragraphs:
-        events = ingestion_event_inputs(
-            source_text=paragraph.text,
-            representation_id=paragraph.representation_id,
-            paragraph_node_id=paragraph.paragraph_node_id,
-            node_start_char=paragraph.node_start_char,
-            stage_outputs=paragraph.stage_outputs,
-            bundle=paragraph.bundle,
-        )
+        events = _paragraph_events(paragraph)
         event = next((item for item in events if item.event_id == event_id), None)
         if event is not None:
             return paragraph, events, event
     return None, (), None
+
+
+def _paragraph_events(paragraph: ParagraphInput) -> tuple[IngestionEventInput, ...]:
+    return ingestion_event_inputs(
+        source_text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+
+
+def paragraph_event_review_readiness(
+    ledger_path: Path, paragraph: ParagraphInput, ledger: SQLiteLedgerRepository | None = None
+) -> dict[str, EventReviewReadiness]:
+    """Project the saved Event packets with one retained analysis per paragraph."""
+    events = _paragraph_events(paragraph)
+    if not events or paragraph.context is None:
+        return {}
+    run_id = paragraph.context.ingestion_run_id
+    try:
+        artifact = _read_review_artifact(ledger_path, paragraph)
+    except FileNotFoundError:
+        return {
+            event.event_id: EventReviewReadiness(
+                run_id,
+                event.event_id,
+                "blocked",
+                EVENT_SCOPE_UNRESOLVED
+                if event.scope_prerequisite is not None
+                else "inventory_unavailable",
+            )
+            for event in events
+        }
+    with (
+        nullcontext(ledger)
+        if ledger is not None
+        else sqlite_ledger_transaction(ledger_path, create=False)
+    ) as repository:
+        return {
+            event.event_id: event_review_readiness(
+                _packet_from_evidence(
+                    ledger_path,
+                    run_id,
+                    _bind_review_evidence(paragraph, events, event, artifact),
+                    include_saved_hold=True,
+                    ledger=repository,
+                )
+            )
+            for event in events
+        }
 
 
 def build_event_review_packet(
@@ -193,6 +239,19 @@ def build_event_review_packet(
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
     )
+    return _packet_from_evidence(
+        ledger_path, ingestion_run_id, evidence, include_saved_hold=include_saved_hold
+    )
+
+
+def _packet_from_evidence(
+    ledger_path: Path,
+    ingestion_run_id: str,
+    evidence: _EventReviewEvidence,
+    *,
+    include_saved_hold: bool,
+    ledger: SQLiteLedgerRepository | None = None,
+) -> EventReviewPacket:
     context = _build_event_review_context(evidence)
     saved_hold = (
         _read_saved_hold(
@@ -207,6 +266,7 @@ def build_event_review_packet(
         ingestion_run_id=ingestion_run_id,
         context=context,
         saved_hold=saved_hold,
+        ledger=ledger,
     )
 
 
@@ -232,13 +292,27 @@ def _load_event_review_evidence(
         raise EventConstructionReviewError(
             f"Event {event_id} does not belong to ingestion run {ingestion_run_id}."
         )
-    bundle = paragraph.bundle
-    if bundle is None:
-        raise EventConstructionReviewError("The selected Event has no source bundle.")
-    artifact = load_ingestion_token_artifact(
+    return _bind_review_evidence(
+        paragraph, events, event, _read_review_artifact(ledger_path, paragraph)
+    )
+
+
+def _read_review_artifact(ledger_path: Path, paragraph: ParagraphInput) -> IngestionTokenArtifact:
+    return load_ingestion_token_artifact(
         ledger_path.parent / "token-artifacts" / f"{paragraph.paragraph_node_id}.json",
         paragraph_text=paragraph.text,
     )
+
+
+def _bind_review_evidence(
+    paragraph: ParagraphInput,
+    events: tuple[IngestionEventInput, ...],
+    event: IngestionEventInput,
+    artifact: IngestionTokenArtifact,
+) -> _EventReviewEvidence:
+    bundle = paragraph.bundle
+    if bundle is None:
+        raise EventConstructionReviewError("The selected Event has no source bundle.")
     if event.text_view_id is None:
         raise EventConstructionReviewError("The selected Event has no bound TextView.")
     if (

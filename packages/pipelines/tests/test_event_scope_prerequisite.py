@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -150,6 +153,51 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     assert receipt["governor"] == {"start": 8, "end": 18, "text": "threatened"}
     assert receipt["action"] == {"start": 22, "end": 27, "text": "close"}
     assert enclosed["required_decisions"] == []
+
+    def saved_state() -> dict[Path, str]:
+        return {
+            path: sha256(path.read_bytes()).hexdigest()
+            for path in journey.state.rglob("*")
+            if path.is_file()
+        }
+
+    state = saved_state()
+    args = ("--run", journey.run_id, "--record-type", "Event", "--format", "json")
+    queue = _fresh_review_command(journey, "list", *args)
+    assert queue.returncode == 0, queue.stderr
+    ordinary = _fresh_review_command(journey, "list", *args[2:])
+    assert ordinary.returncode == 0, ordinary.stderr
+    items = json.loads(queue.stdout)["items"]
+    plain_items = json.loads(ordinary.stdout)["items"]
+    assert {item["proposed_change_id"] for item in items} == {
+        item["proposed_change_id"] for item in plain_items
+    }
+    assert [item["event_review"]["status"] for item in items] == ["ready", "ready", "blocked"]
+    assert items[-1]["event_review"]["event_id"] == events["close"]
+    assert items[-1]["event_review"]["blocker"] == "event_scope_unresolved"
+    assert [item["proposed_change_id"] for item in items[:2]] == [
+        item["proposed_change_id"]
+        for item in plain_items
+        if item["proposed_change_id"] != items[-1]["proposed_change_id"]
+    ]
+    assert _fresh_review_command(journey, "list", *args).stdout == queue.stdout
+    viewer = subprocess.run(
+        [
+            str(Path(sys.executable).with_name("kotekomi-live-replay")),
+            "--state-root",
+            str(journey.state),
+            "--ingestion-run",
+            journey.run_id,
+            "--plain",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert viewer.returncode == 0, viewer.stderr
+    assert viewer.stdout.count("Event review: ready") == 2
+    assert "Event review: blocked (event_scope_unresolved)" in viewer.stdout
+    assert saved_state() == state
 
     before = journey.ledger.read_bytes()
     rejected = _fresh_review_cli(

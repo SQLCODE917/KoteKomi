@@ -307,6 +307,19 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
 
     with pytest.raises(EventConstructionReviewError, match="accepted occurrence"):
         decide()
+
+    def queued_quote() -> dict[str, object]:
+        queue = _fresh_review_command(journey, "list", "--run", journey.run_id, "--format", "json")
+        assert queue.returncode == 0, queue.stderr
+        (readiness,) = (
+            item["event_review"]
+            for item in json.loads(queue.stdout)["items"]
+            if item.get("event_review", {}).get("event_id") == journey.event_id
+        )
+        return readiness
+
+    if case.trigger == "build":
+        assert queued_quote()["blocker"] == "unresolved_reporter"
     with sqlite_ledger_transaction(journey.ledger) as repository:
         repository.save_actor(Actor(id="act_jamie_gade", name="Jamie Gade"))
         repository.save_evidence_target(speaker_target)
@@ -352,6 +365,8 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
                 )
             )
     historical = journey.copy_to(tmp_path / "unbound-quote") if case.trigger == "build" else None
+    if case.trigger == "build":
+        assert queued_quote()["status"] == "ready"
     base = ["--config", str(journey.config), "review"]
     event = ["--run", journey.run_id, "--event", journey.event_id]
     assert cli.main(base + ["event-packet"] + event) == 0
@@ -437,6 +452,9 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     assert composed["predicate"] == case.predicate
     assert offered["relation_label"] == case.relation_label
     proposals = journey.assertion_proposals()
+    if case.trigger == "build":
+        assert queued_quote()["status"] == "reviewed"
+        assert journey.assertion_proposals() == proposals
     retry = _fresh_review_cli(journey, "recompose")
     assert retry.returncode == 0, retry.stderr
     assert json.loads(retry.stdout) == composed
