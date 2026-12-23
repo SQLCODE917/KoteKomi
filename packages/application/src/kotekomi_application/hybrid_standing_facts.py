@@ -127,6 +127,7 @@ from kotekomi_application.semantic_proposition import (
 )
 from kotekomi_application.source_grounded_events import source_grounded_event_id
 from kotekomi_application.source_occurrences import SourceOccurrence
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
     ExecutionSetting,
@@ -137,6 +138,11 @@ from kotekomi_application.staged_model_extraction import (
     StagedExtractionLedger,
     TaskSchemaRegistry,
     run_bounded_extraction,
+)
+from kotekomi_application.standing_fact_implicit_evidence import (
+    IMPLICIT_PRODUCT_EVIDENCE_STAGE,
+    ImplicitProductEvidence,
+    implicit_product_geometry,
 )
 from kotekomi_application.trigger_dependencies import selects_subject_possessor
 
@@ -488,6 +494,16 @@ class StandingFactPlan(BaseModel):
             raise ValueError("Standing Fact changes must share one provenance activity.")
         traces_by_run: dict[str, list[ExtractionStageTrace]] = defaultdict(list)
         for trace in self.traces:
+            if trace.stage_id == IMPLICIT_PRODUCT_EVIDENCE_STAGE:
+                ImplicitProductEvidence.model_validate(trace.output)
+                if (
+                    trace.status is not ExtractionStageStatus.BLOCKED
+                    or trace.execution_record_ids
+                    or trace.diagnostics != ("scope_unresolved",)
+                ):
+                    raise ValueError(
+                        "Implicit product evidence must remain blocked and unexecuted."
+                    )
             traces_by_run[trace.trace_run_id].append(trace)
         for traces in traces_by_run.values():
             validate_extraction_stage_trace_chain(
@@ -561,6 +577,10 @@ class _SourceContext:
     event_trigger_ranges: dict[str, tuple[tuple[int, int, str], ...]]
     event_alternatives_by_trigger: dict[str, StandingFactEventAlternative]
     source_linguistic_traces: tuple[ExtractionStageTrace, ...]
+    selected_mention_ids: frozenset[str]
+    text_view_id: str
+    text_view_digest: str
+    paragraph_start_char: int
 
 
 @dataclass(frozen=True)
@@ -979,7 +999,12 @@ def run_hybrid_standing_fact_plan(
             qualification_schema,
         )
     )
-    traces = tuple(sorted((*proposal_traces, *qualification_traces), key=lambda item: item.id))
+    traces = tuple(
+        sorted(
+            (*proposal_traces, *qualification_traces, *_implicit_product_traces(context)),
+            key=lambda item: item.id,
+        )
+    )
     changes = tuple(sorted(changes_by_record_id.values(), key=lambda item: item.id))
     validate_planned_proposed_changes(changes, ledger, error_label="HP-10")
     plan = _build_plan(
@@ -1069,6 +1094,9 @@ def load_standing_fact_plan(
         or context.reference_preview_sha256 != plan.reference_preview_sha256
     ):
         raise ValueError("Standing Fact Plan mention or reference lineage is stale.")
+    implicit = tuple(t for t in plan.traces if t.stage_id == IMPLICIT_PRODUCT_EVIDENCE_STAGE)
+    if implicit and implicit != _implicit_product_traces(context):
+        raise ValueError("Standing Fact implicit product evidence is stale.")
     drafts_by_id = {draft.id: draft for draft in plan.drafts}
     for decision in plan.decisions:
         if decision.event_alternatives:
@@ -1177,30 +1205,107 @@ def _load_context(
         },
         event_alternatives_by_trigger=alternatives,
         source_linguistic_traces=tuple(
-            trace
-            for trace in hp4.traces
-            if trace.stage_id == "linguistic_analysis"
-            and trace.status is ExtractionStageStatus.COMPLETED
+            trace for trace in hp4.traces if trace.stage_id == "linguistic_analysis"
         ),
+        selected_mention_ids=frozenset(
+            effective_mention_candidate_ids(
+                mentions.boundary_decisions, mentions.boundary_adjudications
+            )
+        ),
+        text_view_id=view.id,
+        text_view_digest=view.content_digest,
+        paragraph_start_char=node.start_char,
     )
+
+
+def _implicit_product_traces(context: _SourceContext) -> tuple[ExtractionStageTrace, ...]:
+    products = {
+        i.candidate_id: i.id
+        for i in context.mentions.interpretations
+        if i.candidate_id in context.selected_mention_ids
+        and i.contextual_kind is ContextualKind.PRODUCT
+        and i.referentiality is Referentiality.SPECIFIC_ENTITY
+    }
+    traces: list[ExtractionStageTrace] = []
+    for segment in context.segments:
+        segment_id = context.segment_ids[segment.label]
+        candidates = tuple(
+            c
+            for c in context.mentions.candidates
+            if c.id in products and c.source_segment_id == segment_id
+        )
+        if not candidates:
+            continue
+        syntax = tuple(
+            t for t in context.source_linguistic_traces if t.source_segment_id == segment_id
+        )
+        if len(syntax) != 1:
+            continue
+        (trace,) = syntax
+        text = segment.exact_text
+        try:
+            linguistic = event_entity_linguistic_evidence_from_trace(trace, source_text=text)
+        except ValueError:
+            continue
+        for candidate in candidates:
+            if (
+                candidate.source_text_sha256 != linguistic.source_text_sha256
+                or text[candidate.start : candidate.end] != candidate.text
+            ):
+                continue
+            focus = SourceRange(start=candidate.start, end=candidate.end, text=candidate.text)
+            try:
+                evidence = implicit_product_geometry(
+                    text, focus, linguistic.tokens, segment.start_char
+                )
+            except ValueError:
+                continue
+            if evidence is None:
+                continue
+            traces.append(
+                build_extraction_stage_trace(
+                    trace_run_id=f"implicit_product:{candidate.id}:{trace.id}",
+                    ordinal=0,
+                    stage_id=IMPLICIT_PRODUCT_EVIDENCE_STAGE,
+                    stage_version="1",
+                    producer_id="kotekomi",
+                    source_segment_id=segment_id,
+                    source_text_sha256=linguistic.source_text_sha256,
+                    input_record_ids=tuple(
+                        sorted(
+                            (candidate.id, products[candidate.id], context.mentions.id, trace.id)
+                        )
+                    ),
+                    configuration={"status_effect": "diagnostic_only"},
+                    input_payload={
+                        "source_id": context.source_id,
+                        "document_id": context.document_id,
+                        "representation_id": context.bundle.representation.id,
+                        "paragraph_node_id": context.parent_plan.paragraph_node_id,
+                        "paragraph_start_char": context.paragraph_start_char,
+                        "text_view_id": context.text_view_id,
+                        "text_view_digest": context.text_view_digest,
+                        "mention_preview_sha256": context.mention_preview_sha256,
+                        "source_segment_policy": PARAGRAPH_SEGMENT_V3,
+                    },
+                    output_payload=cast(dict[str, JsonValue], evidence.model_dump(mode="json")),
+                    status=ExtractionStageStatus.BLOCKED,
+                    diagnostics=("scope_unresolved",),
+                )
+            )
+    return tuple(sorted(traces, key=lambda t: t.id))
 
 
 def _eligible_candidates(
     context: _SourceContext,
 ) -> dict[str, tuple[_EligibleMention, ...]]:
-    selected = set(
-        effective_mention_candidate_ids(
-            context.mentions.boundary_decisions,
-            context.mentions.boundary_adjudications,
-        )
-    )
     interpretation_by_id = {x.candidate_id: x for x in context.mentions.interpretations}
     reference_by_id = {x.candidate_id: x for x in context.references.reference_decisions}
     antecedent_by_id = context.references.antecedent_spans_by_id()
     grouped: dict[str, list[_EligibleMention]] = {}
     for candidate in context.mentions.candidates:
         interpretation = interpretation_by_id.get(candidate.id)
-        if candidate.id not in selected or interpretation is None:
+        if candidate.id not in context.selected_mention_ids or interpretation is None:
             continue
         reference = reference_by_id.get(candidate.id)
         resolved_anaphor = (
@@ -1725,7 +1830,8 @@ def _draft_linguistic_evidence(
 ) -> dict[str, EventEntityLinguisticEvidence]:
     traces_by_segment: dict[str, list[ExtractionStageTrace]] = defaultdict(list)
     for trace in context.source_linguistic_traces:
-        traces_by_segment[trace.source_segment_id].append(trace)
+        if trace.status is ExtractionStageStatus.COMPLETED:
+            traces_by_segment[trace.source_segment_id].append(trace)
     return {
         segment_id: event_entity_linguistic_evidence_from_trace(
             traces[0], source_text=_segment_by_id(context, segment_id).exact_text
