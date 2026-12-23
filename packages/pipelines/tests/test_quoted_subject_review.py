@@ -373,6 +373,41 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         == 0
     )
     cli_review = json.loads(capsys.readouterr().out)
+    if case.trigger == "step":
+        # An exact accepted subject can contradict the review's non-entity value.
+        conflict = journey.copy_to(tmp_path / "accepted-subject")
+        with sqlite_ledger_transaction(conflict.ledger) as repository:
+            approved = repository.get_event_construction_review(cli_review["id"])
+            assert approved is not None
+            repository.save_organization(Organization(id="org_public_health", name=case.subject))
+            repository.save_provenance_activity(
+                ProvenanceActivity(
+                    id="prv_reviewed_subject",
+                    activity_type="fixture_accepted_subject",
+                    agent="operator",
+                    output_ids=("org_public_health", "ioc_public_health_subject"),
+                    occurred_at=NOW,
+                )
+            )
+            repository.save_identity_occurrence(
+                IdentityOccurrence(
+                    id="ioc_public_health_subject",
+                    identity_id="org_public_health",
+                    evidence_target_id=approved.evidence_target_id,
+                    identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+                    provenance_activity_id="prv_reviewed_subject",
+                )
+            )
+        replay = _fresh_review_cli(conflict, "recompose")
+        assert replay.returncode == 0, replay.stderr
+        outcome = json.loads(replay.stdout)
+        assert outcome["status"] == "held", outcome
+        assert outcome["hold_reason"] == "unresolved_subject_identity"
+        assert outcome["assertion_id"] is None
+        assert conflict.assertion_proposals() == []
+        with sqlite_ledger_transaction(conflict.ledger) as repository:
+            assert repository.list_assertions() == ()
+            assert repository.get_event_construction_review(approved.id) == approved
 
     def unexpected_reporter_resolution(*_args: object) -> None:
         raise AssertionError("A reviewed quotation must not rediscover its reporter")

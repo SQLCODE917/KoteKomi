@@ -544,6 +544,7 @@ Replay the approved quotation in a fresh CLI process and compare the same pendin
 ProposedChange and exact Source evidence. Check that changed analysis, a missing
 occurrence, a different occurrence of the same name, and a conflicting new speaker
 decision leave the previous proposal and outcome intact.
+Check that an accepted identity on the exact quoted subject blocks the value proposal.
 Verify the collaboration quotation preserves `Public health is excited to step into these
 areas to collaborate with new and existing partners to improve health across Johnson County`,
 consumes the inventory-owned exact-role decision for the `step` Event, retains the adjacent

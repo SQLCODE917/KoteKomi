@@ -23,7 +23,6 @@ from kotekomi_application import (
 )
 from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.event_entity_reference_provider import EventEntityReferences
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
@@ -64,40 +63,30 @@ def compose_ingested_event(
     """
     if covered_by_nominal:
         return EventCompositionRecord.held(event_id, source_text_sha256, "covered_by_nominal_event")
-    if reviewed_quotation is not None:
-        # Exact quoted values need no live entity resolution. The speaker was
-        # already verified against the occurrence bound to the approved review.
+    # Review supplies the speaker for attribution, while references can still
+    # reveal a subject identity that conflicts with the reviewed literal value.
+    provider = LiveIdentityReferenceProvider(
+        repository,
+        representation_id=representation_id,
+        text_view_id=text_view_id,
+        node_start_char=node_start_char,
+    )
+    resolution = provider.resolve_references_with_diagnostics(
+        event_id, source_text, source_text_sha256
+    )
+    if not resolution.diagnostics and not resolution.references.entities and pending_identity_ids:
         resolution = ReferenceResolution(
-            references=EventEntityReferences(entities=(), subject_value_authorizations=()),
-            diagnostics=(),
+            references=resolution.references,
+            diagnostics=tuple(
+                ReferenceDiagnostic(
+                    occurrence_id=f"pending:{identity_id}",
+                    identity_id=identity_id,
+                    reason=ReferenceDiagnosticReason.AWAITING_ACCEPTANCE,
+                    detail="Identity occurrence awaits review.",
+                )
+                for identity_id in pending_identity_ids
+            ),
         )
-    else:
-        provider = LiveIdentityReferenceProvider(
-            repository,
-            representation_id=representation_id,
-            text_view_id=text_view_id,
-            node_start_char=node_start_char,
-        )
-        resolution = provider.resolve_references_with_diagnostics(
-            event_id, source_text, source_text_sha256
-        )
-        if (
-            not resolution.diagnostics
-            and not resolution.references.entities
-            and pending_identity_ids
-        ):
-            resolution = ReferenceResolution(
-                references=resolution.references,
-                diagnostics=tuple(
-                    ReferenceDiagnostic(
-                        occurrence_id=f"pending:{identity_id}",
-                        identity_id=identity_id,
-                        reason=ReferenceDiagnosticReason.AWAITING_ACCEPTANCE,
-                        detail="Identity occurrence awaits review.",
-                    )
-                    for identity_id in pending_identity_ids
-                ),
-            )
     return compose_event_from_resolution(
         event_id=event_id,
         source_text=source_text,
