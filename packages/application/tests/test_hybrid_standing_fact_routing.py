@@ -32,12 +32,15 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
     parse_standing_fact_output,
 )
 from kotekomi_application.hybrid_standing_facts import (
+    StandingFactCandidateProposition,
     StandingFactEventAlternative,
     _existing_events,  # pyright: ignore[reportPrivateUsage]
     _intersecting_trigger_ids,  # pyright: ignore[reportPrivateUsage]
+    _qualification_task_input,  # pyright: ignore[reportPrivateUsage]
     _task_input,  # pyright: ignore[reportPrivateUsage]
     admits_standing_fact_source_value_subject,
     build_standing_fact_assertion,
+    build_standing_fact_candidate_proposition,
 )
 from kotekomi_domain import AttributionBasis
 
@@ -543,6 +546,117 @@ def test_possessive_object_does_not_change_a_person_headed_subject() -> None:
     )
 
     assert standing_fact_source_hold_reasons(draft, source, linguistic_evidence=evidence) == ()
+
+
+def test_qualification_binding_distinguishes_equal_wire_inputs() -> None:
+    source = "Mira's note records exactly these figures."
+    changes = (
+        ("Mira's", "records", "these figures"),
+        ("Mira's note", "records", "these figures"),
+        ("Mira's note", "records exactly", "these figures"),
+        ("Mira's note", "records", "these figures."),
+    )
+    wire_inputs: set[bytes] = set()
+    binding_digests: set[str] = set()
+    for subject, relation, object_text in changes:
+        draft = _draft(
+            source=source,
+            subject_text=subject,
+            relation=relation,
+            relation_start=source.index(relation),
+            object_literal=object_text,
+        )
+        excerpt = build_standing_fact_proposition(draft, source, "etg_" + "a" * 24)
+        wire_inputs.add(_qualification_task_input(source, excerpt))
+        bound = build_standing_fact_candidate_proposition(
+            draft, source, {"candidate_amodei": "Actor"}
+        )
+        binding_digests.add(bound.sha256)
+        assert (
+            StandingFactCandidateProposition.model_validate_json(bound.model_dump_json()) == bound
+        )
+        for span, expected in (
+            (bound.subject, subject),
+            (bound.relation, relation),
+            (bound.object, object_text),
+        ):
+            assert (span.start, span.end, span.text) == (
+                source.index(expected),
+                source.index(expected) + len(expected),
+                expected,
+            )
+    assert len(wire_inputs) == 1
+    assert len(binding_digests) == len(changes)
+
+
+def test_qualification_binding_keeps_literal_and_actor_roles_distinct() -> None:
+    source = "Mira names Sol."
+    mira = _candidate(source, start=0, end=4)
+    sol = _candidate(source, start=11, end=14)
+    bound_roles: list[StandingFactCandidateProposition] = []
+    for subject, kind, object_selector in (
+        ("c1", StandingFactObjectKind.ENTITY, "c2"),
+        ("o1", StandingFactObjectKind.LITERAL, "o3"),
+    ):
+        draft = build_standing_fact_draft(
+            source_segment_id="seg_fixture",
+            source_text=source,
+            occurrences=source_occurrences(derive_source_copy_view(source)),
+            candidates_by_label={"c1": mira, "c2": sol},
+            proposal=StandingFactProposal(subject, "o2", kind, object_selector),
+            extraction_task_id="ext_fixture",
+            model_run_id="mrn_fixture",
+        )
+        bound_roles.append(
+            build_standing_fact_candidate_proposition(
+                draft, source, {mira.id: "Actor", sol.id: "Actor"}
+            )
+        )
+    actor, literal = bound_roles
+    assert actor.subject == literal.subject and actor.object == literal.object
+    assert (actor.subject_kind, actor.object_kind) == ("Actor", "Actor")
+    assert (literal.subject_kind, literal.object_kind) == ("literal", "literal")
+    assert actor.sha256 != literal.sha256
+
+
+def test_qualification_binding_rejects_changed_roles_and_unowned_scope() -> None:
+    source = "Mira records figures."
+    draft = _draft(
+        source=source,
+        subject_text="Mira",
+        relation="records",
+        object_literal="figures",
+        relation_start=5,
+    )
+    candidate = build_standing_fact_candidate_proposition(
+        draft, source, {"candidate_amodei": "Actor"}
+    )
+    extended = source + " Nora filed the notes."
+    assert (
+        build_standing_fact_candidate_proposition(draft, extended, {"candidate_amodei": "Actor"})
+        == candidate
+    )
+    excerpt = build_standing_fact_proposition(draft, source, "etg_" + "a" * 24)
+    assert _qualification_task_input(extended, excerpt) != _qualification_task_input(
+        source, excerpt
+    )
+    assert candidate.proposed_scope is None and candidate.verified_scope is None
+    assert "speaker" in candidate.open_judgments and "polarity" in candidate.open_judgments
+    with pytest.raises(ValueError, match="differs from exact Source"):
+        build_standing_fact_candidate_proposition(
+            draft, "Nora records figures.", {"candidate_amodei": "Actor"}
+        )
+    for field in ("proposed_scope", "verified_scope"):
+        with pytest.raises(ValueError, match=field):
+            StandingFactCandidateProposition.model_validate_json(
+                json.dumps({**candidate.model_dump(mode="json"), field: {"polarity": "affirmed"}})
+            )
+    with pytest.raises(ValueError, match="ordered and disjoint"):
+        StandingFactCandidateProposition.model_validate_json(
+            json.dumps(
+                {**candidate.model_dump(mode="json"), "object": candidate.relation.model_dump()}
+            )
+        )
 
 
 def _draft(
