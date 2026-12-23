@@ -819,13 +819,15 @@ def run_bounded_extraction(
         extraction_input.prompt_bytes,
         schema.canonical_schema_bytes,
     )
-    rendered_input = _compose_task_input(rendered_context, extraction_input.task_local_input)
+    rendered_input = render_bounded_extraction_input(
+        rendered_context, extraction_input.task_local_input
+    )
     _validate_execution_spec(execution_spec, manifest, rendered_input, schema)
     if model_runtime.configured_identity != execution_spec.model_identity:
         raise ValueError("Model runtime configured identity does not match the execution spec.")
     model_run_clock = clock or UtcModelRunClock()
     deadline_milliseconds = _deadline_milliseconds(model_runtime.task_deadline_seconds)
-    task = _extraction_task(extraction_input, manifest)
+    task = build_bounded_extraction_task(extraction_input, manifest)
     model_run_id = model_run_id_factory.new_model_run_id()
     timing = ModelRunTiming.start(model_run_clock)
     started_at = timing.started_at
@@ -1629,9 +1631,10 @@ def run_bounded_extraction(
     return BoundedExtractionOutcome(task, run, batch_commit.outcome, verified_hypotheses)
 
 
-def _extraction_task(
+def build_bounded_extraction_task(
     extraction_input: BoundedExtractionInput, manifest: ContextManifest
 ) -> ExtractionTask:
+    """Build the immutable task used for dispatch and for receipt verification."""
     fingerprint_payload: dict[str, JsonValue] = {
         "task_type": extraction_input.task_type,
         "source_id": extraction_input.source_id,
@@ -1676,7 +1679,7 @@ def bounded_extraction_task_fingerprint(
     manifest: ContextManifest,
 ) -> str:
     """Return the exact immutable task identity without running the model."""
-    return _extraction_task(extraction_input, manifest).task_fingerprint
+    return build_bounded_extraction_task(extraction_input, manifest).task_fingerprint
 
 
 def _model_run(
@@ -2608,7 +2611,7 @@ def _manifest_payload(
     return payload
 
 
-def _compose_task_input(rendered_context: bytes, task_local_input: bytes) -> bytes:
+def render_bounded_extraction_input(rendered_context: bytes, task_local_input: bytes) -> bytes:
     if not task_local_input:
         return rendered_context
     return rendered_context + b"\n\n[task]\n" + task_local_input

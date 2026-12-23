@@ -44,9 +44,19 @@ from kotekomi_application import (
     hybrid_pipeline_policy_manifest_from_bytes,
 )
 from kotekomi_application.context_planning import load_context_manifest
+from kotekomi_application.extraction_stage_trace import (
+    ExtractionStageTrace,
+    _payload_sha256,  # pyright: ignore[reportPrivateUsage]
+    _trace_id,  # pyright: ignore[reportPrivateUsage]
+    extraction_stage_trace_from_json,
+)
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactDisposition,
     StandingFactHoldReason,
+    StandingFactPlan,
+    _content_id,  # pyright: ignore[reportPrivateUsage]
+    canonical_standing_fact_plan_bytes,
+    load_standing_fact_plan,
     standing_fact_plan_from_bytes,
 )
 from kotekomi_application.ingestion_inspection import (
@@ -66,6 +76,7 @@ from kotekomi_domain import (
     IngestionRunStatus,
     ModelRunStatus,
 )
+from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines.cli import ingest_user_file, main
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
@@ -260,12 +271,18 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
                 reply,
                 raw_output=(
                     b"fact: o1-o2 | o3-o5 | literal | o6-o7\n"
+                    b"fact: o1-o2 | o3-o5 | literal | o6\n"
                     b"fact: o9 | o10-o13 | literal | o13-o15\n"
                     b"fact: o17 | o18 | literal | o19-o20"
                 ),
             )
         if task.task_type == "hybrid_standing_fact_qualification":
             qualification_inputs[task.rendered_input_digest] = task.rendered_input
+            if (
+                b'complete_proposition_json: "The plan is available at River."'
+                in task.rendered_input
+            ):
+                return replace(reply, raw_output=b"malformed qualification")
             if (
                 b'complete_proposition_json: "supporters applauded the decision."'
                 in task.rendered_input
@@ -304,7 +321,11 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     encoded = archive.read_standing_fact_plan(stage.output_id)
     plan = standing_fact_plan_from_bytes(encoded)
     drafts = {draft.id: draft for draft in plan.drafts}
-    decisions = {drafts[decision.draft_id].relation_label: decision for decision in plan.decisions}
+    decisions = {
+        drafts[decision.draft_id].relation_label: decision
+        for decision in plan.decisions
+        if drafts[decision.draft_id].object_text != "River"
+    }
     held = decisions['called the project "a']
     assert held.disposition is StandingFactDisposition.HELD
     assert set(held.reason_codes) == {
@@ -328,6 +349,24 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
+        assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+        (failed,) = tuple(
+            decision
+            for decision in plan.decisions
+            if drafts[decision.draft_id].object_text == "River"
+        )
+        assert failed.reason_codes == (StandingFactHoldReason.QUALIFICATION_MISSING,)
+        assert failed.qualification_id is None and failed.proposed_change_ids == ()
+        (failed_trace,) = tuple(
+            item
+            for item in plan.traces
+            if item.stage_id == "hybrid_standing_fact_qualification"
+            and failed.draft_id in item.input_record_ids
+        )
+        assert failed_trace.stage_version == "2"
+        assert failed_trace.output["qualification"] is None
+        failed_run = ledger.get_model_run(failed_trace.execution_record_ids[1])
+        assert failed_run is not None and failed_run.status is ModelRunStatus.INVALID_OUTPUT
         (trace,) = tuple(
             item
             for item in plan.traces
@@ -370,6 +409,7 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
         assert rendered_task.decode() == trace.input["rendered_task"]
         assert qualification_inputs[rendered_digest].endswith(b"\n\n[task]\n" + rendered_task)
         assert hashlib.sha256(qualification_inputs[rendered_digest]).hexdigest() == rendered_digest
+        _assert_bound_qualification_rejects_rehashed_receipts(plan, failed_trace, ledger, archive)
         assert ingestion.ingestion_change_set_id is not None
         changes = ledger.list_proposed_changes()
         (event,) = [x for x in changes if x.proposed_json["record_type"] == "Event"]
@@ -442,6 +482,86 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     (outcome,) = json.loads(capsys.readouterr().out)["events"]
     assert outcome["status"] == "held"
     assert outcome["hold_reason"] == "assertion_inputs_unavailable"
+
+
+def _assert_bound_qualification_rejects_rehashed_receipts(
+    plan: StandingFactPlan,
+    trace: ExtractionStageTrace,
+    ledger: SQLiteLedgerRepository,
+    archive: LocalArchiveStore,
+) -> None:
+    def reseal(original: ExtractionStageTrace, edits: dict[str, JsonValue]) -> ExtractionStageTrace:
+        payload = cast(dict[str, JsonValue], original.model_dump(mode="json", exclude={"id"}))
+        payload.update(edits)
+        return extraction_stage_trace_from_json({"id": _trace_id(payload), **payload})
+
+    def refuse(payload: dict[str, JsonValue], expected: str) -> None:
+        altered = StandingFactPlan.model_validate_json(
+            json.dumps({"id": _content_id("sfp", payload), **payload})
+        )
+        encoded = canonical_standing_fact_plan_bytes(altered)
+        archive.put_standing_fact_plan(altered, encoded, hashlib.sha256(encoded).hexdigest())
+        with pytest.raises(ValueError, match=expected):
+            load_standing_fact_plan(altered.id, ledger, archive)
+
+    (challenger,) = tuple(t for t in plan.traces if trace.id in t.parent_trace_ids)
+    retained = tuple(t for t in plan.traces if t.id not in {trace.id, challenger.id})
+    response_without_binding = {
+        key: value
+        for key, value in trace.input.items()
+        if key not in {"candidate_proposition", "candidate_proposition_sha256"}
+    }
+    candidate = trace.input["candidate_proposition"]
+    assert isinstance(candidate, dict)
+    subject = candidate["subject"]
+    assert isinstance(subject, dict) and subject["start"] == 0
+    # JSON booleans must not pass as integer coordinates even though False == 0 in Python.
+    malformed = cast(
+        dict[str, JsonValue],
+        {
+            **trace.input,
+            "candidate_proposition": {**candidate, "subject": {**subject, "start": False}},
+        },
+    )
+    for edits, input_payload, expected in (
+        (
+            {"stage_version": "1"},
+            response_without_binding,
+            "version differs from its ExtractionTask",
+        ),
+        (
+            {"stage_id": "hybrid_standing_fact_proposal"},
+            response_without_binding,
+            "must cover the recorded attempts",
+        ),
+        ({}, malformed, "differs from its Source or draft"),
+    ):
+        edits = cast(dict[str, JsonValue], edits)
+        edited = reseal(
+            trace,
+            {
+                **edits,
+                "input": input_payload,
+                "input_sha256": _payload_sha256(input_payload),
+            },
+        )
+        child = reseal(challenger, {"parent_trace_ids": [edited.id]})
+        retagged = tuple(sorted((*retained, edited, child), key=lambda item: item.id))
+        payload = plan.model_dump(mode="json", exclude={"id"})
+        payload["traces"] = [item.model_dump(mode="json") for item in retagged]
+        refuse(payload, expected)
+
+    task_id, run_id = trace.execution_record_ids
+    payload = plan.model_dump(mode="json", exclude={"id"})
+    payload["traces"] = [item.model_dump(mode="json") for item in retained]
+    payload["extraction_task_ids"] = [item for item in plan.extraction_task_ids if item != task_id]
+    payload["model_run_ids"] = [item for item in plan.model_run_ids if item != run_id]
+    payload["propositions"] = [
+        item.model_dump(mode="json")
+        for item in plan.propositions
+        if item.subject_record_id != candidate["draft_id"]
+    ]
+    refuse(payload, "must cover the recorded attempts")
 
 
 @pytest.mark.parametrize("relocated", [False, True], ids=["same-path", "relocated"])
