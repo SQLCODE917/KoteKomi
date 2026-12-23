@@ -245,6 +245,7 @@ from kotekomi_pipelines.event_attribution_stage_local import (
     load_event_attribution_manifest,
     submit_event_attribution,
 )
+from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
 from kotekomi_pipelines.hybrid_document_ingestion import (
     HybridDocumentIngestionInput,
     run_hybrid_document_ingestion,
@@ -3903,6 +3904,9 @@ def run_next_review_decision(
                 canonical_predicate=canonical_predicate,
                 accepted_record_json=accepted_record_json,
                 dry_run=dry_run,
+                validate_acceptance=validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
             ),
             ledger_repository,
         )
@@ -3995,6 +3999,9 @@ def _drain_review_queue_with_item_transactions(
                         reason=drain_input.reason,
                         canonical_predicate=drain_input.canonical_predicate,
                         accepted_record_json=drain_input.accepted_record_json,
+                        validate_acceptance=validate_event_proposal_acceptance(
+                            config.ledger_path, config.archive_path, ledger_repository
+                        ),
                     ),
                     ledger_repository,
                 )
@@ -4792,6 +4799,9 @@ def approve_reviewed_proposed_change(
                 reviewer=reviewer,
                 reviewed_at=datetime.now(UTC),
                 canonical_predicate=canonical_predicate,
+                validate_acceptance=validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
             ),
             ledger_repository,
         )
@@ -4845,6 +4855,9 @@ def edit_reviewed_proposed_change(
                 reviewed_at=datetime.now(UTC),
                 accepted_record_json=accepted_record_json,
                 canonical_predicate=canonical_predicate,
+                validate_acceptance=validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
             ),
             ledger_repository,
         )

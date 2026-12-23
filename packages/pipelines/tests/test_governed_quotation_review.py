@@ -14,11 +14,11 @@ from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_application import (
     LinguisticAnalysis,
     LinguisticAnalysisInput,
-    ReviewProposedChangeInput,
     record_event_construction_decision,
 )
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
-from kotekomi_application.proposed_change_review import approve_proposed_change
+from kotekomi_domain import AssertionStatus
+from kotekomi_pipelines.event_review_workflow import _upsert_assertion_proposal
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -28,7 +28,10 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     named_mentions,
 )
 from packages.pipelines.tests.test_operator_journey import NOW, Journey
-from packages.pipelines.tests.test_quoted_subject_review import _fresh_review_cli
+from packages.pipelines.tests.test_quoted_subject_review import (
+    _fresh_review_cli,
+    _fresh_review_command,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "source_files" / "event-standing-routing.pdf"
 SUBJECTS = ("officials", "supporters")
@@ -174,13 +177,18 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
         assert repository.list_assertions() == ()
 
     historical = journey.copy_to(tmp_path / "historical-review")
+    approval = _fresh_review_command(
+        historical,
+        "approve",
+        "--proposed-change-id",
+        ordinary_proposal.id,
+        "--reviewer",
+        "operator",
+        "--canonical-predicate",
+        "applaud",
+    )
+    assert approval.returncode == 0, approval.stderr
     with sqlite_ledger_transaction(historical.ledger) as repository:
-        approve_proposed_change(
-            ReviewProposedChangeInput(
-                ordinary_proposal.id, "operator", NOW, canonical_predicate="applaud"
-            ),
-            repository,
-        )
         # Retain the approved review a pre-fix operator could record from the truncated packet.
         legacy_packet = replace(packet, hold_reason=None)
         legacy_review = record_event_construction_decision(
@@ -198,6 +206,20 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
         )
         accepted = repository.list_assertions()
         assert len(accepted) == 1
+        # Keep a byte-faithful legacy proposal with the old speaker/topic-only roles.
+        legacy_assertion = accepted[0].model_copy(
+            update={
+                "id": "ast_legacy_characterization",
+                "status": AssertionStatus.PROPOSED,
+                "subject_entity_id": legacy_review.subject_identity_id,
+                "predicate": "call",
+                "object_value": "the project",
+                "evidence_target_ids": (legacy_statement.id,),
+            }
+        )
+        legacy_proposal = _upsert_assertion_proposal(
+            legacy_assertion, legacy_review, repository, NOW
+        )
     outcome = historical.state / "composition-outcomes" / f"{historical.event_id}.json"
     saved = historical.ledger.read_bytes(), outcome.read_bytes()
     held = _fresh_review_cli(historical, "recompose")
@@ -207,3 +229,51 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
     assert result["hold_reason"] == "unrepresented_governed_quotation"
     assert _fresh_review_cli(historical, "recompose").stdout == held.stdout
     assert (historical.ledger.read_bytes(), outcome.read_bytes()) == saved
+
+    corrected_json = historical.root / "edited-record.json"
+    corrected_json.write_text(
+        legacy_assertion.model_copy(
+            update={"object_value": 'the project "a fresh start"'}
+        ).model_dump_json()
+    )
+    for action, options in (
+        ("approve", ("--proposed-change-id", legacy_proposal.id)),
+        (
+            "edit",
+            (
+                "--proposed-change-id",
+                legacy_proposal.id,
+                "--accepted-record-json",
+                str(corrected_json),
+            ),
+        ),
+        ("run-next", ("--decision", "approve", "--record-type", "Assertion")),
+        (
+            "drain",
+            (
+                "--decision",
+                "edit",
+                "--record-type",
+                "Assertion",
+                "--accepted-record-json",
+                str(corrected_json),
+                "--limit",
+                "1",
+                "--format",
+                "json",
+            ),
+        ),
+    ):
+        refused = _fresh_review_command(
+            historical, action, "--reviewer", "operator", "--canonical-predicate", "call", *options
+        )
+        if action == "drain":
+            assert refused.returncode == 0, refused.stderr
+            summary = json.loads(refused.stdout)
+            assert (
+                summary["executed_count"] == 0 and summary["stopped_reason"] == "validation_failed"
+            )
+            assert "omits a governed quotation" in summary["error_message"]
+        else:
+            assert refused.returncode == 2 and "omits a governed quotation" in refused.stderr
+        assert (historical.ledger.read_bytes(), outcome.read_bytes()) == saved

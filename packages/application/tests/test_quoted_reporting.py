@@ -177,7 +177,7 @@ def test_mismatched_quote_marks_stay_outside_the_direct_quotation_route() -> Non
         source_text=source,
         reporting_head=tokens[5],
         tokens=tokens,
-        represented_object=None,
+        represented_object=SourceRange(start=0, end=tokens[4].end, text=source[: tokens[4].end]),
     )
 
 
@@ -201,7 +201,38 @@ def test_incomplete_quote_uses_the_reporting_triggers_own_boundary() -> None:
         source_text=source,
         reporting_head=tokens[1],
         tokens=tokens,
-        represented_object=None,
+        represented_object=SourceRange(
+            start=tokens[4].start, end=len(source), text=source[tokens[4].start :]
+        ),
+    )
+
+
+def test_matching_outer_marks_do_not_certify_a_competing_inner_delimiter() -> None:
+    source = '"The plan "worked" said Jamie Gade.'
+    tokens = _simple_tokens(
+        source,
+        (
+            ('"', '"', "PUNCT", "punct", 5),
+            ("The", "the", "DET", "det", 3),
+            ("plan", "plan", "NOUN", "nsubj", 5),
+            ('"', '"', "PUNCT", "punct", 5),
+            ("worked", "work", "VERB", "ccomp", 7),
+            ('"', '"', "PUNCT", "punct", 5),
+            ("said", "say", "VERB", "root", None),
+            ("Jamie", "Jamie", "PROPN", "nsubj", 7),
+            ("Gade", "Gade", "PROPN", "flat", 8),
+            (".", ".", "PUNCT", "punct", 7),
+        ),
+    )
+    assert (
+        quoted_reporting_arguments(source_text=source, reporting_head=tokens[6], tokens=tokens)
+        is None
+    )
+    assert has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[6],
+        tokens=tokens,
+        represented_object=SourceRange(start=0, end=tokens[5].end, text=source[: tokens[5].end]),
     )
 
 

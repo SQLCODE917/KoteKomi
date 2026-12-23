@@ -531,6 +531,8 @@ Run `uv run pytest packages/pipelines/tests/test_governed_quotation_review.py` f
 checked-in routing PDF. Verify that review holds the report with an omitted governed
 quotation, a fresh recomposition leaves older state intact, and the different-trigger
 report still proposes its complete statement.
+Check that direct and queued acceptance reject an older partial proposal without changing
+its Ledger record.
 Verify the adjacent later quotation preserves the complete `build upon` subject and object,
 inherits only one immediately preceding direct-quotation carrier, and blocks intervening
 narration with

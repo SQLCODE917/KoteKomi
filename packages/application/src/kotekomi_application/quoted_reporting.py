@@ -23,6 +23,24 @@ _QUOTE_PAIRS = {
 _CLOSING_QUOTES = frozenset(_QUOTE_PAIRS.values())
 
 
+def _paired_quotation(
+    opening: EventEntityLinguisticToken,
+    closing: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Require one complete pair and leave competing same-delimiter quotes held."""
+    return (
+        _QUOTE_PAIRS.get(opening.text) == closing.text
+        and opening.end < closing.start
+        and not any(
+            opening.end <= token.start
+            and token.end <= closing.start
+            and token.text in {opening.text, closing.text}
+            for token in tokens
+        )
+    )
+
+
 class QuotedReportingArguments(BaseModel):
     """One reporting predicate's exact speaker and quoted content."""
 
@@ -83,12 +101,21 @@ def has_unrepresented_governed_quotation(
             and last.end <= token.start
             and not source_text[last.end : token.start].strip()
         )
-        if not (opening or closing or first.text in _QUOTE_PAIRS or last.text in _CLOSING_QUOTES):
+        if first.text in _QUOTE_PAIRS:
+            opening = (*opening, first)
+        if last.text in _CLOSING_QUOTES:
+            closing = (last, *closing)
+        if not opening and not closing:
             continue
-        start = min((first.start, *(token.start for token in opening)))
-        end = max((last.end, *(token.end for token in closing)))
+        if (
+            len(opening) != 1
+            or len(closing) != 1
+            or not _paired_quotation(opening[0], closing[0], branch)
+        ):
+            return True
         if represented_object is None or not (
-            represented_object.start <= start and end <= represented_object.end
+            represented_object.start <= opening[0].start
+            and closing[0].end <= represented_object.end
         ):
             return True
     return False
@@ -138,9 +165,8 @@ def quoted_reporting_arguments(
     quotation_tokens = tuple(
         sorted((by_id[token_id] for token_id in quotation_ids), key=lambda token: token.start)
     )
-    if (
-        len(quotation_tokens) < 3
-        or _QUOTE_PAIRS.get(quotation_tokens[0].text) != quotation_tokens[-1].text
+    if len(quotation_tokens) < 3 or not _paired_quotation(
+        quotation_tokens[0], quotation_tokens[-1], quotation_tokens
     ):
         return None
     quotation = _range(source_text, quotation_ids, by_id)
