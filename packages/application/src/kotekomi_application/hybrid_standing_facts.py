@@ -51,6 +51,10 @@ from kotekomi_application.context_planning import (
     source_copy_view,
     verify_context_manifest,
 )
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticEvidence,
+    event_entity_linguistic_evidence_from_trace,
+)
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     validate_evidence_target_record,
@@ -134,6 +138,7 @@ from kotekomi_application.staged_model_extraction import (
     TaskSchemaRegistry,
     run_bounded_extraction,
 )
+from kotekomi_application.trigger_dependencies import selects_subject_possessor
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
 HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v6"
@@ -168,6 +173,7 @@ class StandingFactHoldReason(StrEnum):
     RELATION_OVERLAPS_MENTION = "relation_overlaps_mention"
     SEMANTICALLY_UNSUPPORTED = "semantically_unsupported"
     SOURCE_SPAN_MISMATCH = "source_span_mismatch"
+    SUBJECT_IS_POSSESSIVE_MODIFIER = "subject_is_possessive_modifier"
 
 
 class StandingFactPlanStatus(StrEnum):
@@ -554,6 +560,7 @@ class _SourceContext:
     segment_ids: dict[str, str]
     event_trigger_ranges: dict[str, tuple[tuple[int, int, str], ...]]
     event_alternatives_by_trigger: dict[str, StandingFactEventAlternative]
+    source_linguistic_traces: tuple[ExtractionStageTrace, ...]
 
 
 @dataclass(frozen=True)
@@ -722,8 +729,15 @@ def run_hybrid_standing_fact_plan(
         item.candidate.id: item for values in candidates_by_segment.values() for item in values
     }
     matching_triggers = {draft.id: _draft_trigger_ids(draft, context) for draft in drafts}
+    linguistic_evidence = _draft_linguistic_evidence(context, drafts)
     deterministic_reasons = {
-        draft.id: _hold_reasons(draft, context, candidates_by_segment, matching_triggers[draft.id])
+        draft.id: _hold_reasons(
+            draft,
+            context,
+            candidates_by_segment,
+            matching_triggers[draft.id],
+            linguistic_evidence.get(draft.source_segment_id),
+        )
         for draft in drafts
     }
     eligible_drafts = tuple(draft for draft in drafts if not deterministic_reasons[draft.id])
@@ -1162,6 +1176,12 @@ def _load_context(
             segment_id: tuple(sorted(values)) for segment_id, values in event_trigger_ranges.items()
         },
         event_alternatives_by_trigger=alternatives,
+        source_linguistic_traces=tuple(
+            trace
+            for trace in hp4.traces
+            if trace.stage_id == "linguistic_analysis"
+            and trace.status is ExtractionStageStatus.COMPLETED
+        ),
     )
 
 
@@ -1700,17 +1720,34 @@ def _semantic_hold_reasons(
     return tuple(sorted(reasons, key=lambda item: item.value))
 
 
+def _draft_linguistic_evidence(
+    context: _SourceContext, drafts: tuple[StandingFactDraft, ...]
+) -> dict[str, EventEntityLinguisticEvidence]:
+    traces_by_segment: dict[str, list[ExtractionStageTrace]] = defaultdict(list)
+    for trace in context.source_linguistic_traces:
+        traces_by_segment[trace.source_segment_id].append(trace)
+    return {
+        segment_id: event_entity_linguistic_evidence_from_trace(
+            traces[0], source_text=_segment_by_id(context, segment_id).exact_text
+        )
+        for segment_id in {draft.source_segment_id for draft in drafts}
+        if len(traces := traces_by_segment[segment_id]) == 1
+    }
+
+
 def _hold_reasons(
     draft: StandingFactDraft,
     context: _SourceContext,
     candidates_by_segment: dict[str, tuple[_EligibleMention, ...]],
     trigger_ids: tuple[str, ...],
+    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
     segment = _segment_by_id(context, draft.source_segment_id)
     return _standing_fact_source_hold_reasons(
         draft,
         segment.exact_text,
         trigger_ids=trigger_ids,
+        linguistic_evidence=linguistic_evidence,
         mention_ranges=tuple(
             (item.candidate.start, item.candidate.end, item.candidate.id)
             for item in candidates_by_segment.get(draft.source_segment_id, ())
@@ -1757,6 +1794,7 @@ def standing_fact_source_hold_reasons(
     *,
     event_trigger_ranges: tuple[tuple[int, int, str], ...] = (),
     mention_ranges: tuple[tuple[int, int, str], ...] = (),
+    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
     """Apply only source and identity checks before independent semantic qualification."""
     return _standing_fact_source_hold_reasons(
@@ -1764,6 +1802,7 @@ def standing_fact_source_hold_reasons(
         source_text,
         trigger_ids=_intersecting_trigger_ids(draft, event_trigger_ranges),
         mention_ranges=mention_ranges,
+        linguistic_evidence=linguistic_evidence,
     )
 
 
@@ -1773,6 +1812,7 @@ def _standing_fact_source_hold_reasons(
     *,
     trigger_ids: tuple[str, ...],
     mention_ranges: tuple[tuple[int, int, str], ...],
+    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
     reasons: set[StandingFactHoldReason] = set()
     if draft.subject_label.startswith("c") and draft.subject_candidate_id is None:
@@ -1838,6 +1878,20 @@ def _standing_fact_source_hold_reasons(
         reasons.add(StandingFactHoldReason.RELATION_OVERLAPS_MENTION)
     if trigger_ids:
         reasons.add(StandingFactHoldReason.EVENT_ROUTE_REQUIRED)
+    if not reasons and linguistic_evidence is not None:
+        if (
+            linguistic_evidence.source_segment_id != draft.source_segment_id
+            or linguistic_evidence.source_text_sha256
+            != hashlib.sha256(source_text.encode()).hexdigest()
+        ):
+            raise ValueError("Standing Fact linguistic evidence differs from its Source segment.")
+        assert draft.subject_start is not None and draft.subject_end is not None
+        if selects_subject_possessor(
+            linguistic_evidence.tokens,
+            predicate_bounds=(draft.relation_start, draft.relation_end),
+            selected_bounds=(draft.subject_start, draft.subject_end),
+        ):
+            reasons.add(StandingFactHoldReason.SUBJECT_IS_POSSESSIVE_MODIFIER)
     return tuple(sorted(reasons, key=lambda item: item.value))
 
 

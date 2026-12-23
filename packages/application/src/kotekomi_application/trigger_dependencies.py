@@ -39,6 +39,50 @@ def direct_dependents(
     )
 
 
+def selects_subject_possessor(
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    predicate_bounds: tuple[int, int],
+    selected_bounds: tuple[int, int],
+) -> bool:
+    """Prove that an exact selection contains only the possessor of a simple subject."""
+    predicate = trigger_head_token(*predicate_bounds, tokens)
+    if (
+        predicate is None
+        or (predicate.start, predicate.end) != predicate_bounds
+        or predicate.part_of_speech != "VERB"
+        or predicate.dependency_relation != "root"
+        or predicate.head_token_id is not None
+    ):
+        return False
+    sentence = tuple(token for token in tokens if token.sentence_id == predicate.sentence_id)
+    children = children_by_head(sentence)
+    subjects = [
+        token
+        for token in children.get(predicate.token_id, ())
+        if token.dependency_relation == "nsubj"
+    ]
+    if len(subjects) != 1 or subjects[0].part_of_speech not in {"NOUN", "PROPN"}:
+        return False
+    subject = subjects[0]
+    modifiers = children.get(subject.token_id, ())
+    if any(token.dependency_relation in {"cc", "conj", "appos"} for token in modifiers):
+        return False
+    start, end = selected_bounds
+    possessors = [
+        token
+        for token in modifiers
+        if token.dependency_relation == "nmod:poss" and start <= token.start < token.end <= end
+    ]
+    if len(possessors) != 1 or start < subject.end and subject.start < end:
+        return False
+    selected = tuple(token for token in sentence if start <= token.start < token.end <= end)
+    if not selected or (selected[0].start, selected[-1].end) != selected_bounds:
+        return False
+    possessor = dependency_subtree(possessors[0], children)
+    return all(token in possessor for token in selected)
+
+
 def announcement_clauses(
     head: EventEntityLinguisticToken,
     dependents: tuple[EventEntityLinguisticToken, ...],
