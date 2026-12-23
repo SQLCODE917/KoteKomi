@@ -11,6 +11,7 @@ from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import LinguisticAnalysis, LinguisticAnalysisInput
 from kotekomi_application.event_participants import matches_reviewed_event
+from kotekomi_application.event_review_readiness import event_review_readiness
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.proposed_change_review import (
     ReviewProposedChangeInput,
@@ -102,6 +103,20 @@ def test_review_recipient(
     }
     assert packet["object"]["text"] == "a letter"
     assert packet["statement"]["text"] == "Maya gave Atlas a letter"
+    offered = j.packet()
+    assert event_review_readiness(offered).status == "ready"
+    subject_only = tuple(candidate for candidate in offered.candidates if candidate.subject_role)
+    assert event_review_readiness(replace(offered, candidates=subject_only)).blocker == (
+        "recipient_identity_unavailable"
+    )
+    (recipient_option,) = (
+        candidate for candidate in offered.candidates if not candidate.subject_role
+    )
+    ambiguous = replace(offered, candidates=(*offered.candidates, recipient_option))
+    assert event_review_readiness(ambiguous).blocker == "recipient_identity_unavailable"
+    assert event_review_readiness(replace(offered, required_decisions=())).blocker == (
+        "review_decisions_unavailable"
+    )
     args = [
         "--candidate-text",
         "Maya",
@@ -135,6 +150,7 @@ def test_review_recipient(
             x for x in ledger.list_proposed_changes() if x.proposed_json["record_type"] == "Event"
         )
     receipt = command("decide", *args, *other)
+    assert event_review_readiness(j.packet()).status == "reviewed"
     assert command("decide", *args, *other) == receipt
     command("decide", *args, *other[:-1], "new:Other", expected=2)
 

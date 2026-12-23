@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.candidate_wiki import build_candidate_knowledge_view, plan_candidate_wiki
 from kotekomi_application.event_participants import matches_reviewed_event
+from kotekomi_application.event_review_readiness import event_review_readiness
 from kotekomi_application.ledger_retrieval import (
     build_ledger_exact_lexical_representation,
     build_ledger_retrieval_units,
@@ -209,6 +211,13 @@ def test_joint_review(
         if candidate["subject_role"]
     ] == [(name, text.index(name), text.index(name) + len(name)) for name in names]
     assert packet["statement"]["text"] == text[:-1]
+    if verb == "welcomed":
+        offered = j.packet()
+        assert event_review_readiness(offered).status == "ready"
+        candidates = tuple(item for item in offered.candidates if item.exact_text != names[1])
+        assert event_review_readiness(replace(offered, candidates=candidates)).blocker == (
+            "unresolved_subject_identity"
+        )
     assert packet["trigger"]["text"] == ("progress" if verb == "made" else verb)
     if verb in ("led", "made"):
         assert packet["predicate_candidate"] == {

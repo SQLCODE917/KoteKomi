@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol, cast
@@ -26,6 +27,8 @@ from kotekomi_domain import (
     Source,
 )
 from kotekomi_domain.models import JsonValue
+
+from kotekomi_application.event_review_readiness import EventReviewReadiness
 
 REVIEW_RECORD_TYPE_ORDER = {
     "Organization": 0,
@@ -80,6 +83,7 @@ class ReviewQueueInput:
     record_type: str | None = None
     source_id: str | None = None
     document_id: str | None = None
+    proposed_change_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,7 @@ class ReviewQueueItem:
     model_name: str | None
     prompt_id: str | None
     created_at: datetime
+    event_review: EventReviewReadiness | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +256,11 @@ def list_review_queue(
     items = tuple(
         _queue_item(proposed_change)
         for proposed_change in ledger_repository.list_proposed_changes()
-        if proposed_change.review_status is review_input.review_status
+        if (
+            review_input.proposed_change_ids is None
+            or proposed_change.id in review_input.proposed_change_ids
+        )
+        and proposed_change.review_status is review_input.review_status
         and _matches_optional_filter(
             _proposal_record_type(proposed_change),
             review_input.record_type,
@@ -260,6 +269,26 @@ def list_review_queue(
         and _matches_optional_filter(proposed_change.document_id, review_input.document_id)
     )
     return ReviewQueueResult(items=tuple(sorted(items, key=_queue_sort_key)))
+
+
+def with_event_review_readiness(
+    queue: ReviewQueueResult, readiness_by_proposal: Mapping[str, EventReviewReadiness]
+) -> ReviewQueueResult:
+    items = (
+        replace(item, event_review=readiness_by_proposal.get(item.proposed_change_id))
+        for item in queue.items
+    )
+    return ReviewQueueResult(
+        items=tuple(
+            sorted(
+                items,
+                key=lambda item: (
+                    REVIEW_RECORD_TYPE_ORDER[item.record_type],
+                    item.event_review is None or item.event_review.status != "ready",
+                ),
+            )
+        )
+    )
 
 
 def get_review_next(
@@ -487,6 +516,7 @@ def _review_queue_item_to_json(item: ReviewQueueItem | None) -> dict[str, JsonVa
         "model_name": item.model_name,
         "prompt_id": item.prompt_id,
         "created_at": item.created_at.isoformat(),
+        **({"event_review": asdict(item.event_review)} if item.event_review is not None else {}),
     }
 
 

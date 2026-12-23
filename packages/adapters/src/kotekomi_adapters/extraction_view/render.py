@@ -130,12 +130,15 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             )
         )
     for item in profile.events:
+        review = item.review_readiness
         entries["hp6_event_semantics"].append(
             (
                 item.trigger_span,
-                f"Event · {item.trigger_span.text}",
+                f"Event · {item.trigger_span.text}"
+                + (f" · review {review.status}" if review else ""),
                 f'Proposed Event: {item.event_id}\nHead: "{item.head_text}"\n'
-                f"Type: {item.trigger_label}",
+                f"Type: {item.trigger_label}"
+                + (f"\nEvent review: {review.label}" if review else ""),
                 (),
             )
         )

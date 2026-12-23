@@ -164,6 +164,15 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
     quote_start = packet.source_text.index('"a fresh start"')
     assert quote_start > packet.trigger_end
     before = journey.ledger.read_bytes()
+    queue = _fresh_review_command(journey, "list", "--run", journey.run_id, "--format", "json")
+    assert queue.returncode == 0, queue.stderr
+    (readiness,) = (
+        item["event_review"]
+        for item in json.loads(queue.stdout)["items"]
+        if item.get("event_review", {}).get("event_id") == journey.event_id
+    )
+    assert readiness["status"] == "blocked"
+    assert readiness["blocker"] == report["hold_reason"]
     review = decide("officials", report, "call")
     if review.returncode == 0:
         attempted = _fresh_review_cli(journey, "recompose")

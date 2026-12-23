@@ -48,12 +48,14 @@ class QuotedSubjectDecision:
     reviewer: str
 
 
-def _subject(packet: EventReviewPacket, text: str, start: int) -> SourceRange:
-    end = start + len(text)
+def offered_quoted_subject(packet: EventReviewPacket) -> SourceRange | None:
+    """Return the exact subject the continued-quotation route can review."""
+    start, end, text = packet.subject_start, packet.subject_end, packet.subject_text
     if (
         packet.continued_quote is None
-        or packet.subject_text != text
-        or (packet.subject_start, packet.subject_end) != (start, end)
+        or start is None
+        or end is None
+        or not text
         or not text.strip()
         or packet.unsupported_coordination
         or packet.subject_members
@@ -64,8 +66,15 @@ def _subject(packet: EventReviewPacket, text: str, start: int) -> SourceRange:
         < end
         <= packet.continued_quote.continuation.end
     ):
-        raise EventConstructionReviewError("Choose the exact offered quoted subject value.")
+        return None
     return SourceRange(start=start, end=end, text=text)
+
+
+def _subject(packet: EventReviewPacket, text: str, start: int) -> SourceRange:
+    span = offered_quoted_subject(packet)
+    if span is None or span.text != text or span.start != start:
+        raise EventConstructionReviewError("Choose the exact offered quoted subject value.")
+    return span
 
 
 def _matches(packet: EventReviewPacket, target: EvidenceTarget | None, span: SourceRange) -> bool:

@@ -23,6 +23,7 @@ from kotekomi_application.context_planning import (
     SourceSegment,
     paragraph_source_segments,
 )
+from kotekomi_application.event_review_readiness import EventReviewReadiness
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
     HybridParagraphReceipt,
@@ -124,6 +125,7 @@ class EventAnnotation:
     trigger_span: Span
     trigger_label: str
     head_text: str
+    review_readiness: EventReviewReadiness | None = None
 
 
 @dataclass(frozen=True)

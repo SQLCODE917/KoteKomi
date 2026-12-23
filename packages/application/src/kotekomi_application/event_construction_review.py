@@ -145,11 +145,7 @@ class EventReviewPacket:
 
     def select_candidate(self, text: str, start: int | None) -> ReviewCandidateIdentity:
         """Select one offered occurrence without relying on candidate order."""
-        matches = [
-            item
-            for item in self.candidates
-            if item.exact_text == text and (start is None or item.start == start)
-        ]
+        matches = self._matching_candidates(text, start)
         if not matches:
             position = "" if start is None else f" at paragraph start {start}"
             raise EventConstructionReviewError(f"No review candidate matches {text!r}{position}.")
@@ -158,6 +154,23 @@ class EventReviewPacket:
                 raise AmbiguousReviewCandidate(f"Repeated candidate {text!r}.")
             raise EventConstructionReviewError("Multiple candidates share the same text and start.")
         return matches[0]
+
+    def has_unambiguous_candidate(self, text: str, start: int) -> bool:
+        return len(self._matching_candidates(text, start)) == 1
+
+    @property
+    def has_recipient_option(self) -> bool:
+        roles = self.recipient_candidate
+        return roles is not None and self.has_unambiguous_candidate(
+            roles.name.text, roles.name.start
+        )
+
+    def _matching_candidates(self, text: str, start: int | None) -> list[ReviewCandidateIdentity]:
+        return [
+            item
+            for item in self.candidates
+            if item.exact_text == text and (start is None or item.start == start)
+        ]
 
 
 def packet_source_digest(packet: EventReviewPacket) -> str:

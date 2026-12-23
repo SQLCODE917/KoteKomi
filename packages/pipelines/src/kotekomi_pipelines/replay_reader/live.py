@@ -55,6 +55,7 @@ from kotekomi_application.inspection_session import InspectionSession
 from kotekomi_domain import IngestionRun
 
 from kotekomi_pipelines.config import PipelineConfig, load_config
+from kotekomi_pipelines.event_review_workflow import paragraph_event_review_readiness
 from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
     load_selected_ingestion_paragraphs,
@@ -143,6 +144,9 @@ def create_inspection_session(
         context=context,
         artifacts_port=InspectionArtifactLoader(archive),
         composition_source=composition_source if show_composition else None,
+        review_source=partial(paragraph_event_review_readiness, ledger_path)
+        if show_composition
+        else None,
     )
 
 

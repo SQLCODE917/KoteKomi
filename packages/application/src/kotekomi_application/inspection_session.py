@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from threading import Event
 
 from kotekomi_domain import DocumentRepresentationBundle
 
+from kotekomi_application.event_review_readiness import EventReviewReadiness
 from kotekomi_application.hybrid_document_orchestration import HybridParagraphStageRecord
 from kotekomi_application.ingestion_inspection import (
     STAGE_ORDER,
@@ -50,6 +51,7 @@ class InspectionSession:
         composition_source: (
             Callable[[tuple[str, ...]], tuple[CompositionAnnotation, ...]] | None
         ) = None,
+        review_source: Callable[[ParagraphInput], Mapping[str, EventReviewReadiness]] | None = None,
     ) -> None:
         self._artifact_port = artifacts_port
         self._source = source
@@ -57,6 +59,7 @@ class InspectionSession:
         self._on_snapshot = on_snapshot
         self._select_ordinal = select_ordinal
         self._composition_source = composition_source
+        self._review_source = review_source
         self._artifacts: tuple[ArtifactHandle, ...] = ()
         self._bundle: DocumentRepresentationBundle | None = None
         self._outputs: dict[int, dict[str, object]] = {}
@@ -159,6 +162,7 @@ class InspectionSession:
         gap_reasons: tuple[str, ...] = (),
         *,
         phase_records: tuple[HybridParagraphStageRecord, ...] = (),
+        saved_paragraph: ParagraphInput | None = None,
     ) -> None:
         try:
             profile = build_profile(
@@ -175,6 +179,15 @@ class InspectionSession:
                 artifacts=tuple(a for a in self._artifacts if a.stage in outputs),
                 composition=self._composition_annotations(profile),
             )
+            if saved_paragraph is not None and self._review_source is not None and profile.events:
+                readiness = self._review_source(saved_paragraph)
+                profile = replace(
+                    profile,
+                    events=tuple(
+                        replace(event, review_readiness=readiness.get(event.event_id))
+                        for event in profile.events
+                    ),
+                )
             snapshot = ParagraphSnapshot(
                 ordinal, total, profile, status, context=self._context, gap_reasons=gap_reasons
             )
@@ -280,4 +293,5 @@ class InspectionSession:
                 paragraph.status,
                 paragraph.gap_reasons,
                 phase_records=paragraph.phase_records,
+                saved_paragraph=paragraph,
             )

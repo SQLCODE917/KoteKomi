@@ -209,6 +209,7 @@ from kotekomi_application.candidate_wiki import (
     select_candidate_ingestion,
     select_candidate_ingestions,
 )
+from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
 )
@@ -216,6 +217,7 @@ from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
 )
+from kotekomi_application.review_queue_packet import with_event_review_readiness
 from kotekomi_briefing import MarkdownBriefingRenderer
 from kotekomi_domain import (
     AssertionStatus,
@@ -245,7 +247,10 @@ from kotekomi_pipelines.event_attribution_stage_local import (
     load_event_attribution_manifest,
     submit_event_attribution,
 )
-from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+from kotekomi_pipelines.event_review_workflow import (
+    paragraph_event_review_readiness,
+    validate_event_proposal_acceptance,
+)
 from kotekomi_pipelines.hybrid_document_ingestion import (
     HybridDocumentIngestionInput,
     run_hybrid_document_ingestion,
@@ -256,7 +261,10 @@ from kotekomi_pipelines.ingestion_composition_inspection import (
     composition_inspection_to_json,
     inspect_composition_outcomes,
 )
-from kotekomi_pipelines.ingestion_run_inputs import inspection_archive_root
+from kotekomi_pipelines.ingestion_run_inputs import (
+    inspection_archive_root,
+    load_ingestion_run_inputs,
+)
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.managed_llama_server import (
     ManagedLlamaServerConfig,
@@ -737,6 +745,7 @@ def main(argv: list[str] | None = None) -> int:
             source_id=args.source_id,
             document_id=args.document_id,
             output_format=args.output_format,
+            ingestion_run_id=args.ingestion_run_id,
         )
 
     if args.command == "review" and args.review_command == "next":
@@ -1525,6 +1534,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="text",
     )
     list_parser.add_argument("--ledger-path", type=Path, default=None)
+    list_parser.add_argument(
+        "--run",
+        dest="ingestion_run_id",
+        help="Limit the queue to this saved ingestion run and show its Event review readiness.",
+    )
     next_parser = review_subparsers.add_parser(
         "next",
         help="Show the next ProposedChange review packet.",
@@ -3813,17 +3827,53 @@ def list_reviewed_proposed_changes(
     source_id: str | None,
     document_id: str | None,
     output_format: str,
+    ingestion_run_id: str | None = None,
 ) -> int:
-    with sqlite_ledger_transaction(config.ledger_path) as ledger_repository:
+    if ingestion_run_id is not None and not config.ledger_path.is_file():
+        raise ValueError("A saved ingestion queue requires an existing Ledger.")
+    with sqlite_ledger_transaction(
+        config.ledger_path, create=ingestion_run_id is None
+    ) as ledger_repository:
+        paragraphs = ()
+        run_proposal_ids = None
+        if ingestion_run_id is not None:
+            paragraphs = load_ingestion_run_inputs(
+                config.ledger_path,
+                config.archive_path,
+                ingestion_run_id=ingestion_run_id,
+                ledger=ledger_repository,
+            )
+            run = ledger_repository.get_ingestion_run(ingestion_run_id)
+            assert run is not None and run.ingestion_change_set_id is not None
+            change_set = ledger_repository.get_ingestion_change_set(run.ingestion_change_set_id)
+            assert change_set is not None
+            run_proposal_ids = frozenset(change_set.proposed_change_ids)
         result = list_review_queue(
             ReviewQueueInput(
                 review_status=ReviewStatus(review_status),
                 record_type=record_type,
                 source_id=source_id,
                 document_id=document_id,
+                proposed_change_ids=run_proposal_ids,
             ),
             ledger_repository,
         )
+        if paragraphs and any(item.record_type == "Event" for item in result.items):
+            readiness_by_label = {
+                source_grounded_event_record_id(event_id): state
+                for paragraph in paragraphs
+                for event_id, state in paragraph_event_review_readiness(
+                    config.ledger_path, paragraph, ledger_repository
+                ).items()
+            }
+            result = with_event_review_readiness(
+                result,
+                {
+                    item.proposed_change_id: readiness_by_label[item.stable_label]
+                    for item in result.items
+                    if item.record_type == "Event" and item.stable_label in readiness_by_label
+                },
+            )
 
     if output_format == "json":
         print(json.dumps(review_queue_result_to_json(result), indent=2, sort_keys=True))
@@ -3838,6 +3888,11 @@ def list_reviewed_proposed_changes(
             f"{item.proposed_change_id} | {item.review_status.value} | {item.record_type} | "
             f"{item.stable_label} | {item.source_id or '-'} | {item.document_id or '-'} | "
             f"{item.model_name or '-'} | {item.created_at.isoformat()}"
+            + (
+                f" | Event review: {item.event_review.label}"
+                if item.event_review is not None
+                else ""
+            )
         )
     return 0
 
