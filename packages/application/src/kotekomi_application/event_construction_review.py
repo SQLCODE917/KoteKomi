@@ -38,6 +38,7 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     ObjectContentCompletion,
 )
+from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.evidence_targets import ensure_evidence_target
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
@@ -47,9 +48,13 @@ from kotekomi_application.identity_occurrence_acceptance import (
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.multiword_predicates import reviewed_action_span
-from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
+from kotekomi_application.quoted_reporting import (
+    ContinuedQuotationAttribution,
+    is_unquoted_statement,
+)
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import direct_dependents
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
 
@@ -76,6 +81,15 @@ class ReviewCandidateIdentity(IngestedGroundingCandidate):
         """The packet's existing display label does not constitute a decision."""
         label = self.alternatives[0].label if self.alternatives else None
         return label or self.exact_text
+
+
+@dataclass(frozen=True)
+class SourceSubjectReviewOption:
+    """One source-local Actor occurrence available only for explicit Event review."""
+
+    id: str
+    occurrence: SourceRange
+    predicate_token_id: str
 
 
 @dataclass(frozen=True)
@@ -123,6 +137,7 @@ class EventReviewPacket:
     recipient_candidate: RecipientArguments | None = None
     continued_quote: ContinuedQuotationAttribution | None = None
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
+    source_subject_option: SourceSubjectReviewOption | None = None
 
     @property
     def suggested_predicate(self) -> str | None:
@@ -150,6 +165,95 @@ class EventReviewPacket:
                 raise AmbiguousReviewCandidate(f"Repeated candidate {text!r}.")
             raise EventConstructionReviewError("Multiple candidates share the same text and start.")
         return matches[0]
+
+    def select_source_subject_option(
+        self, option_id: str, text: str, start: int | None
+    ) -> SourceSubjectReviewOption:
+        option = self.source_subject_option
+        if option is None or (
+            option.id != option_id
+            or option.occurrence.text != text
+            or option.occurrence.start != start
+        ):
+            raise EventConstructionReviewError(
+                "The source subject option does not match this Event, occurrence or analysis. "
+                "Reload the event packet."
+            )
+        return option
+
+
+def _source_subject_option_id(
+    packet: EventReviewPacket, occurrence: SourceRange, predicate_token_id: str
+) -> str:
+    binding = (
+        packet.ingestion_run_id,
+        packet.event_id,
+        packet.source_id,
+        packet.document_id,
+        packet.paragraph_node_id,
+        packet.representation_id,
+        packet.text_view_id,
+        packet.text_view_digest,
+        packet.source_text_sha256,
+        packet.token_artifact_sha256,
+        packet.node_start_char,
+        packet.statement_start,
+        packet.statement_end,
+        packet.trigger_start,
+        packet.trigger_end,
+        predicate_token_id,
+        packet.relation_label,
+        occurrence.start,
+        occurrence.end,
+        occurrence.text,
+    )
+    digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
+    return "sro_" + digest[:24]
+
+
+def offer_source_subject_review(
+    packet: EventReviewPacket,
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> SourceSubjectReviewOption | None:
+    """Offer the verified direct supporter response without asserting an identity."""
+    if (
+        head.part_of_speech != "VERB"
+        or head.lemma.casefold() != "applaud"
+        or packet.relation_label != head.lemma.casefold()
+        or (head.start, head.end) != (packet.trigger_start, packet.trigger_end)
+        or packet.object_start is None
+        or packet.subject_members
+        or packet.unsupported_coordination
+        or packet.subject_name_start is not None
+        or packet.recipient_candidate is not None
+        or packet.continued_quote is not None
+        or any(candidate.subject_role for candidate in packet.candidates)
+    ):
+        return None
+    subjects = tuple(
+        token
+        for token in direct_dependents(head, tokens)
+        if token.dependency_relation in {"nsubj", "nsubj:pass", "csubj"}
+    )
+    if len(subjects) != 1:
+        return None
+    (subject,) = subjects
+    if (
+        subject.dependency_relation != "nsubj"
+        or subject.part_of_speech != "NOUN"
+        or subject.text.casefold() not in {"supporter", "supporters"}
+        or direct_dependents(subject, tokens)
+        or (subject.start, subject.end, subject.text)
+        != (packet.subject_start, packet.subject_end, packet.subject_text)
+        or not subject.end <= head.start < head.end <= packet.object_start
+        or not is_unquoted_statement(packet.statement_start, packet.statement_end, tokens)
+    ):
+        return None
+    occurrence = SourceRange(start=subject.start, end=subject.end, text=subject.text)
+    return SourceSubjectReviewOption(
+        _source_subject_option_id(packet, occurrence, head.token_id), occurrence, head.token_id
+    )
 
 
 def packet_source_digest(packet: EventReviewPacket) -> str:
@@ -304,6 +408,19 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         )
     for candidate in packet.candidates:
         _check_span(packet, candidate.start, candidate.end, candidate.exact_text)
+    option = packet.source_subject_option
+    if option is not None:
+        occurrence = option.occurrence
+        if (
+            (occurrence.start, occurrence.end, occurrence.text)
+            != (packet.subject_start, packet.subject_end, packet.subject_text)
+            or not packet.statement_start
+            <= occurrence.start
+            < occurrence.end
+            <= packet.statement_end
+            or option.id != _source_subject_option_id(packet, occurrence, option.predicate_token_id)
+        ):
+            raise EventConstructionReviewError("The source subject option has an invalid binding.")
 
 
 @dataclass(frozen=True)
@@ -330,6 +447,7 @@ class EventConstructionDecisionInput(ParticipantDecision):
     reviewer: str
     additional_subjects: tuple[ParticipantDecision, ...] = ()
     recipient: ParticipantDecision | None = None
+    source_subject_option_id: str | None = None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -356,6 +474,11 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             "paragraph_node_id": packet.paragraph_node_id,
             "source_text_sha256": packet.source_text_sha256,
             **(choices[0] if len(choices) == 1 else {"subjects": choices}),
+            **(
+                {"source_subject_option_id": decision.source_subject_option_id}
+                if decision.source_subject_option_id is not None
+                else {}
+            ),
             **(
                 {"recipient": payload_for(decision.recipient), "object": packet.object_text}
                 if decision.recipient
@@ -529,8 +652,24 @@ def record_event_construction_decision(
         raise EventConstructionReviewError("The coordinated subject cannot be reviewed safely.")
     if len(choices) != (len(packet.subject_members) or 1):
         raise EventConstructionReviewError("Choose one occurrence for each named subject.")
+    source_subject = None
+    if decision.source_subject_option_id is not None:
+        source_subject = packet.select_source_subject_option(
+            decision.source_subject_option_id, decision.exact_text, decision.candidate_start
+        ).occurrence
+        if (
+            decision.candidate_end != source_subject.end
+            or decision.predicate != packet.relation_label
+            or decision.recipient is not None
+            or packet.recipient_candidate is not None
+            or decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        ):
+            raise EventConstructionReviewError(
+                "Review the source subject with its exact reported Event predicate."
+            )
     candidates: list[ReviewCandidateIdentity] = []
-    for index, choice in enumerate(choices):
+    for index, choice in enumerate(choices if source_subject is None else ()):
         candidate = packet.select_candidate(choice.exact_text, choice.candidate_start)
         if candidate.end != choice.candidate_end:
             raise EventConstructionReviewError(
@@ -574,8 +713,9 @@ def record_event_construction_decision(
     if existing is not None:
         return existing
 
+    reviewed_occurrences = (source_subject,) if source_subject is not None else tuple(candidates)
     occurrences: list[IdentityOccurrence] = []
-    for index, (choice, candidate) in enumerate(zip(choices, candidates, strict=True)):
+    for index, (choice, candidate) in enumerate(zip(choices, reviewed_occurrences, strict=True)):
         proposal_digest = (
             digest if index == 0 else hashlib.sha256(f"{digest}:{index}".encode()).hexdigest()
         )
@@ -591,7 +731,7 @@ def record_event_construction_decision(
             text_view_digest=packet.text_view_digest,
             start_char=packet.node_start_char + candidate.start,
             end_char=packet.node_start_char + candidate.end,
-            exact_text=candidate.exact_text,
+            exact_text=choice.exact_text,
             node_id=packet.paragraph_node_id,
         )
         proposal = propose_reviewed_identity_occurrence(

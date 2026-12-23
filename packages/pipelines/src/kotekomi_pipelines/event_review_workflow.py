@@ -53,6 +53,7 @@ from kotekomi_application.decontextualization_composition import (
 from kotekomi_application.event_construction_review import (
     RENEW_EVENT_CONSTRUCTION_REVIEW,
     RenewalValidator,
+    offer_source_subject_review,
 )
 from kotekomi_application.event_participants import (
     bind_event_participants,
@@ -540,6 +541,10 @@ def _build_event_review_packet(
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
     )
+    if head is not None and preview_hold is None and inventory.exact_arguments is None:
+        packet = replace(
+            packet, source_subject_option=offer_source_subject_review(packet, head, artifact.tokens)
+        )
     validate_packet_bindings(packet)
     if packet.continued_quote is not None:
         return replace(
