@@ -8,12 +8,16 @@ from kotekomi_domain import DocumentRepresentationBundle
 from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    EventScopePrerequisite,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
     event_trigger_paragraph_ranges,
 )
 from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
+from kotekomi_application.source_grounded_events import replay_event_scope_prerequisite
 from kotekomi_application.source_ranges import SourceRange
 
 
@@ -30,6 +34,9 @@ class IngestionEventInput(BaseModel):
     trigger: SourceRange
     trigger_head: SourceRange
     trigger_label: str = Field(min_length=1)
+    scope_prerequisite: EventScopePrerequisite | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def trigger_span(self) -> SourceRange:
@@ -117,6 +124,12 @@ def ingestion_event_inputs(
                 trigger=expression,
                 trigger_head=head,
                 trigger_label=trigger.event_type_label,
+                scope_prerequisite=replay_event_scope_prerequisite(
+                    event,
+                    trigger,
+                    segments[event.source_segment_id].exact_text,
+                    trigger_preview.traces,
+                ),
             )
         )
     return tuple(inputs)

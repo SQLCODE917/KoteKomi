@@ -167,6 +167,8 @@ from kotekomi_application.semantic_proposition import (
 )
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
+    derive_event_scope_prerequisite,
+    replay_event_scope_prerequisite,
     validate_source_grounded_event,
 )
 from kotekomi_application.source_occurrences import SourceOccurrence
@@ -1221,6 +1223,12 @@ def load_hybrid_event_semantics_with_trigger(
             build_source_grounded_event(source_event),
             evidence_by_id,
         )
+        replay_event_scope_prerequisite(
+            source_event,
+            trigger,
+            evidence_by_id[source_event.mention.support_evidence_target_id].exact_text,
+            parent.traces,
+        )
     return preview, parent
 
 
@@ -1395,6 +1403,9 @@ def _build_source_grounded_events(
                 head_evidence_target_id=head_target.id,
                 expression_evidence_target_id=expression_target.id,
                 support_evidence_target_id=segment.support_target.id,
+                scope_prerequisite=derive_event_scope_prerequisite(
+                    trigger, segment.segment.exact_text, context.parent.traces
+                ),
             )
         )
     return (

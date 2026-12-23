@@ -142,6 +142,7 @@ def record_quoted_subject_decision(
     validate_renewal: RenewalValidator | None = None,
 ) -> EventConstructionReview:
     validate_packet_bindings(packet)
+    packet.require_resolved_scope()
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A quoted review requires a predicate and a reviewer.")
     span = _subject(packet, decision.text, decision.start)

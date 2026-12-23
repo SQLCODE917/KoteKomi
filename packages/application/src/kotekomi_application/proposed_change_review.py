@@ -541,6 +541,8 @@ def approve_proposed_change(
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
+    if review_input.validate_acceptance is not None:
+        review_input.validate_acceptance(proposed_change)
     record_type = _proposal_record_type(proposed_change)
     provenance_activity_id = deterministic_review_provenance_activity_id(
         proposed_change_id=proposed_change.id,
@@ -560,7 +562,6 @@ def approve_proposed_change(
         provenance_activity_id,
         review_input.reviewed_at,
         ledger_repository,
-        validate_acceptance=review_input.validate_acceptance,
     )
     provenance_activity = ProvenanceActivity(
         id=provenance_activity_id,
@@ -687,6 +688,8 @@ def edit_proposed_change(
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
+    if review_input.validate_acceptance is not None:
+        review_input.validate_acceptance(proposed_change)
     record_type = _proposal_record_type(proposed_change)
     if review_input.accepted_record_json is None:
         raise ValueError("Edited ProposedChange requires accepted_record_json.")
@@ -709,7 +712,6 @@ def edit_proposed_change(
         provenance_activity_id,
         review_input.reviewed_at,
         ledger_repository,
-        validate_acceptance=review_input.validate_acceptance,
     )
     provenance_activity = ProvenanceActivity(
         id=provenance_activity_id,
@@ -962,13 +964,9 @@ def _prepared_assertion_evidence_links(
     provenance_id: str,
     reviewed_at: datetime,
     ledger_repository: ProposedChangeReviewLedger,
-    *,
-    validate_acceptance: ProposalAcceptanceValidator | None = None,
 ) -> tuple[AssertionEvidenceLink, ...]:
     if not isinstance(accepted_record, Assertion):
         return ()
-    if validate_acceptance is not None:
-        validate_acceptance(proposed_change)
     specifications = proposed_change.proposed_json.get("evidence_links")
     if specifications is None:
         if not accepted_record.source_ids:

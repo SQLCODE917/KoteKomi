@@ -39,6 +39,7 @@ from kotekomi_application.decontextualization_composition import (
     ObjectContentCompletion,
 )
 from kotekomi_application.evidence_targets import ensure_evidence_target
+from kotekomi_application.hybrid_event_semantics import EventScopePrerequisite
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceProposalInput,
@@ -123,6 +124,13 @@ class EventReviewPacket:
     recipient_candidate: RecipientArguments | None = None
     continued_quote: ContinuedQuotationAttribution | None = None
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
+    scope_prerequisite: EventScopePrerequisite | None = None
+
+    def require_resolved_scope(self) -> None:
+        if self.scope_prerequisite is not None:
+            raise EventConstructionReviewError(
+                "This Event requires independently resolved source scope."
+            )
 
     @property
     def suggested_predicate(self) -> str | None:
@@ -515,6 +523,7 @@ def record_event_construction_decision(
     A repeated identical decision returns the stored review and writes nothing.
     """
     validate_packet_bindings(packet)
+    packet.require_resolved_scope()
     if packet.hold_reason == DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION:
         raise EventConstructionReviewError(
             "This Event has a governed quotation outside its exact reviewed object."

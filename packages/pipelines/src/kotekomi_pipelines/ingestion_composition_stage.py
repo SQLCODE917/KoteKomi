@@ -23,6 +23,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
@@ -114,6 +115,7 @@ def compose_paragraph_events(
     store: EventCompositionStore,
     node_start_char: int = 0,
     pending_identity_ids_by_event: Mapping[str, tuple[str, ...]] | None = None,
+    unresolved_scope_events: frozenset[str] = frozenset(),
 ) -> tuple[EventCompositionRecord, ...]:
     """Compose every Event in one ingested paragraph and persist each outcome.
 
@@ -129,6 +131,13 @@ def compose_paragraph_events(
             tokens, source_text, frozenset((start, end) for _, start, end in events)
         )
     for event_id, trigger_start, trigger_end in events:
+        if event_id in unresolved_scope_events:
+            record = EventCompositionRecord.held(
+                event_id, source_text_sha256, EVENT_SCOPE_UNRESOLVED
+            )
+            store.save(record)
+            records.append(record)
+            continue
         record = _compose_one_paragraph_event(
             repository=repository,
             event_id=event_id,

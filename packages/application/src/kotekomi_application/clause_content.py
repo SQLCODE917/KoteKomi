@@ -72,6 +72,24 @@ _GERUND = frozenset(
 )
 
 
+def governed_action_controller(
+    action: EventEntityLinguisticToken, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> EventEntityLinguisticToken | None:
+    """Bind an open verbal complement to an existing subject-control governor."""
+    if action.dependency_relation != "xcomp" or action.part_of_speech != "VERB":
+        return None
+    return next(
+        (
+            token
+            for token in tokens
+            if token.token_id == action.head_token_id
+            and token.sentence_id == action.sentence_id
+            and token.lemma.casefold() in _INFINITIVE | _GERUND
+        ),
+        None,
+    )
+
+
 def _action_verb(
     head: EventEntityLinguisticToken,
     clause: EventEntityLinguisticToken,

@@ -139,6 +139,11 @@ def compose_ingested_run(
                     text_view_id=artifact.text_view_id,
                     store=store,
                     node_start_char=paragraph.node_start_char,
+                    unresolved_scope_events=frozenset(
+                        event.event_id
+                        for event in event_inputs
+                        if event.scope_prerequisite is not None
+                    ),
                 )
             )
     return tuple(records)
