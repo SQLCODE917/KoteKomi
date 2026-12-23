@@ -16,6 +16,10 @@ from kotekomi_application import (
     standing_fact_source_hold_reasons,
 )
 from kotekomi_application.context_planning import SourceSegment
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticEvidence,
+    EventEntityLinguisticToken,
+)
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
@@ -438,6 +442,107 @@ def test_standing_relation_selector_rejects_unknown_or_reversed_occurrences() ->
         except ValueError:
             continue
         raise AssertionError(f"Expected {selector} to be rejected.")
+
+
+def _subject_evidence(
+    source: str,
+    rows: tuple[tuple[str, str, str, str | None], ...],
+) -> EventEntityLinguisticEvidence:
+    tokens: list[EventEntityLinguisticToken] = []
+    cursor = 0
+    for ordinal, (text, part_of_speech, relation, head_id) in enumerate(rows, 1):
+        start = source.index(text, cursor)
+        cursor = start + len(text)
+        tokens.append(
+            EventEntityLinguisticToken(
+                token_id=f"t{ordinal}",
+                sentence_id="s1",
+                text=text,
+                start=start,
+                end=cursor,
+                lemma=text,
+                part_of_speech=part_of_speech,
+                dependency_relation=relation,
+                head_token_id=head_id,
+            )
+        )
+    return EventEntityLinguisticEvidence(
+        trace_id="xst_" + "a" * 24,
+        source_segment_id="seg_fixture",
+        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
+        producer_id="fixture",
+        model_id="fixture",
+        model_version="1",
+        resource_identity="a" * 64,
+        tokens=tuple(tokens),
+    )
+
+
+@pytest.mark.parametrize(
+    ("subject_selector", "expected_reason"),
+    [
+        ("c1", "subject_is_possessive_modifier"),
+        ("o1-o2", None),
+    ],
+)
+def test_standing_subject_keeps_the_governing_head(
+    subject_selector: str, expected_reason: str | None
+) -> None:
+    source = "Mira's note records figures."
+    evidence = _subject_evidence(
+        source,
+        (
+            ("Mira", "PROPN", "nmod:poss", "t3"),
+            ("'s", "PART", "case", "t1"),
+            ("note", "NOUN", "nsubj", "t4"),
+            ("records", "VERB", "root", None),
+            ("figures", "NOUN", "obj", "t4"),
+            (".", "PUNCT", "punct", "t4"),
+        ),
+    )
+    draft = build_standing_fact_draft(
+        source_segment_id="seg_fixture",
+        source_text=source,
+        occurrences=source_occurrences(derive_source_copy_view(source)),
+        candidates_by_label={"c1": _candidate(source, start=0, end=4)},
+        proposal=StandingFactProposal(subject_selector, "o3", StandingFactObjectKind.LITERAL, "o4"),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+    )
+
+    assert standing_fact_source_hold_reasons(draft, source) == ()
+    reasons = standing_fact_source_hold_reasons(draft, source, linguistic_evidence=evidence)
+    assert tuple(reason.value for reason in reasons) == (
+        (expected_reason,) if expected_reason else ()
+    )
+    if expected_reason is None:
+        assert draft.subject_text == "Mira's note"
+        assert draft.subject_candidate_id is None
+        assert build_standing_fact_proposition(draft, source, "etg_" + "a" * 24).text == source
+
+
+def test_possessive_object_does_not_change_a_person_headed_subject() -> None:
+    source = "Mira leads Sol's team."
+    evidence = _subject_evidence(
+        source,
+        (
+            ("Mira", "PROPN", "nsubj", "t2"),
+            ("leads", "VERB", "root", None),
+            ("Sol", "PROPN", "nmod:poss", "t5"),
+            ("'s", "PART", "case", "t3"),
+            ("team", "NOUN", "obj", "t2"),
+            (".", "PUNCT", "punct", "t2"),
+        ),
+    )
+    draft = _draft(
+        source=source,
+        subject_text="Mira",
+        relation="leads",
+        relation_start=5,
+        object_literal="Sol's team",
+    )
+
+    assert standing_fact_source_hold_reasons(draft, source, linguistic_evidence=evidence) == ()
 
 
 def _draft(
