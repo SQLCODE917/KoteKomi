@@ -331,6 +331,7 @@ class DoclingPdfParser(PdfDocumentParser):
                     pdf_format_option_type,
                 ) = _load_docling_components()
                 from docling.datamodel.accelerator_options import AcceleratorDevice
+                from docling.datamodel.backend_options import PdfBackendOptions
 
                 if self._config.enable_table_structure:
                     _pin_docling_model_runtime()
@@ -345,7 +346,12 @@ class DoclingPdfParser(PdfDocumentParser):
                 converter = document_converter_type(
                     allowed_formats=[input_format.PDF],
                     format_options={
-                        input_format.PDF: pdf_format_option_type(pipeline_options=pipeline_options),
+                        input_format.PDF: pdf_format_option_type(
+                            pipeline_options=pipeline_options,
+                            backend_options=PdfBackendOptions(
+                                do_char_normalization=_DOCLING_CHARACTER_NORMALIZATION,
+                            ),
+                        ),
                     },
                 )
                 conversion = converter.convert(
@@ -1020,6 +1026,9 @@ def _docling_version() -> str:
         ) from exc
 
 
+_DOCLING_CHARACTER_NORMALIZATION = False
+
+
 def _parser_configuration(
     config: DoclingPdfParserConfig,
     policy_id: str,
@@ -1028,6 +1037,8 @@ def _parser_configuration(
     return {
         "enable_ocr": config.enable_ocr,
         "enable_table_structure": config.enable_table_structure,
+        "docling_parse_character_normalization": _DOCLING_CHARACTER_NORMALIZATION,
+        "docling_parse_version": version("docling-parse"),
         "ocr_language": config.ocr_language,
         "ocr_render_scale": config.ocr_render_scale,
         "ocr_text_score": config.ocr_text_score,
