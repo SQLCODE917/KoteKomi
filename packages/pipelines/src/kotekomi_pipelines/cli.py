@@ -12,7 +12,7 @@ import shlex
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO, cast
@@ -3834,15 +3834,8 @@ def list_reviewed_proposed_changes(
     with sqlite_ledger_transaction(
         config.ledger_path, create=ingestion_run_id is None
     ) as ledger_repository:
-        result = list_review_queue(
-            ReviewQueueInput(
-                review_status=ReviewStatus(review_status),
-                record_type=record_type,
-                source_id=source_id,
-                document_id=document_id,
-            ),
-            ledger_repository,
-        )
+        paragraphs = ()
+        run_proposal_ids = None
         if ingestion_run_id is not None:
             paragraphs = load_ingestion_run_inputs(
                 config.ledger_path,
@@ -3855,12 +3848,17 @@ def list_reviewed_proposed_changes(
             change_set = ledger_repository.get_ingestion_change_set(run.ingestion_change_set_id)
             assert change_set is not None
             run_proposal_ids = frozenset(change_set.proposed_change_ids)
-            result = replace(
-                result,
-                items=tuple(
-                    item for item in result.items if item.proposed_change_id in run_proposal_ids
-                ),
-            )
+        result = list_review_queue(
+            ReviewQueueInput(
+                review_status=ReviewStatus(review_status),
+                record_type=record_type,
+                source_id=source_id,
+                document_id=document_id,
+                proposed_change_ids=run_proposal_ids,
+            ),
+            ledger_repository,
+        )
+        if paragraphs and any(item.record_type == "Event" for item in result.items):
             readiness_by_label = {
                 source_grounded_event_record_id(event_id): state
                 for paragraph in paragraphs

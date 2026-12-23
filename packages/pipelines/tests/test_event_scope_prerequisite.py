@@ -377,3 +377,10 @@ def test_governed_action_requires_resolved_scope_before_event_review(
         journey, "approve", "--proposed-change-id", independent, "--reviewer", "operator"
     )
     assert approved.returncode == 0, approved.stderr
+    state = saved_state()
+    approved_queue = _fresh_review_command(journey, "list", *args, "--review-status", "approved")
+    assert approved_queue.returncode == 0, approved_queue.stderr
+    (approved_event,) = json.loads(approved_queue.stdout)["items"]
+    assert approved_event["proposed_change_id"] == independent
+    assert approved_event["event_review"]["status"] == "reviewed"
+    assert saved_state() == state

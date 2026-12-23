@@ -83,6 +83,7 @@ class ReviewQueueInput:
     record_type: str | None = None
     source_id: str | None = None
     document_id: str | None = None
+    proposed_change_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -255,7 +256,11 @@ def list_review_queue(
     items = tuple(
         _queue_item(proposed_change)
         for proposed_change in ledger_repository.list_proposed_changes()
-        if proposed_change.review_status is review_input.review_status
+        if (
+            review_input.proposed_change_ids is None
+            or proposed_change.id in review_input.proposed_change_ids
+        )
+        and proposed_change.review_status is review_input.review_status
         and _matches_optional_filter(
             _proposal_record_type(proposed_change),
             review_input.record_type,
