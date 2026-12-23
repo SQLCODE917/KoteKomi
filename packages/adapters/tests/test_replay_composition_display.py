@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
@@ -15,6 +16,7 @@ from kotekomi_application import (
 from kotekomi_application.composition_inspection import COMPOSITION_LAYER
 from kotekomi_application.ingestion_inspection import (
     CompositionAnnotation,
+    CompositionProposalReview,
     EventAnnotation,
     ParagraphAnnotationProfile,
     Span,
@@ -28,6 +30,7 @@ from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
     EpistemicScope,
+    ReviewStatus,
     SourceAuthority,
 )
 
@@ -103,6 +106,14 @@ def test_composed_composition_renders_assertion_with_span() -> None:
     assert "Assertion · proposed · Alpha → supports → the reviewed assertion" in rendered
     assert "ast_r20" in rendered
     assert "etg_r20" in rendered
+
+    retired = replace(
+        annotation,
+        proposals=(CompositionProposalReview("pcg_retired", ReviewStatus.SUPERSEDED),),
+    )
+    rendered = render_annotated_paragraph(_profile((retired,)), {COMPOSITION_LAYER})
+    assert "Review: superseded" in rendered
+    assert "Proposals: pcg_retired" in rendered
 
 
 def test_composition_store_loads_persisted_outcome(tmp_path: Path) -> None:

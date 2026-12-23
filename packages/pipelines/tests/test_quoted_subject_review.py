@@ -159,6 +159,14 @@ class QuotationPdfParser(FixturePdfParser):
 def _fresh_review_cli(
     journey: Journey, action: str, *options: str
 ) -> subprocess.CompletedProcess[str]:
+    return _fresh_review_command(
+        journey, action, "--run", journey.run_id, "--event", journey.event_id, *options
+    )
+
+
+def _fresh_review_command(
+    journey: Journey, action: str, *options: str
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             str(Path(sys.executable).with_name("kotekomi")),
@@ -166,10 +174,6 @@ def _fresh_review_cli(
             str(journey.config),
             "review",
             action,
-            "--run",
-            journey.run_id,
-            "--event",
-            journey.event_id,
             *options,
         ],
         capture_output=True,
@@ -702,6 +706,70 @@ def _assert_legacy_quote_renewal(
     duplicated = historical.copy_to(historical.root / "already-duplicated")
     with sqlite_ledger_transaction(duplicated.ledger) as ledger:
         ledger.save_proposed_change(proposal)
+    for close in (approve_proposed_change, reject_proposed_change):
+        closed_duplicate = duplicated.copy_to(duplicated.root / close.__name__)
+        with sqlite_ledger_transaction(closed_duplicate.ledger) as ledger:
+            close(
+                ReviewProposedChangeInput(
+                    old.id,
+                    "operator",
+                    NOW,
+                    reason="fixture decision",
+                    canonical_predicate=review.predicate,
+                ),
+                ledger,
+            )
+            terminal_proposal = ledger.get_proposed_change(old.id)
+            accepted = ledger.list_assertions()
+        assert terminal_proposal is not None
+        if close is reject_proposed_change:
+            incompatible = closed_duplicate.copy_to(closed_duplicate.root / "different-claim")
+            altered_payload = json.loads(proposal.model_dump_json())["proposed_json"]
+            altered_payload["record"]["qualifiers"]["polarity"] = "negated"
+            with sqlite_ledger_transaction(incompatible.ledger) as ledger:
+                ledger.save_proposed_change(
+                    proposal.model_copy(update={"proposed_json": altered_payload})
+                )
+            before = saved(incompatible)
+            refused = _fresh_review_cli(incompatible, "recompose")
+            assert refused.returncode == 2 and "conflicts with the closed" in refused.stderr
+            assert saved(incompatible) == before
+        replay = _fresh_review_cli(closed_duplicate, "recompose")
+        assert replay.returncode == 0, replay.stderr
+        outcome = json.loads(replay.stdout)
+        assert outcome["status"] == "held", outcome
+        assert outcome["hold_reason"] == "historical_proposal_already_closed"
+        assert outcome["assertion_id"] is None
+        with sqlite_ledger_transaction(closed_duplicate.ledger) as ledger:
+            assert ledger.get_proposed_change(old.id) == terminal_proposal
+            assert ledger.list_assertions() == accepted
+            retired_duplicate = ledger.get_proposed_change(proposal.id)
+            assert retired_duplicate is not None and retired_duplicate == proposal.model_copy(
+                update={
+                    "review_status": ReviewStatus.SUPERSEDED,
+                    "updated_at": retired_duplicate.updated_at,
+                }
+            )
+            (transition,) = (
+                activity
+                for activity in ledger.list_provenance_activities()
+                if activity.activity_type == "proposed_change_superseded"
+            )
+            assert transition.input_ids == (proposal.id, old.id)
+            assert transition.output_ids == (proposal.id,)
+        assert all(
+            item.review_status is not ReviewStatus.PENDING
+            for item in closed_duplicate.assertion_proposals()
+        )
+        before = saved(closed_duplicate)
+        retry = _fresh_review_cli(closed_duplicate, "recompose")
+        assert retry.returncode == 0 and retry.stdout == replay.stdout
+        assert saved(closed_duplicate) == before
+
+    edit_path = historical.root / "accepted-record.json"
+    edit_path.write_text(
+        json.dumps(json.loads((current.state / outcome_path).read_bytes())["assertion"])
+    )
     for journey in (historical, duplicated):
         replay = _fresh_review_cli(journey, "recompose")
         assert replay.returncode == 0, replay.stderr
@@ -732,13 +800,21 @@ def _assert_legacy_quote_renewal(
             )
             assert transition.input_ids == (old.id, replacement.id)
             assert transition.output_ids == (old.id,)
-            with pytest.raises(ValueError, match="not pending"):
-                approve_proposed_change(ReviewProposedChangeInput(old.id, "operator", NOW), ledger)
         proposals = journey.assertion_proposals()
         assert [item for item in proposals if item.review_status is ReviewStatus.PENDING] == [
             replacement
         ]
         before = journey.ledger.read_bytes()
+        for action, options in (
+            ("approve", ("--canonical-predicate", review.predicate)),
+            ("reject", ("--reason", "fixture decision")),
+            ("edit", ("--accepted-record-json", str(edit_path))),
+        ):
+            refusal = _fresh_review_command(
+                journey, action, "--proposed-change-id", old.id, "--reviewer", "operator", *options
+            )
+            assert refusal.returncode == 2 and "ProposedChange is not pending:" in refusal.stderr
+            assert journey.ledger.read_bytes() == before
         retry = _fresh_review_cli(journey, "recompose")
         assert retry.returncode == 0 and retry.stdout == replay.stdout
         assert journey.ledger.read_bytes() == before

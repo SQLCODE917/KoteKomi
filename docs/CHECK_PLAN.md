@@ -548,6 +548,8 @@ Check that an accepted identity on the exact quoted subject blocks the value pro
 Renew a legacy quotation with a pending proposal through the CLI. Verify the old payload
 and review remain available, only the bound replacement is pending, and a retry writes
 no Ledger changes. Check that changed polarity blocks renewal and closed proposals stay closed.
+When a closed historical proposal already has an equivalent pending duplicate, retire the
+duplicate and preserve the earlier decision. Check that terminal proposals reject review actions.
 Verify the collaboration quotation preserves `Public health is excited to step into these
 areas to collaborate with new and existing partners to improve health across Johnson County`,
 consumes the inventory-owned exact-role decision for the `step` Event, retains the adjacent

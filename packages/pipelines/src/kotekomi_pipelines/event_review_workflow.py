@@ -712,7 +712,17 @@ def recompose_reviewed_event(
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)
         if historical is not None:
-            _check_legacy_quote_replacement(historical, record, review, repository)
+            duplicate = _check_legacy_quote_replacement(historical, record, review, repository)
+            if duplicate is not None:
+                predecessor, closed = historical
+                if duplicate.review_status is ReviewStatus.PENDING:
+                    _verify_historical_quote_evidence(predecessor, repository)
+                    supersede_pending_proposed_change(
+                        duplicate, closed, now=now, ledger_repository=repository
+                    )
+                record = EventCompositionRecord.held(
+                    event_id, artifact.source_text_sha256, "historical_proposal_already_closed"
+                )
         if record.assertion is not None:
             if review.quoted_subject_value is None:
                 target = repository.get_evidence_target(review.statement_evidence_target_id)
@@ -832,19 +842,7 @@ def _validate_quoted_renewal(
         if historical is not None:
             record = _compose_review_packet(context, packet, review, repository, now=now)
             _check_legacy_quote_replacement(historical, record, review, repository)
-            target_id = predecessor.statement_evidence_target_id
-            target = repository.get_evidence_target(target_id)
-            attempt = repository.get_evidence_validation_attempt(
-                _statement_validation_attempt_id(target_id)
-            )
-            if (
-                target is None
-                or attempt is None
-                or not verify_evidence_target(target, attempt, repository).valid
-            ):
-                raise EventConstructionReviewError(
-                    "The historical quoted proposal has unreplayable evidence."
-                )
+            _verify_historical_quote_evidence(predecessor, repository)
 
     return validate
 
@@ -854,7 +852,8 @@ def _check_legacy_quote_replacement(
     record: EventCompositionRecord,
     review: EventConstructionReview,
     repository: SQLiteLedgerRepository,
-) -> None:
+) -> ProposedChange | None:
+    """Verify equivalence and identify a duplicate overridden by an earlier decision."""
     predecessor, prior = historical
     assertion = record.assertion
     if assertion is None:
@@ -878,8 +877,40 @@ def _check_legacy_quote_replacement(
         replacements and replacements[0].id != _assertion_proposal_id(assertion, review)
     ):
         raise EventConstructionReviewError("The renewed quoted review has ambiguous proposals.")
-    if prior.review_status is not ReviewStatus.PENDING and not replacements:
+    if prior.review_status is ReviewStatus.PENDING:
+        return None
+    if not replacements:
         raise EventConstructionReviewError("The historical quoted proposal is already closed.")
+    if prior.review_status is ReviewStatus.SUPERSEDED:
+        return None
+    duplicate = replacements[0]
+    if (
+        duplicate.review_status not in (ReviewStatus.PENDING, ReviewStatus.SUPERSEDED)
+        or (duplicate.source_id, duplicate.document_id) != (review.source_id, review.document_id)
+        or duplicate.proposed_json != _proposal_payload(assertion, review, attempt_id)
+    ):
+        raise EventConstructionReviewError(
+            "The renewed quoted proposal conflicts with the closed historical proposal."
+        )
+    return duplicate
+
+
+def _verify_historical_quote_evidence(
+    predecessor: EventConstructionReview, repository: SQLiteLedgerRepository
+) -> None:
+    target_id = predecessor.statement_evidence_target_id
+    target = repository.get_evidence_target(target_id)
+    attempt = repository.get_evidence_validation_attempt(
+        _statement_validation_attempt_id(target_id)
+    )
+    if (
+        target is None
+        or attempt is None
+        or not verify_evidence_target(target, attempt, repository).valid
+    ):
+        raise EventConstructionReviewError(
+            "The historical quoted proposal has unreplayable evidence."
+        )
 
 
 def _statement_validation_attempt_id(target_id: str) -> str:
