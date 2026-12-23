@@ -871,6 +871,7 @@ def run_hybrid_mention_preview(
         if (
             proposer_failures
             or proposal_line_rejections
+            or invalid_observations
             or boundary_result.diagnostics
             or failed_interpretations
             or unresolved_boundary_ids

@@ -781,7 +781,7 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
         FixtureModelRuntime(),
     )
 
-    assert result.preview.terminal_status is HybridPreviewStatus.COMPLETE
+    assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
     assert result.preview.candidates[0].text == "European Union"
     invalid = [
         item for item in result.preview.diagnostics if item.startswith("invalid_observation:")
@@ -794,6 +794,74 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
         if trace.stage_id == "mention_proposal" and trace.producer_id == "gliner"
     )
     assert gliner_trace.diagnostics == tuple(invalid)
+
+
+@pytest.mark.parametrize(
+    ("invalid_selection", "segment_bound"),
+    [
+        (b"mention: s99 | o1 | o1\n", False),
+        (b"mention: s1 | o1 | o999\n", True),
+        (b"mention: s1 | o3 | o2\n", True),
+    ],
+    ids=["unknown-segment", "unknown-endpoint", "reversed-range"],
+)
+def test_source_invalid_qwen_selection_keeps_valid_observations_in_partial_preview(
+    invalid_selection: bytes, segment_bound: bool
+) -> None:
+    archive = FixtureArchive()
+    ledger = FixtureLedger()
+    raw = b"mention: s1 | o2 | o3\n" + invalid_selection
+    runtime = FixtureModelRuntime(proposal_output=raw)
+
+    result = _run(ledger, archive, FixtureProposer(), runtime)
+
+    assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
+    assert len(result.preview.candidates) == len(result.preview.interpretations) == 1
+    assert result.preview.candidates[0].text == "European Union"
+    assert {
+        (item.producer_id, item.start, item.end, item.text) for item in result.preview.observations
+    } == {
+        ("fixture-gliner", 4, 18, "European Union"),
+        ("qwen2.5", 4, 18, "European Union"),
+    }
+    qwen_trace = next(
+        trace
+        for trace in result.preview.traces
+        if trace.stage_id == "mention_proposal" and trace.producer_id == "qwen2.5"
+    )
+    qwen_run_id = str(qwen_trace.output["model_run_id"])
+    diagnostics = tuple(
+        item for item in result.preview.diagnostics if item.startswith("invalid_observation:")
+    )
+    assert diagnostics == (f"invalid_observation:qwen2.5:{qwen_run_id}:1:ValueError",)
+    assert qwen_trace.diagnostics == (diagnostics if segment_bound else ())
+    assert qwen_trace.output["model_run_status"] == "succeeded"
+    assert ledger.model_runs[qwen_run_id].status.value == "succeeded"
+    assert ledger.model_runs[qwen_run_id].outcome_metadata["rejected_line_count"] == 0
+    assert archive.model_outputs[qwen_run_id] == raw
+    assert (
+        sum(
+            request.execution_spec.schema_id == "hybrid_mention_occurrence_selection_text_v1"
+            for request in runtime.requests
+        )
+        == 1
+    )
+
+
+def test_source_invalid_qwen_selection_is_never_complete_empty_coverage() -> None:
+    ledger = FixtureLedger()
+    runtime = FixtureModelRuntime(proposal_output=b"mention: s99 | o1 | o1\n")
+
+    result = _run(ledger, FixtureArchive(), FixtureProposer(empty=True), runtime)
+
+    assert result.preview.terminal_status is HybridPreviewStatus.PARTIAL
+    assert result.preview.observations == ()
+    assert result.preview.candidates == ()
+    assert result.preview.interpretations == ()
+    assert len(runtime.requests) == 1
+    assert any(
+        item.startswith("invalid_observation:qwen2.5:") for item in result.preview.diagnostics
+    )
 
 
 def test_valid_qwen_abstention_continues_with_specialized_proposer_evidence() -> None:
