@@ -21,8 +21,9 @@ from kotekomi_application import (
     ReferenceResolution,
     compose_event_from_resolution,
 )
-from kotekomi_application.decontextualization_composition import DecontextualizationExclusion
+from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.event_entity_reference_provider import EventEntityReferences
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
@@ -52,7 +53,7 @@ def compose_ingested_event(
     pending_identity_ids: tuple[str, ...] = (),
     object_completion: ObjectContentCompletion | None = None,
     covered_by_nominal: bool = False,
-    subject_value_authorization: DecontextualizationExclusion | None = None,
+    reviewed_quotation: ReviewedQuotedSubject | None = None,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -61,38 +62,42 @@ def compose_ingested_event(
     review, the stage adds an ``awaiting_acceptance`` diagnostic so the held
     record names the reference that review will provide.
     """
-    provider = LiveIdentityReferenceProvider(
-        repository,
-        representation_id=representation_id,
-        text_view_id=text_view_id,
-        node_start_char=node_start_char,
-    )
     if covered_by_nominal:
         return EventCompositionRecord.held(event_id, source_text_sha256, "covered_by_nominal_event")
-    resolution = provider.resolve_references_with_diagnostics(
-        event_id, source_text, source_text_sha256
-    )
-    if not resolution.diagnostics and not resolution.references.entities and pending_identity_ids:
+    if reviewed_quotation is not None:
+        # Exact quoted values need no live entity resolution. The speaker was
+        # already verified against the occurrence bound to the approved review.
         resolution = ReferenceResolution(
-            references=resolution.references,
-            diagnostics=tuple(
-                ReferenceDiagnostic(
-                    occurrence_id=f"pending:{identity_id}",
-                    identity_id=identity_id,
-                    reason=ReferenceDiagnosticReason.AWAITING_ACCEPTANCE,
-                    detail="Identity occurrence awaits review.",
-                )
-                for identity_id in pending_identity_ids
-            ),
+            references=EventEntityReferences(entities=(), subject_value_authorizations=()),
+            diagnostics=(),
         )
-    if subject_value_authorization is not None:
-        resolution = resolution.model_copy(
-            update={
-                "references": resolution.references.model_copy(
-                    update={"subject_value_authorizations": (subject_value_authorization,)}
-                )
-            }
+    else:
+        provider = LiveIdentityReferenceProvider(
+            repository,
+            representation_id=representation_id,
+            text_view_id=text_view_id,
+            node_start_char=node_start_char,
         )
+        resolution = provider.resolve_references_with_diagnostics(
+            event_id, source_text, source_text_sha256
+        )
+        if (
+            not resolution.diagnostics
+            and not resolution.references.entities
+            and pending_identity_ids
+        ):
+            resolution = ReferenceResolution(
+                references=resolution.references,
+                diagnostics=tuple(
+                    ReferenceDiagnostic(
+                        occurrence_id=f"pending:{identity_id}",
+                        identity_id=identity_id,
+                        reason=ReferenceDiagnosticReason.AWAITING_ACCEPTANCE,
+                        detail="Identity occurrence awaits review.",
+                    )
+                    for identity_id in pending_identity_ids
+                ),
+            )
     return compose_event_from_resolution(
         event_id=event_id,
         source_text=source_text,
@@ -104,6 +109,7 @@ def compose_ingested_event(
         resolution=resolution,
         assertion_inputs=assertion_inputs,
         object_completion=object_completion,
+        reviewed_quotation=reviewed_quotation,
     )
 
 

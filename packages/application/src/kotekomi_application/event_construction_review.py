@@ -665,13 +665,7 @@ def assertion_inputs_from_review(
         predicate_by_label={relation_label: review.predicate},
         recipient_review=review if review.recipient else None,
         predicate_review=review if review.predicate_phrase is not None else None,
-        identity_by_entity={
-            item.identity_id: item.identity_id
-            for item in (
-                *review.subjects,
-                *((review.quoted_reporter,) if review.quoted_reporter else ()),
-            )
-        },
+        identity_by_entity={item.identity_id: item.identity_id for item in review.subjects},
         quoted_value_review=review if review.quoted_subject_value is not None else None,
         reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
         if review.additional_subjects

@@ -16,12 +16,16 @@ from kotekomi_domain import (
     EventConstructionReview,
     EvidenceTarget,
     IdentityOccurrence,
+    IdentityOccurrenceKind,
     ProvenanceActivity,
     SourceAuthority,
 )
 from kotekomi_domain.models import ReviewedEventParticipant
 
-from kotekomi_application.decontextualization_composition import DecontextualizationExclusion
+from kotekomi_application.decontextualization_composition import (
+    DecontextualizationExclusion,
+    ReviewedQuotedSubject,
+)
 from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
     EventConstructionReviewLedger,
@@ -106,6 +110,7 @@ def _reporter(
     if (
         quote is None
         or occurrence is None
+        or occurrence.id != occurrence_id
         or not _matches(
             packet, repository.get_evidence_target(occurrence.evidence_target_id), quote.speaker
         )
@@ -113,6 +118,13 @@ def _reporter(
         raise EventConstructionReviewError(
             "Choose an accepted occurrence of the exact quoted speaker."
         )
+    identity = (
+        repository.get_actor(occurrence.identity_id)
+        if occurrence.identity_kind is IdentityOccurrenceKind.ACTOR
+        else repository.get_organization(occurrence.identity_id)
+    )
+    if identity is None:
+        raise EventConstructionReviewError("The quoted speaker has no accepted identity.")
     return ReviewedEventParticipant(
         identity_id=occurrence.identity_id,
         occurrence_id=occurrence.id,
@@ -198,14 +210,19 @@ def replay_quoted_subject(
     packet: EventReviewPacket,
     review: EventConstructionReview,
     repository: EventConstructionReviewLedger,
-) -> DecontextualizationExclusion | None:
+) -> ReviewedQuotedSubject | None:
+    """Replay the two source-bound decisions that Composition consumes together."""
     if review.quoted_subject_value is None:
         return None
+    quote = packet.continued_quote
     if (
-        review.quoted_reporter is None
+        quote is None
+        or review.quoted_reporter is None
         or packet.subject_start is None
         or (review.ingestion_run_id, review.event_id, review.paragraph_node_id, review.text_view_id)
         != (packet.ingestion_run_id, packet.event_id, packet.paragraph_node_id, packet.text_view_id)
+        or (review.source_id, review.document_id, review.representation_id)
+        != (packet.source_id, packet.document_id, packet.representation_id)
     ):
         raise EventConstructionReviewError(
             "The quoted review belongs to different source evidence."
@@ -215,18 +232,31 @@ def replay_quoted_subject(
         raise EventConstructionReviewError(
             "The reviewed subject no longer matches its source evidence."
         )
-    if (
-        _reporter(packet, review.quoted_reporter.occurrence_id, repository)
-        != review.quoted_reporter
+    statement = SourceRange(
+        start=packet.statement_start,
+        end=packet.statement_end,
+        text=packet.source_text[packet.statement_start : packet.statement_end],
+    )
+    if not _matches(
+        packet, repository.get_evidence_target(review.statement_evidence_target_id), statement
     ):
+        raise EventConstructionReviewError(
+            "The reviewed statement evidence does not match the current statement."
+        )
+    reporter = _reporter(packet, review.quoted_reporter.occurrence_id, repository)
+    if reporter != review.quoted_reporter:
         raise EventConstructionReviewError(
             "The reviewed speaker no longer matches its accepted evidence."
         )
-    return DecontextualizationExclusion(
-        exclusion_id=review.id,
-        contextual_kind="non_entity_value",
-        source_range=subject,
-        rationale="Operator approved this exact quoted subject as a non-entity value.",
+    return ReviewedQuotedSubject(
+        subject_authorization=DecontextualizationExclusion(
+            exclusion_id=review.id,
+            contextual_kind="non_entity_value",
+            source_range=subject,
+            rationale="Operator approved this exact quoted subject as a non-entity value.",
+        ),
+        reporter=reporter,
+        carrier=quote.carrier,
     )
 
 

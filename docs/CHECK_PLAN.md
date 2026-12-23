@@ -540,6 +540,10 @@ Run `uv run pytest packages/pipelines/tests/test_quoted_subject_review.py` with 
 Check that the packet retains the `harnessing` trigger and offers `be`.
 Require composed JSON without a hold and use the returned Assertion ID to check the pending ProposedChange.
 Verify the full statement, speaker evidence and empty accepted Assertion list for both quotations.
+Replay the approved quotation in a fresh CLI process and compare the same pending
+ProposedChange and exact Source evidence. Check that changed analysis, a missing
+occurrence, a different occurrence of the same name, and a conflicting new speaker
+decision leave the previous proposal and outcome intact.
 Verify the collaboration quotation preserves `Public health is excited to step into these
 areas to collaborate with new and existing partners to improve health across Johnson County`,
 consumes the inventory-owned exact-role decision for the `step` Event, retains the adjacent
