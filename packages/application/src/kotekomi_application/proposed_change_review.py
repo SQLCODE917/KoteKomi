@@ -645,6 +645,35 @@ def reject_proposed_change(
     )
 
 
+def supersede_pending_proposed_change(
+    pending: ProposedChange,
+    replacement: ProposedChange,
+    *,
+    now: datetime,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> None:
+    """Retire a pending proposal after its caller verifies an equivalent replacement."""
+    if pending.review_status is not ReviewStatus.PENDING or pending.id == replacement.id:
+        raise ValueError("Supersession requires a pending proposal and a distinct replacement.")
+    activity_type = "proposed_change_superseded"
+    agent = "event_review_recomposition"
+    ledger_repository.save_provenance_activity(
+        ProvenanceActivity(
+            id=deterministic_review_provenance_activity_id(
+                proposed_change_id=pending.id, activity_type=activity_type, reviewer=agent
+            ),
+            activity_type=activity_type,
+            agent=agent,
+            input_ids=(pending.id, replacement.id),
+            output_ids=(pending.id,),
+            occurred_at=now,
+        )
+    )
+    ledger_repository.save_proposed_change(
+        pending.model_copy(update={"review_status": ReviewStatus.SUPERSEDED, "updated_at": now})
+    )
+
+
 def edit_proposed_change(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,

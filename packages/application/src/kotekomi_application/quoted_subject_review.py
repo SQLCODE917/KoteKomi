@@ -30,6 +30,7 @@ from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
     EventConstructionReviewLedger,
     EventReviewPacket,
+    RenewalValidator,
     bind_review_decision,
     ensure_packet_evidence,
     validate_packet_bindings,
@@ -138,6 +139,7 @@ def record_quoted_subject_decision(
     repository: EventConstructionReviewLedger,
     *,
     now: datetime,
+    validate_renewal: RenewalValidator | None = None,
 ) -> EventConstructionReview:
     validate_packet_bindings(packet)
     if not decision.predicate.strip() or not decision.reviewer.strip():
@@ -160,7 +162,9 @@ def record_quoted_subject_decision(
             sort_keys=True,
         ).encode()
     ).hexdigest()
-    digest, existing = bind_review_decision(packet, digest, decision.reviewer, repository, now=now)
+    digest, existing = bind_review_decision(
+        packet, digest, decision.reviewer, repository, now=now, validate_renewal=validate_renewal
+    )
     if existing is not None:
         return existing
     subject = ensure_packet_evidence(packet, span.start, span.end, repository)

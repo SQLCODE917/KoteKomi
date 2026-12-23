@@ -138,6 +138,9 @@ An edited ProposedChange stores the original proposed JSON and the accepted JSON
 
 Each review action creates a ProvenanceActivity.
 
+An equivalent replacement after explicit Event review renewal may supersede a pending ProposedChange.
+The supersession preserves its historical payload and links the proposals through provenance.
+
 ## Confidence Dimensions
 
 Use separate confidence dimensions.

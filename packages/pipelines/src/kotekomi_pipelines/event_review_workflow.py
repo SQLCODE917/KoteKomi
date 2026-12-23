@@ -49,6 +49,10 @@ from kotekomi_application.coordinated_subjects import SubjectMember, explicit_su
 from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
 )
+from kotekomi_application.event_construction_review import (
+    RENEW_EVENT_CONSTRUCTION_REVIEW,
+    RenewalValidator,
+)
 from kotekomi_application.event_participants import (
     bind_event_participants,
     validate_reviewed_subject_occurrence,
@@ -70,6 +74,7 @@ from kotekomi_application.multiword_predicates import (
     nominal_action_candidate,
 )
 from kotekomi_application.nominal_predicate import supporting_verb_spans
+from kotekomi_application.proposed_change_review import supersede_pending_proposed_change
 from kotekomi_application.quoted_subject_review import (
     QuotedSubjectDecision,
     quoted_reporter_options,
@@ -84,6 +89,7 @@ from kotekomi_domain import (
     Assertion,
     EventConstructionReview,
     ProposedChange,
+    ReviewStatus,
     TextView,
 )
 from pydantic import ValidationError
@@ -571,22 +577,25 @@ def record_review_decision(
 
     observed = None
     packet = None
+    context = None
     if callable(decision):
         observed = load_evidence()
+        context = _build_event_review_context(observed)
         packet = _build_event_review_packet(
             ledger_path=ledger_path,
             ingestion_run_id=ingestion_run_id,
-            context=_build_event_review_context(observed),
+            context=context,
         )
         decision = decision(packet)
 
     with sqlite_ledger_transaction(ledger_path, create=False) as repository:
         current = load_evidence(repository)
         if packet is None:
+            context = _build_event_review_context(current)
             packet = _build_event_review_packet(
                 ledger_path=ledger_path,
                 ingestion_run_id=ingestion_run_id,
-                context=_build_event_review_context(current),
+                context=context,
                 ledger=repository,
             )
         else:
@@ -596,8 +605,63 @@ def record_review_decision(
                     "Event review evidence changed while preparing the decision. Reload the packet."
                 )
         if isinstance(decision, QuotedSubjectDecision):
-            return record_quoted_subject_decision(packet, decision, repository, now=now)
+            assert context is not None
+            return record_quoted_subject_decision(
+                packet,
+                decision,
+                repository,
+                now=now,
+                validate_renewal=_validate_quoted_renewal(context, packet, repository, now=now),
+            )
         return record_event_construction_decision(packet, decision, repository, now=now)
+
+
+def _compose_review_packet(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> EventCompositionRecord:
+    paragraph = context.paragraph
+    artifact = context.artifact
+    event_id = packet.event_id
+    if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
+        review.predicate
+    ):
+        raise EventConstructionReviewError("The reviewed predicate no longer matches this Event.")
+    if (review.recipient is None) != (packet.recipient_candidate is None):
+        raise EventConstructionReviewError("The reviewed recipient no longer matches this Event.")
+    if packet.unsupported_coordination or len(packet.subject_members) != (
+        len(review.subjects) if review.additional_subjects else 0
+    ):
+        raise EventConstructionReviewError("Review every current subject before recomposition.")
+    start_head, end_head = context.argument_span
+    reviewed_quotation = replay_quoted_subject(packet, review, repository)
+    return compose_ingested_event(
+        repository=repository,
+        event_id=event_id,
+        source_text=paragraph.text,
+        source_text_sha256=artifact.source_text_sha256,
+        inventory=context.inventory,
+        trigger_head_start=start_head,
+        trigger_head_end=end_head,
+        tokens=artifact.tokens,
+        assertion_inputs=assertion_inputs_from_review(
+            review,
+            relation_label=context.nominal_action.verb.lemma.casefold()
+            if context.nominal_action and context.inventory.exact_arguments is None
+            else packet.relation_label,
+            constructed_at=now,
+        ),
+        representation_id=paragraph.representation_id,
+        text_view_id=context.view.id,
+        node_start_char=paragraph.node_start_char,
+        object_completion=packet.object_completion,
+        covered_by_nominal=context.covered_by_nominal,
+        reviewed_quotation=reviewed_quotation,
+    )
 
 
 def recompose_reviewed_event(
@@ -619,7 +683,6 @@ def recompose_reviewed_event(
     packet = _build_event_review_packet(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
     )
-    paragraph = context.paragraph
     artifact = context.artifact
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
@@ -646,47 +709,12 @@ def recompose_reviewed_event(
                 "Reviewed token analysis has changed. Restore the reviewed analysis "
                 "before recomposing."
             )
-        if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
-            review.predicate
-        ):
-            raise EventConstructionReviewError(
-                "The reviewed predicate no longer matches this Event."
-            )
-        if (review.recipient is None) != (packet.recipient_candidate is None):
-            raise EventConstructionReviewError(
-                "The reviewed recipient no longer matches this Event."
-            )
-        if packet.unsupported_coordination or len(packet.subject_members) != (
-            len(review.subjects) if review.additional_subjects else 0
-        ):
-            raise EventConstructionReviewError("Review every current subject before recomposition.")
-        start_head, end_head = context.argument_span
-        reviewed_quotation = replay_quoted_subject(packet, review, repository)
-        record = compose_ingested_event(
-            repository=repository,
-            event_id=event_id,
-            source_text=paragraph.text,
-            source_text_sha256=artifact.source_text_sha256,
-            inventory=context.inventory,
-            trigger_head_start=start_head,
-            trigger_head_end=end_head,
-            tokens=artifact.tokens,
-            assertion_inputs=assertion_inputs_from_review(
-                review,
-                relation_label=context.nominal_action.verb.lemma.casefold()
-                if context.nominal_action and context.inventory.exact_arguments is None
-                else packet.relation_label,
-                constructed_at=now,
-            ),
-            representation_id=paragraph.representation_id,
-            text_view_id=context.view.id,
-            node_start_char=paragraph.node_start_char,
-            object_completion=packet.object_completion,
-            covered_by_nominal=context.covered_by_nominal,
-            reviewed_quotation=reviewed_quotation,
-        )
+        record = _compose_review_packet(context, packet, review, repository, now=now)
+        historical = _legacy_quote_proposal(review, repository)
+        if historical is not None:
+            _check_legacy_quote_replacement(historical, record, review, repository)
         if record.assertion is not None:
-            if reviewed_quotation is None:
+            if review.quoted_subject_value is None:
                 target = repository.get_evidence_target(review.statement_evidence_target_id)
                 if target is None or (
                     target.text_view_id != packet.text_view_id
@@ -704,7 +732,12 @@ def recompose_reviewed_event(
                 validate_reviewed_subject_occurrence(
                     packet, review.subjects[0], record.supporting_subject_span, repository
                 )
-            _upsert_assertion_proposal(record.assertion, review, repository, now)
+            proposal = _upsert_assertion_proposal(record.assertion, review, repository, now)
+            prior_proposal = historical[1] if historical is not None else None
+            if prior_proposal is not None and prior_proposal.review_status is ReviewStatus.PENDING:
+                supersede_pending_proposed_change(
+                    prior_proposal, proposal, now=now, ledger_repository=repository
+                )
     # The transaction commits the canonical proposal before the derived outcome.
     CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)
     return record
@@ -742,6 +775,122 @@ class AssertionProposalLedger(EvidenceTargetLedger, Protocol):
     def save_proposed_change(self, record: ProposedChange) -> None: ...
 
 
+def _legacy_quote_proposal(
+    review: EventConstructionReview, repository: SQLiteLedgerRepository
+) -> tuple[EventConstructionReview, ProposedChange] | None:
+    if review.quoted_subject_value is None:
+        return None
+    activity = repository.get_provenance_activity(review.provenance_activity_id)
+    if activity is None or activity.activity_type != RENEW_EVENT_CONSTRUCTION_REVIEW:
+        return None
+    if len(activity.input_ids) != 1 or activity.output_ids != (
+        review.id,
+        review.statement_evidence_target_id,
+    ):
+        raise EventConstructionReviewError("The quoted review renewal has invalid provenance.")
+    predecessor = repository.get_event_construction_review(activity.input_ids[0])
+    if predecessor is None or predecessor.token_artifact_sha256 is not None:
+        raise EventConstructionReviewError("The quoted review renewal has no historical decision.")
+    return _find_historical_quote_proposal(predecessor, review, repository)
+
+
+def _find_historical_quote_proposal(
+    predecessor: EventConstructionReview,
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+) -> tuple[EventConstructionReview, ProposedChange] | None:
+    proposals = repository.list_proposed_changes_for_quoted_review(predecessor.id)
+    if not proposals:
+        return None
+    renewal_fields = {
+        "id",
+        "decision_sha256",
+        "token_artifact_sha256",
+        "provenance_activity_id",
+        "reviewer",
+        "created_at",
+        "updated_at",
+    }
+    if predecessor.model_dump(exclude=renewal_fields) != review.model_dump(exclude=renewal_fields):
+        raise EventConstructionReviewError(
+            "The quoted review renewal changed the historical decision."
+        )
+    if len(proposals) != 1:
+        raise EventConstructionReviewError("The historical quoted review has ambiguous proposals.")
+    return predecessor, proposals[0]
+
+
+def _validate_quoted_renewal(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> RenewalValidator:
+    def validate(predecessor: EventConstructionReview, review: EventConstructionReview) -> None:
+        historical = _find_historical_quote_proposal(predecessor, review, repository)
+        if historical is not None:
+            record = _compose_review_packet(context, packet, review, repository, now=now)
+            _check_legacy_quote_replacement(historical, record, review, repository)
+            target_id = predecessor.statement_evidence_target_id
+            target = repository.get_evidence_target(target_id)
+            attempt = repository.get_evidence_validation_attempt(
+                _statement_validation_attempt_id(target_id)
+            )
+            if (
+                target is None
+                or attempt is None
+                or not verify_evidence_target(target, attempt, repository).valid
+            ):
+                raise EventConstructionReviewError(
+                    "The historical quoted proposal has unreplayable evidence."
+                )
+
+    return validate
+
+
+def _check_legacy_quote_replacement(
+    historical: tuple[EventConstructionReview, ProposedChange],
+    record: EventCompositionRecord,
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+) -> None:
+    predecessor, prior = historical
+    assertion = record.assertion
+    if assertion is None:
+        raise EventConstructionReviewError(
+            "Current analysis cannot reproduce the historical quoted proposal."
+        )
+    old_assertion = assertion.model_copy(
+        update={"qualifiers": {**assertion.qualifiers, "quoted_value_review_id": predecessor.id}}
+    )
+    attempt_id = _statement_validation_attempt_id(predecessor.statement_evidence_target_id)
+    if (
+        (prior.source_id, prior.document_id) != (review.source_id, review.document_id)
+        or prior.id != _assertion_proposal_id(old_assertion, predecessor)
+        or prior.proposed_json != _proposal_payload(old_assertion, predecessor, attempt_id)
+    ):
+        raise EventConstructionReviewError(
+            "Current analysis differs from the historical quoted proposal."
+        )
+    replacements = repository.list_proposed_changes_for_quoted_review(review.id)
+    if len(replacements) > 1 or (
+        replacements and replacements[0].id != _assertion_proposal_id(assertion, review)
+    ):
+        raise EventConstructionReviewError("The renewed quoted review has ambiguous proposals.")
+    if prior.review_status is not ReviewStatus.PENDING and not replacements:
+        raise EventConstructionReviewError("The historical quoted proposal is already closed.")
+
+
+def _statement_validation_attempt_id(target_id: str) -> str:
+    return "eva_" + hashlib.sha256(f"event_review_statement:{target_id}".encode()).hexdigest()[:24]
+
+
+def _assertion_proposal_id(assertion: Assertion, review: EventConstructionReview) -> str:
+    key = f"assertion_proposal:{review.event_id}:{review.decision_sha256}:{assertion.id}"
+    return "pcg_" + hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
 def _upsert_assertion_proposal(
     assertion: Assertion,
     review: EventConstructionReview,
@@ -750,12 +899,7 @@ def _upsert_assertion_proposal(
 ) -> ProposedChange:
     if assertion.evidence_target_ids != (review.statement_evidence_target_id,):
         raise EventConstructionReviewError("Assertion evidence must match the reviewed statement.")
-    attempt_id = (
-        "eva_"
-        + hashlib.sha256(
-            f"event_review_statement:{review.statement_evidence_target_id}".encode()
-        ).hexdigest()[:24]
-    )
+    attempt_id = _statement_validation_attempt_id(review.statement_evidence_target_id)
     attempt = repository.get_evidence_validation_attempt(attempt_id)
     if attempt is None:
         validation = validate_evidence_target(
@@ -775,15 +919,14 @@ def _upsert_assertion_proposal(
     if not validation.valid:
         raise EventConstructionReviewError("The reviewed statement evidence is not replayable.")
     payload = _proposal_payload(assertion, review, attempt_id)
-    proposal_id = (
-        "pcg_"
-        + hashlib.sha256(
-            f"assertion_proposal:{review.event_id}:{review.decision_sha256}:{assertion.id}".encode()
-        ).hexdigest()[:24]
-    )
+    proposal_id = _assertion_proposal_id(assertion, review)
     existing = repository.get_proposed_change(proposal_id)
     if existing is not None:
-        if existing.proposed_json != payload:
+        if (existing.source_id, existing.document_id, existing.proposed_json) != (
+            review.source_id,
+            review.document_id,
+            payload,
+        ):
             raise EventConstructionReviewError(
                 "A different pending proposal already exists for this Event decision."
             )

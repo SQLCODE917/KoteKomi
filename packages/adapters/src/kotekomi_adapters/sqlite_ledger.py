@@ -2404,6 +2404,21 @@ class SQLiteLedgerRepository:
         ).fetchall()
         return tuple(ProposedChange.model_validate_json(str(row[0])) for row in rows)
 
+    def list_proposed_changes_for_quoted_review(self, review_id: str) -> tuple[ProposedChange, ...]:
+        """Find quoted Assertion proposals even when recomposition changes the Assertion ID."""
+        rows = self._connection.execute(
+            """
+            SELECT payload_json FROM proposed_changes
+            WHERE json_extract(payload_json, '$.proposed_json.record_type') = 'Assertion'
+                AND json_extract(
+                    payload_json, '$.proposed_json.record.qualifiers.quoted_value_review_id'
+                ) = ?
+            ORDER BY id
+            """,
+            (review_id,),
+        )
+        return tuple(ProposedChange.model_validate_json(str(row[0])) for row in rows)
+
     def list_proposed_changes_for_model_run(self, model_run_id: str) -> tuple[ProposedChange, ...]:
         """Return proposals whose creating activity explicitly names one run.
 

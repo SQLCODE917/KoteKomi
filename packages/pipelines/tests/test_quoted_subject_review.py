@@ -34,17 +34,24 @@ from kotekomi_application import (
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
+from kotekomi_application.proposed_change_review import (
+    approve_proposed_change,
+    reject_proposed_change,
+)
 from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
 from kotekomi_domain import (
     Actor,
     AttributionBasis,
     Briefing,
+    EventConstructionReview,
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
     Organization,
+    ProposedChange,
     ProvenanceActivity,
     RepresentationAnalyzability,
+    ReviewStatus,
     SourceAuthority,
 )
 from kotekomi_pipelines import cli
@@ -340,6 +347,7 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
                     provenance_activity_id="prv_reviewed_speaker",
                 )
             )
+    historical = journey.copy_to(tmp_path / "unbound-quote") if case.trigger == "build" else None
     base = ["--config", str(journey.config), "review"]
     event = ["--run", journey.run_id, "--event", journey.event_id]
     assert cli.main(base + ["event-packet"] + event) == 0
@@ -474,6 +482,8 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         assert activity is not None
         assert activity.input_ids == (decision.reporter_occurrence_id, speaker_target.id)
         assert review.id in activity.output_ids
+    if historical is not None:
+        _assert_legacy_quote_renewal(journey, historical, packet, review, proposal)
     with pytest.raises(EventConstructionReviewError, match="exact offered quoted subject"):
         decide(replace(decision, start=decision.start + 1))
     with pytest.raises(EventConstructionReviewError, match="accepted occurrence"):
@@ -517,6 +527,221 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         with pytest.raises(ValueError, match="remove the quoted value review"):
             edit_proposed_change(approval, repository)
         assert repository.list_assertions() == ()
+
+
+def _assert_legacy_quote_renewal(
+    current: Journey,
+    historical: Journey,
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    proposal: ProposedChange,
+) -> None:
+    assert review.quoted_reporter is not None and packet.subject_text is not None
+    assert packet.subject_start is not None and packet.subject_end is not None
+    # Reconstruct the pre-analysis-binding wire records in an isolated Ledger.
+    digest = hashlib.sha256(
+        json.dumps(
+            [
+                "quoted_subject_v1",
+                packet.ingestion_run_id,
+                packet.event_id,
+                packet.text_view_id,
+                packet.source_text_sha256,
+                {
+                    "start": packet.subject_start,
+                    "end": packet.subject_end,
+                    "text": packet.subject_text,
+                },
+                review.quoted_reporter.model_dump(mode="json"),
+                review.predicate,
+                review.source_authority.value,
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    legacy = review.model_copy(
+        update={
+            "id": "ecr_" + digest[:24],
+            "provenance_activity_id": "prv_" + digest[:24],
+            "token_artifact_sha256": None,
+            "decision_sha256": digest,
+        }
+    )
+    payload = json.loads(proposal.model_dump_json())["proposed_json"]
+    payload["record"]["qualifiers"]["quoted_value_review_id"] = legacy.id
+    key = f"assertion_proposal:{packet.event_id}:{digest}:{payload['stable_label']}"
+    old = proposal.model_copy(
+        update={
+            "id": "pcg_" + hashlib.sha256(key.encode()).hexdigest()[:24],
+            "proposed_json": payload,
+        }
+    )
+    with (
+        sqlite_ledger_transaction(current.ledger, create=False) as source,
+        sqlite_ledger_transaction(historical.ledger) as ledger,
+    ):
+        for target_id in (legacy.evidence_target_id, legacy.statement_evidence_target_id):
+            target = source.get_evidence_target(target_id)
+            assert target is not None
+            ledger.save_evidence_target(target)
+        attempt = source.get_evidence_validation_attempt(
+            payload["evidence_links"][0]["validation_attempt_id"]
+        )
+        assert attempt is not None
+        ledger.save_evidence_validation_attempt(attempt)
+        ledger.save_provenance_activity(
+            ProvenanceActivity(
+                id=legacy.provenance_activity_id,
+                activity_type="review_quoted_subject",
+                agent=legacy.reviewer,
+                input_ids=(
+                    review.quoted_reporter.occurrence_id,
+                    review.quoted_reporter.evidence_target_id,
+                ),
+                output_ids=(
+                    legacy.id,
+                    legacy.evidence_target_id,
+                    legacy.statement_evidence_target_id,
+                ),
+                occurred_at=legacy.created_at,
+            )
+        )
+        ledger.save_event_construction_review(legacy)
+    changed_control = historical.copy_to(historical.root / "analysis-without-proposal")
+    with sqlite_ledger_transaction(historical.ledger) as ledger:
+        ledger.save_proposed_change(old)
+    outcome_path = Path("composition-outcomes") / f"{historical.event_id}.json"
+
+    def saved(journey: Journey) -> tuple[bytes, bytes]:
+        return journey.ledger.read_bytes(), (journey.state / outcome_path).read_bytes()
+
+    before = historical.ledger.read_bytes()
+    refused = _fresh_review_cli(historical, "recompose")
+    assert refused.returncode == 2 and "predates token analysis binding" in refused.stderr
+    assert historical.ledger.read_bytes() == before
+    decide_args = (
+        "--candidate-text",
+        packet.subject_text,
+        "--candidate-start",
+        str(packet.subject_start),
+        "--reporter-occurrence",
+        review.quoted_reporter.occurrence_id,
+        "--predicate",
+        review.predicate,
+        "--assertion-type",
+        review.assertion_type.value,
+        "--source-authority",
+        review.source_authority.value,
+        "--attribution-basis",
+        review.attribution_basis.value,
+        "--reviewer",
+        review.reviewer,
+    )
+    changed = historical.copy_to(historical.root / "analysis-with-pending-proposal")
+    artifact_path = Path("token-artifacts") / f"{packet.paragraph_node_id}.json"
+    artifact = load_ingestion_token_artifact(
+        historical.state / artifact_path, paragraph_text=packet.source_text
+    )
+    head = next(token for token in artifact.tokens if token.start == packet.trigger_start)
+    dependent = next(
+        token
+        for token in artifact.tokens
+        if token.head_token_id == head.token_id and token.dependency_relation == "punct"
+    )
+    # Isolate a polarity change while preserving the source bytes and argument spans.
+    changed_analysis = artifact.model_copy(
+        update={
+            "tokens": tuple(
+                token.model_copy(update={"dependency_relation": "neg"})
+                if token == dependent
+                else token
+                for token in artifact.tokens
+            ),
+        }
+    )
+    for journey in (changed, changed_control):
+        write_ingestion_token_artifact(journey.state / artifact_path, changed_analysis)
+    control_decision = _fresh_review_cli(changed_control, "decide", *decide_args)
+    assert control_decision.returncode == 0, control_decision.stderr
+    control = _fresh_review_cli(changed_control, "recompose")
+    assert control.returncode == 0, control.stderr
+    (negated,) = changed_control.assertion_proposals()
+    negated_record = negated.proposed_json["record"]
+    assert isinstance(negated_record, dict)
+    negated_qualifiers = negated_record["qualifiers"]
+    assert isinstance(negated_qualifiers, dict) and negated_qualifiers["polarity"] == "negated"
+    assert negated.proposed_json["stable_label"] != payload["stable_label"]
+    changed_before = saved(changed)
+    refusal = _fresh_review_cli(changed, "decide", *decide_args)
+    assert (
+        refusal.returncode == 2 and "differs from the historical quoted proposal" in refusal.stderr
+    )
+    assert saved(changed) == changed_before
+
+    for close in (approve_proposed_change, reject_proposed_change):
+        terminal = historical.copy_to(historical.root / close.__name__)
+        with sqlite_ledger_transaction(terminal.ledger) as ledger:
+            close(
+                ReviewProposedChangeInput(
+                    old.id,
+                    "operator",
+                    NOW,
+                    reason="fixture decision",
+                    canonical_predicate=review.predicate,
+                ),
+                ledger,
+            )
+        terminal_before = saved(terminal)
+        refusal = _fresh_review_cli(terminal, "decide", *decide_args)
+        assert refusal.returncode == 2 and "already closed" in refusal.stderr
+        assert saved(terminal) == terminal_before
+
+    renewal = _fresh_review_cli(historical, "decide", *decide_args)
+    assert renewal.returncode == 0, renewal.stderr
+    assert historical.assertion_proposals() == [old]
+    duplicated = historical.copy_to(historical.root / "already-duplicated")
+    with sqlite_ledger_transaction(duplicated.ledger) as ledger:
+        ledger.save_proposed_change(proposal)
+    for journey in (historical, duplicated):
+        replay = _fresh_review_cli(journey, "recompose")
+        assert replay.returncode == 0, replay.stderr
+        assert json.loads(replay.stdout)["status"] == "composed"
+        with sqlite_ledger_transaction(journey.ledger) as ledger:
+            assert ledger.get_event_construction_review(legacy.id) == legacy
+            renewed = ledger.get_event_construction_review(review.id)
+            assert (
+                renewed is not None
+                and renewed.token_artifact_sha256 == packet.token_artifact_sha256
+            )
+            retired = ledger.get_proposed_change(old.id)
+            assert retired is not None and retired == old.model_copy(
+                update={
+                    "review_status": ReviewStatus.SUPERSEDED,
+                    "updated_at": retired.updated_at,
+                }
+            )
+            replacement = ledger.get_proposed_change(proposal.id)
+            assert replacement is not None and replacement.proposed_json == proposal.proposed_json
+            if journey is duplicated:
+                assert replacement == proposal
+            assert ledger.list_assertions() == ()
+            (transition,) = (
+                activity
+                for activity in ledger.list_provenance_activities()
+                if activity.activity_type == "proposed_change_superseded"
+            )
+            assert transition.input_ids == (old.id, replacement.id)
+            assert transition.output_ids == (old.id,)
+            with pytest.raises(ValueError, match="not pending"):
+                approve_proposed_change(ReviewProposedChangeInput(old.id, "operator", NOW), ledger)
+        proposals = journey.assertion_proposals()
+        assert [item for item in proposals if item.review_status is ReviewStatus.PENDING] == [
+            replacement
+        ]
+        before = journey.ledger.read_bytes()
+        retry = _fresh_review_cli(journey, "recompose")
+        assert retry.returncode == 0 and retry.stdout == replay.stdout
+        assert journey.ledger.read_bytes() == before
 
 
 def _assert_rejected_speaker_replays(
