@@ -372,6 +372,7 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         assert record["attribution_basis"] == "quoted_statement"
         review = repository.get_event_construction_review(cli_review["id"])
         assert review is not None and review.quoted_reporter is not None
+        assert review.token_artifact_sha256 == packet.token_artifact_sha256
         assert review.quoted_reporter.occurrence_id == decision.reporter_occurrence_id
         assert (
             repository.get_evidence_target(review.quoted_reporter.evidence_target_id)

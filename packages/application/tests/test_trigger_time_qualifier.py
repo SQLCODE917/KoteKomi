@@ -255,6 +255,7 @@ def packet_with_time_qualifier() -> EventReviewPacket:
         text_view_id="tvw_fixture",
         text_view_digest=digest,
         source_text_sha256=digest,
+        token_artifact_sha256="a" * 64,
         source_id="src_fixture",
         document_id="doc_fixture",
         node_start_char=0,

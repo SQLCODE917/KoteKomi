@@ -92,6 +92,7 @@ from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_even
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 from kotekomi_pipelines.ingestion_token_artifact import (
     IngestionTokenArtifact,
+    ingestion_token_artifact_digest,
     load_ingestion_token_artifact,
 )
 
@@ -479,6 +480,7 @@ def _build_event_review_packet(
         text_view_id=view.id,
         text_view_digest=view.content_digest,
         source_text_sha256=artifact.source_text_sha256,
+        token_artifact_sha256=ingestion_token_artifact_digest(artifact),
         source_id=source_id,
         document_id=bundle.representation.document_id,
         node_start_char=paragraph.node_start_char,
@@ -514,7 +516,7 @@ def _build_event_review_packet(
         time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
-        required_decisions=() if review is not None else required,
+        required_decisions=() if review and review.token_artifact_sha256 is not None else required,
         hold_reason=hold_reason,
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
@@ -634,6 +636,16 @@ def recompose_reviewed_event(
                 "The approved review belongs to a different ingestion run. "
                 f"Recompose with --run {review.ingestion_run_id}."
             )
+        if review.token_artifact_sha256 is None:
+            raise EventConstructionReviewError(
+                "This review predates token analysis binding. Open the current event packet "
+                "and repeat review decide with the same choices before recomposing."
+            )
+        if review.token_artifact_sha256 != packet.token_artifact_sha256:
+            raise EventConstructionReviewError(
+                "Reviewed token analysis has changed. Restore the reviewed analysis "
+                "before recomposing."
+            )
         if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
             review.predicate
         ):
@@ -721,6 +733,10 @@ class AssertionProposalLedger(EvidenceTargetLedger, Protocol):
 
     def get_proposed_change(self, record_id: str) -> ProposedChange | None: ...
 
+    def list_proposed_changes_for_stable_labels(
+        self, stable_labels: tuple[str, ...]
+    ) -> tuple[ProposedChange, ...]: ...
+
     def save_proposed_change(self, record: ProposedChange) -> None: ...
 
 
@@ -770,6 +786,14 @@ def _upsert_assertion_proposal(
                 "A different pending proposal already exists for this Event decision."
             )
         return existing
+    # Renewing a legacy review can yield exactly the same evidence-backed proposal.
+    for prior in repository.list_proposed_changes_for_stable_labels((assertion.id,)):
+        if (
+            prior.source_id == review.source_id
+            and prior.document_id == review.document_id
+            and prior.proposed_json == payload
+        ):
+            return prior
     proposal = ProposedChange(
         id=proposal_id,
         proposed_json=payload,

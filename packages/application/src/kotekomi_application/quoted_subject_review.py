@@ -23,10 +23,10 @@ from kotekomi_domain.models import ReviewedEventParticipant
 
 from kotekomi_application.decontextualization_composition import DecontextualizationExclusion
 from kotekomi_application.event_construction_review import (
-    EventConstructionReviewConflict,
     EventConstructionReviewError,
     EventConstructionReviewLedger,
     EventReviewPacket,
+    bind_review_decision,
     ensure_packet_evidence,
     validate_packet_bindings,
 )
@@ -148,11 +148,9 @@ def record_quoted_subject_decision(
             sort_keys=True,
         ).encode()
     ).hexdigest()
-    existing = repository.get_event_construction_review_for_event(packet.event_id)
+    digest, existing = bind_review_decision(packet, digest, decision.reviewer, repository, now=now)
     if existing is not None:
-        if existing.decision_sha256 == digest:
-            return existing
-        raise EventConstructionReviewConflict("An approved review records a different decision.")
+        return existing
     subject = ensure_packet_evidence(packet, span.start, span.end, repository)
     statement = ensure_packet_evidence(
         packet, packet.statement_start, packet.statement_end, repository
@@ -165,6 +163,7 @@ def record_quoted_subject_decision(
         representation_id=packet.representation_id,
         text_view_id=packet.text_view_id,
         source_text_sha256=packet.source_text_sha256,
+        token_artifact_sha256=packet.token_artifact_sha256,
         source_id=packet.source_id,
         document_id=packet.document_id,
         evidence_target_id=subject.id,

@@ -126,14 +126,14 @@ def test_one_subject_recovers_action_from_selected_noun(
             c.proposed_json["record_type"] != "Assertion" for c in ledger.list_proposed_changes()
         )
     j.decide(packet, predicate="took_charge", identity_kind=IdentityOccurrenceKind.ACTOR)
-    # Revalidate the exact grammatical link on every recomposition.
+    # Reject a changed grammatical link before recomposition can use it.
     path = j.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
     saved = path.read_bytes()
     payload = json.loads(saved)
     noun = next(t for t in payload["tokens"] if t["text"] == "charge")
     noun["dependency_relation"] = "obl"
     path.write_text(json.dumps(payload))
-    with pytest.raises(EventConstructionReviewError, match="no longer matches"):
+    with pytest.raises(EventConstructionReviewError, match="Reviewed token analysis has changed"):
         j.recompose()
     path.write_bytes(saved)
     result = j.recompose()

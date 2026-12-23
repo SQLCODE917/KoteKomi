@@ -1901,6 +1901,9 @@ class EventConstructionReview(DomainModel):
     representation_id: NonEmptyStr
     text_view_id: NonEmptyStr
     source_text_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    token_artifact_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_id: SourceId
     document_id: DocumentId
     evidence_target_id: EvidenceTargetId

@@ -159,6 +159,8 @@ Acceptance:
 
 The operator explicitly requests recomposition using the selected run and Event.
 The Pipeline loads validated tokens, inventory, accepted occurrences, evidence, and reviewed construction decisions.
+Construction reviews bind the canonical digest of the validated token Artifact, including dependency and analyzer data. A different analysis blocks recomposition before proposal and outcome writes, even when the Source text and coordinates match.
+For a historical review without that digest, open the current `review event-packet` and repeat `review decide` with the same choices. This records a new construction review and provenance while preserving prior records and proposals.
 The Application Layer reuses production selection, composition, and Assertion construction.
 The workflow persists the composed outcome and exposes a pending ProposedChange for the proposed Assertion.
 Replay labels the Assertion as proposed and renders its supporting source spans after reload.
