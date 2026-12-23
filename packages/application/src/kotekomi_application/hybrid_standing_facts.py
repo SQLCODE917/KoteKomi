@@ -160,6 +160,7 @@ _DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
 HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID = "standing_fact_qualification_text_v1"
 HYBRID_STANDING_FACT_QUALIFICATION_PROMPT_ID = "hybrid_standing_fact_qualification_v1"
 _QUALIFICATION_TASK = "hybrid_standing_fact_qualification"
+_BOUND_STANDING_FACT_PLAN_VERSION = "standing_fact_plan_v7"
 HYBRID_STANDING_FACT_EVIDENCE_VALIDATOR = "hybrid_standing_fact_evidence_v1"
 HYBRID_STANDING_FACT_ACTIVITY_TYPE = "hybrid_standing_fact_batch_planned"
 HYBRID_STANDING_FACT_NLI_ENTAILMENT_THRESHOLD = 0.5
@@ -454,7 +455,9 @@ class StandingFactPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["standing_fact_plan_v6"] = "standing_fact_plan_v6"
+    schema_version: Literal["standing_fact_plan_v6", "standing_fact_plan_v7"] = (
+        "standing_fact_plan_v6"
+    )
     id: Annotated[str, Field(pattern=r"^sfp_[a-f0-9]{24}$")]
     parent_plan_id: Annotated[str, Field(pattern=r"^hpp_[a-f0-9]{24}$")]
     parent_plan_sha256: Annotated[str, Field(pattern=_SHA256)]
@@ -1868,17 +1871,29 @@ def build_standing_fact_candidate_proposition(
 def _validate_qualification_bindings(
     plan: StandingFactPlan, context: _SourceContext, ledger: HybridStandingFactLedger
 ) -> None:
-    # Discover attempted qualifications from the Ledger, not from the version declared by a trace.
+    # Retained v6 captures can omit execution rows. A new plan or available binding evidence
+    # requires full closure, independently of any single trace's declared version.
+    traces = tuple(trace for trace in plan.traces if trace.stage_id == _QUALIFICATION_TASK)
+    requires_bound = plan.schema_version == _BOUND_STANDING_FACT_PLAN_VERSION
+    requires_rows = (
+        requires_bound
+        or any(trace.stage_version != "1" for trace in traces)
+        or any("candidate_proposition_sha256" in trace.input for trace in plan.traces)
+    )
     tasks: dict[str, ExtractionTask] = {}
+    missing: set[str] = set()
     for task_id in plan.extraction_task_ids:
         task = ledger.get_extraction_task(task_id)
-        if task is None or task.id != task_id:
-            raise ValueError(
-                "Standing Fact Plan references a missing or mismatched ExtractionTask."
-            )
+        if task is None:
+            missing.add(task_id)
+            continue
+        if task.id != task_id:
+            raise ValueError("Standing Fact Plan references a mismatched ExtractionTask.")
         if task.task_type == _QUALIFICATION_TASK:
             tasks[task_id] = task
-    traces = tuple(trace for trace in plan.traces if trace.stage_id == _QUALIFICATION_TASK)
+            requires_rows |= "candidate_binding_sha256" in task.context_manifest_payload
+    if missing and requires_rows:
+        raise ValueError("Bound Standing Fact Plan references a missing ExtractionTask.")
     if any(len(trace.execution_record_ids) != 2 for trace in traces):
         raise ValueError("Standing Fact qualification requires one task and one ModelRun.")
     task_ids = {trace.execution_record_ids[0] for trace in traces}
@@ -1890,7 +1905,7 @@ def _validate_qualification_bindings(
         or StandingFactHoldReason.QUALIFICATION_MISSING in decision.reason_codes
     }
     if (
-        task_ids != tasks.keys()
+        task_ids != tasks.keys() | (missing & task_ids)
         or len(task_ids) != len(traces)
         or len(run_ids) != len(traces)
         or not run_ids.issubset(plan.model_run_ids)
@@ -1904,16 +1919,32 @@ def _validate_qualification_bindings(
     ):
         raise ValueError("Standing Fact qualification receipts must cover the recorded attempts.")
     for trace in traces:
-        task = tasks[trace.execution_record_ids[0]]
+        task = tasks.get(trace.execution_record_ids[0])
         expected_version = (
-            "2" if "candidate_binding_sha256" in task.context_manifest_payload else "1"
+            "2"
+            if task is not None and "candidate_binding_sha256" in task.context_manifest_payload
+            else "1"
         )
-        if trace.stage_version != expected_version:
+        if trace.stage_version != expected_version or (
+            expected_version != "2"
+            and (requires_bound or "candidate_proposition_sha256" in trace.input)
+        ):
             raise ValueError(
                 "Standing Fact qualification receipt version differs from its ExtractionTask."
             )
 
     bound = tuple(trace for trace in traces if trace.stage_version == "2")
+    bound_task_ids = {trace.execution_record_ids[0] for trace in bound}
+    runs: dict[str, ModelRun] = {}
+    if requires_rows:
+        for run_id in plan.model_run_ids:
+            run = ledger.get_model_run(run_id)
+            if run is None or run.id != run_id:
+                raise ValueError("Standing Fact Plan references a missing or mismatched ModelRun.")
+            if run.extraction_task_id in bound_task_ids:
+                runs[run_id] = run
+    if set(runs) != {trace.execution_record_ids[1] for trace in bound}:
+        raise ValueError("Standing Fact qualification receipts must cover the bound ModelRuns.")
     if not bound:
         return
     manifest_id = plan.qualification_context_manifest_id
@@ -1937,16 +1968,6 @@ def _validate_qualification_bindings(
     qualifications = {item.model_run_id: item for item in plan.qualifications}
     if len(qualifications) != len(plan.qualifications):
         raise ValueError("Standing Fact qualification cannot have multiple outcomes per ModelRun.")
-    bound_task_ids = {trace.execution_record_ids[0] for trace in bound}
-    runs: dict[str, ModelRun] = {}
-    for run_id in plan.model_run_ids:
-        run = ledger.get_model_run(run_id)
-        if run is None or run.id != run_id:
-            raise ValueError("Standing Fact Plan references a missing or mismatched ModelRun.")
-        if run.extraction_task_id in bound_task_ids:
-            runs[run_id] = run
-    if set(runs) != {trace.execution_record_ids[1] for trace in bound}:
-        raise ValueError("Standing Fact qualification receipts must cover the bound ModelRuns.")
 
     seen: set[str] = set()
     target_ids: dict[str, str] = {}
@@ -2833,7 +2854,7 @@ def _build_plan(
     payload = cast(
         dict[str, JsonValue],
         {
-            "schema_version": "standing_fact_plan_v6",
+            "schema_version": _BOUND_STANDING_FACT_PLAN_VERSION,
             "parent_plan_id": context.parent_plan.id,
             "parent_plan_sha256": hashlib.sha256(
                 canonical_hybrid_proposal_plan_bytes(context.parent_plan)

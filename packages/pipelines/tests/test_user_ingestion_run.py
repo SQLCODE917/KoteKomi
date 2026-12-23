@@ -70,6 +70,7 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     DocumentRevisionRelation,
     DocumentRevisionType,
+    ExtractionTask,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
     IngestionFailureCode,
@@ -320,6 +321,7 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     assert stage.output_id is not None and stage.output_sha256 is not None
     encoded = archive.read_standing_fact_plan(stage.output_id)
     plan = standing_fact_plan_from_bytes(encoded)
+    assert plan.schema_version == "standing_fact_plan_v7"
     drafts = {draft.id: draft for draft in plan.drafts}
     decisions = {
         drafts[decision.draft_id].relation_label: decision
@@ -478,6 +480,20 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     ] == [alternative.model_dump(mode="json")]
     assert archive.read_standing_fact_plan(plan.id) == encoded
 
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        get_task = ledger.get_extraction_task
+        missing_id = failed_trace.execution_record_ids[0]
+        assert get_task(missing_id) is not None
+
+        def get_sparse_task(record_id: str) -> ExtractionTask | None:
+            return None if record_id == missing_id else get_task(record_id)
+
+        monkeypatch.setattr(ledger, "get_extraction_task", get_sparse_task)
+        with pytest.raises(
+            ValueError, match="Bound Standing Fact Plan references a missing ExtractionTask"
+        ):
+            load_standing_fact_plan(plan.id, ledger, archive)
+
     assert main([*config, "ingestions", "composition", ingestion.id, "--format", "json"]) == 0
     (outcome,) = json.loads(capsys.readouterr().out)["events"]
     assert outcome["status"] == "held"
@@ -550,6 +566,9 @@ def _assert_bound_qualification_rejects_rehashed_receipts(
         payload = plan.model_dump(mode="json", exclude={"id"})
         payload["traces"] = [item.model_dump(mode="json") for item in retagged]
         refuse(payload, expected)
+        if edits.get("stage_version") == "1":
+            payload["schema_version"] = "standing_fact_plan_v6"
+            refuse(payload, expected)
 
     task_id, run_id = trace.execution_record_ids
     payload = plan.model_dump(mode="json", exclude={"id"})
