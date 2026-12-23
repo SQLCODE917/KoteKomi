@@ -7,7 +7,10 @@ from pydantic import BaseModel, ConfigDict
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import children_by_head
-from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
+from kotekomi_application.trigger_scope_split import (
+    COMPLEMENT_RELATIONS,
+    REPORTING_PREDICATE_LEMMAS,
+)
 
 _SUBJECT_RELATIONS = frozenset({"nsubj", "nsubj:pass"})
 _NAME_RELATIONS = frozenset({"flat", "compound"})
@@ -17,6 +20,7 @@ _QUOTE_PAIRS = {
     "\u2018": "\u2019",
     "\u201c": "\u201d",
 }
+_CLOSING_QUOTES = frozenset(_QUOTE_PAIRS.values())
 
 
 class QuotedReportingArguments(BaseModel):
@@ -39,6 +43,55 @@ class ContinuedQuotationAttribution(BaseModel):
     speaker: SourceRange
     carrier: SourceRange
     continuation: SourceRange
+
+
+def has_unrepresented_governed_quotation(
+    *,
+    source_text: str,
+    reporting_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    represented_object: SourceRange | None,
+) -> bool:
+    """Find direct quoted complements that the exact object does not cover."""
+    lemma = reporting_head.lemma.casefold()
+    if lemma not in REPORTING_PREDICATE_LEMMAS and lemma != "call":
+        return False
+    children = children_by_head(tokens)
+    dependents = tuple(
+        token
+        for token in children.get(reporting_head.token_id, ())
+        if token.sentence_id == reporting_head.sentence_id
+    )
+    by_id = {token.token_id: token for token in tokens}
+    for complement in dependents:
+        if complement.dependency_relation not in COMPLEMENT_RELATIONS:
+            continue
+        branch = tuple(by_id[token_id] for token_id in _subtree_token_ids(complement, children))
+        first = min(branch, key=lambda token: token.start)
+        last = max(branch, key=lambda token: token.end)
+        opening = tuple(
+            token
+            for token in dependents
+            if token.text in _QUOTE_PAIRS
+            and token.end <= first.start
+            and not source_text[token.end : first.start].strip()
+        )
+        closing = tuple(
+            token
+            for token in dependents
+            if token.text in _CLOSING_QUOTES
+            and last.end <= token.start
+            and not source_text[last.end : token.start].strip()
+        )
+        if not (opening or closing or first.text in _QUOTE_PAIRS or last.text in _CLOSING_QUOTES):
+            continue
+        start = min((first.start, *(token.start for token in opening)))
+        end = max((last.end, *(token.end for token in closing)))
+        if represented_object is None or not (
+            represented_object.start <= start and end <= represented_object.end
+        ):
+            return True
+    return False
 
 
 def quoted_reporting_arguments(

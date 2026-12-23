@@ -13,6 +13,8 @@ bindings, but must not independently re-run its grammatical choice.
 ## Current bounded rules
 
 - `quoted_reporting` preserves one direct quoted statement and its speaker.
+- A quoted complement governed by the same trigger requires coverage by the exact object.
+  If the current roles omit it, review and Composition hold the Event.
 - `prepositional_predicate` preserves the declared `build upon` shape and any
   independently supported continued-quotation attribution.
 - `copular_about_gerund` preserves the plan's complete `is about ...` value.

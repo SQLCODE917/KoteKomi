@@ -47,6 +47,7 @@ from kotekomi_application.composition_inspection import (
 )
 from kotekomi_application.coordinated_subjects import SubjectMember, explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
+    DecontextualizationHoldReason,
     derive_unrepresented_governed_actions,
 )
 from kotekomi_application.event_construction_review import (
@@ -376,7 +377,12 @@ def _build_event_review_packet(
             trigger_head_end=end_head,
             represented_ranges=represented_roles,
         )
-    preview_hold = (
+    quotation_hold = (
+        DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value
+        if inventory.unrepresented_governed_quotation
+        else None
+    )
+    preview_hold = quotation_hold or (
         time_hold
         if time_hold is not None
         else (
@@ -451,7 +457,7 @@ def _build_event_review_packet(
         source_id = document.source_id
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
-    hold_reason = (
+    hold_reason = quotation_hold or (
         preview_hold
         if review is None and preview_hold is not None
         else (saved_hold if saved_hold is not None else preview_hold)
@@ -469,7 +475,7 @@ def _build_event_review_packet(
     required = _REQUIRED_DECISIONS
     if recipient:
         required = (*required, "recipient")
-        if not any(
+        if quotation_hold is None and not any(
             (c.start, c.end) == (recipient.name.start, recipient.name.end) for c in candidates
         ):
             hold_reason = "recipient_identity_unavailable"
@@ -522,7 +528,11 @@ def _build_event_review_packet(
         time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
-        required_decisions=() if review and review.token_artifact_sha256 is not None else required,
+        required_decisions=(
+            ()
+            if quotation_hold or (review and review.token_artifact_sha256 is not None)
+            else required
+        ),
         hold_reason=hold_reason,
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
@@ -708,6 +718,12 @@ def recompose_reviewed_event(
             raise EventConstructionReviewError(
                 "Reviewed token analysis has changed. Restore the reviewed analysis "
                 "before recomposing."
+            )
+        if context.inventory.unrepresented_governed_quotation:
+            return EventCompositionRecord.held(
+                event_id,
+                artifact.source_text_sha256,
+                DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
             )
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)

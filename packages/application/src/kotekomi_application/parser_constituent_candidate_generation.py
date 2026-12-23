@@ -30,6 +30,7 @@ from kotekomi_application.exact_argument_interpretation import (
     ExactArgumentInterpretation,
     interpret_exact_arguments,
 )
+from kotekomi_application.quoted_reporting import has_unrepresented_governed_quotation
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
@@ -79,6 +80,9 @@ class ConstituentCandidateInventory(BaseModel):
     source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
     constituents: tuple[ParserConstituent, ...]
     exact_arguments: ExactArgumentInterpretation | None = None
+    unrepresented_governed_quotation: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -336,6 +340,7 @@ def build_constituent_candidate_inventory(
     # A recipient attached to a noun belongs outside the transferred item.
     head = trigger_head_token(event_expression_start, event_expression_end, tokens)
     exact_arguments = None
+    unrepresented_governed_quotation = False
     if head is not None:
         recipient = recipient_arguments(head, tokens, children_by_head(tokens), source_text)
         if recipient:
@@ -344,6 +349,12 @@ def build_constituent_candidate_inventory(
             source_text=source_text,
             predicate_head=head,
             tokens=tokens,
+        )
+        unrepresented_governed_quotation = has_unrepresented_governed_quotation(
+            source_text=source_text,
+            reporting_head=head,
+            tokens=tokens,
+            represented_object=exact_arguments.object if exact_arguments is not None else None,
         )
         if exact_arguments is not None:
             spans.update(
@@ -372,6 +383,7 @@ def build_constituent_candidate_inventory(
         source_text_sha256=source_text_sha256,
         constituents=tuple(constituents),
         exact_arguments=exact_arguments,
+        unrepresented_governed_quotation=unrepresented_governed_quotation,
     )
 
 

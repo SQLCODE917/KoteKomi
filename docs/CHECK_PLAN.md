@@ -527,6 +527,10 @@ Verify the direct-quotation boundary preserves the exact quoted `ccomp`, keeps t
 proper-name speaker while excluding its appositive title, reuses those ranges through
 selection and composition, and leaves unquoted complements on the general route with
 `uv run pytest packages/application/tests/test_quoted_reporting.py`.
+Run `uv run pytest packages/pipelines/tests/test_governed_quotation_review.py` for the
+checked-in routing PDF. Verify that review holds the report with an omitted governed
+quotation, a fresh recomposition leaves older state intact, and the different-trigger
+report still proposes its complete statement.
 Verify the adjacent later quotation preserves the complete `build upon` subject and object,
 inherits only one immediately preceding direct-quotation carrier, and blocks intervening
 narration with
