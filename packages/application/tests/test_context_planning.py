@@ -28,10 +28,16 @@ from kotekomi_application import (
     source_copy_view,
     verify_context_manifest,
 )
-from kotekomi_application.context_planning import _definition_nodes_for_focus
+from kotekomi_application.context_planning import (
+    HYBRID_MENTION_EVIDENCE_SELECTION_V1,
+    PDF_TAGGED_ROW_HEADER_EDGE,
+    _dependency_nodes_for_focus,
+)
 from kotekomi_domain import (
     AnalysisUnitArtifact,
     ContextManifestArtifact,
+    DocumentEdge,
+    DocumentEdgeProvenanceKind,
     DocumentNode,
     DocumentRepresentation,
     DocumentRepresentationBundle,
@@ -360,6 +366,77 @@ def test_context_planner_includes_required_definition_and_excludes_furniture() -
     )
 
 
+@pytest.mark.parametrize("parser_owned", [True, False])
+def test_tagged_row_header_packs_context_without_expanding_focus(parser_owned: bool) -> None:
+    ledger = FakeContextPlanningLedger()
+    before = ledger.bundle
+    focus, header = "nod_context_definition", "nod_context_focus"
+    edges = (
+        DocumentEdge(
+            id="deg_verified_row_header",
+            representation_id=before.representation.id,
+            from_node_id=focus,
+            to_node_id=header,
+            edge_type=PDF_TAGGED_ROW_HEADER_EDGE,
+            provenance_kind=(
+                DocumentEdgeProvenanceKind.PARSER
+                if parser_owned
+                else DocumentEdgeProvenanceKind.PROPOSED
+            ),
+            provenance_id="docling_tagged_row_v1:page_1:object_7 0",
+        ),
+    )
+    rep = before.representation.model_copy(
+        update={
+            "canonical_output_digest": canonical_representation_digest(
+                before.representation,
+                text_views=before.text_views,
+                nodes=before.nodes,
+                edges=edges,
+                source_regions=before.source_regions,
+                quality_report=before.quality_report,
+            )
+        }
+    )
+    ledger.bundle = DocumentRepresentationBundle(
+        representation=rep,
+        text_views=before.text_views,
+        nodes=before.nodes,
+        edges=edges,
+        source_regions=before.source_regions,
+        quality_report=before.quality_report,
+    )
+    unit = create_analysis_unit_from_retrieval_selection(
+        RetrievalSelectionAnalysisUnitInput(rep.id, (focus,), "fixture-policy", "extract"), ledger
+    )
+    manifest_input = replace(
+        _manifest_input(unit, limit=256),
+        source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
+        evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
+    )
+    tokenizer = ExactWhitespaceTokenizer()
+    manifest = build_context_manifest(manifest_input, ledger, tokenizer).manifest
+    assert (header in unit.dependency_node_ids) is parser_owned
+    selected = {c.node_id: c for c in manifest.selected_candidates}
+    assert (header in selected) is parser_owned
+    if parser_owned:
+        assert selected[header].reason_code == PDF_TAGGED_ROW_HEADER_EDGE
+        assert selected[header].required
+    assert (b"[tagged_pdf_row_header]" in manifest.rendered_input) is parser_owned
+    assert (b"The CHIP identifies health priorities." in manifest.rendered_input) is parser_owned
+    assert tuple(c.node_id for c in manifest.evidence_candidates) == (focus,)
+    assert (
+        render_context(
+            manifest.id,
+            ledger,
+            tokenizer,
+            manifest_input.prompt_bytes,
+            manifest_input.schema_bytes,
+        )
+        == manifest.rendered_input
+    )
+
+
 def test_segment_local_policy_creates_one_unit_and_context_per_source_segment() -> None:
     ledger = FakeContextPlanningLedger()
     plan = plan_analysis_units(
@@ -590,7 +667,7 @@ def test_definition_resolution_excludes_structural_document_root() -> None:
     )
     focus = next(node for node in nodes if node.id == "nod_context_focus")
 
-    assert _definition_nodes_for_focus(focus, bundle.model_copy(update={"nodes": nodes})) == ()
+    assert _dependency_nodes_for_focus(focus, bundle.model_copy(update={"nodes": nodes})) == ()
 
 
 def test_context_manifest_rejects_tampered_candidates_segments_and_token_count() -> None:

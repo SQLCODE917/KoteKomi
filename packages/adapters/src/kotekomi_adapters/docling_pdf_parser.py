@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
     from docling_core.types.doc.items.table.table import TableItem
     from docling_core.types.doc.items.table.table_data import RichTableCell
+    from docling_parse.pdf_parser import PdfMarkedContentTag
+
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
     DocumentEdge,
@@ -330,6 +333,9 @@ class DoclingPdfParser(PdfDocumentParser):
             page_geometry = _page_geometry_from_preflight(source_preflight)
             table_fragments: tuple[_TableFragmentSpec, ...] = ()
             reference_table_groups: tuple[_ReferenceTableGroup, ...] = ()
+            tagged_scope_pages: tuple[
+                tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+            ] = ()
             if len(selected_ocr_pages) == source_preflight.page_count:
                 embedded_items: tuple[_LayoutItem, ...] = ()
             else:
@@ -353,16 +359,19 @@ class DoclingPdfParser(PdfDocumentParser):
                 pipeline_options.table_batch_size = 1
                 pipeline_options.do_ocr = False
                 pipeline_options.do_table_structure = self._config.enable_table_structure
+                format_option = pdf_format_option_type(
+                    pipeline_options=pipeline_options,
+                    backend_options=PdfBackendOptions.model_validate(
+                        {"do_char_normalization": _DOCLING_CHARACTER_NORMALIZATION}
+                    ),
+                )
+                if not self._config.enable_table_structure:
+                    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
+
+                    format_option.backend = TaggedScopePdfBackend
                 converter = document_converter_type(
                     allowed_formats=[input_format.PDF],
-                    format_options={
-                        input_format.PDF: pdf_format_option_type(
-                            pipeline_options=pipeline_options,
-                            backend_options=PdfBackendOptions.model_validate(
-                                {"do_char_normalization": _DOCLING_CHARACTER_NORMALIZATION}
-                            ),
-                        ),
-                    },
+                    format_options={input_format.PDF: format_option},
                 )
                 conversion = converter.convert(
                     document_stream_type(
@@ -391,6 +400,14 @@ class DoclingPdfParser(PdfDocumentParser):
                     )
                 if _conversion_failed(conversion):
                     raise RuntimeError("Docling conversion returned a processor failure status.")
+                if not self._config.enable_table_structure:
+                    tagged_scope_pages = tuple(
+                        (page, rows, tags)
+                        for page, rows, tags in getattr(
+                            conversion.input._backend, "tagged_scope_pages", ()
+                        )
+                        if page not in selected_ocr_pages
+                    )
                 docling_page_geometry = tuple(
                     page
                     for page in _page_geometry_from_document(conversion.document)
@@ -471,6 +488,7 @@ class DoclingPdfParser(PdfDocumentParser):
             config=self._config,
             table_fragments=table_fragments,
             reference_table_groups=reference_table_groups,
+            tagged_scope_pages=tagged_scope_pages,
         )
         if prepared.warning == "source_repaired_with_versioned_transformation":
             bundle = _mark_repaired_bundle_degraded(bundle)
@@ -1061,7 +1079,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v6",
+        "layout_contract_version": "canonical_pdf_layout_v7",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -2721,6 +2739,9 @@ def build_docling_representation_bundle(
     config: DoclingPdfParserConfig,
     table_fragments: tuple[_TableFragmentSpec, ...] = (),
     reference_table_groups: tuple[_ReferenceTableGroup, ...] = (),
+    tagged_scope_pages: tuple[
+        tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+    ] = (),
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -2826,6 +2847,13 @@ def build_docling_representation_bundle(
         )
     )
     edges = (*contains_edges, *reading_order_edges)
+    if tagged_scope_pages:
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_header_edges
+
+        edges = (
+            *edges,
+            *tagged_header_edges(tagged_scope_pages, layout_items, nodes[1:], representation_id),
+        )
     quality_report = _quality_report(
         quality_id=quality_id,
         representation_id=representation_id,

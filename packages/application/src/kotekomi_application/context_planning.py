@@ -14,6 +14,7 @@ import pysbd  # type: ignore[import-untyped]
 from kotekomi_domain import (
     AnalysisUnitArtifact,
     ContextManifestArtifact,
+    DocumentEdgeProvenanceKind,
     DocumentNode,
     DocumentRepresentationBundle,
     RepresentationAnalyzability,
@@ -28,6 +29,7 @@ from kotekomi_application.token_measurement import (
 )
 
 HASH_ID_LENGTH = 24
+PDF_TAGGED_ROW_HEADER_EDGE = "pdf_tagged_row_header"
 PARAGRAPH_FOCUS_SPLIT_V1 = "paragraph_focus_split_v1"
 FOCUS_NODE_EVIDENCE_SELECTION_V1 = "focus_node_evidence_v1"
 DIRECT_PROSE_EVIDENCE_SELECTION_V1 = "direct_prose_evidence_v1"
@@ -406,7 +408,7 @@ def plan_analysis_units_for_bundle(
                 for node in {
                     dependency.id: dependency
                     for focus in group
-                    for dependency in _definition_nodes_for_focus(focus, bundle)
+                    for dependency in _dependency_nodes_for_focus(focus, bundle)
                 }.values()
             ),
             policy_id=planning_input.policy_id,
@@ -514,7 +516,7 @@ def create_analysis_unit_from_retrieval_selection(
             {
                 dependency.id: dependency
                 for node in nodes
-                for dependency in _definition_nodes_for_focus(node, bundle)
+                for dependency in _dependency_nodes_for_focus(node, bundle)
             }.values(),
             key=lambda node: (node.order_index, node.id),
         )
@@ -626,7 +628,7 @@ def build_context_manifest(
                 representation_id=unit.representation_id,
                 task_type=unit.task_type,
                 focus_nodes=(_node_by_id(bundle, node_id),),
-                dependency_nodes=_definition_nodes_for_focus(_node_by_id(bundle, node_id), bundle),
+                dependency_nodes=_dependency_nodes_for_focus(_node_by_id(bundle, node_id), bundle),
                 policy_id=unit.planner_policy_id,
             )
             for node_id in sorted(
@@ -752,7 +754,22 @@ def _context_candidates(
         if dependency is None:
             raise ValueError(f"AnalysisUnit references missing dependency node: {dependency_id}")
         focus_id = unit.focus_node_ids[0]
-        if dependency.node_type in {
+        tagged_edge = next(
+            (
+                edge
+                for edge in bundle.edges
+                if edge.edge_type == PDF_TAGGED_ROW_HEADER_EDGE
+                and edge.provenance_kind is DocumentEdgeProvenanceKind.PARSER
+                and edge.from_node_id in unit.focus_node_ids
+                and edge.to_node_id == dependency_id
+            ),
+            None,
+        )
+        if tagged_edge is not None:
+            focus_id = tagged_edge.from_node_id
+            role = ContextCandidateRole.TABLE_HEADER
+            reason_code = PDF_TAGGED_ROW_HEADER_EDGE
+        elif dependency.node_type in {
             "table_row_header",
             "table_column_header",
             "table_corner_header",
@@ -776,7 +793,7 @@ def _context_candidates(
             reason_code,
             True,
             priority,
-            (focus_id, "acronym", dependency.id),
+            (focus_id, PDF_TAGGED_ROW_HEADER_EDGE if tagged_edge else "acronym", dependency.id),
             tokenizer,
             bundle,
         )
@@ -878,6 +895,8 @@ def _render_context(
         )
         rendered.extend(b"\n\n")
         start_byte = len(rendered)
+        if candidate.reason_code == PDF_TAGGED_ROW_HEADER_EDGE:
+            rendered.extend(b"[tagged_pdf_row_header]\n")
         rendered.extend(segment)
         segments.append(RenderedContextSegment(node.id, start_byte, len(rendered)))
     return bytes(rendered), tuple(segments)
@@ -983,13 +1002,19 @@ def _evidence_candidates_for_context(
     )
 
 
-def _definition_nodes_for_focus(
+def _dependency_nodes_for_focus(
     focus_node: DocumentNode,
     bundle: DocumentRepresentationBundle,
 ) -> tuple[DocumentNode, ...]:
     focus_text = _node_text(focus_node, bundle)
     acronyms = tuple(sorted(set(re.findall(r"\b[A-Z]{2,}\b", focus_text))))
-    definitions: list[DocumentNode] = []
+    definitions = [
+        _node_by_id(bundle, edge.to_node_id)
+        for edge in bundle.edges
+        if edge.edge_type == PDF_TAGGED_ROW_HEADER_EDGE
+        and edge.provenance_kind is DocumentEdgeProvenanceKind.PARSER
+        and edge.from_node_id == focus_node.id
+    ]
     for acronym in acronyms:
         matches = tuple(
             node
