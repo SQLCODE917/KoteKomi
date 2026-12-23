@@ -558,10 +558,6 @@ def _build_event_review_packet(
     required = _REQUIRED_DECISIONS
     if recipient:
         required = (*required, "recipient")
-        if quotation_hold is None and not any(
-            (c.start, c.end) == (recipient.name.start, recipient.name.end) for c in candidates
-        ):
-            hold_reason = "recipient_identity_unavailable"
     statement_ranges = (*represented_roles, time_range) if time_range else represented_roles
     packet = EventReviewPacket(
         continued_quote=continued_quote,
@@ -624,6 +620,13 @@ def _build_event_review_packet(
         evidence_target_id=None if review is None else review.evidence_target_id,
     )
     validate_packet_bindings(packet)
+    if (
+        recipient is not None
+        and quotation_hold is None
+        and packet.scope_prerequisite is None
+        and not packet.has_recipient_option
+    ):
+        return replace(packet, hold_reason="recipient_identity_unavailable")
     if packet.continued_quote is not None:
         return replace(
             packet,

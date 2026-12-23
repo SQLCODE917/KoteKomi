@@ -12,7 +12,7 @@ import shlex
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO, cast
@@ -1537,7 +1537,7 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument(
         "--run",
         dest="ingestion_run_id",
-        help="Show Event review readiness for this saved ingestion run.",
+        help="Limit the queue to this saved ingestion run and show its Event review readiness.",
     )
     next_parser = review_subparsers.add_parser(
         "next",
@@ -3829,7 +3829,11 @@ def list_reviewed_proposed_changes(
     output_format: str,
     ingestion_run_id: str | None = None,
 ) -> int:
-    with sqlite_ledger_transaction(config.ledger_path) as ledger_repository:
+    if ingestion_run_id is not None and not config.ledger_path.is_file():
+        raise ValueError("A saved ingestion queue requires an existing Ledger.")
+    with sqlite_ledger_transaction(
+        config.ledger_path, create=ingestion_run_id is None
+    ) as ledger_repository:
         result = list_review_queue(
             ReviewQueueInput(
                 review_status=ReviewStatus(review_status),
@@ -3851,6 +3855,12 @@ def list_reviewed_proposed_changes(
             change_set = ledger_repository.get_ingestion_change_set(run.ingestion_change_set_id)
             assert change_set is not None
             run_proposal_ids = frozenset(change_set.proposed_change_ids)
+            result = replace(
+                result,
+                items=tuple(
+                    item for item in result.items if item.proposed_change_id in run_proposal_ids
+                ),
+            )
             readiness_by_label = {
                 source_grounded_event_record_id(event_id): state
                 for paragraph in paragraphs
@@ -3863,9 +3873,7 @@ def list_reviewed_proposed_changes(
                 {
                     item.proposed_change_id: readiness_by_label[item.stable_label]
                     for item in result.items
-                    if item.record_type == "Event"
-                    and item.proposed_change_id in run_proposal_ids
-                    and item.stable_label in readiness_by_label
+                    if item.record_type == "Event" and item.stable_label in readiness_by_label
                 },
             )
 

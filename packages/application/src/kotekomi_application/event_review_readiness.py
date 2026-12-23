@@ -40,11 +40,15 @@ def _review_blocker(packet: EventReviewPacket) -> str | None:
     if packet.hold_reason != "assertion_inputs_unavailable" and packet.hold_reason is not None:
         return packet.hold_reason
     if not packet.required_decisions:
-        return None
+        return None if packet.existing_review_id is not None else "review_decisions_unavailable"
+    if packet.unsupported_coordination:
+        return DecontextualizationHoldReason.UNSUPPORTED_COORDINATION.value
     if not packet.subject_text:
         return DecontextualizationHoldReason.SUBJECT_UNAVAILABLE.value
     if not packet.object_text:
         return AssertionBlockReason.MISSING_OBJECT.value
+    if packet.recipient_candidate is not None and not packet.has_recipient_option:
+        return "recipient_identity_unavailable"
     if packet.continued_quote is not None:
         if offered_quoted_subject(packet) is None:
             return "quoted_subject_unavailable"
@@ -53,12 +57,15 @@ def _review_blocker(packet: EventReviewPacket) -> str | None:
             if packet.quoted_reporter_occurrence_ids
             else AssertionBlockReason.UNRESOLVED_REPORTER.value
         )
-    if packet.subject_members:
-        if all(
-            any(member.matches(candidate.start, candidate.end) for candidate in packet.candidates)
-            for member in packet.subject_members
-        ):
-            return None
-    elif any(candidate.subject_role for candidate in packet.candidates):
+    subjects = tuple(
+        candidate
+        for candidate in packet.candidates
+        if candidate.subject_role
+        and packet.has_unambiguous_candidate(candidate.exact_text, candidate.start)
+    )
+    if subjects and all(
+        any(member.matches(candidate.start, candidate.end) for candidate in subjects)
+        for member in packet.subject_members
+    ):
         return None
     return AssertionBlockReason.UNRESOLVED_SUBJECT_IDENTITY.value

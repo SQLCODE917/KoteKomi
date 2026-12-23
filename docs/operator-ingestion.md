@@ -188,7 +188,7 @@ Use the saved IngestionRun to see which Event packets offer a decision in the Re
 uv run kotekomi --config <config> review list --run <igr_...> --record-type Event
 ```
 
-Ready Events appear before other Event rows in that view. Each blocked packet shows its reason. The saved Intelligence Viewer shows the same readiness beside the Event. A ready packet still requires the operator's identity, predicate and attribution decisions. A reviewed packet describes a recorded construction decision. Any resulting Assertion ProposedChange has its own review status.
+The queue limits this view to the selected IngestionRun's ChangeSet. Ready Events appear before other Event rows. Each blocked packet shows its reason. The saved Intelligence Viewer shows the same readiness beside the Event. A ready packet still requires the operator's identity, predicate and attribution decisions. A reviewed packet describes a recorded construction decision. Any resulting Assertion ProposedChange has its own review status.
 
 2. Open the Event's review packet. It shows the source passage, the trigger, the
    statement span, the review candidates, the required decisions, and any hold:

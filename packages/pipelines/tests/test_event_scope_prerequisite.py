@@ -9,6 +9,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from kotekomi_application.hybrid_event_semantics import source_grounded_event_re
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_domain import ReviewStatus
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
+from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -154,6 +156,27 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     assert receipt["action"] == {"start": 22, "end": 27, "text": "close"}
     assert enclosed["required_decisions"] == []
 
+    other = run_ingestion_workflow(
+        config_path=journey.config,
+        source_file_path=pdf,
+        source_url="https://example.test/another-report",
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+    assert other.ingestion_code == 0 and other.ingestion_run_id is not None
+    with sqlite_ledger_transaction(journey.ledger, create=False) as ledger:
+        first_run = ledger.get_ingestion_run(journey.run_id)
+        second_run = ledger.get_ingestion_run(other.ingestion_run_id)
+        assert first_run is not None and second_run is not None
+        assert first_run.source_id != second_run.source_id
+        assert first_run.ingestion_change_set_id and second_run.ingestion_change_set_id
+        first_changes = ledger.get_ingestion_change_set(first_run.ingestion_change_set_id)
+        second_changes = ledger.get_ingestion_change_set(second_run.ingestion_change_set_id)
+        assert first_changes is not None and second_changes is not None
+        first_ids = set(first_changes.proposed_change_ids)
+        second_ids = set(second_changes.proposed_change_ids)
+        assert first_ids and second_ids and first_ids.isdisjoint(second_ids)
+
     def saved_state() -> dict[Path, str]:
         return {
             path: sha256(path.read_bytes()).hexdigest()
@@ -168,10 +191,21 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     ordinary = _fresh_review_command(journey, "list", *args[2:])
     assert ordinary.returncode == 0, ordinary.stderr
     items = json.loads(queue.stdout)["items"]
-    plain_items = json.loads(ordinary.stdout)["items"]
-    assert {item["proposed_change_id"] for item in items} == {
-        item["proposed_change_id"] for item in plain_items
-    }
+    global_items = json.loads(ordinary.stdout)["items"]
+    assert global_items == sorted(
+        global_items, key=lambda item: (item["stable_label"], item["proposed_change_id"])
+    )
+    global_ids = {item["proposed_change_id"] for item in global_items}
+    assert global_ids & first_ids and global_ids & second_ids
+    assert all("event_review" not in item for item in global_items)
+    assert {item["proposed_change_id"] for item in items} == global_ids & first_ids
+    plain_items = [item for item in global_items if item["proposed_change_id"] in first_ids]
+    other_queue = _fresh_review_command(journey, "list", "--run", other.ingestion_run_id, *args[2:])
+    assert other_queue.returncode == 0, other_queue.stderr
+    assert {item["proposed_change_id"] for item in json.loads(other_queue.stdout)["items"]} == (
+        global_ids & second_ids
+    )
+    assert _fresh_review_command(journey, "list", *args[2:]).stdout == ordinary.stdout
     assert [item["event_review"]["status"] for item in items] == ["ready", "ready", "blocked"]
     assert items[-1]["event_review"]["event_id"] == events["close"]
     assert items[-1]["event_review"]["blocker"] == "event_scope_unresolved"
