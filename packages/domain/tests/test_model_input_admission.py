@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
@@ -78,6 +78,36 @@ def _model_run(admission: ModelInputAdmission) -> ModelRun:
             "first_response_event_milliseconds": None,
         },
     )
+
+
+def test_model_run_preserves_only_a_coherent_clock_adjustment_receipt() -> None:
+    run = _model_run(
+        _admission(
+            formatted_input_token_count=501, status=ModelInputAdmissionStatus.CONTEXT_BUDGET_BLOCKED
+        )
+    )
+    observed = NOW - timedelta(seconds=1)
+    diagnostics = {
+        **run.execution_diagnostics,
+        "observed_wall_completed_at": observed.isoformat(),
+        "elapsed_milliseconds": 250,
+    }
+    finished = NOW + timedelta(milliseconds=250)
+    record = {**run.model_dump(), "completed_at": finished, "execution_diagnostics": diagnostics}
+    assert ModelRun.model_validate(record).execution_diagnostics == diagnostics
+
+    for value in (None, "malformed", NOW.isoformat(), observed.replace(tzinfo=None).isoformat()):
+        with pytest.raises(ValidationError, match="clock-adjustment receipt"):
+            ModelRun.model_validate(
+                {
+                    **record,
+                    "execution_diagnostics": {**diagnostics, "observed_wall_completed_at": value},
+                }
+            )
+    with pytest.raises(ValidationError, match="clock-adjustment receipt is inconsistent"):
+        ModelRun.model_validate({**record, "completed_at": finished + timedelta(milliseconds=1)})
+    with pytest.raises(ValidationError, match="completed_at must not precede started_at"):
+        ModelRun.model_validate({**record, "completed_at": observed})
 
 
 def test_model_input_admission_recomputes_effective_and_required_capacity() -> None:

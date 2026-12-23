@@ -7,6 +7,7 @@ import subprocess
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -52,6 +53,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     ParagraphSnapshot,
 )
+from kotekomi_application.model_run_timing import UtcModelRunClock
 from kotekomi_domain import (
     AnalysisRunState,
     DocumentRepresentationBundle,
@@ -61,6 +63,7 @@ from kotekomi_domain import (
     IngestionChangeSetOrigin,
     IngestionFailureCode,
     IngestionRunStatus,
+    ModelRunStatus,
 )
 from kotekomi_pipelines.cli import ingest_user_file, main
 from kotekomi_pipelines.hybrid_document_ingestion import (
@@ -1063,6 +1066,73 @@ def test_standing_fact_replay_uses_the_bundle_checked_by_its_parent_plan(
         assert bundle_reads == parent_read_count
 
 
+def test_user_ingest_persists_a_completed_model_run_after_clock_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    config_path = write_fixture_ingestion_config(tmp_path)
+    real_now = UtcModelRunClock.now
+    send = FixtureModelTaskRuntime.run_model_task
+    calls: list[str] = []
+    first_reply: list[tuple[ModelTaskRequest, ModelTaskResponse]] = []
+    rewind_next_read = False
+
+    def send_then_rewind(
+        self: FixtureModelTaskRuntime, task: ModelTaskRequest
+    ) -> ModelTaskResponse:
+        nonlocal rewind_next_read
+        response = send(self, task)
+        calls.append(task.extraction_task_id)
+        if not first_reply and task.execution_spec.schema_id in {
+            "event_head_judgment_text_v2",
+            "event_verb_role_text_v1",
+            "event_binary_semantic_text_v1",
+        }:
+            first_reply.append((task, response))
+            rewind_next_read = True
+        return response
+
+    def read_clock(self: UtcModelRunClock) -> datetime:
+        nonlocal rewind_next_read
+        observed = real_now(self)
+        if rewind_next_read:
+            rewind_next_read = False
+            return observed - timedelta(hours=1)
+        return observed
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", send_then_rewind)
+    monkeypatch.setattr(UtcModelRunClock, "now", read_clock)
+    stderr = StringIO()
+    assert (
+        ingest_user_file(
+            config_path=config_path,
+            source_file_path=FIXTURE_PATH.with_name("took-charge.pdf"),
+            source_url="https://example.test/articles/clock-rollback",
+            stdout=StringIO(),
+            stderr=stderr,
+        )
+        == 0
+    )
+    assert stderr.getvalue() == ""
+    assert "ModelRun wall clock moved backwards" in caplog.text
+    ((task, response),) = first_reply
+    assert calls.count(task.extraction_task_id) == 1
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as ledger:
+        (model_run,) = ledger.list_model_runs_for_task(task.extraction_task_id)
+        (ingestion,) = ledger.list_ingestion_runs()
+        assert ingestion.status is IngestionRunStatus.CAPTURED
+        assert ingestion.analysis_run_id is not None
+        analysis = ledger.get_analysis_run(ingestion.analysis_run_id)
+        assert analysis is not None
+        assert analysis.state is AnalysisRunState.COMPLETE
+    assert model_run.status is ModelRunStatus.SUCCEEDED
+    assert model_run.execution_receipt is not None
+    assert model_run.execution_receipt["rendered_input_digest"] == task.rendered_input_digest
+    assert model_run.completed_at >= model_run.started_at
+    assert model_run.raw_output_artifact_id == model_run.id
+    raw_path = tmp_path / "state" / "archive" / "model-runs" / f"{model_run.id}.json"
+    assert raw_path.read_bytes() == response.raw_output
+
+
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
@@ -1199,7 +1269,7 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
     output = capsys.readouterr()
     assert "hpr_" not in output.out
     assert "src_" not in output.out
-    assert output.err == "Automatic extraction could not complete.\n"
+    assert output.err == "Automatic extraction could not complete (ValueError).\n"
     with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as repository:
         runs = repository.list_ingestion_runs()
         (failed,) = [run for run in runs if run.status is IngestionRunStatus.ERROR]
@@ -1250,7 +1320,7 @@ def test_user_ingest_finishes_a_paragraph_only_after_receipt_publication(
         assert ingest() == 1
     (receipt,) = attempted
     assert receipt.status.value == "complete"
-    assert stderr.getvalue() == "Automatic extraction could not complete.\n"
+    assert stderr.getvalue() == "Automatic extraction could not complete (OSError).\n"
     assert tuple(item.stage_id for item in stage_events if item.stage_id) == HYBRID_STAGE_ORDER
     assert not any(item.finished for item in stage_events)
     assert not list(receipt_dir.glob("*.json"))
@@ -1384,7 +1454,7 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
         == 1
     )
     output = capsys.readouterr()
-    assert output.err == "Automatic extraction could not complete.\n"
+    assert output.err == "Automatic extraction could not complete (OperationalError).\n"
     assert staged_scope == [(True, 1, True)]
     with sqlite3.connect(ledger_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM analysis_runs").fetchone() == (0,)
@@ -1395,6 +1465,9 @@ def test_user_ingest_rolls_back_the_complete_closure_transaction(
         runs = repository.list_ingestion_runs()
     assert len(runs) == 1
     assert runs[0].status is IngestionRunStatus.ERROR
+    assert runs[0].safe_failure_message == (
+        "Automatic extraction could not complete (OperationalError)."
+    )
 
 
 @pytest.mark.parametrize(

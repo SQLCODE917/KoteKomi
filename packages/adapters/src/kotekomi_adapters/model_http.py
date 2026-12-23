@@ -92,6 +92,41 @@ class UrllibJsonHttpClient:
             raise ModelRuntimeUnavailableError(f"Model runtime request failed: {url}") from exc
 
 
+class LocalDeadlineJsonHttpClient:
+    """A single JSON exchange with a total deadline and no proxy or redirect."""
+
+    def request(
+        self,
+        *,
+        method: str,
+        url: str,
+        payload: dict[str, JsonValue] | None,
+        timeout_seconds: float,
+    ) -> HttpResponse:
+        try:
+            return asyncio.run(self._request(method, url, payload, timeout_seconds))
+        except TimeoutError as exc:
+            raise ModelRuntimeDeadlineExceeded(
+                "Local model request exceeded its wall-clock deadline."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ModelRuntimeUnavailableError(f"Local model request failed: {url}") from exc
+
+    @staticmethod
+    async def _request(
+        method: str,
+        url: str,
+        payload: dict[str, JsonValue] | None,
+        timeout_seconds: float,
+    ) -> HttpResponse:
+        async with (
+            httpx.AsyncClient(timeout=None, trust_env=False, follow_redirects=False) as client,
+            asyncio.timeout(timeout_seconds),
+        ):
+            response = await client.request(method, url, json=payload)
+            return HttpResponse(status_code=response.status_code, body=response.text)
+
+
 class HttpxSseJsonHttpClient:
     """Read one SSE response under a cancellable total wall-clock deadline."""
 

@@ -6,11 +6,10 @@ import base64
 import hashlib
 import json
 import math
-import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import cache
 from typing import Protocol, cast
 
@@ -95,6 +94,11 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
 )
 from kotekomi_application.hybrid_standing_fact_qualification_model_output import (
     StandingFactQualificationOutput,
+)
+from kotekomi_application.model_run_timing import (
+    ModelRunClock,
+    ModelRunTiming,
+    UtcModelRunClock,
 )
 from kotekomi_application.organization_semantic_qualification import (
     OrganizationQualificationJudgment,
@@ -458,20 +462,6 @@ class ModelTaskRuntime(ContextTokenizer, Protocol):
     def run_model_task(self, task: ModelTaskRequest) -> ModelTaskResponse: ...
 
 
-class ModelRunClock(Protocol):
-    def now(self) -> datetime: ...
-
-    def monotonic_seconds(self) -> float: ...
-
-
-class UtcModelRunClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
-
-    def monotonic_seconds(self) -> float:
-        return time.monotonic()
-
-
 class ModelRunIdFactory(Protocol):
     def new_model_run_id(self) -> str: ...
 
@@ -827,8 +817,8 @@ def run_bounded_extraction(
     deadline_milliseconds = _deadline_milliseconds(model_runtime.task_deadline_seconds)
     task = _extraction_task(extraction_input, manifest)
     model_run_id = model_run_id_factory.new_model_run_id()
-    started_at = model_run_clock.now()
-    monotonic_started = model_run_clock.monotonic_seconds()
+    timing = ModelRunTiming.start(model_run_clock)
+    started_at = timing.started_at
     admission: ModelInputAdmission | None = None
     try:
         admission = _inspect_and_admit_model_input(
@@ -841,12 +831,7 @@ def run_bounded_extraction(
         )
     except Exception as exc:
         ledger_repository.save_extraction_task(task)
-        completed_at, diagnostics = _completed_diagnostics(
-            model_run_clock,
-            monotonic_started,
-            deadline_milliseconds,
-            None,
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -865,12 +850,7 @@ def run_bounded_extraction(
     assert admission is not None
     ledger_repository.save_extraction_task(task)
     if admission.status is ModelInputAdmissionStatus.CONTEXT_BUDGET_BLOCKED:
-        completed_at, diagnostics = _completed_diagnostics(
-            model_run_clock,
-            monotonic_started,
-            deadline_milliseconds,
-            None,
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -900,12 +880,7 @@ def run_bounded_extraction(
     try:
         response = model_runtime.run_model_task(request)
     except Exception as exc:
-        completed_at, diagnostics = _completed_diagnostics(
-            model_run_clock,
-            monotonic_started,
-            deadline_milliseconds,
-            None,
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -922,11 +897,8 @@ def run_bounded_extraction(
         ledger_repository.save_model_run(run)
         return BoundedExtractionOutcome(task, run, None)
 
-    completed_at, diagnostics = _completed_diagnostics(
-        model_run_clock,
-        monotonic_started,
-        deadline_milliseconds,
-        response.first_response_event_milliseconds,
+    completed_at, diagnostics = timing.finish(
+        deadline_milliseconds, response.first_response_event_milliseconds
     )
 
     output_digest = hashlib.sha256(response.raw_output).hexdigest()
@@ -1758,28 +1730,6 @@ def _deadline_milliseconds(deadline_seconds: float) -> int:
     return int(round(deadline_seconds * 1000))
 
 
-def _completed_diagnostics(
-    clock: ModelRunClock,
-    monotonic_started: float,
-    deadline_milliseconds: int,
-    first_response_event_milliseconds: int | None,
-) -> tuple[datetime, dict[str, JsonValue]]:
-    completed_at = clock.now()
-    elapsed_milliseconds = int(round((clock.monotonic_seconds() - monotonic_started) * 1000))
-    if elapsed_milliseconds < 0:
-        raise ValueError("Model run monotonic clock moved backwards.")
-    if (
-        first_response_event_milliseconds is not None
-        and first_response_event_milliseconds > elapsed_milliseconds
-    ):
-        raise ValueError("Model response event cannot occur after task completion.")
-    return completed_at, {
-        "elapsed_milliseconds": elapsed_milliseconds,
-        "deadline_milliseconds": deadline_milliseconds,
-        "first_response_event_milliseconds": first_response_event_milliseconds,
-    }
-
-
 def _parse_output(
     raw_output: bytes, manifest: ContextManifest, schema: PinnedTaskSchema
 ) -> ParsedModelOutput:
@@ -2156,8 +2106,8 @@ def _run_hypothesis_verifier(
         rendered_input,
     )
     model_run_id = model_run_id_factory.new_model_run_id()
-    started_at = clock.now()
-    monotonic_started = clock.monotonic_seconds()
+    timing = ModelRunTiming.start(clock)
+    started_at = timing.started_at
     deadline_milliseconds = _deadline_milliseconds(model_runtime.task_deadline_seconds)
     admission: ModelInputAdmission | None = None
     try:
@@ -2171,9 +2121,7 @@ def _run_hypothesis_verifier(
         )
     except Exception as exc:
         ledger_repository.save_extraction_task(task)
-        completed_at, diagnostics = _completed_diagnostics(
-            clock, monotonic_started, deadline_milliseconds, None
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -2194,9 +2142,7 @@ def _run_hypothesis_verifier(
     assert admission is not None
     ledger_repository.save_extraction_task(task)
     if admission.status is ModelInputAdmissionStatus.CONTEXT_BUDGET_BLOCKED:
-        completed_at, diagnostics = _completed_diagnostics(
-            clock, monotonic_started, deadline_milliseconds, None
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -2231,9 +2177,7 @@ def _run_hypothesis_verifier(
     try:
         response = model_runtime.run_model_task(request)
     except Exception as exc:
-        completed_at, diagnostics = _completed_diagnostics(
-            clock, monotonic_started, deadline_milliseconds, None
-        )
+        completed_at, diagnostics = timing.finish(deadline_milliseconds)
         run = _model_run(
             extraction_input,
             manifest,
@@ -2251,11 +2195,8 @@ def _run_hypothesis_verifier(
         )
         ledger_repository.save_model_run(run)
         return HypothesisFaithfulnessVerdict(False, "verifier_runtime_failed"), model_run_id
-    completed_at, diagnostics = _completed_diagnostics(
-        clock,
-        monotonic_started,
-        deadline_milliseconds,
-        response.first_response_event_milliseconds,
+    completed_at, diagnostics = timing.finish(
+        deadline_milliseconds, response.first_response_event_milliseconds
     )
     output_digest = hashlib.sha256(response.raw_output).hexdigest()
     try:

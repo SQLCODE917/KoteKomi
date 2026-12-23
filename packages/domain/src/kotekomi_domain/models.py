@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Self, cast
 
@@ -2897,7 +2897,12 @@ class ModelRun(DomainModel):
             "deadline_milliseconds",
             "first_response_event_milliseconds",
         }
-        if set(self.execution_diagnostics) != expected_diagnostic_keys:
+        diagnostic_keys = set(self.execution_diagnostics)
+        if (
+            not expected_diagnostic_keys
+            <= diagnostic_keys
+            <= (expected_diagnostic_keys | {"observed_wall_completed_at"})
+        ):
             raise ValueError("ModelRun execution diagnostics have an invalid shape.")
         elapsed_milliseconds = self.execution_diagnostics["elapsed_milliseconds"]
         deadline_milliseconds = self.execution_diagnostics["deadline_milliseconds"]
@@ -2996,6 +3001,25 @@ class ModelRun(DomainModel):
                 raise ValueError("ModelRun execution receipt does not match input admission.")
         if self.completed_at < self.started_at:
             raise ValueError("ModelRun completed_at must not precede started_at.")
+        if "observed_wall_completed_at" in self.execution_diagnostics:
+            observed = self.execution_diagnostics["observed_wall_completed_at"]
+            if not isinstance(observed, str):
+                raise ValueError("ModelRun clock-adjustment receipt requires a UTC timestamp.")
+            try:
+                wall_completed_at = datetime.fromisoformat(observed)
+            except ValueError as error:
+                raise ValueError(
+                    "ModelRun clock-adjustment receipt requires a UTC timestamp."
+                ) from error
+            if (
+                wall_completed_at.utcoffset() != timedelta(0)
+                or self.started_at.utcoffset() is None
+                or self.completed_at.utcoffset() is None
+                or wall_completed_at >= self.started_at
+                or self.completed_at
+                != self.started_at + timedelta(milliseconds=elapsed_milliseconds)
+            ):
+                raise ValueError("ModelRun clock-adjustment receipt is inconsistent.")
         return self
 
 

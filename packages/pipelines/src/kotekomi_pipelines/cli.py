@@ -2779,7 +2779,9 @@ def run_user_ingestion(
             run=run,
             failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
             failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
-            safe_failure_message=diagnostic or "Automatic extraction could not complete.",
+            safe_failure_message=(
+                diagnostic or f"Automatic extraction could not complete ({type(error).__name__})."
+            ),
             normalized_source_url=normalized_source_url,
             source_id=source_id,
             document_id=document_id,

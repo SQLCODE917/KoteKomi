@@ -172,13 +172,7 @@ def build_model_runtime_readiness(config: ModelExecutionConfig) -> ModelRuntimeR
     if config.adapter in {"lm_studio", "openai"}:
         return build_model_task_runtime(config)
     if config.adapter == "llama_server":
-        return LlamaServerModelRuntime(
-            endpoint=config.endpoint,
-            model=config.model,
-            timeout_seconds=config.timeout_seconds,
-            context_tokens=config.context_tokens,
-            max_output_tokens=config.max_output_tokens,
-        )
+        return _llama_server_runtime(config)
     if config.adapter == "ollama":
         return OllamaModelRuntime(
             endpoint=config.endpoint,
@@ -201,6 +195,19 @@ def build_model_task_runtime(config: ModelExecutionConfig) -> ExecutableModelRun
             context_tokens=config.context_tokens,
             max_output_tokens=config.max_output_tokens,
         )
+    if config.adapter == "llama_server" and config.llama_server_native is not None:
+        return _llama_server_runtime(config)
     if config.adapter == "fixture":
         return FixtureModelTaskRuntime(config)
     raise ValueError(f"Automatic extraction requires a task runtime: {config.adapter}")
+
+
+def _llama_server_runtime(config: ModelExecutionConfig) -> LlamaServerModelRuntime:
+    return LlamaServerModelRuntime(
+        endpoint=config.endpoint,
+        model=config.model,
+        timeout_seconds=config.timeout_seconds,
+        context_tokens=config.context_tokens,
+        max_output_tokens=config.max_output_tokens,
+        native=config.llama_server_native,
+    )
