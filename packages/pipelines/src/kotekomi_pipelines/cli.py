@@ -5138,6 +5138,11 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             if packet.scope_prerequisite is not None
             else {}
         ),
+        **(
+            {"governed_action_evidence": packet.governed_action_evidence.model_dump(mode="json")}
+            if packet.governed_action_evidence is not None
+            else {}
+        ),
         "existing_review_id": packet.existing_review_id,
         "evidence": {
             "mention_evidence_target_id": packet.evidence_target_id,

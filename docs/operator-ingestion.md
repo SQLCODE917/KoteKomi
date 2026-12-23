@@ -199,6 +199,8 @@ uv run kotekomi --config <config> review event-packet --run <igr_...> --event <s
 
 An `event_scope_unresolved` hold shows an exact governing verb and action from the saved dependency analysis. For example, `threatened` governs `close` in “Leaders threatened to close the depot.” The action requires a separate determination of what the Source claims. Review decisions, approval, edit, and recomposition preserve the hold. Review the governing Event and neighboring independent Events through their own packets.
 
+When the saved evidence identifies one exact controller, the Event packet can show a clause covering the controller, governor, action, and object. `governed_action_evidence` includes that clause and the full support EvidenceTarget. The child statement keeps its unresolved scope.
+
 To look up additional candidates without another ingestion, pass a local Wikidata CSV to the same command.
 
 ```bash

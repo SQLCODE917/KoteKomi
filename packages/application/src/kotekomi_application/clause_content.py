@@ -90,6 +90,71 @@ def governed_action_controller(
     )
 
 
+def governed_action_source_ranges(
+    *,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    governor: SourceRange,
+    action: SourceRange,
+    object_range: SourceRange,
+) -> tuple[SourceRange, SourceRange] | None:
+    """Show a unique controller and its exact clause for an unresolved governed action."""
+    if any(
+        source_text[span.start : span.end] != span.text for span in (governor, action, object_range)
+    ):
+        return None
+    child = trigger_head_token(action.start, action.end, tokens)
+    if child is None or (child.start, child.end) != (action.start, action.end):
+        return None
+    head = governed_action_controller(child, tokens)
+    if (
+        head is None
+        or (head.start, head.end) != (governor.start, governor.end)
+        or head.dependency_relation != "root"
+        or head.head_token_id is not None
+    ):
+        return None
+    dependents = direct_dependents(head, tokens)
+    subjects = tuple(t for t in dependents if t.dependency_relation == "nsubj")
+    if (
+        len(subjects) != 1
+        or tuple(t for t in dependents if t.dependency_relation == "xcomp") != (child,)
+        or any(
+            t.dependency_relation in {"obj", "iobj", "expl", "csubj"}
+            or t.dependency_relation.startswith("nsubj:")
+            for t in dependents
+        )
+    ):
+        return None
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    children = children_by_head(sentence)
+    subject = dependency_subtree(subjects[0], children)
+    subordinate = dependency_subtree(child, children)
+    if any(
+        t.dependency_relation.split(":")[0] in {"conj", "cc", "acl", "appos", "nsubj", "csubj"}
+        for t in (*subject, *subordinate)
+        if t != subjects[0]
+    ):
+        return None
+    objects = tuple(t for t in direct_dependents(child, sentence) if t.dependency_relation == "obj")
+    if (
+        len(objects) != 1
+        or source_exact_range(source_text, dependency_subtree(objects[0], children), sentence)
+        != object_range
+    ):
+        return None
+    controller = source_exact_range(source_text, subject, sentence)
+    clause = source_exact_range(source_text, (*subject, head, *subordinate), sentence)
+    if (
+        controller is None
+        or clause is None
+        or clause.start != controller.start
+        or not controller.end <= governor.start < action.start < object_range.start
+    ):
+        return None
+    return controller, clause
+
+
 def _action_verb(
     head: EventEntityLinguisticToken,
     clause: EventEntityLinguisticToken,
