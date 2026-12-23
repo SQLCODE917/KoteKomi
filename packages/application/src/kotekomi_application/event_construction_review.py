@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
@@ -390,6 +391,10 @@ def ensure_packet_evidence(
     packet: EventReviewPacket, start: int, end: int, repository: EventConstructionReviewLedger
 ) -> EvidenceTarget:
     """Persist one source span with the same binding as the review packet."""
+    return _save_packet_evidence(_packet_evidence(packet, start, end), repository)
+
+
+def _packet_evidence(packet: EventReviewPacket, start: int, end: int) -> EvidenceTarget:
     text = packet.source_text[start:end]
     _check_span(packet, start, end, text)
     start += packet.node_start_char
@@ -397,7 +402,7 @@ def ensure_packet_evidence(
     digest = hashlib.sha256(
         f"{packet.source_id}:{packet.document_id}:{packet.text_view_id}:{start}:{end}:{text}".encode()
     ).hexdigest()
-    target = EvidenceTarget(
+    return EvidenceTarget(
         id="etg_" + digest[:24],
         source_id=packet.source_id,
         document_id=packet.document_id,
@@ -410,11 +415,20 @@ def ensure_packet_evidence(
         normalization_policy="utf8_identity_v1",
         node_ids=(packet.paragraph_node_id,),
     )
+
+
+def _save_packet_evidence(
+    target: EvidenceTarget, repository: EventConstructionReviewLedger
+) -> EvidenceTarget:
     try:
         ensure_evidence_target(target, repository)
     except ValueError as error:
         raise EventConstructionReviewError(str(error)) from error
     return target
+
+
+RENEW_EVENT_CONSTRUCTION_REVIEW = "renew_event_construction_review"
+type RenewalValidator = Callable[[EventConstructionReview, EventConstructionReview], None]
 
 
 def bind_review_decision(
@@ -424,6 +438,7 @@ def bind_review_decision(
     repository: EventConstructionReviewLedger,
     *,
     now: datetime,
+    validate_renewal: RenewalValidator | None = None,
 ) -> tuple[str, EventConstructionReview | None]:
     """Bind a decision to analysis, or explicitly renew the same legacy decision."""
     digest = hashlib.sha256(
@@ -452,9 +467,7 @@ def bind_review_decision(
             "An approved review for this Event records a different decision or source binding."
         )
 
-    statement = ensure_packet_evidence(
-        packet, packet.statement_start, packet.statement_end, repository
-    )
+    statement = _packet_evidence(packet, packet.statement_start, packet.statement_end)
     review = EventConstructionReview.model_validate(
         {
             **prior.model_dump(),
@@ -468,10 +481,13 @@ def bind_review_decision(
             "updated_at": now,
         }
     )
+    if validate_renewal is not None:
+        validate_renewal(prior, review)
+    _save_packet_evidence(statement, repository)
     repository.save_provenance_activity(
         ProvenanceActivity(
             id=review.provenance_activity_id,
-            activity_type="renew_event_construction_review",
+            activity_type=RENEW_EVENT_CONSTRUCTION_REVIEW,
             agent=reviewer,
             input_ids=(prior.id,),
             output_ids=(review.id, statement.id),

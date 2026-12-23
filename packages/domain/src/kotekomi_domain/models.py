@@ -410,6 +410,7 @@ class ReviewStatus(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     EDITED = "edited"
+    SUPERSEDED = "superseded"
 
 
 class IngestionRunStatus(StrEnum):

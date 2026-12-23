@@ -476,6 +476,15 @@ def test_portable_mixed_outcomes_are_reported(
 
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         ledger.save_proposed_change(
+            proposal.model_copy(update={"review_status": ReviewStatus.SUPERSEDED})
+        )
+    assert current_review() == {
+        "proposals": [{"id": proposal.id, "review_status": "superseded"}],
+        "accepted_assertion_id": None,
+    }
+
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        ledger.save_proposed_change(
             proposal.model_copy(
                 update={
                     "review_status": ReviewStatus.APPROVED,

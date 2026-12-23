@@ -678,7 +678,7 @@ def _candidate_wiki_content(
     excluded = Counter[str]()
     evidence_by_key: dict[str, WikiEvidenceReference] = {}
     for proposal in proposals:
-        if proposal.review_status is ReviewStatus.REJECTED:
+        if proposal.review_status in {ReviewStatus.REJECTED, ReviewStatus.SUPERSEDED}:
             record_type = proposal.proposed_json.get("record_type")
             excluded[str(record_type) if isinstance(record_type, str) else "invalid"] += 1
             continue
@@ -1032,7 +1032,9 @@ def _proposal_view_record(
         record_payload_json = _canonical_json(proposal.accepted_json)
         source_payload_json = canonical_record_json(record)
     else:
-        raise ValueError("Rejected ProposedChange cannot become a Candidate Wiki record.")
+        raise ValueError(
+            "A closed ProposedChange without acceptance cannot become a Candidate Wiki record."
+        )
     evidence_keys = _proposal_evidence_keys(proposal, typed_record_type)
     return CandidateViewRecord(
         record_type=typed_record_type,

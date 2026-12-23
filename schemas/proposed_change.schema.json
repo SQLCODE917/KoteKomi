@@ -36,7 +36,8 @@
         "pending",
         "approved",
         "rejected",
-        "edited"
+        "edited",
+        "superseded"
       ],
       "title": "ReviewStatus",
       "type": "string"

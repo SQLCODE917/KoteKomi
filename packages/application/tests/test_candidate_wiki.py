@@ -362,14 +362,17 @@ def test_reconciled_entity_page_preserves_every_source_selector() -> None:
     assert tuple(item.exact_text for item in references) == ("Acme", TEXT)
 
 
-def test_rejected_proposal_body_remains_part_of_candidate_snapshot() -> None:
+@pytest.mark.parametrize("status", [ReviewStatus.REJECTED, ReviewStatus.SUPERSEDED])
+def test_closed_proposal_body_remains_part_of_candidate_snapshot(status: ReviewStatus) -> None:
     ledger = FakeCandidateWikiLedger()
+    closed = ledger.proposals["pcg_rejected"].model_copy(update={"review_status": status})
+    ledger.proposals[closed.id] = closed
     before = build_candidate_knowledge_view(ledger.run, ledger)
-    rejected = ledger.proposals["pcg_rejected"]
-    record = dict(cast(JsonObject, rejected.proposed_json["record"]))
-    record["name"] = "Different rejected proposal"
-    ledger.proposals[rejected.id] = rejected.model_copy(
-        update={"proposed_json": rejected.proposed_json | {"record": record}}
+    assert all(item.proposed_change_id != closed.id for item in before.records)
+    record = dict(cast(JsonObject, closed.proposed_json["record"]))
+    record["name"] = "Different historical proposal"
+    ledger.proposals[closed.id] = closed.model_copy(
+        update={"proposed_json": closed.proposed_json | {"record": record}}
     )
 
     after = build_candidate_knowledge_view(ledger.run, ledger)
