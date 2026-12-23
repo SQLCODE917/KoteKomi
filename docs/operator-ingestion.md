@@ -172,8 +172,8 @@ An empty `regions` list means that manifest recorded no exclusions.
 ## 5. Review one Event and accept its prerequisites
 
 Ingestion produces grounding candidates, not accepted identities.
-The review commands read stored ingestion records, so the operator supplies decisions only:
-no IDs, no evidence selectors, no dependency tokens, and no recomposition JSON.
+The review commands read stored ingestion records. The operator supplies decisions and
+selects occurrences from the packet. KoteKomi resolves the evidence and dependency tokens.
 
 1. List the runs and find the Event ID:
 
@@ -231,6 +231,16 @@ uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...
   --attribution-basis direct_document \
   --reviewer <name>
 ```
+
+When the packet offers a `source_subject_option`, review the exact occurrence and statement.
+The option requires one exact nominal subject and a complete, unqualified direct report.
+Ambiguous roles, qualified predicates and attributed clauses stay on the held route.
+If the Source supports that participant, add `--source-subject-option <sro_...>` to
+the decision, use the option's text and start, and select `--identity-kind actor`
+with `--identity new:<exact text>`. The accepted Actor is scoped to that occurrence.
+It appears in the Ledger only after this explicit decision. Recomposition can
+then create a pending Assertion for separate review. Reopen the packet if its
+source or analysis binding changed.
 
 When the packet lists `subject_members`, select one occurrence for each member.
 Use the candidate text and start offset from that packet.

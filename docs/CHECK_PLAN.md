@@ -508,6 +508,7 @@ No human choice improvement, general recall or extraction gain has been establis
 
 - Follow [Review the recipient of an action](2026-12-15-recipient-roles.md).
 - Run the Domain Core suite, the recipient role tests, the coordinated subject review tests and the operator journey.
+- Run `uv run pytest packages/pipelines/tests/test_governed_quotation_review.py` for the source-only Event subject option. Require explicit Actor review, one pending Assertion with exact support, stable replay, and refusal of stale or cross-Source selections.
 - Compare the stored subject, action, object, recipient and Event participants with their exact evidence and retry both decisions.
 - Check the frozen implementation on unfamiliar constructions and contrasts against the parent.
 

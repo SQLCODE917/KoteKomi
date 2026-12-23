@@ -55,13 +55,17 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.quoted_reporting import (
     continued_quotation_attribution,
+    has_adjacent_closing_quote,
+    is_unquoted_statement,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
+    dependency_subtree,
     direct_dependents,
+    is_additive_coordinator,
     source_exact_range,
     trigger_head_token,
 )
@@ -127,6 +131,7 @@ class DecontextualizationHoldReason(StrEnum):
     OBJECT_COMPLEMENT_MISSING = "object_complement_required"
     UNSUPPORTED_PREDICATE_COMPLEMENT = "unsupported_predicate_complement"
     UNREPRESENTED_GOVERNED_QUOTATION = "unrepresented_governed_quotation"
+    SOURCE_SUBJECT_SCOPE_UNAVAILABLE = "source_subject_scope_unavailable"
 
 
 class DecontextualizationRoleKind(StrEnum):
@@ -738,6 +743,20 @@ def _modality(dependents: tuple[EventEntityLinguisticToken, ...]) -> EventModali
     return EventModality.ACTUAL
 
 
+def _polarity(dependents: tuple[EventEntityLinguisticToken, ...]) -> EventPolarity:
+    return (
+        EventPolarity.NEGATED
+        if any(
+            token.dependency_relation == "neg"
+            or (
+                token.dependency_relation == "advmod" and token.lemma.casefold() in _NEGATION_LEMMAS
+            )
+            for token in dependents
+        )
+        else EventPolarity.AFFIRMED
+    )
+
+
 _COMPLEMENT_CLAUSE_RELATIONS = frozenset(
     {"acl", "acl:relcl", "advcl", "ccomp", "xcomp", "parataxis", "conj", "cc"}
 )
@@ -1023,6 +1042,99 @@ def _derive_attribution(
         kind=DecontextualizationAttributionKind.TARGETED,
         exact_carrier=carrier,
         reporter_ref=reporter,
+    )
+
+
+def has_source_subject_report_scope(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    subject: EventEntityLinguisticToken,
+    object_range: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Prove an unqualified, directly reported transitive clause for source-only review."""
+    sentence = tuple(token for token in tokens if token.sentence_id == head.sentence_id)
+    dependents = direct_dependents(head, sentence)
+    arguments = tuple(t for t in dependents if t.dependency_relation not in {"cc", "punct"})
+    objects = tuple(t for t in arguments if t.dependency_relation == "obj")
+    if (
+        len(arguments) != 2
+        or subject not in arguments
+        or len(objects) != 1
+        or not source_text[subject.end : head.start].isspace()
+        or not source_text[head.end : object_range.start].isspace()
+    ):
+        return False
+    (object_head,) = objects
+    object_tokens = dependency_subtree(object_head, children_by_head(sentence))
+    next_sentence = min(
+        (
+            t.start
+            for t in tokens
+            if t.start >= object_range.end and t.sentence_id != head.sentence_id
+        ),
+        default=len(source_text),
+    )
+    if (
+        object_head.part_of_speech not in {"NOUN", "PROPN"}
+        or any(
+            t.dependency_relation not in {"obj", "det", "amod", "compound", "flat", "nummod"}
+            for t in object_tokens
+        )
+        or source_exact_range(source_text, object_tokens, sentence) != object_range
+        or source_text[object_range.end : next_sentence].strip() not in {"", "."}
+        or not is_unquoted_statement(subject.start, object_range.end, tokens)
+    ):
+        return False
+    coordinators = tuple(t for t in dependents if t.dependency_relation == "cc")
+    if head.dependency_relation == "root":
+        previous_sentence = max(
+            (t.end for t in tokens if t.end <= subject.start and t.sentence_id != head.sentence_id),
+            default=0,
+        )
+        if (
+            coordinators
+            or any(t.start < subject.start for t in sentence)
+            or source_text[previous_sentence : subject.start].strip()
+        ):
+            return False
+    elif head.dependency_relation == "conj" and len(coordinators) == 1:
+        parent = next((t for t in sentence if t.token_id == head.head_token_id), None)
+        (coordinator,) = coordinators
+        if (
+            parent is None
+            or parent.dependency_relation != "root"
+            or parent.part_of_speech != "VERB"
+            or not is_additive_coordinator(coordinator)
+            or not parent.end < coordinator.start < subject.start
+            or not source_text[coordinator.end : subject.start].isspace()
+            or any(t.dependency_relation == "mark" and t.start < subject.start for t in sentence)
+        ):
+            return False
+        parent_args = direct_dependents(parent, sentence)
+        if (
+            sum(t.dependency_relation == "nsubj" and t.end <= parent.start for t in parent_args)
+            != 1
+            or _polarity(parent_args) is not EventPolarity.AFFIRMED
+            or _modality(parent_args) is not EventModality.ACTUAL
+            or any(
+                t.dependency_relation
+                not in {"nsubj", "obj", "xcomp", "ccomp", "advcl", "conj", "cc", "punct"}
+                for t in parent_args
+            )
+        ):
+            return False
+        if (
+            parent.lemma.casefold() in REPORTING_PREDICATE_LEMMAS
+            or any(t.dependency_relation in COMPLEMENT_RELATIONS for t in parent_args)
+        ) and not has_adjacent_closing_quote(source_text, coordinator.start, sentence):
+            return False
+    else:
+        return False
+    attribution = _derive_attribution(source_text, head, tokens, None, ())
+    return (
+        attribution is not None
+        and attribution.kind is DecontextualizationAttributionKind.SOURCE_NARRATOR
     )
 
 
@@ -1385,17 +1497,7 @@ def build_decontextualized_proposition(
             DecontextualizationHoldReason.UNSUPPORTED_PREDICATE_COMPLEMENT,
         )
 
-    polarity = (
-        EventPolarity.NEGATED
-        if any(
-            token.dependency_relation == "neg"
-            or (
-                token.dependency_relation == "advmod" and token.lemma.casefold() in _NEGATION_LEMMAS
-            )
-            for token in dependents
-        )
-        else EventPolarity.AFFIRMED
-    )
+    polarity = _polarity(dependents)
     modality = _modality(dependents)
 
     if reviewed_quotation is None:

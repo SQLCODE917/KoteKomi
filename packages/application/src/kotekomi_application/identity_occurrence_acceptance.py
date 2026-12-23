@@ -43,8 +43,10 @@ from kotekomi_application.hybrid_entity_grounding import (
     TypeConsistency,
     type_consistency,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 _RECORD_TYPE = "IdentityOccurrence"
+_SOURCE_LOCAL_ACTOR = "operator_source_local_actor"
 
 
 class IdentityOccurrenceHoldReason(StrEnum):
@@ -216,6 +218,15 @@ class IdentityOccurrenceProposalInput:
     normalization_policy: str = "utf8_identity_v1"
 
 
+@dataclass(frozen=True)
+class SourceSubjectReviewOption:
+    """Exact subject proof supplied by a verified Event review packet."""
+
+    id: str
+    occurrence: SourceRange
+    predicate_token_id: str
+
+
 def _digest(*parts: str) -> str:
     return hashlib.sha256(":".join(parts).encode()).hexdigest()
 
@@ -242,32 +253,43 @@ def propose_identity_occurrence(
 
 
 def propose_reviewed_identity_occurrence(
-    occurrence: IngestedGroundingCandidate,
+    occurrence: IngestedGroundingCandidate | SourceSubjectReviewOption,
     proposal: IdentityOccurrenceProposalInput,
     *,
     node_start_char: int,
     proposal_id: str,
     now: datetime,
 ) -> ProposedChange:
-    """An operator identifies a local participant independently of any external match."""
+    """Propose the occurrence explicitly chosen at the operator review boundary."""
+    match occurrence:
+        case SourceSubjectReviewOption(occurrence=span):
+            start, end, exact_text = span.start, span.end, span.text
+            basis = _SOURCE_LOCAL_ACTOR
+        case IngestedGroundingCandidate(eligibility=EntityGroundingEligibilityStatus.ELIGIBLE):
+            start, end, exact_text = occurrence.start, occurrence.end, occurrence.exact_text
+            basis = "operator"
+        case _:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
+                "The operator must select one eligible source occurrence or bound review option.",
+            )
     if (
-        occurrence.eligibility is not EntityGroundingEligibilityStatus.ELIGIBLE
-        or proposal.exact_text != occurrence.exact_text
-        or proposal.start_char != node_start_char + occurrence.start
-        or proposal.end_char != node_start_char + occurrence.end
+        proposal.exact_text != exact_text
+        or proposal.start_char != node_start_char + start
+        or proposal.end_char != node_start_char + end
     ):
         raise IdentityOccurrenceHold(
             IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
             "The operator must select one eligible source occurrence.",
         )
-    return _identity_proposal(proposal, proposal_id, now, "operator")
+    return _identity_proposal(proposal, proposal_id, now, basis)
 
 
 def _identity_proposal(
     proposal: IdentityOccurrenceProposalInput,
     proposal_id: str,
     now: datetime,
-    basis: Literal["grounding", "operator"],
+    basis: Literal["grounding", "operator", "operator_source_local_actor"],
 ) -> ProposedChange:
     if proposal.decision == "existing_identity":
         if not (proposal.existing_identity_id or "").strip():
@@ -361,7 +383,7 @@ def accept_identity_occurrence(
         ) from error
 
     kind = IdentityOccurrenceKind(str(proposed["identity_kind"]))
-    identity_id = _resolve_identity(proposed, kind, repository, now, existing)
+    identity_id = _resolve_identity(proposed, kind, repository, now, evidence_target, existing)
     occurrence_id = "ioc_" + _digest(identity_id, evidence_target.id)[:24]
     provenance_id = "prv_" + _digest("accept_identity_occurrence", occurrence_id)[:24]
     outputs = (identity_id, evidence_target.id, occurrence_id)
@@ -459,12 +481,21 @@ def _resolve_identity(
     kind: IdentityOccurrenceKind,
     repository: IdentityOccurrenceAcceptanceLedger,
     now: datetime,
+    evidence_target: EvidenceTarget,
     existing: IdentityOccurrence | None,
 ) -> str:
     actor = kind is IdentityOccurrenceKind.ACTOR
     new_identity = proposed["decision"] == "new_identity"
     name = str(proposed["identity_name"])
-    if new_identity:
+    if proposed.get("basis") == _SOURCE_LOCAL_ACTOR:
+        if not actor or not new_identity or name != evidence_target.exact_text:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.CANDIDATE_NOT_ACCEPTABLE,
+                "A source-local Actor requires an explicit new identity "
+                "with the exact source name.",
+            )
+        identity_id = "act_" + _digest(_SOURCE_LOCAL_ACTOR, evidence_target.id)[:24]
+    elif new_identity:
         identity_id = ("act_" if actor else "org_") + _digest(kind.value, name)[:24]
     else:
         identity_id = str(proposed["existing_identity_id"])

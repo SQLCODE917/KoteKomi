@@ -23,6 +23,39 @@ _QUOTE_PAIRS = {
 _CLOSING_QUOTES = frozenset(_QUOTE_PAIRS.values())
 
 
+def is_unquoted_statement(
+    start: int, end: int, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Require the statement to lie outside any token-delimited quotation."""
+    closing: list[str] = []
+    for token in sorted(tokens, key=lambda item: item.start):
+        if token.start > end:
+            break
+        if token.text not in _QUOTE_PAIRS and token.text not in _CLOSING_QUOTES:
+            continue
+        if token.end > start:
+            return False
+        if closing and token.text == closing[-1]:
+            closing.pop()
+        elif token.text in _QUOTE_PAIRS:
+            closing.append(_QUOTE_PAIRS[token.text])
+        else:
+            return False
+    return not closing
+
+
+def has_adjacent_closing_quote(
+    source_text: str, start: int, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Find a closing delimiter immediately before a separately verified unquoted clause."""
+    return any(
+        token.text in _CLOSING_QUOTES
+        and token.end <= start
+        and source_text[token.end : start].isspace()
+        for token in tokens
+    )
+
+
 def _paired_quotation(
     opening: EventEntityLinguisticToken,
     closing: EventEntityLinguisticToken,

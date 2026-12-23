@@ -53,6 +53,7 @@ from kotekomi_application.decontextualization_composition import (
 from kotekomi_application.event_construction_review import (
     RENEW_EVENT_CONSTRUCTION_REVIEW,
     RenewalValidator,
+    offer_source_subject_review,
 )
 from kotekomi_application.event_participants import (
     bind_event_participants,
@@ -540,6 +541,10 @@ def _build_event_review_packet(
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
     )
+    if head is not None and preview_hold is None and inventory.exact_arguments is None:
+        packet = replace(
+            packet, source_subject_option=offer_source_subject_review(packet, head, artifact.tokens)
+        )
     validate_packet_bindings(packet)
     if packet.continued_quote is not None:
         return replace(
@@ -727,6 +732,12 @@ def recompose_reviewed_event(
                 event_id,
                 artifact.source_text_sha256,
                 DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
+            )
+        if not packet.matches_reviewed_source_subject(review):
+            return EventCompositionRecord.held(
+                event_id,
+                artifact.source_text_sha256,
+                DecontextualizationHoldReason.SOURCE_SUBJECT_SCOPE_UNAVAILABLE.value,
             )
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)
@@ -991,6 +1002,17 @@ def validate_event_proposal_acceptance(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
+        if review.source_subject_option_id is not None:
+            packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            if not packet.matches_reviewed_source_subject(review):
+                raise EventConstructionReviewError(
+                    "The proposal's source subject scope is unavailable."
+                )
 
     return validate
 
