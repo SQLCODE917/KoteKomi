@@ -34,7 +34,10 @@ from kotekomi_domain.models import (
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.coordinated_subjects import SubjectMember
-from kotekomi_application.decontextualization_composition import ObjectContentCompletion
+from kotekomi_application.decontextualization_composition import (
+    DecontextualizationHoldReason,
+    ObjectContentCompletion,
+)
 from kotekomi_application.evidence_targets import ensure_evidence_target
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
@@ -512,6 +515,10 @@ def record_event_construction_decision(
     A repeated identical decision returns the stored review and writes nothing.
     """
     validate_packet_bindings(packet)
+    if packet.hold_reason == DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION:
+        raise EventConstructionReviewError(
+            "This Event has a governed quotation outside its exact reviewed object."
+        )
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
     chosen_phrase = packet.chosen_phrase(decision.predicate)

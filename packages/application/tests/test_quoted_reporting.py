@@ -14,7 +14,10 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.quoted_reporting import quoted_reporting_arguments
+from kotekomi_application.quoted_reporting import (
+    has_unrepresented_governed_quotation,
+    quoted_reporting_arguments,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     select_source_grounded_constituents,
@@ -44,6 +47,12 @@ def test_fronted_quotation_keeps_exact_speaker_and_content() -> None:
     assert result.quotation.text == (
         "'Our community is full of passionate people, strong organizations, and "
         "innovative solutions,'"
+    )
+    assert not has_unrepresented_governed_quotation(
+        source_text=SOURCE,
+        reporting_head=head,
+        tokens=tokens,
+        represented_object=result.quotation,
     )
 
 
@@ -163,6 +172,100 @@ def test_mismatched_quote_marks_stay_outside_the_direct_quotation_route() -> Non
             tokens=tokens,
         )
         is None
+    )
+    assert has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[5],
+        tokens=tokens,
+        represented_object=SourceRange(start=0, end=tokens[4].end, text=source[: tokens[4].end]),
+    )
+
+
+def test_incomplete_quote_uses_the_reporting_triggers_own_boundary() -> None:
+    source = 'Officials called the project "a fresh start.'
+    tokens = _simple_tokens(
+        source,
+        (
+            ("Officials", "official", "NOUN", "nsubj", 2),
+            ("called", "call", "VERB", "root", None),
+            ("the", "the", "DET", "det", 4),
+            ("project", "project", "NOUN", "obj", 2),
+            ('"', '"', "PUNCT", "punct", 2),
+            ("a", "a", "DET", "det", 8),
+            ("fresh", "fresh", "ADJ", "amod", 8),
+            ("start", "start", "NOUN", "xcomp", 2),
+            (".", ".", "PUNCT", "punct", 2),
+        ),
+    )
+    assert has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[1],
+        tokens=tokens,
+        represented_object=SourceRange(
+            start=tokens[4].start, end=len(source), text=source[tokens[4].start :]
+        ),
+    )
+
+
+def test_matching_outer_marks_do_not_certify_a_competing_inner_delimiter() -> None:
+    source = '"The plan "worked" said Jamie Gade.'
+    tokens = _simple_tokens(
+        source,
+        (
+            ('"', '"', "PUNCT", "punct", 5),
+            ("The", "the", "DET", "det", 3),
+            ("plan", "plan", "NOUN", "nsubj", 5),
+            ('"', '"', "PUNCT", "punct", 5),
+            ("worked", "work", "VERB", "ccomp", 7),
+            ('"', '"', "PUNCT", "punct", 5),
+            ("said", "say", "VERB", "root", None),
+            ("Jamie", "Jamie", "PROPN", "nsubj", 7),
+            ("Gade", "Gade", "PROPN", "flat", 8),
+            (".", ".", "PUNCT", "punct", 7),
+        ),
+    )
+    assert (
+        quoted_reporting_arguments(source_text=source, reporting_head=tokens[6], tokens=tokens)
+        is None
+    )
+    assert has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[6],
+        tokens=tokens,
+        represented_object=SourceRange(start=0, end=tokens[5].end, text=source[: tokens[5].end]),
+    )
+
+
+def test_quote_governed_by_a_different_reporting_trigger_does_not_block() -> None:
+    source = 'Officials reported the result and Kim said "We won".'
+    tokens = _simple_tokens(
+        source,
+        (
+            ("Officials", "official", "NOUN", "nsubj", 2),
+            ("reported", "report", "VERB", "root", None),
+            ("the", "the", "DET", "det", 4),
+            ("result", "result", "NOUN", "obj", 2),
+            ("and", "and", "CCONJ", "cc", 7),
+            ("Kim", "Kim", "PROPN", "nsubj", 7),
+            ("said", "say", "VERB", "conj", 2),
+            ('"', '"', "PUNCT", "punct", 10),
+            ("We", "we", "PRON", "nsubj", 10),
+            ("won", "win", "VERB", "ccomp", 7),
+            ('"', '"', "PUNCT", "punct", 10),
+            (".", ".", "PUNCT", "punct", 7),
+        ),
+    )
+    assert not has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[1],
+        tokens=tokens,
+        represented_object=None,
+    )
+    assert has_unrepresented_governed_quotation(
+        source_text=source,
+        reporting_head=tokens[6],
+        tokens=tokens,
+        represented_object=None,
     )
 
 

@@ -126,6 +126,7 @@ class DecontextualizationHoldReason(StrEnum):
     OBJECT_COMPLEMENT_UNSUPPORTED = "unsupported_object_complement"
     OBJECT_COMPLEMENT_MISSING = "object_complement_required"
     UNSUPPORTED_PREDICATE_COMPLEMENT = "unsupported_predicate_complement"
+    UNREPRESENTED_GOVERNED_QUOTATION = "unrepresented_governed_quotation"
 
 
 class DecontextualizationRoleKind(StrEnum):
@@ -1055,6 +1056,12 @@ def build_decontextualized_proposition(
         raise ValueError("Decontextualization source digest drifted from its text.")
     if inventory.source_text_sha256 != source_text_sha256:
         raise ValueError("Decontextualization inventory digest drifted from its source text.")
+    if inventory.unrepresented_governed_quotation:
+        return _held(
+            event_id,
+            source_text_sha256,
+            DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION,
+        )
     if reviewed_quotation is not None:
         subject_value_authorizations = (reviewed_quotation.subject_authorization,)
     _validate_subject_value_authorizations(subject_value_authorizations, source_text)

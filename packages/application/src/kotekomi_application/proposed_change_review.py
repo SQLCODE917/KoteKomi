@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -145,6 +146,9 @@ class ReviewNextDecisionLedger(ProposedChangeReviewLedger, ReviewQueuePacketLedg
     pass
 
 
+type ProposalAcceptanceValidator = Callable[[ProposedChange], None]
+
+
 @dataclass(frozen=True)
 class ReviewProposedChangeInput:
     proposed_change_id: str
@@ -153,6 +157,7 @@ class ReviewProposedChangeInput:
     reason: str | None = None
     canonical_predicate: str | None = None
     accepted_record_json: dict[str, JsonValue] | None = None
+    validate_acceptance: ProposalAcceptanceValidator | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,7 @@ class ReviewNextDecisionInput:
     canonical_predicate: str | None = None
     accepted_record_json: dict[str, JsonValue] | None = None
     dry_run: bool = False
+    validate_acceptance: ProposalAcceptanceValidator | None = None
 
 
 @dataclass(frozen=True)
@@ -488,6 +494,7 @@ def _run_review_decision(
         reason=review_input.reason,
         canonical_predicate=review_input.canonical_predicate,
         accepted_record_json=review_input.accepted_record_json,
+        validate_acceptance=review_input.validate_acceptance,
     )
     if review_input.decision is ReviewNextDecision.APPROVE:
         return approve_proposed_change(proposed_review_input, ledger_repository)
@@ -553,6 +560,7 @@ def approve_proposed_change(
         provenance_activity_id,
         review_input.reviewed_at,
         ledger_repository,
+        validate_acceptance=review_input.validate_acceptance,
     )
     provenance_activity = ProvenanceActivity(
         id=provenance_activity_id,
@@ -701,6 +709,7 @@ def edit_proposed_change(
         provenance_activity_id,
         review_input.reviewed_at,
         ledger_repository,
+        validate_acceptance=review_input.validate_acceptance,
     )
     provenance_activity = ProvenanceActivity(
         id=provenance_activity_id,
@@ -953,9 +962,13 @@ def _prepared_assertion_evidence_links(
     provenance_id: str,
     reviewed_at: datetime,
     ledger_repository: ProposedChangeReviewLedger,
+    *,
+    validate_acceptance: ProposalAcceptanceValidator | None = None,
 ) -> tuple[AssertionEvidenceLink, ...]:
     if not isinstance(accepted_record, Assertion):
         return ()
+    if validate_acceptance is not None:
+        validate_acceptance(proposed_change)
     specifications = proposed_change.proposed_json.get("evidence_links")
     if specifications is None:
         if not accepted_record.source_ids:

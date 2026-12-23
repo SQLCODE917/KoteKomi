@@ -47,6 +47,7 @@ from kotekomi_application.composition_inspection import (
 )
 from kotekomi_application.coordinated_subjects import SubjectMember, explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
+    DecontextualizationHoldReason,
     derive_unrepresented_governed_actions,
 )
 from kotekomi_application.event_construction_review import (
@@ -74,7 +75,10 @@ from kotekomi_application.multiword_predicates import (
     nominal_action_candidate,
 )
 from kotekomi_application.nominal_predicate import supporting_verb_spans
-from kotekomi_application.proposed_change_review import supersede_pending_proposed_change
+from kotekomi_application.proposed_change_review import (
+    ProposalAcceptanceValidator,
+    supersede_pending_proposed_change,
+)
 from kotekomi_application.quoted_subject_review import (
     QuotedSubjectDecision,
     quoted_reporter_options,
@@ -376,7 +380,12 @@ def _build_event_review_packet(
             trigger_head_end=end_head,
             represented_ranges=represented_roles,
         )
-    preview_hold = (
+    quotation_hold = (
+        DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value
+        if inventory.unrepresented_governed_quotation
+        else None
+    )
+    preview_hold = quotation_hold or (
         time_hold
         if time_hold is not None
         else (
@@ -451,7 +460,7 @@ def _build_event_review_packet(
         source_id = document.source_id
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
-    hold_reason = (
+    hold_reason = quotation_hold or (
         preview_hold
         if review is None and preview_hold is not None
         else (saved_hold if saved_hold is not None else preview_hold)
@@ -469,7 +478,7 @@ def _build_event_review_packet(
     required = _REQUIRED_DECISIONS
     if recipient:
         required = (*required, "recipient")
-        if not any(
+        if quotation_hold is None and not any(
             (c.start, c.end) == (recipient.name.start, recipient.name.end) for c in candidates
         ):
             hold_reason = "recipient_identity_unavailable"
@@ -522,7 +531,11 @@ def _build_event_review_packet(
         time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
-        required_decisions=() if review and review.token_artifact_sha256 is not None else required,
+        required_decisions=(
+            ()
+            if quotation_hold or (review and review.token_artifact_sha256 is not None)
+            else required
+        ),
         hold_reason=hold_reason,
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
@@ -709,6 +722,12 @@ def recompose_reviewed_event(
                 "Reviewed token analysis has changed. Restore the reviewed analysis "
                 "before recomposing."
             )
+        if context.inventory.unrepresented_governed_quotation:
+            return EventCompositionRecord.held(
+                event_id,
+                artifact.source_text_sha256,
+                DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
+            )
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)
         if historical is not None:
@@ -866,7 +885,7 @@ def _check_legacy_quote_replacement(
     attempt_id = _statement_validation_attempt_id(predecessor.statement_evidence_target_id)
     if (
         (prior.source_id, prior.document_id) != (review.source_id, review.document_id)
-        or prior.id != _assertion_proposal_id(old_assertion, predecessor)
+        or prior.id != _assertion_proposal_id(old_assertion.id, predecessor)
         or prior.proposed_json != _proposal_payload(old_assertion, predecessor, attempt_id)
     ):
         raise EventConstructionReviewError(
@@ -874,7 +893,7 @@ def _check_legacy_quote_replacement(
         )
     replacements = repository.list_proposed_changes_for_quoted_review(review.id)
     if len(replacements) > 1 or (
-        replacements and replacements[0].id != _assertion_proposal_id(assertion, review)
+        replacements and replacements[0].id != _assertion_proposal_id(assertion.id, review)
     ):
         raise EventConstructionReviewError("The renewed quoted review has ambiguous proposals.")
     if prior.review_status is ReviewStatus.PENDING:
@@ -917,9 +936,63 @@ def _statement_validation_attempt_id(target_id: str) -> str:
     return "eva_" + hashlib.sha256(f"event_review_statement:{target_id}".encode()).hexdigest()[:24]
 
 
-def _assertion_proposal_id(assertion: Assertion, review: EventConstructionReview) -> str:
-    key = f"assertion_proposal:{review.event_id}:{review.decision_sha256}:{assertion.id}"
+def _assertion_proposal_id(assertion_id: str, review: EventConstructionReview) -> str:
+    key = f"assertion_proposal:{review.event_id}:{review.decision_sha256}:{assertion_id}"
     return "pcg_" + hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def validate_event_proposal_acceptance(
+    ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
+) -> ProposalAcceptanceValidator:
+    """Recheck source-bound Event proposals against their retained dependency evidence."""
+
+    def validate(proposal: ProposedChange) -> None:
+        if proposal.proposed_json.get("record_type") != "Assertion":
+            return
+        links = proposal.proposed_json.get("evidence_links")
+        if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
+            return
+        target_id = links[0].get("evidence_target_id")
+        if not isinstance(target_id, str) or links[0].get(
+            "validation_attempt_id"
+        ) != _statement_validation_attempt_id(target_id):
+            return
+
+        assertion_id = proposal.proposed_json.get("stable_label")
+        reviews = [
+            review
+            for review in repository.list_event_construction_reviews()
+            if review.statement_evidence_target_id == target_id
+            and isinstance(assertion_id, str)
+            and proposal.id == _assertion_proposal_id(assertion_id, review)
+        ]
+        if len(reviews) != 1:
+            raise EventConstructionReviewError(
+                "The proposal does not identify one source-bound Event review."
+            )
+        (review,) = reviews
+        evidence = _load_event_review_evidence(
+            ledger_path=ledger_path,
+            archive_path=archive_path,
+            ingestion_run_id=review.ingestion_run_id,
+            event_id=review.event_id,
+            ledger=repository,
+        )
+        artifact = evidence.artifact
+        if review.source_text_sha256 != artifact.source_text_sha256 or (
+            review.token_artifact_sha256 is not None
+            and review.token_artifact_sha256 != ingestion_token_artifact_digest(artifact)
+        ):
+            raise EventConstructionReviewError(
+                "The proposal's reviewed token analysis has changed."
+            )
+        context = _build_event_review_context(evidence)
+        if context.inventory.unrepresented_governed_quotation:
+            raise EventConstructionReviewError(
+                "The proposal omits a governed quotation outside its exact reviewed object."
+            )
+
+    return validate
 
 
 def _upsert_assertion_proposal(
@@ -950,7 +1023,7 @@ def _upsert_assertion_proposal(
     if not validation.valid:
         raise EventConstructionReviewError("The reviewed statement evidence is not replayable.")
     payload = _proposal_payload(assertion, review, attempt_id)
-    proposal_id = _assertion_proposal_id(assertion, review)
+    proposal_id = _assertion_proposal_id(assertion.id, review)
     existing = repository.get_proposed_change(proposal_id)
     if existing is not None:
         if (existing.source_id, existing.document_id, existing.proposed_json) != (
