@@ -14,6 +14,7 @@ import pysbd  # type: ignore[import-untyped]
 from kotekomi_domain import (
     AnalysisUnitArtifact,
     ContextManifestArtifact,
+    DocumentEdge,
     DocumentEdgeProvenanceKind,
     DocumentNode,
     DocumentRepresentationBundle,
@@ -749,23 +750,16 @@ def _context_candidates(
                     bundle,
                 ),
             )
+    tagged_headers = _tagged_headers(bundle, unit.focus_node_ids)
     for dependency_id in unit.dependency_node_ids:
         dependency = nodes.get(dependency_id)
         if dependency is None:
             raise ValueError(f"AnalysisUnit references missing dependency node: {dependency_id}")
         focus_id = unit.focus_node_ids[0]
-        tagged_edge = next(
-            (
-                edge
-                for edge in bundle.edges
-                if edge.edge_type == PDF_TAGGED_ROW_HEADER_EDGE
-                and edge.provenance_kind is DocumentEdgeProvenanceKind.PARSER
-                and edge.from_node_id in unit.focus_node_ids
-                and edge.to_node_id == dependency_id
-            ),
-            None,
-        )
+        tagged_edge = tagged_headers.get(dependency_id)
         if tagged_edge is not None:
+            if dependency_id in unit.focus_node_ids:
+                continue
             focus_id = tagged_edge.from_node_id
             role = ContextCandidateRole.TABLE_HEADER
             reason_code = PDF_TAGGED_ROW_HEADER_EDGE
@@ -892,11 +886,10 @@ def _render_context(
             evidence_selection_policy_id=evidence_selection_policy_id,
             source_segment_policy_id=source_segment_policy_id,
             source_segment_label=source_segment_label,
+            context_reason_code=candidate.reason_code,
         )
         rendered.extend(b"\n\n")
         start_byte = len(rendered)
-        if candidate.reason_code == PDF_TAGGED_ROW_HEADER_EDGE:
-            rendered.extend(b"[tagged_pdf_row_header]\n")
         rendered.extend(segment)
         segments.append(RenderedContextSegment(node.id, start_byte, len(rendered)))
     return bytes(rendered), tuple(segments)
@@ -910,6 +903,7 @@ def _render_node(
     evidence_selection_policy_id: str | None = None,
     source_segment_policy_id: str | None = None,
     source_segment_label: str | None = None,
+    context_reason_code: str | None = None,
 ) -> bytes:
     text = text_view.text[node.start_char : node.end_char]
     direct_prose = evidence_selection_policy_id in {
@@ -950,7 +944,10 @@ def _render_node(
         )
     else:
         raise ValueError(f"Unsupported source segment policy: {source_segment_policy_id}")
-    return f"{evidence_label}{node_label}\n{rendered_text}".encode()
+    role_label = (
+        "[tagged_pdf_row_header]\n" if context_reason_code == PDF_TAGGED_ROW_HEADER_EDGE else ""
+    )
+    return f"{role_label}{evidence_label}{node_label}\n{rendered_text}".encode()
 
 
 def _render_source_segment_text(segment: SourceSegment, policy_id: str) -> str:
@@ -1002,6 +999,18 @@ def _evidence_candidates_for_context(
     )
 
 
+def _tagged_headers(
+    bundle: DocumentRepresentationBundle, focus_ids: tuple[str, ...]
+) -> dict[str, DocumentEdge]:
+    return {
+        edge.to_node_id: edge
+        for edge in bundle.edges
+        if edge.edge_type == PDF_TAGGED_ROW_HEADER_EDGE
+        and edge.provenance_kind is DocumentEdgeProvenanceKind.PARSER
+        and edge.from_node_id in focus_ids
+    }
+
+
 def _dependency_nodes_for_focus(
     focus_node: DocumentNode,
     bundle: DocumentRepresentationBundle,
@@ -1009,11 +1018,7 @@ def _dependency_nodes_for_focus(
     focus_text = _node_text(focus_node, bundle)
     acronyms = tuple(sorted(set(re.findall(r"\b[A-Z]{2,}\b", focus_text))))
     definitions = [
-        _node_by_id(bundle, edge.to_node_id)
-        for edge in bundle.edges
-        if edge.edge_type == PDF_TAGGED_ROW_HEADER_EDGE
-        and edge.provenance_kind is DocumentEdgeProvenanceKind.PARSER
-        and edge.from_node_id == focus_node.id
+        _node_by_id(bundle, node_id) for node_id in _tagged_headers(bundle, (focus_node.id,))
     ]
     for acronym in acronyms:
         matches = tuple(
@@ -1602,7 +1607,22 @@ def _validate_context_manifest_artifact(
     if len(rendered_candidates) != len(manifest.rendered_segments):
         raise ValueError("ContextManifest selected candidates and rendered segments disagree.")
     prior_end = 0
+    focus_ids = tuple(
+        candidate.node_id
+        for candidate in manifest.selected_candidates
+        if candidate.role is ContextCandidateRole.FOCUS
+    )
+    tagged_headers = _tagged_headers(bundle, focus_ids)
     for candidate, segment in zip(rendered_candidates, manifest.rendered_segments, strict=True):
+        if candidate.reason_code == PDF_TAGGED_ROW_HEADER_EDGE:
+            edge = tagged_headers.get(candidate.node_id)
+            if (
+                edge is None
+                or candidate.role is not ContextCandidateRole.TABLE_HEADER
+                or candidate.dependency_path
+                != (edge.from_node_id, PDF_TAGGED_ROW_HEADER_EDGE, candidate.node_id)
+            ):
+                raise ValueError("ContextManifest tagged row header source link is invalid.")
         if candidate.node_id != segment.node_id or segment.start_byte < prior_end:
             raise ValueError("ContextManifest rendered segment ordering is corrupted.")
         node = _node_by_id(bundle, candidate.node_id)
@@ -1619,6 +1639,7 @@ def _validate_context_manifest_artifact(
             evidence_selection_policy_id=manifest.evidence_selection_policy_id,
             source_segment_policy_id=manifest.source_segment_policy_id,
             source_segment_label=manifest.source_segment_label,
+            context_reason_code=candidate.reason_code,
         )
         if manifest.rendered_input[segment.start_byte : segment.end_byte] != rendered_node:
             raise ValueError("ContextManifest rendered segment does not match its DocumentNode.")

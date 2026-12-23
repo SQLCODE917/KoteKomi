@@ -366,8 +366,12 @@ def test_context_planner_includes_required_definition_and_excludes_furniture() -
     )
 
 
-@pytest.mark.parametrize("parser_owned", [True, False])
-def test_tagged_row_header_packs_context_without_expanding_focus(parser_owned: bool) -> None:
+@pytest.mark.parametrize(
+    ("parser_owned", "header_in_focus"), [(True, False), (False, False), (True, True)]
+)
+def test_tagged_row_header_packs_context_without_expanding_focus(
+    parser_owned: bool, header_in_focus: bool
+) -> None:
     ledger = FakeContextPlanningLedger()
     before = ledger.bundle
     focus, header = "nod_context_definition", "nod_context_focus"
@@ -406,8 +410,9 @@ def test_tagged_row_header_packs_context_without_expanding_focus(parser_owned: b
         source_regions=before.source_regions,
         quality_report=before.quality_report,
     )
+    focus_ids = (focus, header) if header_in_focus else (focus,)
     unit = create_analysis_unit_from_retrieval_selection(
-        RetrievalSelectionAnalysisUnitInput(rep.id, (focus,), "fixture-policy", "extract"), ledger
+        RetrievalSelectionAnalysisUnitInput(rep.id, focus_ids, "fixture-policy", "extract"), ledger
     )
     manifest_input = replace(
         _manifest_input(unit, limit=256),
@@ -420,11 +425,19 @@ def test_tagged_row_header_packs_context_without_expanding_focus(parser_owned: b
     selected = {c.node_id: c for c in manifest.selected_candidates}
     assert (header in selected) is parser_owned
     if parser_owned:
-        assert selected[header].reason_code == PDF_TAGGED_ROW_HEADER_EDGE
         assert selected[header].required
-    assert (b"[tagged_pdf_row_header]" in manifest.rendered_input) is parser_owned
+        assert selected[header].reason_code == (
+            "focus_node" if header_in_focus else PDF_TAGGED_ROW_HEADER_EDGE
+        )
+    assert (b"[tagged_pdf_row_header]" in manifest.rendered_input) is (
+        parser_owned and not header_in_focus
+    )
     assert (b"The CHIP identifies health priorities." in manifest.rendered_input) is parser_owned
-    assert tuple(c.node_id for c in manifest.evidence_candidates) == (focus,)
+    # The original fixture's acronym planner still tags the earlier definition
+    # as a dependency when both paragraphs are focused.
+    assert tuple(c.node_id for c in manifest.evidence_candidates) == (
+        (header,) if header_in_focus else (focus,)
+    )
     assert (
         render_context(
             manifest.id,
