@@ -1804,7 +1804,12 @@ class SQLiteLedgerRepository:
             for record in self._list(EVENT_CONSTRUCTION_REVIEW_SPEC)
             if record.event_id == event_id
         ]
-        return matches[-1] if matches else None
+        # An explicit renewal leaves the legacy review available by ID.
+        return max(
+            matches,
+            key=lambda review: (review.token_artifact_sha256 is not None, review.id),
+            default=None,
+        )
 
     def list_identity_occurrences_for_identity(
         self, identity_id: str

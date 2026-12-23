@@ -85,6 +85,7 @@ class EventReviewPacket:
     text_view_id: str
     text_view_digest: str
     source_text_sha256: str
+    token_artifact_sha256: str
     source_id: str
     document_id: str
     node_start_char: int
@@ -416,6 +417,71 @@ def ensure_packet_evidence(
     return target
 
 
+def bind_review_decision(
+    packet: EventReviewPacket,
+    decision_digest: str,
+    reviewer: str,
+    repository: EventConstructionReviewLedger,
+    *,
+    now: datetime,
+) -> tuple[str, EventConstructionReview | None]:
+    """Bind a decision to analysis, or explicitly renew the same legacy decision."""
+    digest = hashlib.sha256(
+        f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
+    ).hexdigest()
+    prior = repository.get_event_construction_review_for_event(packet.event_id)
+    if prior is None:
+        return digest, None
+    if (
+        prior.decision_sha256 == digest
+        and prior.token_artifact_sha256 == packet.token_artifact_sha256
+    ):
+        return digest, prior
+    if (
+        prior.token_artifact_sha256 is not None
+        or prior.decision_sha256 != decision_digest
+        or prior.ingestion_run_id != packet.ingestion_run_id
+        or prior.paragraph_node_id != packet.paragraph_node_id
+        or prior.representation_id != packet.representation_id
+        or prior.text_view_id != packet.text_view_id
+        or prior.source_text_sha256 != packet.source_text_sha256
+        or prior.source_id != packet.source_id
+        or prior.document_id != packet.document_id
+    ):
+        raise EventConstructionReviewConflict(
+            "An approved review for this Event records a different decision or source binding."
+        )
+
+    statement = ensure_packet_evidence(
+        packet, packet.statement_start, packet.statement_end, repository
+    )
+    review = EventConstructionReview.model_validate(
+        {
+            **prior.model_dump(),
+            "id": "ecr_" + digest[:24],
+            "token_artifact_sha256": packet.token_artifact_sha256,
+            "statement_evidence_target_id": statement.id,
+            "decision_sha256": digest,
+            "provenance_activity_id": "prv_" + digest[:24],
+            "reviewer": reviewer,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    repository.save_provenance_activity(
+        ProvenanceActivity(
+            id=review.provenance_activity_id,
+            activity_type="renew_event_construction_review",
+            agent=reviewer,
+            input_ids=(prior.id,),
+            output_ids=(review.id, statement.id),
+            occurred_at=now,
+        )
+    )
+    repository.save_event_construction_review(review)
+    return digest, review
+
+
 def record_event_construction_decision(
     packet: EventReviewPacket,
     decision: EventConstructionDecisionInput,
@@ -479,14 +545,11 @@ def record_event_construction_decision(
             )
         choices = (*choices, recipient)
         candidates.append(candidate)
-    digest = decision_sha256(packet, decision)
-    existing = repository.get_event_construction_review_for_event(packet.event_id)
+    digest, existing = bind_review_decision(
+        packet, decision_sha256(packet, decision), decision.reviewer, repository, now=now
+    )
     if existing is not None:
-        if existing.decision_sha256 == digest:
-            return existing
-        raise EventConstructionReviewConflict(
-            "An approved review for this Event records a different decision."
-        )
+        return existing
 
     occurrences: list[IdentityOccurrence] = []
     for index, (choice, candidate) in enumerate(zip(choices, candidates, strict=True)):
@@ -540,6 +603,7 @@ def record_event_construction_decision(
         representation_id=packet.representation_id,
         text_view_id=packet.text_view_id,
         source_text_sha256=packet.source_text_sha256,
+        token_artifact_sha256=packet.token_artifact_sha256,
         source_id=packet.source_id,
         document_id=packet.document_id,
         evidence_target_id=occurrence.evidence_target_id,

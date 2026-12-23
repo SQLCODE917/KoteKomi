@@ -7,8 +7,12 @@ Nothing here seeds composition outcomes or accepted identity occurrences.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
+import sqlite3
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +31,7 @@ from kotekomi_application import (
     IdentityOccurrenceProposalInput,
     accept_identity_occurrence,
 )
+from kotekomi_application.event_construction_review import decision_sha256
 from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
 from kotekomi_domain import (
     AssertionType,
@@ -40,6 +45,11 @@ from kotekomi_pipelines.event_review_workflow import (
     build_event_review_packet,
     recompose_reviewed_event,
     record_review_decision,
+)
+from kotekomi_pipelines.ingestion_token_artifact import (
+    ingestion_token_artifact_digest,
+    load_ingestion_token_artifact,
+    write_ingestion_token_artifact,
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
@@ -459,6 +469,164 @@ def test_recomposition_requires_the_reviewed_run_with_shared_receipts(
     assert proposal.review_status.value == "pending"
     with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
         assert repository.list_assertions() == ()
+
+
+def test_cli_recomposition_refuses_changed_analysis_of_same_source(
+    journey: Journey, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    packet = journey.packet()
+    review = journey.decide(packet)
+    control = journey.copy_to(tmp_path / "control")
+    args = ["review", "recompose", "--event", journey.event_id, "--run", journey.run_id]
+    assert cli.main(["--config", str(control.config), *args]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "composed"
+    (proposal,) = control.assertion_proposals()
+    record = proposal.proposed_json["record"]
+    assert isinstance(record, dict)
+    assert record["qualifiers"] == {"polarity": "affirmed", "modality": "actual"}
+    assert record["evidence_target_ids"] == [review.statement_evidence_target_id]
+
+    path = journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
+    artifact = load_ingestion_token_artifact(path, paragraph_text=packet.source_text)
+    assert review.token_artifact_sha256 == ingestion_token_artifact_digest(artifact)
+    head = next(
+        token
+        for token in artifact.tokens
+        if (token.start, token.end) == (packet.trigger_start, packet.trigger_end)
+    )
+    dependent = next(
+        token
+        for token in artifact.tokens
+        if token.head_token_id == head.token_id
+        and token.dependency_relation == "dep"
+        and token.sentence_id == head.sentence_id
+    )
+    changed = dependent.model_copy(update={"dependency_relation": "neg"})
+    write_ingestion_token_artifact(
+        path,
+        artifact.model_copy(
+            update={
+                "tokens": tuple(
+                    changed if token == dependent else token for token in artifact.tokens
+                )
+            }
+        ),
+    )
+    replacement = load_ingestion_token_artifact(path, paragraph_text=packet.source_text)
+    assert replacement.source_text_sha256 == review.source_text_sha256
+    assert ingestion_token_artifact_digest(replacement) != ingestion_token_artifact_digest(artifact)
+    outcome = journey.state / "composition-outcomes" / f"{journey.event_id}.json"
+    before = journey.ledger.read_bytes(), outcome.read_bytes()
+
+    refused = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from kotekomi_pipelines.cli import entrypoint; entrypoint()",
+            "--config",
+            str(journey.config),
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == 2, (refused.stdout, refused.stderr)
+    assert "Reviewed token analysis has changed" in refused.stderr
+
+    assert (journey.ledger.read_bytes(), outcome.read_bytes()) == before
+    assert journey.assertion_proposals() == []
+
+
+def test_cli_renews_legacy_review_only_after_explicit_decide(
+    journey: Journey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    packet = journey.packet()
+    choice = journey.decision(packet)
+    reviewed = journey.decide(packet)
+    assert journey.recompose().status is EventCompositionStatus.COMPOSED
+    (pending,) = journey.assertion_proposals()
+    digest = decision_sha256(packet, choice)
+    legacy = reviewed.model_copy(
+        update={
+            "id": "ecr_" + digest[:24],
+            "decision_sha256": digest,
+            "token_artifact_sha256": None,
+        }
+    )
+    assertion_id = pending.proposed_json["stable_label"]
+    proposal_key = f"assertion_proposal:{journey.event_id}:{digest}:{assertion_id}"
+    historical = pending.model_copy(
+        update={"id": "pcg_" + hashlib.sha256(proposal_key.encode()).hexdigest()[:24]}
+    )
+    # Model the historical payloads in this disposable Ledger only.
+    with sqlite3.connect(journey.ledger) as connection:
+        connection.execute(
+            "UPDATE event_construction_reviews SET id = ?, payload_json = ? WHERE id = ?",
+            (legacy.id, legacy.model_dump_json(), reviewed.id),
+        )
+        connection.execute(
+            "UPDATE proposed_changes SET id = ?, payload_json = ? WHERE id = ?",
+            (historical.id, historical.model_dump_json(), pending.id),
+        )
+    base = ["--config", str(journey.config), "review"]
+    event = ["--run", journey.run_id, "--event", journey.event_id]
+    recompose = [*base, "recompose", *event]
+    outcome = journey.state / "composition-outcomes" / f"{journey.event_id}.json"
+    before = journey.ledger.read_bytes(), outcome.read_bytes()
+    with pytest.raises(EventConstructionReviewError, match="predates token analysis binding"):
+        cli.main(recompose)
+    assert (journey.ledger.read_bytes(), outcome.read_bytes()) == before
+
+    decide = [
+        *base,
+        "decide",
+        *event,
+        "--candidate-text",
+        choice.exact_text,
+        "--candidate-start",
+        str(choice.candidate_start),
+        "--identity-kind",
+        choice.identity_kind.value,
+        "--identity",
+        f"new:{choice.identity_name}",
+        "--predicate",
+        choice.predicate,
+        "--assertion-type",
+        choice.assertion_type.value,
+        "--source-authority",
+        choice.source_authority.value,
+        "--attribution-basis",
+        choice.attribution_basis.value,
+        "--reviewer",
+        choice.reviewer,
+    ]
+    assert cli.main([*decide, "--predicate", "other"]) == 2
+    assert "different decision" in capsys.readouterr().err
+    assert journey.ledger.read_bytes() == before[0]
+    assert cli.main(decide) == 0
+    renewed_id = json.loads(capsys.readouterr().out)["review_id"]
+    assert renewed_id != legacy.id
+    assert journey.assertion_proposals() == [historical]
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        renewed = repository.get_event_construction_review_for_event(journey.event_id)
+        assert renewed is not None and renewed.id == renewed_id
+        assert renewed.token_artifact_sha256 == packet.token_artifact_sha256
+        assert renewed.identity_occurrence_id == legacy.identity_occurrence_id
+        assert repository.get_event_construction_review(legacy.id) == legacy
+        activity = repository.get_provenance_activity(renewed.provenance_activity_id)
+        assert activity is not None and activity.input_ids == (legacy.id,)
+
+    ledger = journey.ledger.read_bytes()
+    assert cli.main(decide) == 0
+    assert json.loads(capsys.readouterr().out)["review_id"] == renewed_id
+    assert journey.ledger.read_bytes() == ledger
+    assert cli.main(recompose) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "composed"
+    proposals = journey.assertion_proposals()
+    assert proposals == [historical]
+    assert cli.main(recompose) == 0
+    assert journey.assertion_proposals() == proposals
 
 
 def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
