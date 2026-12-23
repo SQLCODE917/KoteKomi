@@ -526,9 +526,9 @@ No human choice improvement, general recall or extraction gain has been establis
 - Compare the same conflicting judgments for an ordinary object, an explicit pairing, passive voice, a standing comparison, a linked noun and a failed answer. Check the retained verb, trace reason and original judgments.
 - Reopen saved proposals and distinguish missing triggers, holds and complete statements. Keep the unfamiliar cases separate.
 
-## Whole-Document OpenAI comparison
+## Whole-Document and quotation checks
 
-For Ledger #47, follow [the release protocol](2026-12-16-johnson-county-baseline.md#bounded-openai-comparison).
+[The Ledger #47 release protocol](2026-12-16-johnson-county-baseline.md#bounded-openai-comparison) documents the historical Johnson County comparison.
 Verify the direct-quotation boundary preserves the exact quoted `ccomp`, keeps the
 proper-name speaker while excluding its appositive title, reuses those ranges through
 selection and composition, and leaves unquoted complements on the general route with
@@ -592,9 +592,8 @@ Source sentence as evidence, and creates no Actor or Organization for the plan w
 `uv run pytest packages/application/tests/test_hybrid_standing_fact_model_output.py
 packages/application/tests/test_hybrid_standing_fact_routing.py`.
 
-The ordinary checks exercise the OpenAI adapter offline. The release workflow permits one
-specific push, never a pull request, routine CI rerun or merge. Check that an unrelated
-push and a second run attempt cannot generate calls. Compare the release digest, model,
-usage, unaccounted reservations, saved paragraph coverage and reopened review packets.
+The ordinary checks exercise the OpenAI adapter offline.
+Verify offline that the bounded release workflow permits only its pinned push and rejects unrelated pushes and repeat attempts.
+Use saved run evidence to compare the release digest, model, usage, unaccounted reservations, saved paragraph coverage and reopened review packets.
 A failed check or incomplete run stays unscored. A disputed item stays open for operator
 review against the original page. Only the operator accepts UAT and merges.

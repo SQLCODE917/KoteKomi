@@ -13,8 +13,11 @@ Prefer explicit data contracts over inferred behavior.
 ## Product Progress
 
 Evaluate the whole Document against [whole-Document assessment](docs/agent/pipeline-improvement.md#whole-document-assessment).
-Resume work from [the ordered intelligence ledger backlog](https://github.com/SQLCODE917/KoteKomi/issues/47).
-Record the evidence, remaining gaps and next action there when a slice closes.
+Resume work from [the ordered intelligence ledger backlog](https://github.com/SQLCODE917/KoteKomi/issues/67).
+Record evidence links, remaining gaps and the next action there when a slice closes.
+Record experiment results in [the experiment ledger](https://github.com/SQLCODE917/KoteKomi/issues/69).
+Record accepted points and timing in [the velocity ledger](https://github.com/SQLCODE917/KoteKomi/issues/82).
+[The closed whole-Document tracker](https://github.com/SQLCODE917/KoteKomi/issues/47) preserves historical baselines, decisions and handoffs.
 Engineering checks establish implementation correctness; they do not alone establish usable intelligence.
 Choose work by its expected contribution to the complete operator workflow, across Pipeline stages.
 Prefer a bounded production correction over further diagnosis once enough evidence exists to implement it safely.
