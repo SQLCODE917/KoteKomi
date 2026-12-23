@@ -5078,6 +5078,11 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         "accepted_identity_ids": list(packet.accepted_identity_ids),
         "required_decisions": list(packet.required_decisions),
         "hold_reason": packet.hold_reason,
+        **(
+            {"scope_prerequisite": packet.scope_prerequisite.model_dump(mode="json")}
+            if packet.scope_prerequisite is not None
+            else {}
+        ),
         "existing_review_id": packet.existing_review_id,
         "evidence": {
             "mention_evidence_target_id": packet.evidence_target_id,

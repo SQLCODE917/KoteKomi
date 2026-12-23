@@ -848,6 +848,14 @@ def _build_source_grounded_event_change(
                 "hp4_preview_id": lineage.triggers.id,
                 "source_grounded_event_id": source_event.id,
                 "event_trigger_id": trigger.id,
+                **(
+                    {
+                        "hp6_preview_id": lineage.preview.id,
+                        "scope_prerequisite_id": source_event.scope_prerequisite.id,
+                    }
+                    if source_event.scope_prerequisite is not None
+                    else {}
+                ),
                 "model_run_ids": [trigger.model_run_id],
                 "source_trace_ids": [trigger.trace_id],
             },

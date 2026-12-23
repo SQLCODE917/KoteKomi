@@ -6,10 +6,71 @@ from collections.abc import Callable, Mapping
 
 from kotekomi_domain import Event, EvidenceTarget
 
+from kotekomi_application.clause_content import governed_action_controller
+from kotekomi_application.event_entity_connections import (
+    event_entity_linguistic_evidence_from_trace,
+)
+from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.hybrid_event_semantics import (
+    EventScopePrerequisite,
     SourceGroundedEventDraft,
+    event_scope_prerequisite_id,
     source_grounded_event_record_id,
 )
+from kotekomi_application.hybrid_event_triggers import EventTriggerDraft
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import trigger_head_token
+
+
+def derive_event_scope_prerequisite(
+    trigger: EventTriggerDraft, source_text: str, traces: tuple[ExtractionStageTrace, ...]
+) -> EventScopePrerequisite | None:
+    """Resolve one governing dependency from verified HP-4 linguistic evidence."""
+    linguistic = tuple(
+        trace
+        for trace in traces
+        if trace.source_segment_id == trigger.source_segment_id
+        and trace.stage_id == "linguistic_analysis"
+    )
+    if not linguistic:
+        return None
+    if len(linguistic) != 1:
+        raise ValueError("Event scope requires one linguistic trace for its Source segment.")
+    (trace,) = linguistic
+    evidence = event_entity_linguistic_evidence_from_trace(trace, source_text=source_text)
+    if evidence.source_text_sha256 != trigger.source_text_sha256:
+        raise ValueError("Event scope linguistic evidence belongs to another Source segment.")
+    head = trigger_head_token(trigger.head_start, trigger.head_end, evidence.tokens)
+    if head is None or (head.start, head.end) != (trigger.head_start, trigger.head_end):
+        return None
+    controller = governed_action_controller(head, evidence.tokens)
+    if controller is None:
+        return None
+    governor = SourceRange(start=controller.start, end=controller.end, text=controller.text)
+    action = SourceRange(start=head.start, end=head.end, text=head.text)
+    return EventScopePrerequisite(
+        id=event_scope_prerequisite_id(
+            trigger.id, trigger.source_text_sha256, trace.id, governor, action
+        ),
+        trigger_id=trigger.id,
+        source_text_sha256=trigger.source_text_sha256,
+        trace_id=trace.id,
+        governor=governor,
+        action=action,
+    )
+
+
+def replay_event_scope_prerequisite(
+    draft: SourceGroundedEventDraft,
+    trigger: EventTriggerDraft,
+    source_text: str,
+    traces: tuple[ExtractionStageTrace, ...],
+) -> EventScopePrerequisite | None:
+    """Verify the HP-6 receipt. Earlier lexical drafts can acquire a read-only hold."""
+    derived = derive_event_scope_prerequisite(trigger, source_text, traces)
+    if draft.scope_prerequisite is not None and draft.scope_prerequisite != derived:
+        raise ValueError("Event scope prerequisite does not replay against its HP-4 trace.")
+    return derived
 
 
 def source_grounded_event_id(draft_id: str) -> str:

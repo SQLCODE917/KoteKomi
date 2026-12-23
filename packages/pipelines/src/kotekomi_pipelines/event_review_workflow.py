@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from kotekomi_adapters import SQLiteLedgerRepository, sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerRepository, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     ConstituentCandidateInventory,
@@ -64,6 +64,9 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
+from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
+from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
+from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -86,6 +89,7 @@ from kotekomi_application.quoted_subject_review import (
     replay_quoted_subject,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
+from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
 from kotekomi_application.subject_names import name_after_honorific
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
@@ -465,6 +469,8 @@ def _build_event_review_packet(
         if review is None and preview_hold is not None
         else (saved_hold if saved_hold is not None else preview_hold)
     )
+    if event.scope_prerequisite is not None:
+        hold_reason = EVENT_SCOPE_UNRESOLVED
     candidate_phrase = None
     if head and object_range and subject_range and preview_hold is None:
         object_bounds = (object_range.start, object_range.end)
@@ -531,9 +537,12 @@ def _build_event_review_packet(
         time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
+        scope_prerequisite=event.scope_prerequisite,
         required_decisions=(
             ()
-            if quotation_hold or (review and review.token_artifact_sha256 is not None)
+            if event.scope_prerequisite is not None
+            or quotation_hold
+            or (review and review.token_artifact_sha256 is not None)
             else required
         ),
         hold_reason=hold_reason,
@@ -599,6 +608,7 @@ def record_review_decision(
             ingestion_run_id=ingestion_run_id,
             context=context,
         )
+        packet.require_resolved_scope()
         decision = decision(packet)
 
     with sqlite_ledger_transaction(ledger_path, create=False) as repository:
@@ -692,6 +702,10 @@ def recompose_reviewed_event(
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
     )
+    if evidence.event.scope_prerequisite is not None:
+        return EventCompositionRecord.held(
+            event_id, evidence.artifact.source_text_sha256, EVENT_SCOPE_UNRESOLVED
+        )
     context = _build_event_review_context(evidence)
     packet = _build_event_review_packet(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
@@ -947,6 +961,9 @@ def validate_event_proposal_acceptance(
     """Recheck source-bound Event proposals against their retained dependency evidence."""
 
     def validate(proposal: ProposedChange) -> None:
+        if proposal.proposed_json.get("record_type") == "Event":
+            _validate_lexical_event_scope(proposal, archive_path, repository)
+            return
         if proposal.proposed_json.get("record_type") != "Assertion":
             return
         links = proposal.proposed_json.get("evidence_links")
@@ -979,6 +996,10 @@ def validate_event_proposal_acceptance(
             ledger=repository,
         )
         artifact = evidence.artifact
+        if evidence.event.scope_prerequisite is not None:
+            raise EventConstructionReviewError(
+                "The proposal requires independently resolved source scope."
+            )
         if review.source_text_sha256 != artifact.source_text_sha256 or (
             review.token_artifact_sha256 is not None
             and review.token_artifact_sha256 != ingestion_token_artifact_digest(artifact)
@@ -993,6 +1014,52 @@ def validate_event_proposal_acceptance(
             )
 
     return validate
+
+
+def _validate_lexical_event_scope(
+    proposal: ProposedChange, archive_path: Path, repository: SQLiteLedgerRepository
+) -> None:
+    lineage = proposal.proposed_json.get("hybrid_lineage")
+    if not isinstance(lineage, dict) or "hp4_preview_id" not in lineage:
+        return
+    archive = LocalArchiveStore(archive_path)
+    scope_id = lineage.get("scope_prerequisite_id")
+    hp6_id = lineage.get("hp6_preview_id")
+    if scope_id is not None or hp6_id is not None:
+        if not isinstance(scope_id, str) or not isinstance(hp6_id, str):
+            raise EventConstructionReviewError("The Event's source scope reference is incomplete.")
+        preview = load_hybrid_event_semantics_preview(hp6_id, repository, archive)
+        scope_matches = [
+            event
+            for event in preview.source_grounded_events
+            if event.id == lineage.get("source_grounded_event_id")
+            and event.trigger_id == lineage.get("event_trigger_id")
+            and event.scope_prerequisite is not None
+            and event.scope_prerequisite.id == scope_id
+        ]
+        if len(scope_matches) != 1 or preview.parent_preview_id != lineage["hp4_preview_id"]:
+            raise EventConstructionReviewError(
+                "The Event's source scope reference does not replay."
+            )
+        raise EventConstructionReviewError(
+            "The proposed Event requires independently resolved source scope."
+        )
+
+    hp4_id = lineage["hp4_preview_id"]
+    if not isinstance(hp4_id, str):
+        raise EventConstructionReviewError("The Event's trigger Preview reference is invalid.")
+    hp4 = load_hybrid_event_trigger_preview(hp4_id, archive)
+    trigger = next(
+        (item for item in hp4.triggers if item.id == lineage.get("event_trigger_id")), None
+    )
+    raw_evidence = proposal.proposed_json.get("evidence")
+    source_text = raw_evidence.get("exact_text") if isinstance(raw_evidence, dict) else None
+    if trigger is None or not isinstance(source_text, str):
+        raise EventConstructionReviewError("The Event's source scope evidence cannot be replayed.")
+    if derive_event_scope_prerequisite(trigger, source_text, hp4.traces) is not None:
+        raise EventConstructionReviewError(
+            "The proposed Event requires independently resolved source scope."
+        )
 
 
 def _upsert_assertion_proposal(

@@ -26,6 +26,7 @@ from kotekomi_application.semantic_proposition import (
     NliObservation,
     PropositionDecision,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v6"
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
@@ -40,6 +41,7 @@ HYBRID_EVENT_PRESENTATION_SCHEMA_ID = "hybrid_event_presentation_text_v1"
 HYBRID_SEMANTIC_SUPPORT_PROMPT_ID = "hybrid_semantic_support_v1"
 HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID = "hybrid_semantic_support_text_v1"
 _SHA256 = r"^[a-f0-9]{64}$"
+EVENT_SCOPE_UNRESOLVED = "event_scope_unresolved"
 
 
 class HybridEventSemanticsStatus(StrEnum):
@@ -124,6 +126,40 @@ class EventSubjectDraft(BaseModel):
         return self
 
 
+class EventScopePrerequisite(BaseModel):
+    """Unresolved scope of an exact action under a source-bound governor."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    id: Annotated[str, Field(pattern=r"^esp_[a-f0-9]{24}$")]
+    trigger_id: Annotated[str, Field(pattern=r"^etd_[a-f0-9]{24}$")]
+    source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
+    trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
+    governor: SourceRange
+    action: SourceRange
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> Self:
+        if self.id != event_scope_prerequisite_id(
+            self.trigger_id, self.source_text_sha256, self.trace_id, self.governor, self.action
+        ):
+            raise ValueError("Event scope prerequisite has a mismatched identity.")
+        return self
+
+
+def event_scope_prerequisite_id(
+    trigger_id: str, source_sha256: str, trace_id: str, governor: SourceRange, action: SourceRange
+) -> str:
+    return _id(
+        "esp",
+        trigger_id,
+        source_sha256,
+        trace_id,
+        governor.model_dump_json(),
+        action.model_dump_json(),
+    )
+
+
 class SourceGroundedEventDraft(BaseModel):
     """One source-grounded Event proposal input independent of classification."""
 
@@ -137,6 +173,9 @@ class SourceGroundedEventDraft(BaseModel):
     expression_text: Annotated[str, Field(min_length=1)]
     head_text: Annotated[str, Field(min_length=1)]
     mention: EventMention
+    scope_prerequisite: EventScopePrerequisite | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -151,6 +190,13 @@ class SourceGroundedEventDraft(BaseModel):
         )
         if self.id != expected:
             raise ValueError("SourceGroundedEventDraft ID does not match its source evidence.")
+        scope = self.scope_prerequisite
+        if scope is not None and (
+            scope.trigger_id != self.trigger_id
+            or scope.source_text_sha256 != self.source_text_sha256
+            or scope.action.text != self.head_text
+        ):
+            raise ValueError("Event scope prerequisite belongs to another trigger or source.")
         return self
 
 
@@ -1080,6 +1126,7 @@ def build_source_grounded_event_draft(
     head_evidence_target_id: str,
     expression_evidence_target_id: str,
     support_evidence_target_id: str,
+    scope_prerequisite: EventScopePrerequisite | None = None,
 ) -> SourceGroundedEventDraft:
     """Bind one exact trigger to its authoritative EventMention evidence."""
     mention = EventMention(
@@ -1109,6 +1156,7 @@ def build_source_grounded_event_draft(
         expression_text=expression_text,
         head_text=head_text,
         mention=mention,
+        scope_prerequisite=scope_prerequisite,
     )
 
 
