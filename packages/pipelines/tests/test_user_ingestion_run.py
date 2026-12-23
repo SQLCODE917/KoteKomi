@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -219,6 +220,7 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     config = ["--config", str(write_fixture_ingestion_config(tmp_path))]
     default_analyze = _FixtureLinguisticAnalyzer.analyze
     default_run = FixtureModelTaskRuntime.run_model_task
+    qualification_inputs: dict[str, bytes] = {}
 
     def analyze(
         self: _FixtureLinguisticAnalyzer, request: LinguisticAnalysisInput
@@ -263,6 +265,7 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
                 ),
             )
         if task.task_type == "hybrid_standing_fact_qualification":
+            qualification_inputs[task.rendered_input_digest] = task.rendered_input
             if (
                 b'complete_proposition_json: "supporters applauded the decision."'
                 in task.rendered_input
@@ -325,6 +328,48 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
+        (trace,) = tuple(
+            item
+            for item in plan.traces
+            if item.stage_id == "hybrid_standing_fact_qualification"
+            and independent.draft_id in item.input_record_ids
+        )
+        candidate = trace.input["candidate_proposition"]
+        assert isinstance(candidate, dict)
+        assert candidate["draft_id"] == independent.draft_id
+        assert candidate["source_segment_id"] == trace.source_segment_id
+        assert candidate["coordinate_system"] == "source_segment"
+        assert candidate["proposed_scope"] is None and candidate["verified_scope"] is None
+        for role, expected in (
+            ("subject", "The plan"),
+            ("relation", "is available at"),
+            ("object", "River Hall"),
+        ):
+            span = candidate[role]
+            assert isinstance(span, dict) and span["text"] == expected
+            start, end = span["start"], span["end"]
+            source = trace.input["source_text"]
+            assert isinstance(start, int) and isinstance(end, int) and isinstance(source, str)
+            assert source[start:end] == expected
+        task_id, run_id = trace.execution_record_ids
+        task, saved_run = ledger.get_extraction_task(task_id), ledger.get_model_run(run_id)
+        assert (
+            task is not None and saved_run is not None and saved_run.execution_receipt is not None
+        )
+        assert task.input_candidate_ids == (independent.draft_id,)
+        assert trace.stage_version == "2"
+        assert candidate["schema_version"] == "standing_fact_candidate_proposition_v1"
+        assert (
+            task.context_manifest_payload["candidate_binding_sha256"]
+            == trace.input["candidate_proposition_sha256"]
+        )
+        task_local = task.context_manifest_payload["task_local_input_base64"]
+        rendered_digest = saved_run.execution_receipt["rendered_input_digest"]
+        assert isinstance(task_local, str) and isinstance(rendered_digest, str)
+        rendered_task = base64.b64decode(task_local, validate=True)
+        assert rendered_task.decode() == trace.input["rendered_task"]
+        assert qualification_inputs[rendered_digest].endswith(b"\n\n[task]\n" + rendered_task)
+        assert hashlib.sha256(qualification_inputs[rendered_digest]).hexdigest() == rendered_digest
         assert ingestion.ingestion_change_set_id is not None
         changes = ledger.list_proposed_changes()
         (event,) = [x for x in changes if x.proposed_json["record_type"] == "Event"]

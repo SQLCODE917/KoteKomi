@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -23,6 +24,8 @@ from kotekomi_domain import (
     EvidenceTarget,
     EvidenceValidationAttempt,
     EvidenceValidationAttemptStatus,
+    ExtractionTask,
+    ModelRun,
     ModelRunStatus,
     Organization,
     ProposedAssertion,
@@ -311,6 +314,43 @@ class StandingFactRelationSpan(BaseModel):
         return self
 
 
+class StandingFactCandidateProposition(BaseModel):
+    """Exact roles proposed by HP10, separate from the source excerpt and its scope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: Literal["standing_fact_candidate_proposition_v1"] = (
+        "standing_fact_candidate_proposition_v1"
+    )
+    draft_id: Annotated[str, Field(pattern=r"^sfd_[a-f0-9]{24}$")]
+    source_segment_id: Annotated[str, Field(min_length=1)]
+    coordinate_system: Literal["source_segment"] = "source_segment"
+    subject: SourceRange
+    subject_kind: Literal["literal", "Actor", "Organization"]
+    relation: SourceRange
+    object: SourceRange
+    object_kind: Literal["literal", "Actor", "Organization"]
+    proposed_scope: None = None
+    verified_scope: None = None
+    open_judgments: tuple[
+        Literal["source_support"],
+        Literal["speaker"],
+        Literal["reference_time"],
+        Literal["polarity"],
+        Literal["modality"],
+    ] = ("source_support", "speaker", "reference_time", "polarity", "modality")
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        if self.subject.end > self.relation.start or self.relation.end > self.object.start:
+            raise ValueError("Standing Fact candidate role ranges must be ordered and disjoint.")
+        return self
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(_canonical_json(self.model_dump(mode="json")).encode()).hexdigest()
+
+
 class StandingFactQualification(BaseModel):
     """One fallible Qwen classification of a complete standing proposition."""
 
@@ -522,7 +562,8 @@ class HybridStandingFactLedger(
     EvidenceTargetLedger,
     Protocol,
 ):
-    pass
+    def get_extraction_task(self, record_id: str) -> ExtractionTask | None: ...
+    def get_model_run(self, record_id: str) -> ModelRun | None: ...
 
 
 class HybridStandingFactArchive(HybridProposalArchive, Protocol):
@@ -608,6 +649,9 @@ class _QualificationObservation:
     draft: StandingFactDraft
     proposition: CompleteProposition
     source_text: str
+    candidate: StandingFactCandidateProposition
+    candidate_sha256: str
+    rendered_task: bytes
     extraction_task_id: str
     model_run_id: str
     model_status: ModelRunStatus
@@ -748,6 +792,9 @@ def run_hybrid_standing_fact_plan(
     candidates_by_id = {
         item.candidate.id: item for values in candidates_by_segment.values() for item in values
     }
+    candidate_kinds: dict[str, Literal["Actor", "Organization"]] = {
+        key: item.record_type for key, item in candidates_by_id.items()
+    }
     matching_triggers = {draft.id: _draft_trigger_ids(draft, context) for draft in drafts}
     linguistic_evidence = _draft_linguistic_evidence(context, drafts)
     deterministic_reasons = {
@@ -792,6 +839,10 @@ def run_hybrid_standing_fact_plan(
             segment.exact_text,
             evidence[0].id,
         )
+        candidate = build_standing_fact_candidate_proposition(
+            draft, segment.exact_text, candidate_kinds
+        )
+        candidate_sha256 = candidate.sha256
         assert qualification_manifest is not None
         task_input = _qualification_task_input(segment.exact_text, proposition)
         outcome = run_bounded_extraction(
@@ -810,8 +861,9 @@ def run_hybrid_standing_fact_plan(
                 ),
                 validator_version="standing_fact_qualification_output_v1",
                 task_type="hybrid_standing_fact_qualification",
-                input_candidate_ids=(draft.id,),
+                input_candidate_ids=(candidate.draft_id,),
                 task_local_input=task_input,
+                candidate_binding_sha256=candidate_sha256,
             ),
             ledger,
             archive,
@@ -867,6 +919,9 @@ def run_hybrid_standing_fact_plan(
                 draft,
                 proposition,
                 segment.exact_text,
+                candidate,
+                candidate_sha256,
+                task_input,
                 outcome.extraction_task.id,
                 outcome.model_run.id,
                 outcome.model_run.status,
@@ -1097,6 +1152,7 @@ def load_standing_fact_plan(
     implicit = tuple(t for t in plan.traces if t.stage_id == IMPLICIT_PRODUCT_EVIDENCE_STAGE)
     if implicit and implicit != _implicit_product_traces(context):
         raise ValueError("Standing Fact implicit product evidence is stale.")
+    _validate_qualification_bindings(plan, context, ledger)
     drafts_by_id = {draft.id: draft for draft in plan.drafts}
     for decision in plan.decisions:
         if decision.event_alternatives:
@@ -1763,6 +1819,121 @@ def build_standing_fact_proposition(
     )
 
 
+def build_standing_fact_candidate_proposition(
+    draft: StandingFactDraft,
+    source_text: str,
+    candidate_kinds: Mapping[str, Literal["Actor", "Organization"]],
+) -> StandingFactCandidateProposition:
+    """Bind the existing draft selectors to their exact source text and role kinds."""
+    if (
+        draft.subject_start is None
+        or draft.subject_end is None
+        or draft.subject_text is None
+        or draft.object_start is None
+        or draft.object_end is None
+    ):
+        raise ValueError("Standing Fact candidate requires three exact source ranges.")
+    subject_kind = (
+        candidate_kinds.get(draft.subject_candidate_id)
+        if draft.subject_candidate_id is not None
+        else "literal"
+    )
+    object_kind = (
+        candidate_kinds.get(draft.object_candidate_id)
+        if draft.object_candidate_id is not None
+        else "literal"
+    )
+    if subject_kind is None or object_kind is None:
+        raise ValueError("Standing Fact candidate role lacks an eligible mention kind.")
+    candidate = StandingFactCandidateProposition(
+        draft_id=draft.id,
+        source_segment_id=draft.source_segment_id,
+        subject=SourceRange(
+            start=draft.subject_start, end=draft.subject_end, text=draft.subject_text
+        ),
+        subject_kind=subject_kind,
+        relation=SourceRange(
+            start=draft.relation_start, end=draft.relation_end, text=draft.relation_label
+        ),
+        object=SourceRange(start=draft.object_start, end=draft.object_end, text=draft.object_text),
+        object_kind=object_kind,
+    )
+    if any(
+        source_text[span.start : span.end] != span.text
+        for span in (candidate.subject, candidate.relation, candidate.object)
+    ):
+        raise ValueError("Standing Fact candidate role differs from exact Source text.")
+    return candidate
+
+
+def _validate_qualification_bindings(
+    plan: StandingFactPlan, context: _SourceContext, ledger: HybridStandingFactLedger
+) -> None:
+    traces = tuple(
+        trace
+        for trace in plan.traces
+        if trace.stage_id == "hybrid_standing_fact_qualification" and trace.stage_version != "1"
+    )
+    if not traces:
+        return
+    kinds: dict[str, Literal["Actor", "Organization"]] = {
+        item.candidate.id: item.record_type
+        for values in _eligible_candidates(context).values()
+        for item in values
+    }
+    drafts = {draft.id: draft for draft in plan.drafts}
+    propositions = {prop.subject_record_id: prop for prop in plan.propositions}
+    for trace in traces:
+        if trace.stage_version != "2":
+            raise ValueError("Standing Fact qualification trace version is unsupported.")
+        raw_candidate = trace.input.get("candidate_proposition")
+        candidate = StandingFactCandidateProposition.model_validate_json(
+            _canonical_json(raw_candidate)
+        )
+        draft, proposition = drafts.get(candidate.draft_id), propositions.get(candidate.draft_id)
+        if (
+            draft is None
+            or proposition is None
+            or trace.source_segment_id != draft.source_segment_id
+        ):
+            raise ValueError(
+                "Standing Fact qualification binding has no matching draft and proposition."
+            )
+        source = _segment_by_id(context, draft.source_segment_id).exact_text
+        if (
+            trace.input.get("source_text") != source
+            or trace.source_text_sha256 != hashlib.sha256(source.encode()).hexdigest()
+            or trace.input_record_ids != tuple(sorted((draft.id, proposition.id)))
+            or trace.input.get("complete_proposition") != proposition.model_dump(mode="json")
+            or raw_candidate != candidate.model_dump(mode="json")
+            or candidate != build_standing_fact_candidate_proposition(draft, source, kinds)
+        ):
+            raise ValueError(
+                "Standing Fact qualification binding differs from its Source or draft."
+            )
+        task_id, run_id = trace.execution_record_ids
+        task = ledger.get_extraction_task(task_id)
+        run = ledger.get_model_run(run_id)
+        rendered = trace.input.get("rendered_task")
+        digest = candidate.sha256
+        if (
+            task is None
+            or run is None
+            or run.extraction_task_id != task.id
+            or run.task_fingerprint != task.task_fingerprint
+            or run.status.value != trace.output.get("model_run_status")
+            or run.output_digest != trace.output.get("raw_output_sha256")
+            or task.task_type != trace.stage_id
+            or task.input_candidate_ids != (draft.id,)
+            or trace.input.get("candidate_proposition_sha256") != digest
+            or task.context_manifest_payload.get("candidate_binding_sha256") != digest
+            or not isinstance(rendered, str)
+            or task.context_manifest_payload.get("task_local_input_base64")
+            != base64.b64encode(rendered.encode()).decode("ascii")
+        ):
+            raise ValueError("Standing Fact qualification binding differs from its ExtractionTask.")
+
+
 def _qualification_task_input(source_text: str, proposition: CompleteProposition) -> bytes:
     return (
         "task: qualify_standing_fact\n"
@@ -2395,7 +2566,7 @@ def _qualification_traces(
         trace_run_id=f"standing_fact_qualification:{observation.draft.id}",
         ordinal=0,
         stage_id="hybrid_standing_fact_qualification",
-        stage_version="1",
+        stage_version="2",
         producer_id="qwen2.5",
         source_segment_id=observation.draft.source_segment_id,
         source_text_sha256=hashlib.sha256(observation.source_text.encode()).hexdigest(),
@@ -2408,9 +2579,9 @@ def _qualification_traces(
         input_payload={
             "source_text": observation.source_text,
             "complete_proposition": observation.proposition.model_dump(mode="json"),
-            "rendered_task": _qualification_task_input(
-                observation.source_text, observation.proposition
-            ).decode(),
+            "candidate_proposition": observation.candidate.model_dump(mode="json"),
+            "candidate_proposition_sha256": observation.candidate_sha256,
+            "rendered_task": observation.rendered_task.decode(),
         },
         output_payload={
             "model_run_status": observation.model_status.value,

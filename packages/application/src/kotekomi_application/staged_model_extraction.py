@@ -628,6 +628,16 @@ class BoundedExtractionInput:
     task_type: str = "claim_extraction"
     input_candidate_ids: tuple[str, ...] = ()
     task_local_input: bytes = b""
+    candidate_binding_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        digest = self.candidate_binding_sha256
+        if digest is not None and (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+            or not self.input_candidate_ids
+        ):
+            raise ValueError("A candidate binding requires a SHA-256 digest and candidate IDs.")
 
 
 @dataclass(frozen=True)
@@ -1635,20 +1645,22 @@ def _extraction_task(
     }
     if extraction_input.input_candidate_ids:
         fingerprint_payload["input_candidate_ids"] = list(extraction_input.input_candidate_ids)
+    manifest_payload = cast(
+        dict[str, JsonValue],
+        _manifest_payload(manifest, task_local_input=extraction_input.task_local_input),
+    )
     if extraction_input.task_local_input:
-        fingerprint_payload["task_local_input_digest"] = hashlib.sha256(
-            extraction_input.task_local_input
-        ).hexdigest()
+        fingerprint_payload["task_local_input_digest"] = manifest_payload["task_local_input_digest"]
+    if extraction_input.candidate_binding_sha256 is not None:
+        fingerprint_payload["candidate_binding_sha256"] = extraction_input.candidate_binding_sha256
+        manifest_payload["candidate_binding_sha256"] = extraction_input.candidate_binding_sha256
     fingerprint = _digest(fingerprint_payload)
     return ExtractionTask(
         id=f"ext_{fingerprint[:HASH_ID_LENGTH]}",
         task_type=extraction_input.task_type,
         context_manifest_id=manifest.id,
         context_manifest_digest=manifest.manifest_digest,
-        context_manifest_payload=cast(
-            dict[str, JsonValue],
-            _manifest_payload(manifest, task_local_input=extraction_input.task_local_input),
-        ),
+        context_manifest_payload=manifest_payload,
         input_candidate_ids=extraction_input.input_candidate_ids,
         prompt_id=manifest.prompt_id,
         schema_id=manifest.schema_id,
