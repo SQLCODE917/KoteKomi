@@ -661,6 +661,7 @@ def recompose_reviewed_event(
         ):
             raise EventConstructionReviewError("Review every current subject before recomposition.")
         start_head, end_head = context.argument_span
+        reviewed_quotation = replay_quoted_subject(packet, review, repository)
         record = compose_ingested_event(
             repository=repository,
             event_id=event_id,
@@ -682,20 +683,21 @@ def recompose_reviewed_event(
             node_start_char=paragraph.node_start_char,
             object_completion=packet.object_completion,
             covered_by_nominal=context.covered_by_nominal,
-            subject_value_authorization=replay_quoted_subject(packet, review, repository),
+            reviewed_quotation=reviewed_quotation,
         )
         if record.assertion is not None:
-            target = repository.get_evidence_target(review.statement_evidence_target_id)
-            if target is None or (
-                target.text_view_id != packet.text_view_id
-                or target.start_char != packet.node_start_char + packet.statement_start
-                or target.end_char != packet.node_start_char + packet.statement_end
-                or target.exact_text
-                != packet.source_text[packet.statement_start : packet.statement_end]
-            ):
-                raise EventConstructionReviewError(
-                    "The reviewed statement evidence does not match the current statement."
-                )
+            if reviewed_quotation is None:
+                target = repository.get_evidence_target(review.statement_evidence_target_id)
+                if target is None or (
+                    target.text_view_id != packet.text_view_id
+                    or target.start_char != packet.node_start_char + packet.statement_start
+                    or target.end_char != packet.node_start_char + packet.statement_end
+                    or target.exact_text
+                    != packet.source_text[packet.statement_start : packet.statement_end]
+                ):
+                    raise EventConstructionReviewError(
+                        "The reviewed statement evidence does not match the current statement."
+                    )
             if review.additional_subjects or review.recipient:
                 bind_event_participants(packet, review, record.assertion, repository, now)
             elif review.subject_identity_id is not None:

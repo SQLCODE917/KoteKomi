@@ -197,25 +197,12 @@ def construct_inspectable_assertion(
             status=AssertionConstructionStatus.BLOCKED,
             block_reason=AssertionBlockReason.PROPOSITION_REQUIRED,
         )
-    if attribution.kind is DecontextualizationAttributionKind.TARGETED:
-        reporter = attribution.reporter_ref
-        resolved_reporter = (
-            inputs.identity_by_entity.get(reporter) if reporter is not None else None
-        )
-        if reporter is None or resolved_reporter is None:
-            return AssertionConstructionOutcome(
-                event_id=proposition.event_id,
-                status=AssertionConstructionStatus.BLOCKED,
-                block_reason=AssertionBlockReason.UNRESOLVED_REPORTER,
-            )
-        attributed_to_id = resolved_reporter
-
     qualifiers: dict[str, JsonValue] = {}
     quoted_review = inputs.quoted_value_review
     if quoted_review is not None:
         if (
             quoted_review.quoted_reporter is None
-            or attributed_to_id != quoted_review.quoted_reporter.identity_id
+            or attribution.reporter_ref != quoted_review.quoted_reporter.identity_id
             or not subject_value
             or subject_value != quoted_review.quoted_subject_value
             or quoted_review.event_id != proposition.event_id
@@ -227,7 +214,17 @@ def construct_inspectable_assertion(
                 status=AssertionConstructionStatus.BLOCKED,
                 block_reason=AssertionBlockReason.UNRESOLVED_REPORTER,
             )
+        attributed_to_id = quoted_review.quoted_reporter.identity_id
         qualifiers["quoted_value_review_id"] = quoted_review.id
+    elif attribution.kind is DecontextualizationAttributionKind.TARGETED:
+        reporter = attribution.reporter_ref
+        attributed_to_id = inputs.identity_by_entity.get(reporter) if reporter is not None else None
+        if attributed_to_id is None:
+            return AssertionConstructionOutcome(
+                event_id=proposition.event_id,
+                status=AssertionConstructionStatus.BLOCKED,
+                block_reason=AssertionBlockReason.UNRESOLVED_REPORTER,
+            )
 
     recipient_review = inputs.recipient_review
     if proposition.recipient or recipient_review:

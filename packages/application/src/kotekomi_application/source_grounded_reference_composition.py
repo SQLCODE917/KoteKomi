@@ -25,6 +25,7 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizationStatus,
     DecontextualizedRole,
     ObjectContentCompletion,
+    ReviewedQuotedSubject,
     build_decontextualized_proposition,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -139,8 +140,19 @@ def compose_event_from_resolution(
     resolution: ReferenceResolution,
     assertion_inputs: AssertionConstructionInputs,
     object_completion: ObjectContentCompletion | None = None,
+    reviewed_quotation: ReviewedQuotedSubject | None = None,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds."""
+    quoted_review = assertion_inputs.quoted_value_review
+    if (reviewed_quotation is None and quoted_review is not None) or (
+        reviewed_quotation is not None
+        and (
+            quoted_review is None
+            or reviewed_quotation.subject_authorization.exclusion_id != quoted_review.id
+            or reviewed_quotation.reporter != quoted_review.quoted_reporter
+        )
+    ):
+        return EventCompositionRecord.held(event_id, source_text_sha256, "attribution_ambiguous")
     selection = select_source_grounded_constituents(
         review_recipient=assertion_inputs.recipient_review is not None,
         event_id=event_id,
@@ -164,6 +176,7 @@ def compose_event_from_resolution(
         tokens=tokens,
         entities=resolution.references.entities,
         subject_value_authorizations=resolution.references.subject_value_authorizations,
+        reviewed_quotation=reviewed_quotation,
         object_completion=object_completion,
         reviewed_subject_ids=assertion_inputs.reviewed_subject_ids,
         reviewed_recipient_id=assertion_inputs.recipient_review.recipient.identity_id

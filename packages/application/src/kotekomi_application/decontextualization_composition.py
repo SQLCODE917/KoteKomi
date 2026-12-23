@@ -28,9 +28,11 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
+from kotekomi_domain.models import ReviewedEventParticipant
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.clause_content import (
@@ -41,6 +43,7 @@ from kotekomi_application.clause_content import (
 )
 from kotekomi_application.coordinated_subjects import explicit_subject_group
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.exact_argument_interpretation import ExactArgumentInterpretation
 from kotekomi_application.hybrid_event_semantics import EventModality, EventPolarity
 from kotekomi_application.multiword_predicates import complete_action_candidate
 from kotekomi_application.nominal_predicate import NominalPredicate
@@ -286,6 +289,15 @@ class DecontextualizedAttribution(BaseModel):
         elif self.exact_carrier is not None or self.reporter_ref is not None:
             raise ValueError("A source-narrator attribution cannot name a carrier or reporter.")
         return self
+
+
+@dataclass(frozen=True)
+class ReviewedQuotedSubject:
+    """The exact continued-quotation choices replayed from an approved review."""
+
+    subject_authorization: DecontextualizationExclusion
+    reporter: ReviewedEventParticipant
+    carrier: SourceRange
 
 
 class DecontextualizedProposition(BaseModel):
@@ -966,6 +978,53 @@ def derive_object_content_completion(
     )
 
 
+def _derive_attribution(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    exact_arguments: ExactArgumentInterpretation | None,
+    entities: tuple[DecontextualizationEntityRef, ...],
+) -> DecontextualizedAttribution | None:
+    carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
+    continued = None
+    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
+        continued = (
+            exact_arguments.continued_attribution
+            if exact_arguments is not None
+            else continued_quotation_attribution(
+                source_text=source_text,
+                event_head=head,
+                tokens=tokens,
+            )
+        )
+        if continued is not None:
+            carrier = continued.carrier
+            carrier_status = _ReportingCarrierStatus.COMPLETE
+    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
+        return DecontextualizedAttribution(kind=DecontextualizationAttributionKind.SOURCE_NARRATOR)
+    if carrier_status is not _ReportingCarrierStatus.COMPLETE:
+        return None
+
+    assert carrier is not None
+    if continued is None:
+        reporter = _resolve_entity(carrier, entities)
+    else:
+        # The carrier can contain other entities beside the exact speaker.
+        reporters = {
+            entity.entity_id
+            for entity in entities
+            if continued.speaker in entity.accepted_source_occurrences
+        }
+        reporter = next(iter(reporters)) if len(reporters) == 1 else None
+    if reporter is None:
+        return None
+    return DecontextualizedAttribution(
+        kind=DecontextualizationAttributionKind.TARGETED,
+        exact_carrier=carrier,
+        reporter_ref=reporter,
+    )
+
+
 def build_decontextualized_proposition(
     *,
     event_id: str,
@@ -978,6 +1037,7 @@ def build_decontextualized_proposition(
     tokens: tuple[EventEntityLinguisticToken, ...],
     entities: tuple[DecontextualizationEntityRef, ...],
     subject_value_authorizations: tuple[DecontextualizationExclusion, ...] = (),
+    reviewed_quotation: ReviewedQuotedSubject | None = None,
     object_completion: ObjectContentCompletion | None = None,
     reviewed_subject_ids: tuple[str, ...] = (),
     reviewed_predicate_phrase: str | None = None,
@@ -995,6 +1055,8 @@ def build_decontextualized_proposition(
         raise ValueError("Decontextualization source digest drifted from its text.")
     if inventory.source_text_sha256 != source_text_sha256:
         raise ValueError("Decontextualization inventory digest drifted from its source text.")
+    if reviewed_quotation is not None:
+        subject_value_authorizations = (reviewed_quotation.subject_authorization,)
     _validate_subject_value_authorizations(subject_value_authorizations, source_text)
 
     if answer.status is ConstituentSelectionStatus.REJECTED:
@@ -1329,59 +1391,17 @@ def build_decontextualized_proposition(
     )
     modality = _modality(dependents)
 
-    carrier, carrier_status = _reporting_carrier(source_text, head, tokens)
-    continued = None
-    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
-        continued = (
-            exact_arguments.continued_attribution
-            if exact_arguments is not None
-            else continued_quotation_attribution(
-                source_text=source_text,
-                event_head=head,
-                tokens=tokens,
-            )
-        )
-        if continued is not None:
-            carrier = continued.carrier
-            carrier_status = _ReportingCarrierStatus.COMPLETE
-    if carrier_status is _ReportingCarrierStatus.PREDICATE_AMBIGUOUS:
-        return _held(
-            event_id,
-            source_text_sha256,
-            DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
-        )
-    if carrier_status is _ReportingCarrierStatus.COMPLEMENT_MISSING:
-        return _held(
-            event_id,
-            source_text_sha256,
-            DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
-        )
-    if carrier_status is _ReportingCarrierStatus.PREDICATE_MISSING:
-        attribution = DecontextualizedAttribution(
-            kind=DecontextualizationAttributionKind.SOURCE_NARRATOR
-        )
+    if reviewed_quotation is None:
+        attribution = _derive_attribution(source_text, head, tokens, exact_arguments, entities)
     else:
-        assert carrier is not None
-        if continued is None:
-            reporter = _resolve_entity(carrier, entities)
-        else:
-            # The carrier can contain other entities beside the exact speaker.
-            reporters = {
-                entity.entity_id
-                for entity in entities
-                if continued.speaker in entity.accepted_source_occurrences
-            }
-            reporter = next(iter(reporters)) if len(reporters) == 1 else None
-        if reporter is None:
-            return _held(
-                event_id,
-                source_text_sha256,
-                DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS,
-            )
         attribution = DecontextualizedAttribution(
             kind=DecontextualizationAttributionKind.TARGETED,
-            exact_carrier=carrier,
-            reporter_ref=reporter,
+            exact_carrier=reviewed_quotation.carrier,
+            reporter_ref=reviewed_quotation.reporter.identity_id,
+        )
+    if attribution is None:
+        return _held(
+            event_id, source_text_sha256, DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS
         )
 
     phrase = bound.predicate_phrase if isinstance(bound, NominalPredicate) else None

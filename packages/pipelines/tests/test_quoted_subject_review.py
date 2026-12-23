@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -27,6 +28,7 @@ from kotekomi_application import (
     PdfParseResult,
     ReviewProposedChangeInput,
     UniversalPartOfSpeech,
+    decontextualization_composition,
     edit_proposed_change,
     read_briefing_citation_registry,
 )
@@ -48,6 +50,10 @@ from kotekomi_domain import (
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import record_review_decision
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
+from kotekomi_pipelines.ingestion_token_artifact import (
+    load_ingestion_token_artifact,
+    write_ingestion_token_artifact,
+)
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.adapters.tests.test_pdf_production_path import (
@@ -141,6 +147,28 @@ class QuotationPdfParser(FixturePdfParser):
                 text=self.source,
             ),
         )
+
+
+def _fresh_review_cli(
+    journey: Journey, action: str, *options: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            str(Path(sys.executable).with_name("kotekomi")),
+            "--config",
+            str(journey.config),
+            "review",
+            action,
+            "--run",
+            journey.run_id,
+            "--event",
+            journey.event_id,
+            *options,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -345,7 +373,50 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         == 0
     )
     cli_review = json.loads(capsys.readouterr().out)
-    assert cli.main(base + ["recompose"] + event) == 0
+    if case.trigger == "step":
+        # An exact accepted subject can contradict the review's non-entity value.
+        conflict = journey.copy_to(tmp_path / "accepted-subject")
+        with sqlite_ledger_transaction(conflict.ledger) as repository:
+            approved = repository.get_event_construction_review(cli_review["id"])
+            assert approved is not None
+            repository.save_organization(Organization(id="org_public_health", name=case.subject))
+            repository.save_provenance_activity(
+                ProvenanceActivity(
+                    id="prv_reviewed_subject",
+                    activity_type="fixture_accepted_subject",
+                    agent="operator",
+                    output_ids=("org_public_health", "ioc_public_health_subject"),
+                    occurred_at=NOW,
+                )
+            )
+            repository.save_identity_occurrence(
+                IdentityOccurrence(
+                    id="ioc_public_health_subject",
+                    identity_id="org_public_health",
+                    evidence_target_id=approved.evidence_target_id,
+                    identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+                    provenance_activity_id="prv_reviewed_subject",
+                )
+            )
+        replay = _fresh_review_cli(conflict, "recompose")
+        assert replay.returncode == 0, replay.stderr
+        outcome = json.loads(replay.stdout)
+        assert outcome["status"] == "held", outcome
+        assert outcome["hold_reason"] == "unresolved_subject_identity"
+        assert outcome["assertion_id"] is None
+        assert conflict.assertion_proposals() == []
+        with sqlite_ledger_transaction(conflict.ledger) as repository:
+            assert repository.list_assertions() == ()
+            assert repository.get_event_construction_review(approved.id) == approved
+
+    def unexpected_reporter_resolution(*_args: object) -> None:
+        raise AssertionError("A reviewed quotation must not rediscover its reporter")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            decontextualization_composition, "_reporting_carrier", unexpected_reporter_resolution
+        )
+        assert cli.main(base + ["recompose"] + event) == 0
     composed = json.loads(capsys.readouterr().out)
     assert composed["status"] == "composed", composed
     assert composed["hold_reason"] is None
@@ -353,6 +424,11 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     assert composed["assertion_status"] == "proposed"
     assert composed["predicate"] == case.predicate
     assert offered["relation_label"] == case.relation_label
+    proposals = journey.assertion_proposals()
+    retry = _fresh_review_cli(journey, "recompose")
+    assert retry.returncode == 0, retry.stderr
+    assert json.loads(retry.stdout) == composed
+    assert journey.assertion_proposals() == proposals
     with sqlite_ledger_transaction(journey.ledger) as repository:
         assert repository.list_assertions() == ()
         (proposal,) = (
@@ -390,6 +466,10 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         assert target.source_id == packet.source_id
         assert target.document_id == packet.document_id
         assert target.representation_id == packet.representation_id
+        view = repository.get_text_view(packet.text_view_id)
+        assert view is not None and view.text.encode() == case.source.encode()
+        assert view.text[target.start_char : target.end_char] == statement
+        assert view.text[speaker_target.start_char : speaker_target.end_char] == quote.speaker.text
         activity = repository.get_provenance_activity(review.provenance_activity_id)
         assert activity is not None
         assert activity.input_ids == (decision.reporter_occurrence_id, speaker_target.id)
@@ -410,7 +490,6 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     assert result.assertion.attributed_to_id == "act_jamie_gade"
     assert result.assertion.attribution_basis is AttributionBasis.QUOTED_STATEMENT
     assert result.assertion.qualifiers["quoted_value_review_id"] == review.id
-    assert journey.recompose().assertion == result.assertion
     with sqlite_ledger_transaction(journey.ledger) as repository:
         assert repository.list_assertions() == ()
         (proposal,) = (
@@ -438,6 +517,87 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
         with pytest.raises(ValueError, match="remove the quoted value review"):
             edit_proposed_change(approval, repository)
         assert repository.list_assertions() == ()
+
+
+def _assert_rejected_speaker_replays(
+    journey: Journey,
+    packet: EventReviewPacket,
+    occurrence: IdentityOccurrence,
+    speaker: EvidenceTarget,
+) -> None:
+    """Exercise invalid stored bindings on a disposable copy of the completed replay."""
+    copy = journey.copy_to(journey.root / "refused-review")
+    outcome = copy.state / "composition-outcomes" / f"{copy.event_id}.json"
+
+    def refuse(error: str, action: str = "recompose", *options: str) -> None:
+        before = copy.ledger.read_bytes(), outcome.read_bytes()
+        result = _fresh_review_cli(copy, action, *options)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        assert error in result.stderr
+        assert (copy.ledger.read_bytes(), outcome.read_bytes()) == before
+
+    with sqlite_ledger_transaction(copy.ledger) as repository:
+        view = repository.get_text_view(speaker.text_view_id)
+        assert view is not None and view.text[96:106] == speaker.exact_text
+        header = speaker.model_copy(
+            update={"id": "etg_same_name_header", "start_char": 96, "end_char": 106}
+        )
+        repository.save_evidence_target(header)
+        repository.save_actor(Actor(id="act_homonym", name=speaker.exact_text))
+        other = occurrence.model_copy(
+            update={"id": "ioc_competing_speaker", "identity_id": "act_homonym"}
+        )
+        repository.save_identity_occurrence(other)
+    assert packet.subject_text is not None and packet.subject_start is not None
+    refuse(
+        "records a different decision or source binding",
+        "decide",
+        "--candidate-text",
+        packet.subject_text,
+        "--candidate-start",
+        str(packet.subject_start),
+        "--reporter-occurrence",
+        other.id,
+        "--predicate",
+        "build_upon",
+        "--assertion-type",
+        "reported_observation",
+        "--source-authority",
+        "secondary",
+        "--attribution-basis",
+        "quoted_statement",
+        "--reviewer",
+        "operator",
+    )
+    proposals = copy.assertion_proposals()
+    replay = _fresh_review_cli(copy, "recompose")
+    assert replay.returncode == 0, replay.stderr
+    assert json.loads(replay.stdout)["status"] == "composed"
+    assert copy.assertion_proposals() == proposals
+    artifact_path = copy.state / "token-artifacts" / f"{packet.paragraph_node_id}.json"
+    artifact = load_ingestion_token_artifact(artifact_path, paragraph_text=packet.source_text)
+    original_bytes = artifact_path.read_bytes()
+    write_ingestion_token_artifact(
+        artifact_path, artifact.model_copy(update={"analyzer_identity": "different-analysis"})
+    )
+    refuse("Reviewed token analysis has changed")
+    artifact_path.write_bytes(original_bytes)
+
+    # Simulate broken persisted references without changing the approved review or proposal.
+    for changes, error in (
+        ({"evidence_target_id": header.id}, "exact quoted speaker"),
+        ({"identity_id": other.identity_id}, "reviewed speaker no longer matches"),
+        ({"identity_id": "act_missing"}, "no accepted identity"),
+    ):
+        with sqlite3.connect(copy.ledger) as connection:
+            connection.execute(
+                "UPDATE identity_occurrences SET payload_json = ? WHERE id = ?",
+                (occurrence.model_copy(update=changes).model_dump_json(), occurrence.id),
+            )
+        refuse(error)
+    with sqlite3.connect(copy.ledger) as connection:
+        connection.execute("DELETE FROM identity_occurrences WHERE id = ?", (occurrence.id,))
+    refuse("exact quoted speaker")
 
 
 def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
@@ -558,6 +718,7 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
     assert (speaker.start_char, speaker.end_char, speaker.exact_text) == (1202, 1212, "Jamie Gade")
 
     quote = packets["build"]
+    journey.event_id = quote.event_id
     offered = review_command("event-packet", quote.event_id)
     assert offered["quoted_reporter_occurrence_ids"] == [occurrence.id]
     decide(
@@ -571,9 +732,17 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
     )
     composed = review_command("recompose", quote.event_id)
     assert composed["status"] == "composed" and composed["hold_reason"] is None, composed
-    assert review_command("recompose", quote.event_id) == composed
+    retry = _fresh_review_cli(journey, "recompose")
+    assert retry.returncode == 0, retry.stderr
+    assert json.loads(retry.stdout) == composed
     (proposal,) = journey.assertion_proposals()
     assert proposal.review_status.value == "pending"
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        (raw_blob,) = repository.list_raw_blobs()
+        assert repository.list_assertions() == ()
+    archive_bytes = LocalArchiveStore(journey.archive).read_raw_source(raw_blob.id)
+    assert archive_bytes == PDF_FIXTURE.read_bytes()
+    _assert_rejected_speaker_replays(journey, quote, occurrence, speaker)
 
     def briefing(title: str, *options: str) -> Briefing:
         completed = subprocess.run(
