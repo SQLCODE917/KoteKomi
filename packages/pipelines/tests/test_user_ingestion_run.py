@@ -768,44 +768,77 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
     views = {view.id: view.text for view in bundle.text_views}
     replay = {p.paragraph_node_id: p.text for p in paragraphs}
     assert len(replay) == len(paragraphs)
-    # Each row identifies one saved region and the original units it touches.
-    # The image in 02 has no text node. The two parts of 04 route separately.
-    release_date = "For Immediate Release March 18, 2025"
+    nodes = {node.id: node for node in bundle.nodes if node.node_type != "document"}
+    remaining = {
+        key: views[node.text_view_id][node.start_char : node.end_char]
+        for key, node in nodes.items()
+    }
+    release_heading, date = "For Immediate Release", "March 18, 2025"
+    split = release_heading in remaining.values()
+    date_paragraph = date if split else f"{release_heading} {date}"
+    release = (
+        ("PRESS RELEASE", release_heading, date_paragraph)
+        if split
+        else (
+            "PRESS RELEASE",
+            date_paragraph,
+        )
+    )
+    contact = (
+        ("Contact: Jamie Gade", "Social Determinants of Health Coordinator", "Phone: 319-688-5865")
+        if split
+        else (
+            "Contact",
+            ": Jamie Gade",
+            "Social Determinants of Health",
+            "Coordinator",
+            "Phone",
+            ":  319-688-5865",
+        )
+    )
+    quote = '"' if split else "'"
+    # Each row identifies one exact source surface or anchor and its original units.
+    # The image in 02 has no text node. The heading and date in 04 route separately.
     regions = (
         ((1,), "A community where all"),
         ((3,), "Danielle Pettit-Majewski, Director"),
-        ((4,), "PRESS RELEASE"),
-        ((4,), release_date),
-        ((5,), "Contact"),
-        ((5,), ": Jamie Gade"),
-        ((5,), "Social Determinants of Health"),
-        ((5,), "Coordinator"),
-        ((5,), "Phone"),
-        ((5,), ":  319-688-5865"),
+        *(((4,), surface) for surface in release),
+        *(((5,), surface) for surface in contact),
         ((6,), "Johnson County Public Health's HealthyJoCo Releases"),
         ((7,), "IOWA CITY, Iowa"),
         ((8,), "The CHIP highlights"),
-        ((9,), "'Our community is full"),
+        ((9,), f"{quote}Our community is full"),
         ((10,), "HealthyJoCo invites"),
         ((11,), "HealthyJoCo is a collaborative effort"),
         ((12,), "###"),
         ((13, 14), "Learn more about Johnson County Public Health Follow us on"),
         ((15,), "855 S. DUBUQUE STREET"),
     )
-    remaining = {
-        n.id: views[n.text_view_id][n.start_char : n.end_char]
-        for n in bundle.nodes
-        if n.node_type != "document"
-    }
     touched: set[int] = set()
     skipped: set[int] = set()
+    previous_release = None
     for units, anchor in regions:
-        matches = [key for key, text in remaining.items() if text.startswith(anchor)]
+        matches = [
+            key
+            for key, text in remaining.items()
+            if (text == anchor if units in {(4,), (5,)} else text.startswith(anchor))
+        ]
         assert len(matches) == 1, anchor
         key = matches[0]
         text = remaining.pop(key)
         if units == (4,):
-            assert (key in replay) == (anchor == release_date), anchor
+            node = nodes[key]
+            is_date = anchor == date_paragraph
+            assert (key in replay) == is_date, anchor
+            assert node.node_type == ("paragraph" if is_date else "heading"), anchor
+            assert node.source_page_numbers == (1,) and node.source_region_ids, anchor
+            if previous_release is not None:
+                assert node.order_index == previous_release.order_index + 1, anchor
+                assert node.text_view_id == previous_release.text_view_id, anchor
+                assert (
+                    views[node.text_view_id][previous_release.end_char : node.start_char] == "\n"
+                ), anchor
+            previous_release = node
         if key in replay:
             assert replay.pop(key) == text
             touched.update(units)
@@ -893,6 +926,26 @@ def test_saved_pdf_checkpoint_accounts_for_every_release_region(
     saved_pdf_paragraphs: tuple[ParagraphInput, ...],
 ) -> None:
     _check_release_coverage(saved_pdf_paragraphs)
+
+
+@pytest.mark.parametrize("change", ["shifted-date", "omitted-date", "unrouted-date"])
+def test_release_region_accounting_rejects_changed_date(
+    saved_pdf_paragraphs: tuple[ParagraphInput, ...], change: str
+) -> None:
+    bundle = saved_pdf_paragraphs[0].bundle
+    assert bundle is not None
+    (date,) = [p for p in saved_pdf_paragraphs if p.text.endswith("March 18, 2025")]
+    if change == "unrouted-date":
+        damaged = tuple(p for p in saved_pdf_paragraphs if p != date)
+    else:
+        remaining = tuple(node for node in bundle.nodes if node.id != date.paragraph_node_id)
+        if change == "shifted-date":
+            (node,) = [node for node in bundle.nodes if node.id == date.paragraph_node_id]
+            remaining = (*remaining, node.model_copy(update={"order_index": node.order_index + 1}))
+        altered = bundle.model_copy(update={"nodes": remaining})
+        damaged = tuple(replace(p, bundle=altered) for p in saved_pdf_paragraphs)
+    with pytest.raises(AssertionError, match="March 18, 2025"):
+        _check_release_coverage(damaged)
 
 
 def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
