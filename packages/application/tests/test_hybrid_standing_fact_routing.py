@@ -425,6 +425,79 @@ def test_event_hold_retains_both_overlapping_alternatives_without_selecting_one(
     )
 
 
+def test_event_route_owns_predicate_mapped_as_a_standing_object() -> None:
+    source = "According to Beacon, Orion staff postponed the hearing; the depot remains open."
+    linguistic = _subject_evidence(
+        source,
+        (
+            ("According", "VERB", "case", "t3"),
+            ("to", "ADP", "fixed", "t1"),
+            ("Beacon", "PROPN", "obl", "t7"),
+            (",", "PUNCT", "punct", "t3"),
+            ("Orion", "PROPN", "compound", "t6"),
+            ("staff", "NOUN", "nsubj", "t7"),
+            ("postponed", "VERB", "root", None),
+            ("the", "DET", "det", "t9"),
+            ("hearing", "NOUN", "obj", "t7"),
+            (";", "PUNCT", "punct", "t13"),
+            ("the", "DET", "det", "t12"),
+            ("depot", "NOUN", "nsubj", "t13"),
+            ("remains", "VERB", "parataxis", "t7"),
+            ("open", "ADJ", "xcomp", "t13"),
+            (".", "PUNCT", "punct", "t7"),
+        ),
+    )
+    displaced = _draft(
+        source=source,
+        subject_text="Orion",
+        subject_start=source.index("Orion"),
+        relation="staff",
+        relation_start=source.index("staff"),
+        object_literal="postponed the hearing",
+    )
+    independent = _draft(
+        source=source,
+        subject_text="depot",
+        subject_start=source.index("depot"),
+        relation="remains",
+        relation_start=source.index("remains"),
+        object_literal="open",
+    )
+    predicate, nominal_object = linguistic.tokens[6], linguistic.tokens[8]
+    trigger = (predicate.start, predicate.end, "etd_postponed")
+    nested_trigger = (nominal_object.start, nominal_object.end, "etd_hearing")
+
+    assert standing_fact_source_hold_reasons(
+        displaced,
+        source,
+        event_trigger_ranges=(trigger, nested_trigger),
+        linguistic_evidence=linguistic,
+    ) == (StandingFactHoldReason.EVENT_ROUTE_REQUIRED,)
+    for draft, event_ranges, evidence in (
+        (independent, (trigger, nested_trigger), linguistic),
+        (displaced, (nested_trigger,), linguistic),
+        (displaced, (trigger,), None),
+    ):
+        assert (
+            standing_fact_source_hold_reasons(
+                draft,
+                source,
+                event_trigger_ranges=event_ranges,
+                linguistic_evidence=evidence,
+            )
+            == ()
+        )
+
+    wrong_source = linguistic.model_copy(update={"source_segment_id": "seg_unrelated"})
+    with pytest.raises(ValueError, match="differs from its Source segment"):
+        standing_fact_source_hold_reasons(
+            displaced,
+            source,
+            event_trigger_ranges=(trigger,),
+            linguistic_evidence=wrong_source,
+        )
+
+
 def test_standing_relation_selector_reconstructs_exact_authoritative_characters() -> None:
     source = "Dario Amodei serves  as Anthropic's chief executive."
     occurrences = source_occurrences(derive_source_copy_view(source))
