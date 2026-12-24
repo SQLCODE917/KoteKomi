@@ -110,7 +110,7 @@ from kotekomi_application.quoted_subject_review import (
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
-from kotekomi_application.subject_names import name_after_honorific
+from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_scope_split import TriggerScopeSourceRange, split_trigger_scope
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
@@ -697,7 +697,7 @@ def _build_event_review_packet(
     review_subjects = members
     name = None
     if not members and subject_range is not None:
-        name = name_after_honorific(subject_range, artifact.tokens)
+        name = name_after_subject_title(subject_range, artifact.tokens)
         review_subjects = (
             SubjectMember(subject_range, name.start if name is not None else subject_range.start),
         )

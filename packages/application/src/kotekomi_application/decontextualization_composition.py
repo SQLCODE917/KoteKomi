@@ -58,7 +58,7 @@ from kotekomi_application.quoted_reporting import (
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import name_after_honorific
+from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
@@ -1222,7 +1222,7 @@ def build_decontextualized_proposition(
         subject_entity = _resolve_entity(
             subject_constituent.constituent_range,
             entities,
-            name=name_after_honorific(subject_constituent.constituent_range, tokens),
+            name=name_after_subject_title(subject_constituent.constituent_range, tokens),
         )
         if subject_entity is not None:
             subject_role = DecontextualizedRole(

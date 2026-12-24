@@ -33,7 +33,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import is_honorific, name_after_honorific
+from kotekomi_application.subject_names import is_honorific, name_after_subject_title
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
@@ -357,7 +357,7 @@ def _select_conjunct(
             required | {titles[0].token_id},
             tokens_by_id,
         )
-        if name_after_honorific(boundary, tokens_by_id.values()) is None:
+        if name_after_subject_title(boundary, tokens_by_id.values()) is None:
             raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNSUPPORTED_RELATION)
         return _exact_conjunct(head, boundary, inventory)
     boundary = _source_range(source_text, required, tokens_by_id)
