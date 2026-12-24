@@ -42,6 +42,7 @@ from kotekomi_application.hybrid_standing_facts import (
     build_standing_fact_assertion,
     build_standing_fact_candidate_proposition,
 )
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_domain import AttributionBasis
 
 
@@ -648,6 +649,7 @@ def test_qualification_binding_distinguishes_equal_wire_inputs() -> None:
         assert (
             StandingFactCandidateProposition.model_validate_json(bound.model_dump_json()) == bound
         )
+        assert isinstance(bound.relation, SourceRange)
         for span, expected in (
             (bound.subject, subject),
             (bound.relation, relation),

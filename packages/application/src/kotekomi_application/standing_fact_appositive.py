@@ -112,3 +112,74 @@ def appositive_relation_range(
     if source_exact_range(source, name, tokens) != object_:
         return None
     return source_exact_range(source, (predicate, case), tokens)
+
+
+def organization_class_range(
+    source: str, tokens: tuple[EventEntityLinguisticToken, ...], focus: SourceRange
+) -> SourceRange | None:
+    """Bind a direct, indefinite nominal description to its exact organization."""
+    from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
+
+    if (
+        any(mark in source for mark in '"\u2018\u2019\u201c\u201d')
+        or len({token.sentence_id for token in tokens}) != 1
+    ):
+        return None
+    name = tuple(t for t in tokens if focus.start <= t.start < t.end <= focus.end)
+    by_id = {t.token_id: t for t in tokens}
+    graph = children_by_head(tokens)
+    name_ids = {t.token_id for t in name}
+    heads = tuple(t for t in name if t.head_token_id not in name_ids)
+    if len(heads) != 1 or source_exact_range(source, name, tokens) != focus:
+        return None
+    (head,) = heads
+    root = by_id.get(head.head_token_id or "")
+    if (
+        head.part_of_speech != "PROPN"
+        or head.dependency_relation not in {"obj", "nsubj"}
+        or root is None
+        or (root.part_of_speech, root.dependency_relation) != ("VERB", "root")
+        or root.lemma.casefold() in REPORTING_PREDICATE_LEMMAS
+        or any(
+            t.dependency_relation not in {"nsubj", "obj", "advcl", "punct"}
+            for t in graph.get(root.token_id, ())
+        )
+    ):
+        return None
+    appos = tuple(t for t in graph.get(head.token_id, ()) if t.dependency_relation == "appos")
+    if len(appos) != 1 or any(
+        t not in appos and t.token_id not in name_ids for t in graph.get(head.token_id, ())
+    ):
+        return None
+    (nominal,) = appos
+    if nominal.part_of_speech != "NOUN":
+        return None
+    children = graph.get(nominal.token_id, ())
+    adjunct = tuple(t for t in children if t.dependency_relation == "acl")
+    articles = tuple(t for t in children if t.dependency_relation == "det")
+    if (
+        len(adjunct) > 1
+        or len(articles) != 1
+        or articles[0].lemma.casefold() not in {"a", "an"}
+        or any(t.part_of_speech != "VERB" or t.start < nominal.end for t in adjunct)
+    ):
+        return None
+    omitted: set[EventEntityLinguisticToken] = (
+        set(dependency_subtree(adjunct[0], graph)) if adjunct else set()
+    )
+    phrase = tuple(
+        t
+        for t in dependency_subtree(nominal, graph)
+        if t not in omitted and t.dependency_relation != "punct"
+    )
+    if any(
+        t != nominal and t.dependency_relation not in {"det", "compound", "flat"} for t in phrase
+    ):
+        return None
+    value = source_exact_range(source, phrase, tokens)
+    if value is None or source[focus.end : value.start].strip() != ",":
+        return None
+    closing = max(t.end for t in (*phrase, *omitted))
+    if closing != len(source.rstrip()) and source[closing:].lstrip()[:1] not in {",", "."}:
+        return None
+    return value
