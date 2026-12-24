@@ -197,9 +197,46 @@ def _stripped_header_bundle(
     )
 
 
+@pytest.mark.parametrize("merge_units", [False, True], ids=["native", "merged-unit"])
 def test_table_value_reaches_context_and_evidence_only_with_header_ancestry_after_restart(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merge_units: bool
 ) -> None:
+    if merge_units and run_pdf_test_in_subprocess(
+        __file__,
+        test_table_value_reaches_context_and_evidence_only_with_header_ancestry_after_restart,
+        parameter="merged-unit",
+    ):
+        return
+
+    merged: list[bool] = []
+    if merge_units:
+        from kotekomi_adapters import docling_pdf_parser as adapter
+
+        def with_merged_unit(
+            document: DoclingDocument, pages: tuple[_PageGeometry, ...]
+        ) -> tuple[adapter._LayoutItem, ...]:
+            items = _layout_items_from_document(document, pages)
+            units = [item for item in items if item.node_type == "table_unit"]
+            if not units:
+                merged.append(False)
+                return items
+            (unit,) = units
+            (neighbor,) = tuple(
+                item
+                for item in items
+                if item.text == "See Table 1 for regional measurement context."
+            )
+            (upper,), (lower,) = neighbor.regions, unit.regions
+            joined = replace(
+                neighbor,
+                text=f"{neighbor.text} {unit.text}",
+                regions=(replace(upper, right=max(upper.right, lower.right), bottom=lower.bottom),),
+            )
+            merged.append(True)
+            return tuple(joined if item is neighbor else item for item in items if item is not unit)
+
+        monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+        monkeypatch.setattr(adapter, "_layout_items_from_document", with_merged_unit)
     assert hashlib.sha256(RAW_PDF).hexdigest() == RAW_DIGEST
     ledger_path = tmp_path / "ledger.db"
     archive = LocalArchiveStore(tmp_path / "archive")
@@ -227,6 +264,9 @@ def test_table_value_reaches_context_and_evidence_only_with_header_ancestry_afte
         assert ingest.representation_id is not None
         bundle = repository.get_document_representation_bundle(ingest.representation_id)
         assert bundle is not None
+        if merge_units:
+            (injected,) = merged
+            print(f"Standalone Unit node merged at adapter boundary: {injected}")
         value_cell = next(
             cell
             for cell in bundle.table_cells
@@ -246,6 +286,19 @@ def test_table_value_reaches_context_and_evidence_only_with_header_ancestry_afte
             TableAnnotationKind.UNIT,
             TableAnnotationKind.NOTE,
         }
+        (unit_annotation,) = tuple(
+            annotation
+            for annotation in bundle.table_annotations
+            if annotation.kind is TableAnnotationKind.UNIT
+        )
+        assert unit_annotation.table_id == value_cell.table_id
+        assert unit_annotation.fragment_id == value_cell.fragment_id
+        assert _node_text(bundle, unit_annotation.node_id) == "Units: index points"
+        region_by_id = {region.id: region for region in bundle.source_regions}
+        (unit_region,) = (region_by_id[region] for region in unit_annotation.source_region_ids)
+        assert unit_region.page_number == 1
+        assert abs(unit_region.left - 72.0) < 0.01
+        assert abs(unit_region.top - 135.538) < 0.01
         assert {reference.kind.value for reference in bundle.references} == {
             "cross_reference",
             "footnote",
@@ -379,6 +432,56 @@ def test_table_value_reaches_context_and_evidence_only_with_header_ancestry_afte
     )
     assert blocked.analysis_unit is None
     assert blocked.blocked_reason == "missing_column_header_ancestry"
+
+
+def test_unit_recovery_requires_exact_source_text_and_unique_caption_table_gap() -> None:
+    from docling_core.types.doc.base import CoordOrigin
+    from docling_core.types.doc.page import BoundingRectangle, TextCell
+    from kotekomi_adapters.docling_pdf_parser import (
+        _LayoutItem,
+        _LayoutRegion,
+        _restore_table_unit_lines,
+        _TableFragmentSpec,
+    )
+
+    page = _PageGeometry(1, 600, 800, 0)
+    cap_box = _LayoutRegion(1, 600, 800, 30, 40, 180, 50, 0)
+    caption = _LayoutItem("Table 2. Rainfall", "table_caption", (cap_box,))
+    table_box = replace(cap_box, top=100, bottom=300)
+    table = _TableFragmentSpec(1, 0, (1,), (table_box,), 2, 2, ())
+
+    def line(left: int, top: int) -> TextCell:
+        box = BoundingBox(l=left, t=top, r=left + 60, b=top + 10, coord_origin=CoordOrigin.TOPLEFT)
+        return TextCell(
+            index=0,
+            text="Unit: millimetres",
+            orig="Unit: millimetres",
+            from_ocr=False,
+            rect=BoundingRectangle.from_bounding_box(box),
+        )
+
+    accepted = _restore_table_unit_lines((caption,), (table,), (page,), {1: (line(30, 75),)})
+    assert [(i.node_type, i.text) for i in accepted] == [
+        ("table_caption", "Table 2. Rainfall"),
+        ("table_unit", "Unit: millimetres"),
+    ]
+    for unrelated in (line(200, 75), line(30, 330)):
+        assert _restore_table_unit_lines((caption,), (table,), (page,), {1: (unrelated,)}) == (
+            caption,
+        )
+    assert _restore_table_unit_lines((caption,), (table,), (page,), {}) == (caption,)
+    assert _restore_table_unit_lines((caption,), (table, table), (page,), {1: (line(30, 75),)}) == (
+        caption,
+    )
+    opaque = _LayoutItem(
+        "An unrelated paragraph", "paragraph", (replace(cap_box, top=70, bottom=90),)
+    )
+    assert _restore_table_unit_lines(
+        (caption, opaque), (table,), (page,), {1: (line(30, 75),)}
+    ) == (
+        caption,
+        opaque,
+    )
 
 
 def test_nist_table_continuation_is_one_logical_table_with_three_page_fragments() -> None:

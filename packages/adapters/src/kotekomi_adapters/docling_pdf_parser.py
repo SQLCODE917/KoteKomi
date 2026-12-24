@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
     from docling_core.types.doc.items.table.table import TableItem
     from docling_core.types.doc.items.table.table_data import RichTableCell
+    from docling_core.types.doc.page import TextCell
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
     from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow, TaggedTablePage
@@ -440,6 +441,21 @@ class DoclingPdfParser(PdfDocumentParser):
                         ),
                         ordinary_items=ordinary_items,
                     )
+                )
+                ordinary_items = _restore_table_unit_lines(
+                    ordinary_items,
+                    table_fragments,
+                    page_geometry,
+                    {
+                        page: lines
+                        for page, lines in getattr(
+                            conversion.input._backend, "source_unit_pages", {}
+                        ).items()
+                        if page not in selected_ocr_pages
+                    },
+                    protected_item_keys=frozenset(
+                        key for group in reference_table_groups for key in group.member_keys
+                    ),
                 )
                 embedded_items = _preserve_standalone_paragraph(
                     (*ordinary_items, *table_items), source_preflight.pages
@@ -1093,7 +1109,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v9",
+        "layout_contract_version": "canonical_pdf_layout_v10",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1839,7 +1855,7 @@ def _layout_item_from_docling_item(
         resolved_node_type = "paragraph"
     if re.match(r"^Table\s+\w+", normalized_text, re.IGNORECASE):
         resolved_node_type = "table_caption"
-    elif re.match(r"^Units?:", normalized_text, re.IGNORECASE):
+    elif _is_table_unit_line(normalized_text):
         resolved_node_type = "table_unit"
     elif re.match(r"^Footnote\s+\([A-Za-z0-9]+\):", normalized_text, re.IGNORECASE):
         resolved_node_type = "footnote"
@@ -3593,6 +3609,117 @@ def _canonical_table_records(
     )
 
 
+def _is_table_unit_line(text: str) -> bool:
+    return re.match(r"^Units?:", text.strip(), re.IGNORECASE) is not None
+
+
+def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
+    t = PAGE_GEOMETRY_TOLERANCE_POINTS
+    return (
+        outer.page_number == inner.page_number
+        and outer.left - t <= inner.left
+        and outer.top - t <= inner.top
+        and outer.right + t >= inner.right
+        and outer.bottom + t >= inner.bottom
+    )
+
+
+def _restore_table_unit_lines(
+    items: tuple[_LayoutItem, ...],
+    fragments: tuple[_TableFragmentSpec, ...],
+    pages: tuple[_PageGeometry, ...],
+    source_pages: dict[int, tuple[TextCell, ...]],
+    *,
+    protected_item_keys: frozenset[str] = frozenset(),
+) -> tuple[_LayoutItem, ...]:
+    """Recover explicit source Unit lines only between a caption and a real table."""
+
+    if not fragments or not source_pages:
+        return items
+    recovered = list(items)
+    captions = tuple(
+        item.regions[0]
+        for item in items
+        if item.node_type == "table_caption" and len(item.regions) == 1
+    )
+    for page in pages:
+        if page.page_number not in source_pages:
+            continue
+        try:
+            lines = tuple(
+                _LayoutItem(
+                    text=line.text.strip(),
+                    node_type="paragraph",
+                    regions=(_layout_region_from_bbox(line.rect.to_bounding_box(), page),),
+                )
+                for line in source_pages[page.page_number]
+                if line.text.strip()
+            )
+        except ValueError:
+            continue
+        for line in lines:
+            if not _is_table_unit_line(line.text) or not line.text.partition(":")[2].strip():
+                continue
+            (region,) = line.regions
+            between = [
+                (caption, table_region)
+                for fragment in fragments
+                for table_region in fragment.regions
+                for caption in captions
+                if caption.page_number == table_region.page_number == region.page_number
+                and caption.bottom <= region.top < region.bottom <= table_region.top
+                and abs(caption.left - region.left) <= PAGE_GEOMETRY_TOLERANCE_POINTS
+            ]
+            if len(between) != 1:
+                continue
+            overlaps = [
+                index
+                for index, item in enumerate(recovered)
+                if any(
+                    r.page_number == region.page_number
+                    and r.left < region.right
+                    and region.left < r.right
+                    and r.top < region.bottom
+                    and region.top < r.bottom
+                    for r in item.regions
+                )
+            ]
+            unit = replace(line, node_type="table_unit")
+            if not overlaps:
+                recovered.append(unit)
+                continue
+            if len(overlaps) != 1:
+                continue
+            (index,) = overlaps
+            original = recovered[index]
+            if (
+                original.node_type != "paragraph"
+                or len(original.regions) != 1
+                or original.source_item_key in protected_item_keys
+            ):
+                continue
+            (outer,) = original.regions
+            owned = [part for part in lines if _region_contains(outer, part.regions[0])]
+            if line not in owned or " ".join(
+                " ".join(part.text for part in owned).split()
+            ) != " ".join(original.text.split()):
+                continue
+            offset = owned.index(line)
+            replacement = []
+            for segment in (owned[:offset], owned[offset + 1 :]):
+                if segment:
+                    replacement.append(
+                        replace(
+                            original,
+                            text=" ".join(part.text for part in segment),
+                            regions=tuple(part.regions[0] for part in segment),
+                            source_item_key=original.source_item_key if not replacement else None,
+                        )
+                    )
+            recovered[index : index + 1] = [*replacement, unit]
+    return tuple(recovered)
+
+
 def _table_annotation_kind(
     node: DocumentNode,
     text_views: dict[str, TextView],
@@ -3600,7 +3727,7 @@ def _table_annotation_kind(
     text = text_views[node.text_view_id].text[node.start_char : node.end_char].strip()
     if re.match(r"^Table\s+\w+", text, re.IGNORECASE):
         return TableAnnotationKind.CAPTION
-    if re.match(r"^Units?:", text, re.IGNORECASE):
+    if _is_table_unit_line(text):
         return TableAnnotationKind.UNIT
     if node.node_type in {"footnote", "table_note"} or re.match(
         r"^(?:Note|Footnote|\([A-Za-z0-9]+\)):", text, re.IGNORECASE
