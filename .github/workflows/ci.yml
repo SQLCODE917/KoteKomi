@@ -1,43 +1,37 @@
-name: CI
+name: Docling controlled font diagnostic
 
 on:
   push:
-  pull_request:
+    branches: [diagnostic/docling-controlled-fonts-dec24]
+
+permissions:
+  contents: read
 
 jobs:
-  fast:
-    name: fast
+  docling-controlled-font-diagnostic-only:
+    name: Docling controlled font evidence (disposable)
+    if: github.repository == 'SQLCODE917/KoteKomi' && github.run_attempt == 1 && github.event.created && !github.event.forced
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
-      - name: Check Intelligence Viewer compatibility and repository types
-        run: ./scripts/verify.sh typecheck
-      - name: Run schema checks, Ruff and the smoke selection
-        run: ./scripts/verify.sh fast-smoke
-
-  shard:
-    name: shard ${{ matrix.shard }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core, pipelines, journeys]
-    steps:
+          path: diagnostic
+          persist-credentials: false
       - uses: actions/checkout@v4
-      - name: Read the shard plan
-        id: shard_plan
-        shell: bash
+        with:
+          ref: 3db46366f0418fa2090841d9ed370350b15de13f
+          path: adoption
+          persist-credentials: false
+      - name: Initialize public fixture receipts
         run: |
-          set -euo pipefail
-          printf 'needs_pdf_tools=%s\n' \
-            "$(./scripts/verify.sh shard-needs-pdf-tools '${{ matrix.shard }}')" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/docling-font-ab"
+          mkdir -p "$out"
+          printf 'diagnostic=%s\nimage_os=%s\nimage_version=%s\n' \
+            "$GITHUB_SHA" "$ImageOS" "$ImageVersion" > "$out/runner.txt"
+          uname -a >> "$out/runner.txt"
+          lscpu >> "$out/runner.txt"
       - name: Install PDF tools from Ubuntu repositories
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
         timeout-minutes: 5
         shell: bash
         run: |
@@ -86,44 +80,67 @@ jobs:
             sleep "$((5 * attempt))"
           done
           sudo apt-get "${apt_options[@]}" "$list_option" install --yes poppler-utils qpdf
+          diagnostic="$GITHUB_WORKSPACE/diagnostic/scripts/docling_controlled_fonts"
+          input="$RUNNER_TEMP/docling-font-ab-input"
+          mkdir -p "$input/download" "$input/home/xdg"
+          fonts=/usr/share/fonts
+          if ! (cd "$fonts" && sha256sum -c "$diagnostic/fonts.sha256"); then
+            (
+              cd "$input/download"
+              apt-get "${apt_options[@]}" "$list_option" download fonts-dejavu-core=2.37-8
+            )
+            packages=("$input"/download/fonts-dejavu-core_2.37-8_*.deb)
+            test "$(dpkg-deb -f "${packages[0]}" Package)" = fonts-dejavu-core
+            test "$(dpkg-deb -f "${packages[0]}" Version)" = 2.37-8
+            dpkg-deb -x "${packages[0]}" "$input/package"
+            fonts="$input/package/usr/share/fonts"
+          fi
+          bash "$diagnostic/prepare-fonts.sh" "$fonts" "$input/fonts"
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Provision and verify pinned Docling snapshots
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
+      - name: Prepare the unchanged adoption lock
+        working-directory: adoption
         run: |
-          uv sync --frozen
-          .venv/bin/python -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" provision
-      - name: Run the PDF pytest shard without external networking
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
-        shell: bash
-        run: |
-          sudo -n /usr/bin/unshare --net -- /usr/bin/bash -euc '
-            /usr/sbin/ip link set lo up
-            user="$1"
-            shift
-            exec /usr/sbin/runuser -u "$user" -- /usr/bin/env "$@"
-          ' _ "$USER" PATH="$PATH" HOME="$HOME" UV_NO_SYNC=1 UV_OFFLINE=1 \
-            KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE" \
-            GITHUB_SHA="$GITHUB_SHA" RUNNER_OS="$RUNNER_OS" CI=true \
-            "$PWD/.venv/bin/python" -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" run \
-            ./scripts/verify.sh shard "${{ matrix.shard }}"
-      - name: Run the pytest shard without PDF tooling
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'false'
-        run: ./scripts/verify.sh shard "${{ matrix.shard }}"
-
-  verify:
-    name: verify
-    if: always()
-    needs: [fast, shard]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Require every required job to succeed
+          test "$(git rev-parse HEAD)" = 3db46366f0418fa2090841d9ed370350b15de13f
+          uv sync --frozen > "$RUNNER_TEMP/docling-font-ab/sync.log" 2>&1
+          test "$(sha256sum scripts/ci_docling_snapshots.json | cut -d' ' -f1)" = a6a027b790ef6a9acc1b31c39c75103e0a5229feacc0e509da31552fc6c2ced8
+          .venv/bin/python -B scripts/ci_docling_assets.py "$RUNNER_TEMP/docling-font-ab-input/hf" provision
+      - name: Compare ordinary and exact-font inventories on the same offline runner
+        working-directory: adoption
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/verify.sh aggregate \
-            "fast=${{ needs.fast.result }}" \
-            "shard=${{ needs.shard.result }}"
+          out="$RUNNER_TEMP/docling-font-ab"
+          input="$RUNNER_TEMP/docling-font-ab-input"
+          diagnostic="$GITHUB_WORKSPACE/diagnostic/scripts/docling_controlled_fonts"
+          parent_mount="$(readlink /proc/self/ns/mnt)"
+          parent_network="$(readlink /proc/self/ns/net)"
+          for arm in ordinary isolated; do
+            status=0
+            sudo -n /usr/bin/unshare --mount --net --propagation private -- /usr/bin/bash -euc '
+              /usr/bin/bash "$1" "$2" "$3" "$4" "$5"
+              /usr/sbin/ip link set lo up
+              user="$6"
+              shift 6
+              exec /usr/sbin/runuser -u "$user" -- /usr/bin/env -i "$@"
+            ' _ "$diagnostic/font-mounts.sh" "$arm" "$parent_mount" "$parent_network" "$input/fonts" \
+              "$USER" PATH="$PATH" HOME="$input/home" XDG_DATA_HOME="$input/home/xdg" \
+              UV_NO_SYNC=1 UV_OFFLINE=1 KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE" \
+              CI=true RUNNER_OS=Linux CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 \
+              "$PWD/.venv/bin/python" -B scripts/ci_docling_assets.py "$input/hf" run \
+              /usr/bin/bash "$diagnostic/run-arm.sh" "$arm" "$out/$arm" "$PWD/.venv/bin/python" \
+              > "$out/$arm-driver.log" 2>&1 || status=$?
+            echo "$status" > "$out/$arm-driver.exit"
+          done
+      - name: Classify exact identity and regression outcomes
+        if: always()
+        run: python3 -B diagnostic/scripts/docling_controlled_fonts/compare.py "$RUNNER_TEMP/docling-font-ab"
+      - name: Upload diagnostics even when an arm fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-controlled-fonts-public-fixtures
+          path: ${{ runner.temp }}/docling-font-ab/
+          if-no-files-found: error
+          retention-days: 7
