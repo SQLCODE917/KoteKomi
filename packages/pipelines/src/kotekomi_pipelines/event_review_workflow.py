@@ -52,12 +52,15 @@ from kotekomi_application.decontextualization_composition import (
 )
 from kotekomi_application.event_construction_review import (
     RENEW_EVENT_CONSTRUCTION_REVIEW,
+    ControllerReferenceEvidence,
     GovernedActionEvidence,
     RenewalValidator,
     ReportingOriginEvidence,
+    controller_reference_evidence,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
+    select_event_entity_mentions,
 )
 from kotekomi_application.event_participants import (
     bind_event_participants,
@@ -71,6 +74,8 @@ from kotekomi_application.evidence_targets import (
     verify_evidence_target,
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.hybrid_document_references import HybridReferencePreview
+from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import (
     EVENT_SCOPE_UNRESOLVED,
     HybridEventSemanticsPreview,
@@ -441,6 +446,7 @@ def _governed_action_evidence(
     context: _EventReviewContext,
     object_range: SourceRange | None,
     event_support: _EventReviewSupport | None,
+    candidates: tuple[ReviewCandidateIdentity, ...],
 ) -> GovernedActionEvidence | None:
     scope = context.event.scope_prerequisite
     if scope is None or object_range is None or event_support is None:
@@ -485,6 +491,38 @@ def _governed_action_evidence(
         controller=controller,
         governing_clause=clause,
         support=support,
+        controller_reference=_controller_reference(context, draft, support, controller, candidates),
+    )
+
+
+def _controller_reference(
+    context: _EventReviewContext,
+    draft: SourceGroundedEventDraft,
+    support: SourceRange,
+    controller: SourceRange,
+    candidates: tuple[ReviewCandidateIdentity, ...],
+) -> ControllerReferenceEvidence | None:
+    """Show the exact upstream denotation for the controller without offering identity review."""
+    paragraph = context.paragraph
+    stages = paragraph.stage_outputs
+    mentions = stages.get("hp1_mentions")
+    references = stages.get("hp2_references")
+    grounding = stages.get("hp3_grounding")
+    if (
+        not isinstance(mentions, HybridExtractionPreview)
+        or not isinstance(references, HybridReferencePreview)
+        or not isinstance(grounding, HybridEntityGroundingPreview)
+    ):
+        return None
+    selection = select_event_entity_mentions(
+        source_text=support.text,
+        event=draft,
+        mention_preview=mentions,
+        reference_preview=references,
+        grounding_preview=grounding,
+    )
+    return controller_reference_evidence(
+        selection, paragraph, context.view.id, support, controller, candidates
     )
 
 
@@ -822,7 +860,9 @@ def _build_event_review_packet(
         candidates=candidates,
         accepted_identity_ids=accepted,
         scope_prerequisite=event.scope_prerequisite,
-        governed_action_evidence=_governed_action_evidence(context, object_range, event_support),
+        governed_action_evidence=_governed_action_evidence(
+            context, object_range, event_support, candidates
+        ),
         reporting_origin_evidence=_reporting_origin_evidence(context, event_support),
         required_decisions=(
             ()
