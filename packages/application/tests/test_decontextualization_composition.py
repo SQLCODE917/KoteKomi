@@ -790,6 +790,131 @@ def _announcement(
     )
 
 
+@pytest.mark.parametrize("partial_name", [False, True])
+def test_titled_announcement_keeps_its_monday_date_and_friday_content(partial_name: bool) -> None:
+    source = (
+        "On Monday June 2, director of operations Nora Vale announced "
+        "that the team would launch on Friday."
+    )
+    tokens = _words(
+        source,
+        [
+            ("On", "June", "case", "on"),
+            ("Monday", "June", "compound", "monday"),
+            ("June", "announced", "obl", "june"),
+            ("2", "June", "nummod", "2"),
+            ("director", "Nora", "nmod:desc", "director"),
+            ("of", "operations", "case", "of"),
+            ("operations", "director", "nmod", "operation"),
+            ("Nora", "announced", "nsubj", "nora"),
+            ("Vale", "Nora", "flat", "vale"),
+            ("announced", None, "root", "announce"),
+            ("that", "launch", "mark", "that"),
+            ("the", "team", "det", "the"),
+            ("team", "launch", "nsubj", "team"),
+            ("would", "launch", "aux", "would"),
+            ("launch", "announced", "ccomp", "launch"),
+            ("on", "Friday", "case", "on"),
+            ("Friday", "launch", "obl", "friday"),
+        ],
+    )
+    parts = {
+        "On": "ADP",
+        "Monday": "PROPN",
+        "June": "PROPN",
+        "2": "NUM",
+        "of": "ADP",
+        "Nora": "PROPN",
+        "Vale": "PROPN",
+        "announced": "VERB",
+        "that": "SCONJ",
+        "the": "DET",
+        "would": "AUX",
+        "launch": "VERB",
+        "on": "ADP",
+        "Friday": "PROPN",
+    }
+    tokens = tuple(
+        t.model_copy(update={"part_of_speech": parts.get(t.text, "NOUN")}) for t in tokens
+    )
+    result = _compose(
+        event_id="AHE-905",
+        source=source,
+        tokens=tokens,
+        constituents=(
+            _constituent(source, "AHE-905", ("t5", "t6", "t7", "t8", "t9"), "director", "Vale"),
+        ),
+        selected_indexes=(1,),
+        entities=(
+            _entity(
+                "EGE-905", "actor", "Nora Vale", source, "Nora", "Nora" if partial_name else "Vale"
+            ),
+        ),
+        head_lemma="announce",
+    )
+    if partial_name:
+        assert result.status is DecontextualizationStatus.HELD
+        assert result.hold_reason is DecontextualizationHoldReason.SUBJECT_UNAVAILABLE
+        return
+    assert result.status is DecontextualizationStatus.PROPOSITION
+    assert result.subject is not None and result.subject.entity_ref == "EGE-905"
+    assert result.subject.exact_fragment.text == "director of operations Nora Vale"
+    assert (
+        result.object is not None
+        and result.object.object_value == "that the team would launch on Friday"
+    )
+    assert result.relation_label == "announce"
+    assert result.modality is EventModality.ACTUAL
+    assert result.adjunct_qualifier is not None
+    assert result.adjunct_qualifier.exact_range.text == "On Monday June 2"
+
+
+def test_independent_monday_launch_remains_actual() -> None:
+    source = "On Monday June 2, Nora Vale launched Beacon."
+    tokens = _words(
+        source,
+        [
+            ("On", "June", "case", "on"),
+            ("Monday", "June", "compound", "monday"),
+            ("June", "launched", "obl", "june"),
+            ("2", "June", "nummod", "2"),
+            ("Nora", "launched", "nsubj", "nora"),
+            ("Vale", "Nora", "flat", "vale"),
+            ("launched", None, "root", "launch"),
+            ("Beacon", "launched", "obj", "beacon"),
+        ],
+    )
+    parts = {
+        "On": "ADP",
+        "Monday": "PROPN",
+        "June": "PROPN",
+        "2": "NUM",
+        "Nora": "PROPN",
+        "Vale": "PROPN",
+        "launched": "VERB",
+        "Beacon": "PROPN",
+    }
+    tokens = tuple(t.model_copy(update={"part_of_speech": parts[t.text]}) for t in tokens)
+    result = _compose(
+        event_id="AHE-906",
+        source=source,
+        tokens=tokens,
+        constituents=(
+            _constituent(source, "AHE-906", ("t5", "t6"), "Nora", "Vale"),
+            _constituent(source, "AHE-906", ("t8",), "Beacon", "Beacon"),
+        ),
+        selected_indexes=(1, 2),
+        entities=(_entity("EGE-905", "actor", "Nora Vale", source, "Nora", "Vale"),),
+        head_lemma="launch",
+    )
+    assert result.status is DecontextualizationStatus.PROPOSITION
+    assert result.relation_label == "launch"
+    assert result.modality is EventModality.ACTUAL
+    assert result.object is not None and result.object.object_value == "Beacon"
+    assert result.adjunct_qualifier is not None
+    assert result.adjunct_qualifier.exact_range.text == "On Monday June 2"
+
+
 def test_announcement_preserves_embedded_negation_and_modality_as_content() -> None:
     result = _announcement()
     assert result.subject is not None and result.subject.entity_ref == "EGE-901"

@@ -18,7 +18,7 @@ KoteKomi must reject a representation that loses a required source-text anchor.
 
 KoteKomi must not add source-specific text fixers or a Docling-to-Poppler compatibility layer.
 
-## Problem
+## Observed title loss
 
 The canonical `anthropic-dod-dispute-v1` PDF contains this title text:
 
@@ -42,23 +42,23 @@ The character substitution occurred before KoteKomi created the `DocumentReprese
 
 The observed versions were Docling 2.111.0 and docling-parse 7.8.0.
 
-KoteKomi has no supported Docling configuration for Unicode dash preservation.
-
-The tested `force_backend_text` and `enforce_same_font` options preserved the same ASCII hyphen output.
-
-This identifies the current primary extraction stack as the source of the mismatch.
-
-It does not establish which lower-level parser implementation made the substitution.
+That dependency pin exposed no supported control for this character normalization. The tested force-backend-text and same-font options still produced an ASCII hyphen.
 
 ## Current Control
 
-The canonical scenario locks the deposited PDF digest and source-text anchors.
+KoteKomi pins Docling 2.153.0 and docling-parse 7.28.0. The PDF adapter sets `PdfBackendOptions.do_char_normalization` to `False` and records the setting in the parser configuration identity.
+
+The locked December PDF verifies the exact en dash in the persisted title, cold lexical retrieval, and deterministic re-ingest. Character fidelity for other PDFs depends on their own source evidence and exact anchors.
+
+Each scenario locks the deposited PDF digest and required source-text anchors.
 
 `kotekomi-agent test-ingest` reports `primary_text_fidelity_failed` when the primary representation omits a required anchor.
 
 The command blocks canonical acceptance in that condition.
 
-The command does not normalize source expectations or rewrite representation text.
+The anchor matcher compares NFC text with normalized whitespace.
+
+The persisted representation retains Docling text unchanged.
 
 Poppler remains an independent source-byte inspector.
 
@@ -76,16 +76,10 @@ It would also make retrieval and `ContextManifest` output differ from the primar
 
 The rejection gate keeps the defect visible and keeps one producer responsible for authoritative text.
 
-## Revisit Conditions
+## Current local intake fixture
 
-Revisit this decision only after an upstream Docling or docling-parse change offers a documented Unicode-preservation control or fixes the observed output.
+Use `anthropic-dod-dispute-v2` for the separately locked December deposit. Follow the fixture instructions and provide a fresh state root.
 
-First rerun the locked canonical PDF through the public deposited-source Pipeline.
+The August `anthropic-dod-dispute-v1` scenario retains its historical lock and suites. The August bytes are currently unavailable for replay. Semantic extraction has its own whole-Document acceptance check.
 
-Then verify the exact title anchor, persisted `DocumentRepresentationBundle`, restart reload, and deterministic re-ingest.
-
-If the primary text passes unchanged, update the pinned extraction dependency and its regression tests through an accepted TDD.
-
-If KoteKomi replaces Docling, replace the single authoritative producer through an accepted TDD.
-
-Do not combine strings from the old and new producers.
+[December PDF intake fixture](../../.agent/scenarios/anthropic-dod-dispute-v2/README.md)

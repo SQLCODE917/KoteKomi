@@ -38,6 +38,7 @@ from kotekomi_application import (
     select_source_grounded_constituents,
     validate_packet_bindings,
 )
+from kotekomi_application.attributed_statement_construction import AttributedStatementFailureReason
 from kotekomi_application.clause_content import derive_clause_content, governed_action_source_ranges
 from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
@@ -48,15 +49,24 @@ from kotekomi_application.composition_inspection import (
 from kotekomi_application.coordinated_subjects import SubjectMember, explicit_subject_group
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
+    derive_object_title_option,
     derive_unrepresented_governed_actions,
 )
 from kotekomi_application.event_construction_review import (
+    RECORD_EVENT_CONSTRUCTION_REVIEW,
     RENEW_EVENT_CONSTRUCTION_REVIEW,
+    RENEW_EVENT_OBJECT_TITLE,
+    ControllerReferenceEvidence,
     GovernedActionEvidence,
     RenewalValidator,
+    ReportingOriginEvidence,
+    apply_reviewed_object_title,
+    controller_reference_evidence,
+    subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
+    select_event_entity_mentions,
 )
 from kotekomi_application.event_participants import (
     bind_event_participants,
@@ -69,13 +79,28 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.hybrid_document_references import HybridReferencePreview
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityStatus,
+    HybridEntityGroundingPreview,
+)
 from kotekomi_application.hybrid_event_semantics import (
     EVENT_SCOPE_UNRESOLVED,
     HybridEventSemanticsPreview,
+    SourceGroundedEventDraft,
 )
 from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_mention_boundary_adjudication import (
+    effective_mention_candidate_ids,
+)
+from kotekomi_application.hybrid_mention_interpretation import (
+    DiscourseRole,
+    HybridExtractionPreview,
+    Referentiality,
+)
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -99,8 +124,9 @@ from kotekomi_application.quoted_subject_review import (
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
-from kotekomi_application.subject_names import name_after_honorific
+from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
+from kotekomi_application.trigger_scope_split import TriggerScopeSourceRange, split_trigger_scope
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
@@ -252,7 +278,7 @@ def build_event_review_packet(
         ingestion_run_id,
         evidence,
         include_saved_hold=include_saved_hold,
-        include_governed_action_evidence=True,
+        include_source_review_evidence=True,
     )
 
 
@@ -262,7 +288,7 @@ def _packet_from_evidence(
     evidence: _EventReviewEvidence,
     *,
     include_saved_hold: bool,
-    include_governed_action_evidence: bool = False,
+    include_source_review_evidence: bool = False,
     ledger: SQLiteLedgerRepository | None = None,
 ) -> EventReviewPacket:
     context = _build_event_review_context(evidence)
@@ -274,14 +300,57 @@ def _packet_from_evidence(
         if include_saved_hold
         else None
     )
-    return _build_event_review_packet(
+    packet = _build_event_review_packet(
         ledger_path=ledger_path,
         ingestion_run_id=ingestion_run_id,
         context=context,
         saved_hold=saved_hold,
         ledger=ledger,
-        include_governed_action_evidence=include_governed_action_evidence,
+        include_source_review_evidence=include_source_review_evidence,
     )
+    # This read-side diagnosis relies on source evidence. It grants no approval
+    # or authority to the separate decision and recomposition paths.
+    if (
+        packet.existing_review_id is not None
+        or packet.hold_reason != DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
+        or context.argument_span != (packet.trigger_start, packet.trigger_end)
+    ):
+        return packet
+    origin = packet.reporting_origin_evidence
+    if origin is None and ledger is not None:
+        origin = _reporting_origin_evidence(
+            context, _event_review_support(context, packet.source_id, ledger)
+        )
+    if origin is None:
+        return packet
+
+    try:
+        arguments = derive_trigger_arguments(
+            review_recipient=not context.covered_by_nominal,
+            exact_arguments=context.inventory.exact_arguments,
+            reporting_carrier=origin.carrier,
+            event_id=packet.event_id,
+            source_text=packet.source_text,
+            tokens=context.artifact.tokens,
+            trigger_head_start=packet.trigger_start,
+            trigger_head_end=packet.trigger_end,
+        )
+    except TriggerTimeUnsupported:
+        return packet
+    time = arguments.time.exact_range if arguments.time is not None else None
+    projected = replace(
+        packet,
+        reporting_origin_evidence=origin,
+        statement_start=min(packet.statement_start, time.start) if time else packet.statement_start,
+        statement_end=max(packet.statement_end, time.end) if time else packet.statement_end,
+        time_qualifier_start=time.start if time else None,
+        time_qualifier_end=time.end if time else None,
+        time_qualifier_text=time.text if time else None,
+        required_decisions=(),
+        hold_reason=AttributedStatementFailureReason.ATTRIBUTION_UNRESOLVED.value,
+    )
+    validate_packet_bindings(projected)
+    return projected
 
 
 def _load_event_review_evidence(
@@ -373,23 +442,24 @@ def _build_event_review_context(evidence: _EventReviewEvidence) -> _EventReviewC
     )
 
 
-def _governed_action_evidence(
+type _EventReviewSupport = tuple[
+    SourceGroundedEventDraft, HybridEventTriggerPreview, str, SourceRange
+]
+
+
+def _event_review_support(
     context: _EventReviewContext,
-    object_range: SourceRange | None,
     source_id: str,
     repository: SQLiteLedgerRepository,
-) -> GovernedActionEvidence | None:
-    scope = context.event.scope_prerequisite
-    if scope is None or object_range is None:
-        return None
+) -> _EventReviewSupport | None:
     paragraph = context.paragraph
     bundle = paragraph.bundle
-    if bundle is None:
-        return None
     semantics = paragraph.stage_outputs.get("hp6_event_semantics")
     triggers = paragraph.stage_outputs.get("hp4_event_triggers")
-    if not isinstance(semantics, HybridEventSemanticsPreview) or not isinstance(
-        triggers, HybridEventTriggerPreview
+    if (
+        bundle is None
+        or not isinstance(semantics, HybridEventSemanticsPreview)
+        or not isinstance(triggers, HybridEventTriggerPreview)
     ):
         return None
     draft = next(
@@ -399,13 +469,7 @@ def _governed_action_evidence(
     if draft is None:
         return None
     target = repository.get_evidence_target(draft.mention.support_evidence_target_id)
-    trace = next((item for item in triggers.traces if item.id == scope.trace_id), None)
-    if (
-        target is None
-        or trace is None
-        or trace.stage_id != "linguistic_analysis"
-        or trace.source_segment_id != draft.source_segment_id
-    ):
+    if target is None:
         return None
     start = target.start_char - paragraph.node_start_char
     end = target.end_char - paragraph.node_start_char
@@ -417,11 +481,39 @@ def _governed_action_evidence(
         or target.text_view_id != context.view.id
         or target.text_view_digest != context.view.content_digest
         or target.node_ids != (paragraph.paragraph_node_id,)
-        or not 0 <= start <= object_range.start < object_range.end <= end <= len(paragraph.text)
+        or not 0
+        <= start
+        <= context.event.trigger_span.start
+        < context.event.trigger_span.end
+        <= end
+        <= len(paragraph.text)
         or paragraph.text[start:end] != text
-        or hashlib.sha256(text.encode()).hexdigest() != scope.source_text_sha256
+        or hashlib.sha256(text.encode()).hexdigest() != draft.source_text_sha256
     ):
         return None
+    return draft, triggers, target.id, SourceRange(start=start, end=end, text=text)
+
+
+def _governed_action_evidence(
+    context: _EventReviewContext,
+    object_range: SourceRange | None,
+    event_support: _EventReviewSupport | None,
+    candidates: tuple[ReviewCandidateIdentity, ...],
+) -> GovernedActionEvidence | None:
+    scope = context.event.scope_prerequisite
+    if scope is None or object_range is None or event_support is None:
+        return None
+    draft, triggers, support_id, support = event_support
+    trace = next((item for item in triggers.traces if item.id == scope.trace_id), None)
+    if (
+        trace is None
+        or trace.stage_id != "linguistic_analysis"
+        or trace.source_segment_id != draft.source_segment_id
+        or draft.source_text_sha256 != scope.source_text_sha256
+        or not support.start <= object_range.start < object_range.end <= support.end
+    ):
+        return None
+    start, text = support.start, support.text
     parsed = event_entity_linguistic_evidence_from_trace(trace, source_text=text)
     ranges = governed_action_source_ranges(
         source_text=text,
@@ -447,10 +539,121 @@ def _governed_action_evidence(
         return None
     return GovernedActionEvidence(
         scope_prerequisite_id=scope.id,
-        support_evidence_target_id=target.id,
+        support_evidence_target_id=support_id,
         controller=controller,
         governing_clause=clause,
-        support=SourceRange(start=start, end=end, text=text),
+        support=support,
+        controller_reference=_controller_reference(context, draft, support, controller, candidates),
+    )
+
+
+def _controller_reference(
+    context: _EventReviewContext,
+    draft: SourceGroundedEventDraft,
+    support: SourceRange,
+    controller: SourceRange,
+    candidates: tuple[ReviewCandidateIdentity, ...],
+) -> ControllerReferenceEvidence | None:
+    """Show the exact upstream denotation for the controller without offering identity review."""
+    paragraph = context.paragraph
+    stages = paragraph.stage_outputs
+    mentions = stages.get("hp1_mentions")
+    references = stages.get("hp2_references")
+    grounding = stages.get("hp3_grounding")
+    if (
+        not isinstance(mentions, HybridExtractionPreview)
+        or not isinstance(references, HybridReferencePreview)
+        or not isinstance(grounding, HybridEntityGroundingPreview)
+    ):
+        return None
+    selection = select_event_entity_mentions(
+        source_text=support.text,
+        event=draft,
+        mention_preview=mentions,
+        reference_preview=references,
+        grounding_preview=grounding,
+    )
+    return controller_reference_evidence(
+        selection, paragraph, context.view.id, support, controller, candidates
+    )
+
+
+def _reporting_origin_evidence(
+    context: _EventReviewContext,
+    event_support: _EventReviewSupport | None,
+) -> ReportingOriginEvidence | None:
+    mentions = context.paragraph.stage_outputs.get("hp1_mentions")
+    if event_support is None or not isinstance(mentions, HybridExtractionPreview):
+        return None
+    draft, triggers, support_id, support = event_support
+    if triggers.mention_preview_id != mentions.id:
+        return None
+    traces = [
+        trace
+        for trace in triggers.traces
+        if trace.stage_id == "linguistic_analysis"
+        and trace.source_segment_id == draft.source_segment_id
+        and trace.status is ExtractionStageStatus.COMPLETED
+    ]
+    trigger = next((item for item in triggers.triggers if item.id == draft.trigger_id), None)
+    if len(traces) != 1 or trigger is None:
+        return None
+    parsed = event_entity_linguistic_evidence_from_trace(traces[0], source_text=support.text)
+    split = split_trigger_scope(
+        source_text=support.text, trigger=trigger, event=draft, linguistic_evidence=parsed
+    )
+    origin, carrier, clause = (
+        split.reporting_origin,
+        split.reporting_carrier,
+        split.governed_complement,
+    )
+    if origin is None or carrier is None or clause is None:
+        return None
+    eligible = effective_mention_candidate_ids(
+        mentions.boundary_decisions, mentions.boundary_adjudications
+    )
+    candidates = [
+        item
+        for item in mentions.candidates
+        if item.id in eligible
+        and item.source_segment_id == split.source_segment_id
+        and item.source_text_sha256 == split.source_text_sha256
+        and (item.start, item.end, item.text) == (origin.start, origin.end, origin.text)
+    ]
+    if len(candidates) != 1:
+        return None
+    (candidate,) = candidates
+    interpretations = [
+        item
+        for item in mentions.interpretations
+        if item.candidate_id == candidate.id and item.support_segment_id == split.source_segment_id
+    ]
+    if len(interpretations) != 1:
+        return None
+    (interpretation,) = interpretations
+    if (
+        interpretation.discourse_role is not DiscourseRole.ORIGIN
+        or interpretation.referentiality is not Referentiality.SPECIFIC_ENTITY
+    ):
+        return None
+
+    def paragraph_range(span: TriggerScopeSourceRange) -> SourceRange:
+        return SourceRange(
+            start=support.start + span.start, end=support.start + span.end, text=span.text
+        )
+
+    return ReportingOriginEvidence(
+        split_id=split.id,
+        source_segment_id=split.source_segment_id,
+        source_text_sha256=split.source_text_sha256,
+        linguistic_trace_id=parsed.trace_id,
+        support_evidence_target_id=support_id,
+        mention_candidate_id=candidate.id,
+        mention_interpretation_id=interpretation.id,
+        origin=paragraph_range(origin),
+        carrier=paragraph_range(carrier),
+        governed_clause=paragraph_range(clause),
+        support=support,
     )
 
 
@@ -461,7 +664,7 @@ def _build_event_review_packet(
     context: _EventReviewContext,
     saved_hold: str | None = None,
     ledger: SQLiteLedgerRepository | None = None,
-    include_governed_action_evidence: bool = False,
+    include_source_review_evidence: bool = False,
 ) -> EventReviewPacket:
     """Build a packet without reloading the command's validated ingestion inputs."""
     paragraph = context.paragraph
@@ -487,6 +690,7 @@ def _build_event_review_packet(
     object_range = role_ranges.get(DecontextualizationRoleKind.OBJECT)
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
+    relative_time_clause_head_id: str | None = None
     try:
         arguments = derive_trigger_arguments(
             review_recipient=not context.covered_by_nominal,
@@ -500,6 +704,7 @@ def _build_event_review_packet(
         if isinstance(arguments.bound, RecipientArguments):
             recipient = arguments.bound
         time_qualifier = arguments.time
+        relative_time_clause_head_id = arguments.relative_time_clause_head_id
         partners = arguments.partners
     except TriggerTimeUnsupported:
         partners = None
@@ -507,12 +712,14 @@ def _build_event_review_packet(
         time_hold = "unsupported_time_place"
     time_range = time_qualifier.exact_range if time_qualifier is not None else None
     object_completion = None
+    clause = None
     complement_hold: str | None = None
     try:
         clause = derive_clause_content(
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_span=(start_head, end_head),
+            relative_time_clause_head_id=relative_time_clause_head_id,
         )
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:
@@ -584,7 +791,7 @@ def _build_event_review_packet(
     review_subjects = members
     name = None
     if not members and subject_range is not None:
-        name = name_after_honorific(subject_range, artifact.tokens)
+        name = name_after_subject_title(subject_range, artifact.tokens)
         review_subjects = (
             SubjectMember(subject_range, name.start if name is not None else subject_range.start),
         )
@@ -606,6 +813,16 @@ def _build_event_review_packet(
             ),
             key=lambda item: (not item.subject_role, item.start),
         )
+    )
+    can_offer_subject_reference = (
+        event.scope_prerequisite is None
+        and relative_time_clause_head_id is not None
+        and preview_hold is None
+        and clause is not None
+        and clause.action_verb is not None
+        and not members
+        and recipient is None
+        and not any(candidate.subject_role for candidate in candidates)
     )
     continued_quote = (
         inventory.exact_arguments.continued_attribution
@@ -632,11 +849,34 @@ def _build_event_review_packet(
         if document is None:
             raise EventConstructionReviewError("The selected Event has no archived Document.")
         source_id = document.source_id
-        governed_action = (
-            _governed_action_evidence(context, object_range, source_id, repository)
-            if include_governed_action_evidence
+        event_support = (
+            _event_review_support(context, source_id, repository)
+            if include_source_review_evidence or can_offer_subject_reference
             else None
         )
+    subject_reference = None
+    if (
+        can_offer_subject_reference
+        and event_support is not None
+        and subject_range is not None
+        and (review is None or review.reviewed_subject_reference_id is not None)
+    ):
+        draft, _, _, support = event_support
+        subject_reference = _controller_reference(
+            context, draft, support, subject_range, candidates
+        )
+        if subject_reference is not None:
+            candidates = (
+                ReviewCandidateIdentity(
+                    start=subject_range.start,
+                    end=subject_range.end,
+                    exact_text=subject_range.text,
+                    eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+                    alternatives=(),
+                    subject_role=True,
+                ),
+                *candidates,
+            )
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
     hold_reason = quotation_hold or (
@@ -665,6 +905,9 @@ def _build_event_review_packet(
         recipient_candidate=recipient,
         predicate_candidate=candidate_phrase,
         reviewed_predicate_phrase=review.predicate_phrase if review else None,
+        reviewed_object_title_id=review.reviewed_object_title_id if review else None,
+        subject_reference=subject_reference,
+        reviewed_subject_reference_id=review.reviewed_subject_reference_id if review else None,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         paragraph_node_id=paragraph.paragraph_node_id,
@@ -703,13 +946,32 @@ def _build_event_review_packet(
             )
         ),
         object_completion=object_completion,
+        object_title_option=(
+            derive_object_title_option(
+                event_id=event_id,
+                source_text=paragraph.text,
+                tokens=artifact.tokens,
+                selected_object_range=object_range,
+                trigger_span=(start_head, end_head),
+            )
+            if object_range is not None
+            and object_completion is None
+            and preview_hold is None
+            and inventory.exact_arguments is None
+            and recipient is None
+            and event.scope_prerequisite is None
+            else None
+        ),
         time_qualifier_start=time_range.start if time_range else None,
         time_qualifier_end=time_range.end if time_range else None,
         time_qualifier_text=time_range.text if time_range else None,
         candidates=candidates,
         accepted_identity_ids=accepted,
         scope_prerequisite=event.scope_prerequisite,
-        governed_action_evidence=governed_action,
+        governed_action_evidence=_governed_action_evidence(
+            context, object_range, event_support, candidates
+        ),
+        reporting_origin_evidence=_reporting_origin_evidence(context, event_support),
         required_decisions=(
             ()
             if event.scope_prerequisite is not None
@@ -815,7 +1077,24 @@ def record_review_decision(
                 now=now,
                 validate_renewal=_validate_quoted_renewal(context, packet, repository, now=now),
             )
-        return record_event_construction_decision(packet, decision, repository, now=now)
+
+        def validate_title_renewal(
+            prior: EventConstructionReview, _: EventConstructionReview
+        ) -> None:
+            assert context is not None and packet is not None
+            historical = _prior_untitled_proposal(context, packet, prior, repository, now=now)
+            if historical is not None and historical.review_status is not ReviewStatus.PENDING:
+                raise EventConstructionReviewError(
+                    "The earlier signing proposal is already closed."
+                )
+
+        return record_event_construction_decision(
+            packet,
+            decision,
+            repository,
+            now=now,
+            validate_renewal=validate_title_renewal if decision.object_title_choice_id else None,
+        )
 
 
 def _compose_review_packet(
@@ -921,6 +1200,17 @@ def recompose_reviewed_event(
                 artifact.source_text_sha256,
                 DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
             )
+        if (
+            review.reviewed_subject_reference_id is not None
+            and review.reviewed_subject_reference_id != subject_reference_choice_id(packet)
+        ):
+            raise EventConstructionReviewError(
+                "The reviewed subject reference no longer matches this Event."
+            )
+        title_predecessor = _title_predecessor_proposal(
+            context, packet, review, repository, now=now
+        )
+        packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
         record = _compose_review_packet(context, packet, review, repository, now=now)
         historical = _legacy_quote_proposal(review, repository)
         if historical is not None:
@@ -937,17 +1227,7 @@ def recompose_reviewed_event(
                 )
         if record.assertion is not None:
             if review.quoted_subject_value is None:
-                target = repository.get_evidence_target(review.statement_evidence_target_id)
-                if target is None or (
-                    target.text_view_id != packet.text_view_id
-                    or target.start_char != packet.node_start_char + packet.statement_start
-                    or target.end_char != packet.node_start_char + packet.statement_end
-                    or target.exact_text
-                    != packet.source_text[packet.statement_start : packet.statement_end]
-                ):
-                    raise EventConstructionReviewError(
-                        "The reviewed statement evidence does not match the current statement."
-                    )
+                _require_reviewed_statement(packet, review, repository)
             if review.additional_subjects or review.recipient:
                 bind_event_participants(packet, review, record.assertion, repository, now)
             elif review.subject_identity_id is not None:
@@ -955,7 +1235,7 @@ def recompose_reviewed_event(
                     packet, review.subjects[0], record.supporting_subject_span, repository
                 )
             proposal = _upsert_assertion_proposal(record.assertion, review, repository, now)
-            prior_proposal = historical[1] if historical is not None else None
+            prior_proposal = historical[1] if historical is not None else title_predecessor
             if prior_proposal is not None and prior_proposal.review_status is ReviewStatus.PENDING:
                 supersede_pending_proposed_change(
                     prior_proposal, proposal, now=now, ledger_repository=repository
@@ -963,6 +1243,112 @@ def recompose_reviewed_event(
     # The transaction commits the canonical proposal before the derived outcome.
     CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)
     return record
+
+
+def _require_reviewed_statement(
+    packet: EventReviewPacket, review: EventConstructionReview, repository: SQLiteLedgerRepository
+) -> None:
+    target = repository.get_evidence_target(review.statement_evidence_target_id)
+    if target is None or (
+        target.source_id != packet.source_id
+        or target.document_id != packet.document_id
+        or target.representation_id != packet.representation_id
+        or target.text_view_id != packet.text_view_id
+        or target.text_view_digest != packet.text_view_digest
+        or target.start_char != packet.node_start_char + packet.statement_start
+        or target.end_char != packet.node_start_char + packet.statement_end
+        or target.exact_text != packet.source_text[packet.statement_start : packet.statement_end]
+    ):
+        raise EventConstructionReviewError(
+            "The reviewed statement evidence does not match the current statement."
+        )
+
+
+def _prior_untitled_proposal(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    prior: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> ProposedChange | None:
+    _require_reviewed_statement(packet, prior, repository)
+    record = _compose_review_packet(context, packet, prior, repository, now=now)
+    assertion = record.assertion
+    if assertion is None:
+        raise EventConstructionReviewError("The earlier signing review cannot be replayed.")
+    matching = _source_assertion_proposals(assertion.id, prior, repository)
+    if len(matching) > 1:
+        raise EventConstructionReviewError("The earlier signing review has competing proposals.")
+    proposal = matching[0] if matching else None
+    if proposal is not None and (
+        proposal.proposed_json
+        != _proposal_payload(
+            assertion, prior, _statement_validation_attempt_id(prior.statement_evidence_target_id)
+        )
+    ):
+        raise EventConstructionReviewError("The earlier signing proposal differs from its review.")
+    return proposal
+
+
+def _title_predecessor_proposal(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> ProposedChange | None:
+    if review.reviewed_object_title_id is None:
+        return None
+    activity = repository.get_provenance_activity(review.provenance_activity_id)
+    if activity is None or activity.activity_type not in (
+        RECORD_EVENT_CONSTRUCTION_REVIEW,
+        RENEW_EVENT_OBJECT_TITLE,
+    ):
+        raise EventConstructionReviewError("The titled review has no replayable provenance.")
+    if activity.activity_type == RECORD_EVENT_CONSTRUCTION_REVIEW:
+        if activity.output_ids != (
+            review.id,
+            review.identity_occurrence_id,
+            review.evidence_target_id,
+        ):
+            raise EventConstructionReviewError("The titled review has invalid decision provenance.")
+        return None
+    if len(activity.input_ids) != 1 or activity.output_ids != (
+        review.id,
+        review.statement_evidence_target_id,
+    ):
+        raise EventConstructionReviewError("The titled review has invalid renewal provenance.")
+    prior = repository.get_event_construction_review(activity.input_ids[0])
+    if (
+        prior is None
+        or prior.reviewed_object_title_id is not None
+        or (prior.event_id, prior.ingestion_run_id, prior.token_artifact_sha256)
+        != (review.event_id, review.ingestion_run_id, review.token_artifact_sha256)
+        or (
+            prior.subjects,
+            prior.predicate,
+            prior.assertion_type,
+            prior.source_authority,
+            prior.attribution_basis,
+        )
+        != (
+            review.subjects,
+            review.predicate,
+            review.assertion_type,
+            review.source_authority,
+            review.attribution_basis,
+        )
+    ):
+        raise EventConstructionReviewError("The titled review has no matching earlier decision.")
+    proposal = _prior_untitled_proposal(context, packet, prior, repository, now=now)
+    if proposal is not None and proposal.review_status not in (
+        ReviewStatus.PENDING,
+        ReviewStatus.SUPERSEDED,
+    ):
+        raise EventConstructionReviewError("The earlier signing proposal is already closed.")
+    return proposal
 
 
 def _proposal_payload(
@@ -1241,6 +1627,16 @@ def _validate_lexical_event_scope(
         )
 
 
+def _source_assertion_proposals(
+    assertion_id: str, review: EventConstructionReview, repository: AssertionProposalLedger
+) -> tuple[ProposedChange, ...]:
+    return tuple(
+        prior
+        for prior in repository.list_proposed_changes_for_stable_labels((assertion_id,))
+        if (prior.source_id, prior.document_id) == (review.source_id, review.document_id)
+    )
+
+
 def _upsert_assertion_proposal(
     assertion: Assertion,
     review: EventConstructionReview,
@@ -1282,12 +1678,8 @@ def _upsert_assertion_proposal(
             )
         return existing
     # Renewing a legacy review can yield exactly the same evidence-backed proposal.
-    for prior in repository.list_proposed_changes_for_stable_labels((assertion.id,)):
-        if (
-            prior.source_id == review.source_id
-            and prior.document_id == review.document_id
-            and prior.proposed_json == payload
-        ):
+    for prior in _source_assertion_proposals(assertion.id, review, repository):
+        if prior.proposed_json == payload:
             return prior
     proposal = ProposedChange(
         id=proposal_id,

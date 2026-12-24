@@ -82,6 +82,114 @@ def test_reporting_verb_complement_keeps_stated_content_in_complement() -> None:
     assert result.governed_complement.text == "Anthropic ran a sophisticated regulatory strategy"
 
 
+_OBLIQUE_SOURCE = "[7] According to Beacon Wire, the council may not open the depot."
+_OBLIQUE_TOKENS: _Tokens = (
+    ("[", "[", "PUNCT", "punct", "t2", "s1"),
+    ("7", "7", "NUM", "discourse", "t13", "s1"),
+    ("]", "]", "PUNCT", "punct", "t2", "s1"),
+    ("According", "accord", "VERB", "case", "t7", "s1"),
+    ("to", "to", "ADP", "fixed", "t4", "s1"),
+    ("Beacon", "beacon", "PROPN", "compound", "t7", "s1"),
+    ("Wire", "wire", "PROPN", "obl", "t13", "s1"),
+    (",", ",", "PUNCT", "punct", "t7", "s1"),
+    ("the", "the", "DET", "det", "t10", "s1"),
+    ("council", "council", "NOUN", "nsubj", "t13", "s1"),
+    ("may", "may", "AUX", "aux", "t13", "s1"),
+    ("not", "not", "PART", "advmod", "t13", "s1"),
+    ("open", "open", "VERB", "root", None, "s1"),
+    ("the", "the", "DET", "det", "t15", "s1"),
+    ("depot", "depot", "NOUN", "obj", "t13", "s1"),
+    (".", ".", "PUNCT", "punct", "t13", "s1"),
+)
+
+
+@pytest.mark.parametrize("with_citation", (True, False))
+def test_named_oblique_preserves_origin_negation_and_modality(with_citation: bool) -> None:
+    source, tokens = _OBLIQUE_SOURCE, _OBLIQUE_TOKENS
+    if not with_citation:
+        source = source.removeprefix("[7] ")
+        tokens = tuple(
+            (text, lemma, pos, role, f"t{int(parent[1:]) - 3}" if parent else None, sentence)
+            for text, lemma, pos, role, parent, sentence in tokens[3:]
+        )
+    result = _split(source, tokens, "open", "open")
+    assert result.status is TriggerScopeStatus.COMPLETE
+    assert result.reporting_origin is not None and result.reporting_origin.text == "Beacon Wire"
+    assert result.reporting_carrier is not None
+    assert result.reporting_carrier.text == "According to Beacon Wire"
+    assert result.governed_complement is not None
+    assert result.governed_complement.text == "the council may not open the depot."
+
+
+def test_named_oblique_keeps_quotation_boundaries() -> None:
+    source = "According to Beacon, ?Nora may not leave.?"
+    tokens: _Tokens = (
+        ("According", "accord", "VERB", "case", "t3", "s1"),
+        ("to", "to", "ADP", "fixed", "t1", "s1"),
+        ("Beacon", "beacon", "PROPN", "obl", "t9", "s1"),
+        (",", ",", "PUNCT", "punct", "t9", "s1"),
+        ("?", "?", "PUNCT", "punct", "t9", "s1"),
+        ("Nora", "nora", "PROPN", "nsubj", "t9", "s1"),
+        ("may", "may", "AUX", "aux", "t9", "s1"),
+        ("not", "not", "PART", "advmod", "t9", "s1"),
+        ("leave", "leave", "VERB", "root", None, "s1"),
+        (".", ".", "PUNCT", "punct", "t9", "s1"),
+        ("?", "?", "PUNCT", "punct", "t9", "s1"),
+    )
+    result = _split(source, tokens, "leave", "leave")
+    assert result.governed_complement is not None
+    assert result.governed_complement.text == "?Nora may not leave.?"
+
+
+def test_named_oblique_must_attach_to_selected_predicate() -> None:
+    tokens = list(_OBLIQUE_TOKENS)
+    text, lemma, pos, relation, _, sentence = tokens[6]
+    tokens[6] = (text, lemma, pos, relation, "t10", sentence)
+    result = _split(_OBLIQUE_SOURCE, tuple(tokens), "open", "open")
+    assert result.status is TriggerScopeStatus.HELD
+
+
+def test_competing_named_obliques_hold_instead_of_choosing_an_origin() -> None:
+    source = "According to Beacon, according to Herald, Nora may act."
+    tokens: _Tokens = (
+        ("According", "accord", "VERB", "case", "t3", "s1"),
+        ("to", "to", "ADP", "fixed", "t1", "s1"),
+        ("Beacon", "beacon", "PROPN", "obl", "t11", "s1"),
+        (",", ",", "PUNCT", "punct", "t3", "s1"),
+        ("according", "accord", "VERB", "case", "t7", "s1"),
+        ("to", "to", "ADP", "fixed", "t5", "s1"),
+        ("Herald", "herald", "PROPN", "obl", "t11", "s1"),
+        (",", ",", "PUNCT", "punct", "t7", "s1"),
+        ("Nora", "nora", "PROPN", "nsubj", "t11", "s1"),
+        ("may", "may", "AUX", "aux", "t11", "s1"),
+        ("act", "act", "VERB", "root", None, "s1"),
+        (".", ".", "PUNCT", "punct", "t11", "s1"),
+    )
+    result = _split(source, tokens, "act", "act")
+    assert result.status is TriggerScopeStatus.HELD
+    assert result.hold_reason is TriggerScopeHoldReason.REPORTING_PREDICATE_AMBIGUOUS
+    assert result.reporting_origin is None
+
+
+def test_interposed_origin_does_not_drop_preceding_modal_or_negative() -> None:
+    source = "Nora may not, according to Beacon, act."
+    tokens: _Tokens = (
+        ("Nora", "nora", "PROPN", "nsubj", "t9", "s1"),
+        ("may", "may", "AUX", "aux", "t9", "s1"),
+        ("not", "not", "PART", "advmod", "t9", "s1"),
+        (",", ",", "PUNCT", "punct", "t9", "s1"),
+        ("according", "accord", "VERB", "case", "t7", "s1"),
+        ("to", "to", "ADP", "fixed", "t5", "s1"),
+        ("Beacon", "beacon", "PROPN", "obl", "t9", "s1"),
+        (",", ",", "PUNCT", "punct", "t7", "s1"),
+        ("act", "act", "VERB", "root", None, "s1"),
+        (".", ".", "PUNCT", "punct", "t9", "s1"),
+    )
+    result = _split(source, tokens, "act", "act")
+    assert result.status is TriggerScopeStatus.HELD
+    assert result.reporting_origin is None and result.governed_complement is None
+
+
 def test_governed_complement_without_reporting_clause_is_held() -> None:
     result = _split(_HELD_SOURCE, _HELD_TOKENS, "chastised", "chastised")
     assert result.status is TriggerScopeStatus.HELD

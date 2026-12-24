@@ -5,6 +5,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from docling_core.types.doc.base import BoundingBox
+from docling_core.types.doc.common.reference import ProvenanceItem, RefItem
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.items.table.table_data import RichTableCell, TableData
+from docling_core.types.doc.labels import DocItemLabel
 from kotekomi_adapters import (
     DoclingPdfParser,
     DoclingPdfParserConfig,
@@ -13,8 +19,12 @@ from kotekomi_adapters import (
     sqlite_ledger_transaction,
 )
 from kotekomi_adapters.docling_pdf_parser import (
+    _layout_items_from_document,
     _NativeTableLayout,
+    _PageGeometry,
     _recovered_column_header_indexes,
+    _table_layout_from_document,
+    build_docling_representation_bundle,
 )
 from kotekomi_application import (
     BuildIdentity,
@@ -421,6 +431,83 @@ def test_nist_table_continuation_is_one_logical_table_with_three_page_fragments(
         if cell.row_index == 1 and cell.column_index == 0
     )
     assert page_two_first_data_cell.column_header_cell_ids
+
+
+@pytest.mark.parametrize("invalid_reference", [False, True])
+def test_docling_reference_backed_table_preserves_text_without_inventing_grid(
+    invalid_reference: bool,
+) -> None:
+    document = DoclingDocument(name="reference-backed content")
+    table = document.add_table(
+        data=TableData(num_rows=1, num_cols=1),
+        prov=ProvenanceItem(page_no=1, charspan=(0, 0), bbox=BoundingBox(l=30, t=20, r=130, b=90)),
+    )
+    group = document.add_group(name="content", parent=table)
+    for text, top in (("First source line", 30), ("Second source line", 55)):
+        document.add_text(
+            label=DocItemLabel.TEXT,
+            text=text,
+            parent=group,
+            prov=ProvenanceItem(
+                page_no=1,
+                charspan=(0, len(text)),
+                bbox=BoundingBox(l=40, t=top, r=120, b=top + 8),
+            ),
+        )
+    document.add_table_cell(
+        table,
+        RichTableCell(
+            text="",
+            start_row_offset_idx=0,
+            end_row_offset_idx=1,
+            start_col_offset_idx=0,
+            end_col_offset_idx=1,
+            ref=group.get_ref(),
+        ),
+    )
+    geometry = (_PageGeometry(page_number=1, width=200, height=200, rotation=0),)
+    if invalid_reference:
+        cell = table.data.table_cells[0]
+        assert isinstance(cell, RichTableCell)
+        cell.ref = RefItem.model_validate({"$ref": "#/groups/999"})
+        with pytest.raises(ValueError, match="unresolved"):
+            _table_layout_from_document(document, geometry, excluded_pages=frozenset())
+        return
+
+    table_items, table_fragments, reference_groups = _table_layout_from_document(
+        document, geometry, excluded_pages=frozenset()
+    )
+    assert not table_items
+    bundle = build_docling_representation_bundle(
+        parse_input=PdfParseInput(
+            document=Document(
+                id="doc_reference_group", source_id="src_reference_group", content_sha256=RAW_DIGEST
+            ),
+            raw_bytes=RAW_PDF,
+            policy_id="born_digital_layout_v1",
+            processing_task_fingerprint_id="ptf_reference_group",
+            parsed_at=NOW,
+        ),
+        page_geometry=geometry,
+        layout_items=_layout_items_from_document(document, geometry),
+        parser_version="test",
+        config=DoclingPdfParserConfig(),
+        table_fragments=table_fragments,
+        reference_table_groups=reference_groups,
+    )
+    assert not (bundle.tables or bundle.table_fragments or bundle.table_cells or bundle.table_rows)
+    first, second = (node for node in bundle.nodes if node.node_type == "paragraph")
+    assert (_node_text(bundle, first.id), _node_text(bundle, second.id)) == (
+        "First source line",
+        "Second source line",
+    )
+    (group_region,) = set(region.id for region in bundle.source_regions) - {
+        *first.source_region_ids,
+        *second.source_region_ids,
+    }
+    assert bundle.quality_report.metric_values["unavailable_table_grids"] == [
+        {"source_region_ids": [group_region], "member_node_ids": [first.id, second.id]}
+    ]
 
 
 def test_unmatched_adjacent_table_rows_do_not_promote_column_headers() -> None:

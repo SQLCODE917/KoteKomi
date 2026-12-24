@@ -91,6 +91,7 @@ from kotekomi_application import (
     HybridPreviewStatus,
     HybridReferencePreviewCommand,
     HybridStageId,
+    IngestionRunClock,
     IngestionRunIdFactory,
     IngestionSummary,
     InspectIngestionInput,
@@ -1491,6 +1492,14 @@ def build_parser() -> argparse.ArgumentParser:
             "actor or organization, and new:<name> or existing:<id>."
         ),
     )
+    decide_parser.add_argument(
+        "--object-title-choice",
+        help="Attach the exact quoted title by its choice ID from the current Event packet.",
+    )
+    decide_parser.add_argument(
+        "--subject-reference-choice",
+        help="Review this Event's exact subject using the source-bound choice ID from its packet.",
+    )
     decide_parser.add_argument("--predicate", required=True)
     decide_parser.add_argument(
         "--assertion-type",
@@ -2566,6 +2575,7 @@ def run_user_ingestion(
         print("The requested path must identify a file.", file=err)
         return UserIngestionResult(2)
 
+    clock = UtcIngestionRunClock()
     try:
         with sqlite_ledger_transaction(config.ledger_path) as repository:
             run = start_ingestion_run(
@@ -2580,7 +2590,7 @@ def run_user_ingestion(
                     if ingestion_run_id_factory is None
                     else ingestion_run_id_factory
                 ),
-                clock=UtcIngestionRunClock(),
+                clock=clock,
             )
     except (OSError, ValueError):
         print("Unable to start the ingestion run.", file=err)
@@ -2595,6 +2605,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.ARCHIVE,
             failure_code=IngestionFailureCode.ARCHIVE_INITIALIZATION_FAILED,
             safe_failure_message="Unable to initialize the local Archive.",
@@ -2605,6 +2616,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.UNSUPPORTED_FILE_TYPE,
             safe_failure_message="The deposited file type is not supported.",
@@ -2616,6 +2628,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.SOURCE_URL_INVALID,
             safe_failure_message="The Source URL must be an absolute HTTPS URL.",
@@ -2627,6 +2640,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.FILE_NOT_FOUND,
             safe_failure_message="The requested deposited file was not found.",
@@ -2637,6 +2651,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited file could not be read.",
@@ -2682,6 +2697,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited source could not be captured.",
@@ -2706,6 +2722,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
             failure_code=(
                 IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
@@ -2733,6 +2750,7 @@ def run_user_ingestion(
                 ledger_path=config.ledger_path,
                 stderr=err,
                 run=run,
+                clock=clock,
                 failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
                 failure_code=IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED,
                 safe_failure_message="The deposited PDF representation is incomplete.",
@@ -2754,6 +2772,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited source did not produce a capture result.",
@@ -2776,6 +2795,7 @@ def run_user_ingestion(
             ),
             config=config,
             archive=archive_store,
+            clock=clock,
             progress=(
                 paragraph_progress
                 if paragraph_progress is not None
@@ -2791,6 +2811,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
             failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
             safe_failure_message=(
@@ -3628,6 +3649,7 @@ def _record_user_ingestion_error(
     ledger_path: Path,
     stderr: TextIO | None = None,
     run: IngestionRun,
+    clock: IngestionRunClock,
     failure_stage: IngestionFailureStage,
     failure_code: IngestionFailureCode,
     safe_failure_message: str,
@@ -3637,6 +3659,8 @@ def _record_user_ingestion_error(
     representation_id: str | None = None,
     provenance_activity_id: str | None = None,
 ) -> UserIngestionResult:
+    err = sys.stderr if stderr is None else stderr
+    print(safe_failure_message, file=err)
     try:
         with sqlite_ledger_transaction(ledger_path) as repository:
             persisted = complete_ingestion_run_as_error(
@@ -3652,15 +3676,15 @@ def _record_user_ingestion_error(
                     provenance_activity_id=provenance_activity_id,
                 ),
                 repository=repository,
-                clock=UtcIngestionRunClock(),
+                clock=clock,
             )
-    except (OSError, ValueError):
+    except (OSError, sqlite3.Error, ValueError) as error:
         print(
-            "Unable to persist the ingestion failure.",
-            file=sys.stderr if stderr is None else stderr,
+            f"Unable to persist the ingestion failure ({type(error).__name__}). "
+            "The run may still be recorded as running.",
+            file=err,
         )
         return UserIngestionResult(1, run=run)
-    print(safe_failure_message, file=sys.stderr if stderr is None else stderr)
     return UserIngestionResult(1, run=persisted)
 
 
@@ -5011,6 +5035,10 @@ def _review_event_packet(args: argparse.Namespace) -> int:
     """Print one ingested Event's review packet."""
     from kotekomi_adapters.wikidata_candidates import read_wikidata_snapshot
     from kotekomi_application import EventConstructionReviewError
+    from kotekomi_application.event_construction_review import (
+        object_title_choice_id,
+        subject_reference_choice_id,
+    )
 
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 
@@ -5106,6 +5134,36 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "end": packet.object_end,
             "text": packet.object_text,
         },
+        **(
+            {
+                "object_title_option": {
+                    "choice_id": object_title_choice_id(packet),
+                    **packet.object_title_option.model_dump(mode="json"),
+                }
+            }
+            if packet.object_title_option is not None
+            else {}
+        ),
+        **(
+            {"reviewed_object_title_id": packet.reviewed_object_title_id}
+            if packet.reviewed_object_title_id
+            else {}
+        ),
+        **(
+            {
+                "subject_reference_option": {
+                    "choice_id": subject_reference_choice_id(packet),
+                    **packet.subject_reference.model_dump(mode="json"),
+                }
+            }
+            if packet.subject_reference is not None
+            else {}
+        ),
+        **(
+            {"reviewed_subject_reference_id": packet.reviewed_subject_reference_id}
+            if packet.reviewed_subject_reference_id
+            else {}
+        ),
         "time_qualifier": {
             "start": packet.time_qualifier_start,
             "end": packet.time_qualifier_end,
@@ -5141,6 +5199,11 @@ def _review_event_packet(args: argparse.Namespace) -> int:
         **(
             {"governed_action_evidence": packet.governed_action_evidence.model_dump(mode="json")}
             if packet.governed_action_evidence is not None
+            else {}
+        ),
+        **(
+            {"reporting_origin_evidence": packet.reporting_origin_evidence.model_dump(mode="json")}
+            if packet.reporting_origin_evidence is not None
             else {}
         ),
         "existing_review_id": packet.existing_review_id,
@@ -5179,6 +5242,8 @@ def _choose_event_review_decision(
             or args.identity_kind is not None
             or args.also_subject
             or args.recipient
+            or args.object_title_choice is not None
+            or args.subject_reference_choice is not None
             or args.attribution_basis != "quoted_statement"
         ):
             raise EventConstructionReviewError(
@@ -5234,6 +5299,8 @@ def _choose_event_review_decision(
     return EventConstructionDecisionInput(
         **asdict(first),
         additional_subjects=tuple(additional),
+        object_title_choice_id=args.object_title_choice,
+        subject_reference_choice_id=args.subject_reference_choice,
         recipient=participant(args.recipient[0]) if args.recipient else None,
         predicate=args.predicate,
         assertion_type=AssertionType(args.assertion_type),
@@ -5279,6 +5346,16 @@ def _review_decide(args: argparse.Namespace) -> int:
                 **(
                     {"recipient": review.recipient.model_dump(mode="json")}
                     if review.recipient
+                    else {}
+                ),
+                **(
+                    {"reviewed_object_title_id": review.reviewed_object_title_id}
+                    if review.reviewed_object_title_id
+                    else {}
+                ),
+                **(
+                    {"reviewed_subject_reference_id": review.reviewed_subject_reference_id}
+                    if args.subject_reference_choice is not None
                     else {}
                 ),
                 "predicate": review.predicate,

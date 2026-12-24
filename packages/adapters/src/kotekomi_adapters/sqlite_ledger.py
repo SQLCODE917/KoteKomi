@@ -1807,7 +1807,11 @@ class SQLiteLedgerRepository:
         # An explicit renewal leaves the legacy review available by ID.
         return max(
             matches,
-            key=lambda review: (review.token_artifact_sha256 is not None, review.id),
+            key=lambda review: (
+                review.reviewed_object_title_id is not None,
+                review.token_artifact_sha256 is not None,
+                review.id,
+            ),
             default=None,
         )
 

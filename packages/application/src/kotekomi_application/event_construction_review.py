@@ -11,9 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from kotekomi_domain import (
     AssertionType,
@@ -31,7 +31,7 @@ from kotekomi_domain.models import (
     ReviewedRecipient,
     complete_action_predicate,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.coordinated_subjects import SubjectMember
@@ -39,7 +39,12 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     ObjectContentCompletion,
 )
+from kotekomi_application.event_entity_connections import (
+    EventEntityCandidateSelection,
+    EventEntityDenotationRule,
+)
 from kotekomi_application.evidence_targets import ensure_evidence_target
+from kotekomi_application.hybrid_document_references import ReferenceSpan
 from kotekomi_application.hybrid_event_semantics import EventScopePrerequisite
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
@@ -52,6 +57,9 @@ from kotekomi_application.multiword_predicates import reviewed_action_span
 from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
+
+if TYPE_CHECKING:
+    from kotekomi_application.ingestion_inspection import ParagraphInput
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
 
@@ -80,6 +88,67 @@ class ReviewCandidateIdentity(IngestedGroundingCandidate):
         return label or self.exact_text
 
 
+class ControllerReferenceEvidence(BaseModel):
+    """A resolved source reference, with no authority to accept an identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    reference_decision_id: Annotated[str, Field(pattern=r"^rfd_[a-f0-9]{24}$")]
+    denotation_decision_id: Annotated[str, Field(pattern=r"^edd_[a-f0-9]{24}$")]
+    antecedent: ReferenceSpan
+    identity_status: Literal["unverified"] = "unverified"
+
+
+def controller_reference_evidence(
+    selection: EventEntityCandidateSelection,
+    paragraph: ParagraphInput,
+    text_view_id: str,
+    support: SourceRange,
+    controller: SourceRange,
+    candidates: tuple[IngestedGroundingCandidate, ...],
+) -> ControllerReferenceEvidence | None:
+    """Keep a unique resolved controller's exact independently grounded antecedent."""
+    matches = tuple(
+        mention
+        for mention in selection.mentions
+        if (
+            support.start + mention.source_span.start,
+            support.start + mention.source_span.end,
+            mention.source_span.text,
+        )
+        == (controller.start, controller.end, controller.text)
+    )
+    if len(matches) != 1:
+        return None
+    (mention,) = matches
+    antecedent = mention.resolved_antecedent_span
+    reference_id = mention.source_span.reference_decision_id
+    if antecedent is None or reference_id is None:
+        return None
+    start = antecedent.start_char - paragraph.node_start_char
+    end = antecedent.end_char - paragraph.node_start_char
+    if (
+        antecedent.representation_id != paragraph.representation_id
+        or antecedent.node_id != paragraph.paragraph_node_id
+        or antecedent.text_view_id != text_view_id
+        or not 0 <= start < end <= controller.start
+        or paragraph.text[start:end] != antecedent.text
+        or sum((c.start, c.end, c.exact_text) == (start, end, antecedent.text) for c in candidates)
+        != 1
+    ):
+        return None
+    decision = next(
+        item for item in selection.denotation_decisions if item.id == mention.denotation_decision_id
+    )
+    if decision.rule_id is not EventEntityDenotationRule.RESOLVED_REFERENCE:
+        return None
+    return ControllerReferenceEvidence(
+        reference_decision_id=reference_id,
+        denotation_decision_id=decision.id,
+        antecedent=antecedent,
+    )
+
+
 class GovernedActionEvidence(BaseModel):
     """Source evidence for review of a governed action with unresolved scope."""
 
@@ -89,6 +158,28 @@ class GovernedActionEvidence(BaseModel):
     support_evidence_target_id: str
     controller: SourceRange
     governing_clause: SourceRange
+    support: SourceRange
+    controller_reference: ControllerReferenceEvidence | None = Field(
+        default=None, exclude_if=lambda reference: reference is None
+    )
+
+
+class ReportingOriginEvidence(BaseModel):
+    """Exact reporting origin and governed source wording for operator review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    split_id: str
+    source_segment_id: str
+    source_text_sha256: str
+    linguistic_trace_id: str
+    support_evidence_target_id: str
+    mention_candidate_id: str
+    mention_interpretation_id: str
+    identity_status: Literal["unverified"] = "unverified"
+    origin: SourceRange
+    carrier: SourceRange
+    governed_clause: SourceRange
     support: SourceRange
 
 
@@ -126,6 +217,10 @@ class EventReviewPacket:
     existing_review_id: str | None
     evidence_target_id: str | None
     object_completion: ObjectContentCompletion | None = None
+    object_title_option: ObjectContentCompletion | None = None
+    reviewed_object_title_id: str | None = None
+    subject_reference: ControllerReferenceEvidence | None = None
+    reviewed_subject_reference_id: str | None = None
     time_qualifier_start: int | None = None
     time_qualifier_end: int | None = None
     time_qualifier_text: str | None = None
@@ -139,6 +234,7 @@ class EventReviewPacket:
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
     scope_prerequisite: EventScopePrerequisite | None = None
     governed_action_evidence: GovernedActionEvidence | None = None
+    reporting_origin_evidence: ReportingOriginEvidence | None = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -187,6 +283,71 @@ class EventReviewPacket:
         ]
 
 
+def subject_reference_choice_id(packet: EventReviewPacket) -> str | None:
+    """Bind the independent antecedent proof to this Event's own exact subject."""
+    option = packet.subject_reference
+    if option is None:
+        return None
+    payload = (
+        packet.event_id,
+        packet.ingestion_run_id,
+        packet.source_id,
+        packet.representation_id,
+        packet.text_view_id,
+        packet.text_view_digest,
+        packet.source_text_sha256,
+        packet.token_artifact_sha256,
+        packet.subject_start,
+        packet.subject_end,
+        packet.subject_text,
+        option.model_dump(mode="json"),
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def object_title_choice_id(packet: EventReviewPacket) -> str | None:
+    """Bind the offered quote and completed statement to this exact analysis and source."""
+    option = packet.object_title_option
+    if option is None:
+        return None
+    payload = (
+        packet.event_id,
+        packet.ingestion_run_id,
+        packet.source_id,
+        packet.representation_id,
+        packet.text_view_id,
+        packet.text_view_digest,
+        packet.source_text_sha256,
+        packet.token_artifact_sha256,
+        packet.statement_start,
+        packet.statement_end,
+        option.model_dump(mode="json"),
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def apply_reviewed_object_title(
+    packet: EventReviewPacket, choice_id: str | None
+) -> EventReviewPacket:
+    """Expand roles and support only for the expressly selected exact choice."""
+    if choice_id is None:
+        return packet
+    option = packet.object_title_option
+    if option is None or choice_id != object_title_choice_id(packet):
+        raise EventConstructionReviewError(
+            "The selected title does not match this Event's exact offer."
+        )
+    completed = option.completed_range
+    return replace(
+        packet,
+        object_start=completed.start,
+        object_end=completed.end,
+        object_text=completed.text,
+        object_completion=option,
+        statement_end=max(packet.statement_end, completed.end),
+    )
+
+
 def packet_source_digest(packet: EventReviewPacket) -> str:
     """Return the digest of the exact source text the packet displays."""
     return hashlib.sha256(packet.source_text.encode()).hexdigest()
@@ -199,6 +360,25 @@ def _check_span(packet: EventReviewPacket, start: int, end: int, text: str) -> N
         raise EventConstructionReviewError("A displayed span does not match the source text.")
 
 
+def _check_controller_antecedent(
+    packet: EventReviewPacket, reference: ControllerReferenceEvidence, controller_start: int
+) -> tuple[int, int]:
+    antecedent = reference.antecedent
+    start = antecedent.start_char - packet.node_start_char
+    end = antecedent.end_char - packet.node_start_char
+    if (
+        antecedent.representation_id != packet.representation_id
+        or antecedent.node_id != packet.paragraph_node_id
+        or antecedent.text_view_id != packet.text_view_id
+        or not 0 <= start < end <= controller_start
+    ):
+        raise EventConstructionReviewError(
+            "Controller reference differs from its Event source occurrence."
+        )
+    _check_span(packet, start, end, antecedent.text)
+    return start, end
+
+
 def validate_packet_bindings(packet: EventReviewPacket) -> None:
     """Reject a packet whose displayed content does not match its bindings."""
     if packet_source_digest(packet) != packet.source_text_sha256:
@@ -209,6 +389,31 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         packet.trigger_end,
         packet.source_text[packet.trigger_start : packet.trigger_end],
     )
+    if packet.reporting_origin_evidence is not None:
+        reporting = packet.reporting_origin_evidence
+        origin, carrier, clause, support = (
+            reporting.origin,
+            reporting.carrier,
+            reporting.governed_clause,
+            reporting.support,
+        )
+        if hashlib.sha256(
+            support.text.encode()
+        ).hexdigest() != reporting.source_text_sha256 or not (
+            support.start
+            <= carrier.start
+            <= origin.start
+            < origin.end
+            <= carrier.end
+            <= clause.start
+            <= packet.trigger_start
+            < packet.trigger_end
+            <= clause.end
+            <= support.end
+        ):
+            raise EventConstructionReviewError("Reporting origin evidence differs from its Event.")
+        for span in (origin, carrier, clause, support):
+            _check_span(packet, span.start, span.end, span.text)
     if packet.governed_action_evidence is not None:
         evidence = packet.governed_action_evidence
         scope = packet.scope_prerequisite
@@ -236,6 +441,25 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
             )
         for span in (controller, clause, support):
             _check_span(packet, span.start, span.end, span.text)
+        if evidence.controller_reference is not None:
+            _check_controller_antecedent(packet, evidence.controller_reference, controller.start)
+    if packet.subject_reference is not None:
+        if (
+            packet.scope_prerequisite is not None
+            or packet.subject_start is None
+            or packet.subject_text is None
+        ):
+            raise EventConstructionReviewError(
+                "A subject reference requires an exact governing subject."
+            )
+        reference = packet.subject_reference
+        start, end = _check_controller_antecedent(packet, reference, packet.subject_start)
+        grounding = packet.select_candidate(reference.antecedent.text, start)
+        controller = packet.select_candidate(packet.subject_text, packet.subject_start)
+        if grounding.end != end or not controller.subject_role or controller.alternatives:
+            raise EventConstructionReviewError(
+                "A subject reference requires independently grounded evidence."
+            )
     if packet.subject_start is not None and packet.subject_end is not None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")
@@ -392,6 +616,8 @@ class EventConstructionDecisionInput(ParticipantDecision):
     reviewer: str
     additional_subjects: tuple[ParticipantDecision, ...] = ()
     recipient: ParticipantDecision | None = None
+    object_title_choice_id: str | None = None
+    subject_reference_choice_id: str | None = None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -421,6 +647,16 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             **(
                 {"recipient": payload_for(decision.recipient), "object": packet.object_text}
                 if decision.recipient
+                else {}
+            ),
+            **(
+                {"reviewed_object_title_id": decision.object_title_choice_id}
+                if decision.object_title_choice_id
+                else {}
+            ),
+            **(
+                {"reviewed_subject_reference_id": decision.subject_reference_choice_id}
+                if decision.subject_reference_choice_id is not None
                 else {}
             ),
             "predicate": decision.predicate,
@@ -492,7 +728,9 @@ def _save_packet_evidence(
     return target
 
 
+RECORD_EVENT_CONSTRUCTION_REVIEW = "record_event_construction_review"
 RENEW_EVENT_CONSTRUCTION_REVIEW = "renew_event_construction_review"
+RENEW_EVENT_OBJECT_TITLE = "renew_event_object_title"
 type RenewalValidator = Callable[[EventConstructionReview, EventConstructionReview], None]
 
 
@@ -504,6 +742,8 @@ def bind_review_decision(
     *,
     now: datetime,
     validate_renewal: RenewalValidator | None = None,
+    title_choice_id: str | None = None,
+    untitled_decision_digest: str | None = None,
 ) -> tuple[str, EventConstructionReview | None]:
     """Bind a decision to analysis, or explicitly renew the same legacy decision."""
     digest = hashlib.sha256(
@@ -517,9 +757,24 @@ def bind_review_decision(
         and prior.token_artifact_sha256 == packet.token_artifact_sha256
     ):
         return digest, prior
+    title_refinement = (
+        title_choice_id is not None
+        and untitled_decision_digest is not None
+        and prior.reviewed_object_title_id is None
+        and prior.token_artifact_sha256 == packet.token_artifact_sha256
+        and prior.decision_sha256
+        == hashlib.sha256(
+            f"event_construction_analysis_v1:{untitled_decision_digest}:{packet.token_artifact_sha256}".encode()
+        ).hexdigest()
+        and validate_renewal is not None
+    )
+    historical_rebind = (
+        title_choice_id is None
+        and prior.token_artifact_sha256 is None
+        and prior.decision_sha256 == decision_digest
+    )
     if (
-        prior.token_artifact_sha256 is not None
-        or prior.decision_sha256 != decision_digest
+        not (title_refinement or historical_rebind)
         or prior.ingestion_run_id != packet.ingestion_run_id
         or prior.paragraph_node_id != packet.paragraph_node_id
         or prior.representation_id != packet.representation_id
@@ -539,6 +794,7 @@ def bind_review_decision(
             "id": "ecr_" + digest[:24],
             "token_artifact_sha256": packet.token_artifact_sha256,
             "statement_evidence_target_id": statement.id,
+            "reviewed_object_title_id": title_choice_id,
             "decision_sha256": digest,
             "provenance_activity_id": "prv_" + digest[:24],
             "reviewer": reviewer,
@@ -552,7 +808,9 @@ def bind_review_decision(
     repository.save_provenance_activity(
         ProvenanceActivity(
             id=review.provenance_activity_id,
-            activity_type=RENEW_EVENT_CONSTRUCTION_REVIEW,
+            activity_type=RENEW_EVENT_OBJECT_TITLE
+            if title_refinement
+            else RENEW_EVENT_CONSTRUCTION_REVIEW,
             agent=reviewer,
             input_ids=(prior.id,),
             output_ids=(review.id, statement.id),
@@ -569,6 +827,7 @@ def record_event_construction_decision(
     repository: EventConstructionReviewLedger,
     *,
     now: datetime,
+    validate_renewal: RenewalValidator | None = None,
 ) -> EventConstructionReview:
     """Validate reviewed decisions and commit the accepted prerequisites.
 
@@ -603,7 +862,7 @@ def record_event_construction_decision(
             raise EventConstructionReviewError("Select an exact subject for the complete action.")
         if packet.subject_name_start is not None and not candidate.subject_role:
             raise EventConstructionReviewError(
-                "Select the complete subject name with or without its honorific."
+                "Select the complete subject name with or without its title."
             )
         if packet.subject_members and not packet.subject_members[index].matches(
             candidate.start, candidate.end
@@ -631,8 +890,55 @@ def record_event_construction_decision(
             )
         choices = (*choices, recipient)
         candidates.append(candidate)
+    if packet.subject_reference is not None or decision.subject_reference_choice_id is not None:
+        choice_id = subject_reference_choice_id(packet)
+        if choice_id is None or decision.subject_reference_choice_id != choice_id:
+            raise EventConstructionReviewError(
+                "Select this Event's exact subject reference choice."
+            )
+        if (
+            len(choices) != 1
+            or (candidates[0].start, candidates[0].end, candidates[0].exact_text)
+            != (packet.subject_start, packet.subject_end, packet.subject_text)
+            or not candidates[0].subject_role
+            or decision.predicate
+            not in (
+                packet.relation_label,
+                packet.source_text[packet.trigger_start : packet.trigger_end],
+            )
+            or decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        ):
+            raise EventConstructionReviewError(
+                "Review the exact governed Event's subject and action."
+            )
+    decision_digest = decision_sha256(packet, decision)
+    untitled_digest = None
+    if decision.object_title_choice_id is not None:
+        if (
+            not candidates[0].subject_role
+            or decision.predicate
+            not in (
+                packet.relation_label,
+                packet.source_text[packet.trigger_start : packet.trigger_end],
+            )
+            or decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        ):
+            raise EventConstructionReviewError(
+                "Choose the signing Event's exact subject and action."
+            )
+        untitled_digest = decision_sha256(packet, replace(decision, object_title_choice_id=None))
+        packet = apply_reviewed_object_title(packet, decision.object_title_choice_id)
     digest, existing = bind_review_decision(
-        packet, decision_sha256(packet, decision), decision.reviewer, repository, now=now
+        packet,
+        decision_digest,
+        decision.reviewer,
+        repository,
+        now=now,
+        validate_renewal=validate_renewal,
+        title_choice_id=decision.object_title_choice_id,
+        untitled_decision_digest=untitled_digest,
     )
     if existing is not None:
         return existing
@@ -694,6 +1000,8 @@ def record_event_construction_decision(
         document_id=packet.document_id,
         evidence_target_id=occurrence.evidence_target_id,
         statement_evidence_target_id=statement_target.id,
+        reviewed_object_title_id=decision.object_title_choice_id,
+        reviewed_subject_reference_id=decision.subject_reference_choice_id,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,
         subject_identity_kind=occurrence.identity_kind,
@@ -730,7 +1038,7 @@ def record_event_construction_decision(
     repository.save_provenance_activity(
         ProvenanceActivity(
             id=provenance_id,
-            activity_type="record_event_construction_review",
+            activity_type=RECORD_EVENT_CONSTRUCTION_REVIEW,
             agent=decision.reviewer,
             output_ids=(
                 review_id,

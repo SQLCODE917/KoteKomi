@@ -12,14 +12,17 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from kotekomi_application.clause_content import ObjectComplementUnsupported, derive_clause_content
 from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
     EventReviewPacket,
     validate_packet_bindings,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
+    derive_trigger_arguments,
     derive_trigger_time_qualifier,
 )
 
@@ -148,6 +151,77 @@ def _synthetic_time(
             )
         )
     return tuple(tokens)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_time"),
+    [
+        ("carrier_only", None),
+        ("with_date", "in 2024"),
+        ("with_place", None),
+        ("unverified", None),
+        ("shifted", None),
+        ("foreign_text", None),
+        ("foreign_predicate", None),
+        ("competing_origin", None),
+    ],
+)
+def test_reporting_carrier_consumes_only_the_exact_predicate_oblique(
+    case: str, expected_time: str | None
+) -> None:
+    carrier = "According to Beacon Wire"
+    source = f"{carrier}, delegates objected"
+    head_id = "t9" if case == "foreign_predicate" else "t7"
+    specs: tuple[tuple[str, str, str | None], ...] = (
+        ("According", "case", "t4"),
+        ("to", "fixed", "t1"),
+        ("Beacon", "compound", "t4"),
+        ("Wire", "obl", head_id),
+        (",", "punct", "t4"),
+        ("delegates", "nsubj", "t7"),
+        ("objected", "root", None),
+    )
+    if case == "foreign_predicate":
+        source += " and protested"
+        specs += (("and", "cc", head_id), ("protested", "conj", "t7"))
+    if case == "with_date":
+        source += " in 2024"
+        specs += (("in", "case", "t9"), ("2024", "obl", "t7"))
+    if case == "with_place":
+        source += " in Capital"
+        specs += (("in", "case", "t9"), ("Capital", "obl", "t7"))
+    if case == "competing_origin":
+        source += " according to Delta News"
+        specs += (
+            ("according", "case", "t11"),
+            ("to", "fixed", "t8"),
+            ("Delta", "compound", "t11"),
+            ("News", "obl", "t7"),
+        )
+    tokens = _synthetic_time(source, specs)
+    head = tokens[6]
+    proof = SourceRange(start=0, end=len(carrier), text=carrier)
+    if case == "shifted":
+        proof = SourceRange(start=1, end=len(carrier), text=carrier[1:])
+    elif case == "foreign_text":
+        proof = SourceRange(start=0, end=len(carrier), text=carrier.replace("Beacon", "Marble"))
+
+    def derive() -> str | None:
+        result = derive_trigger_arguments(
+            event_id="sge_test",
+            source_text=source,
+            tokens=tokens,
+            trigger_head_start=head.start,
+            trigger_head_end=head.end,
+            reporting_carrier=proof if case != "unverified" else None,
+        )
+        return None if result.time is None else result.time.exact_range.text
+
+    if case in {"carrier_only", "with_date"}:
+        assert derive() == expected_time
+    else:
+        with pytest.raises(TriggerTimeUnsupported):
+            derive()
 
 
 @pytest.mark.parametrize(
@@ -344,3 +418,148 @@ def test_announcement_time_requires_connected_modifiers() -> None:
     disconnected = tokens[1].model_copy(update={"head_token_id": "t4"})
     with pytest.raises(TriggerTimeUnsupported):
         derive((tokens[0], disconnected, *tokens[2:]))
+
+
+def _relative_case(marker: str) -> tuple[str, list[EventEntityLinguisticToken]]:
+    source = f"{marker} counsel  responded, Mira threatened to close the depot."
+    tokens = list(
+        _synthetic_time(
+            source,
+            (
+                (marker, "mark", "t3"),
+                ("counsel", "nsubj", "t3"),
+                ("responded", "advcl", "t6"),
+                (",", "punct", "t3"),
+                ("Mira", "nsubj", "t6"),
+                ("threatened", "root", None),
+                ("to", "mark", "t8"),
+                ("close", "xcomp", "t6"),
+                ("the", "det", "t10"),
+                ("depot", "obj", "t8"),
+                (".", "punct", "t6"),
+            ),
+        )
+    )
+    for index, part, lemma in (
+        (0, "SCONJ", marker.casefold()),
+        (2, "VERB", "respond"),
+        (3, "PUNCT", ","),
+        (5, "VERB", "threaten"),
+        (7, "VERB", "close"),
+        (10, "PUNCT", "."),
+    ):
+        tokens[index] = tokens[index].model_copy(update={"part_of_speech": part, "lemma": lemma})
+    return source, tokens
+
+
+@pytest.mark.parametrize("marker", ["After", "Before"])
+def test_relative_time_keeps_its_source_words_and_governed_object(marker: str) -> None:
+    source, tokens = _relative_case(marker)
+    head = tokens[5]
+    arguments = derive_trigger_arguments(
+        event_id="sge_relative",
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    assert arguments.time is not None
+    assert arguments.time.exact_range.text == source[: tokens[3].start]
+    assert arguments.time.exact_range.text == f"{marker} counsel  responded"
+    assert arguments.relative_time_clause_head_id == tokens[2].token_id
+    clause = derive_clause_content(
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_span=(head.start, head.end),
+        relative_time_clause_head_id=arguments.relative_time_clause_head_id,
+    )
+    assert clause is not None and clause.phrase.text == "to close the depot"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "conditional",
+        "foreign",
+        "competing",
+        "wrong_marker",
+        "foreign_subject",
+        "overlapping_separator",
+    ],
+)
+def test_relative_time_does_not_discharge_an_unverified_clause(shape: str) -> None:
+    source, tokens = _relative_case("If" if shape == "conditional" else "After")
+    head = tokens[5]
+    if shape == "foreign":
+        tokens[2] = tokens[2].model_copy(update={"sentence_id": "s2"})
+    elif shape == "competing":
+        tokens[9] = tokens[9].model_copy(
+            update={"dependency_relation": "advcl", "head_token_id": "t6"}
+        )
+    elif shape == "wrong_marker":
+        tokens[0] = tokens[0].model_copy(update={"dependency_relation": "case"})
+    elif shape == "foreign_subject":
+        tokens[4] = tokens[4].model_copy(update={"sentence_id": "s2"})
+    elif shape == "overlapping_separator":
+        tokens[2] = tokens[2].model_copy(update={"text": "responded,", "end": tokens[3].end})
+    if shape in {"foreign", "foreign_subject"}:
+        with pytest.raises(TriggerTimeUnsupported, match="crosses a sentence boundary"):
+            derive_trigger_arguments(
+                event_id="sge_relative",
+                source_text=source,
+                tokens=tuple(tokens),
+                trigger_head_start=head.start,
+                trigger_head_end=head.end,
+            )
+        return
+    arguments = derive_trigger_arguments(
+        event_id="sge_relative",
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    assert arguments.time is None
+    assert arguments.relative_time_clause_head_id is None
+    with pytest.raises(ObjectComplementUnsupported):
+        derive_clause_content(
+            source_text=source,
+            tokens=tuple(tokens),
+            trigger_span=(head.start, head.end),
+            relative_time_clause_head_id=arguments.relative_time_clause_head_id,
+        )
+
+
+def test_relative_time_rejects_shifted_source_tokens() -> None:
+    source, tokens = _relative_case("After")
+    with pytest.raises(ValueError, match="token text disagrees"):
+        derive_trigger_arguments(
+            event_id="sge_relative",
+            source_text="X" + source,
+            tokens=tuple(tokens),
+            trigger_head_start=tokens[5].start,
+            trigger_head_end=tokens[5].end,
+        )
+
+
+def test_unrelated_earlier_clause_stays_out_of_the_governing_statement() -> None:
+    source, tokens = _relative_case("After")
+    for i in range(4):
+        tokens[i] = tokens[i].model_copy(update={"sentence_id": "s2"})
+    tokens[2] = tokens[2].model_copy(update={"dependency_relation": "root", "head_token_id": None})
+    head = tokens[5]
+    arguments = derive_trigger_arguments(
+        event_id="sge_relative",
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    assert arguments.time is None and arguments.relative_time_clause_head_id is None
+    clause = derive_clause_content(
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_span=(head.start, head.end),
+        relative_time_clause_head_id=arguments.relative_time_clause_head_id,
+    )
+    assert clause is not None and clause.phrase.text == "to close the depot"

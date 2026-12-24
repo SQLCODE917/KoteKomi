@@ -13,10 +13,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
+from kotekomi_application.decontextualization_composition import derive_object_content_completion
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
     build_constituent_candidate_inventory,
+    parser_constituent_id,
 )
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionResult,
@@ -296,3 +299,119 @@ def test_exact_candidate_priority_and_existing_covering_gaps() -> None:
             )
         )
     assert missing.value.gap is SourceGroundedBoundaryGap.NO_COVERING_CANDIDATE
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "missing_member",
+        "missing_candidate_token",
+        "missing_source_token",
+        "foreign",
+        "shifted",
+        "competing",
+        "adjacent_clause",
+        "cross_owner",
+    ],
+)
+def test_selects_only_the_proven_complete_nominal_object_list(case: str) -> None:
+    event_id = "sge_nominal_object_list"
+    specs = [
+        ("Dana", "PROPN", "nsubj", "t2"),
+        ("questioned", "VERB", "root", None),
+        ("the", "DET", "det", "t4"),
+        ("appointment", "NOUN", "obj", "t2"),
+        ("of", "ADP", "case", "t6"),
+        ("nurses", "NOUN", "nmod", "t4"),
+        ("and", "CCONJ", "cc", "t8"),
+        ("doctors", "NOUN", "conj", "t6"),
+    ]
+    if case == "adjacent_clause":
+        specs += [("while", "SCONJ", "mark", "t10"), ("leaving", "VERB", "advcl", "t2")]
+    source = " ".join(word for word, _, _, _ in specs)
+    tokens_list: list[EventEntityLinguisticToken] = []
+    cursor = 0
+    for i, (word, pos, dep, parent) in enumerate(specs, 1):
+        token = _token(f"t{i}", word, cursor, dep, parent)
+        tokens_list.append(token.model_copy(update={"part_of_speech": pos}))
+        cursor += len(word) + 1
+    if case == "cross_owner":
+        tokens_list[7] = tokens_list[7].model_copy(update={"head_token_id": "t2"})
+    head, core_start, core_end = tokens_list[1], tokens_list[2].start, tokens_list[3].end
+    member_end = tokens_list[7].end
+    if case == "missing_source_token":
+        tokens_list = tokens_list[:6]
+    tokens = tuple(tokens_list)
+    inventory = build_constituent_candidate_inventory(
+        source_text=source,
+        event_id=event_id,
+        tokens=tokens,
+        event_expression_start=head.start,
+        event_expression_end=head.end,
+    )
+
+    def candidate(start: int, end: int, text: str | None = None) -> ParserConstituent:
+        return ParserConstituent(
+            event_id=event_id,
+            source_text_sha256=inventory.source_text_sha256,
+            constituent_id=parser_constituent_id(inventory.source_text_sha256, start, end),
+            constituent_range=SourceRange(start=start, end=end, text=text or source[start:end]),
+            token_ids=tuple(
+                token.token_id for token in tokens if start <= token.start and token.end <= end
+            ),
+        )
+
+    if case == "missing_member":
+        covers = (candidate(core_start, tokens[5].end),)
+    elif case == "missing_candidate_token":
+        full = candidate(core_start, member_end)
+        covers = (full.model_copy(update={"token_ids": full.token_ids[:-1]}),)
+    elif case == "shifted":
+        covers = (candidate(core_start - 1, member_end),)
+    elif case == "foreign":
+        covers = (candidate(core_start, member_end, "X" * (member_end - core_start)),)
+    elif case == "competing":
+        covers = (candidate(core_start, tokens[5].end), candidate(core_start, member_end))
+    else:
+        end = len(source) if case == "adjacent_clause" else member_end
+        covers = (candidate(core_start, end),)
+    inventory = type(inventory)(
+        event_id=event_id,
+        source_text_sha256=inventory.source_text_sha256,
+        constituents=(candidate(tokens[0].start, tokens[0].end), *covers),
+    )
+    result = select_source_grounded_constituents(
+        event_id=event_id,
+        source_text=source,
+        tokens=tokens,
+        inventory=inventory,
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    if case == "complete":
+        assert result.status is SourceGroundedSelectionStatus.SELECTED
+        assert _role_text(result, "object") == "the appointment of nurses and doctors"
+        completion = derive_object_content_completion(
+            event_id=event_id,
+            source_text=source,
+            tokens=tokens,
+            selected_object_range=SourceRange(
+                start=core_start, end=core_end, text=source[core_start:core_end]
+            ),
+            trigger_span=(head.start, head.end),
+        )
+        assert completion is not None
+        assert completion.completed_range == covers[0].constituent_range
+        assert (
+            derive_object_content_completion(
+                event_id=event_id,
+                source_text=source,
+                tokens=tokens,
+                selected_object_range=completion.completed_range,
+                trigger_span=(head.start, head.end),
+            )
+            is None
+        )
+    else:
+        assert result.status is SourceGroundedSelectionStatus.BOUNDARY_GAP

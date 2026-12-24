@@ -37,9 +37,15 @@ from kotekomi_application.pdf_ingest import (
     PdfProcessorIdentity,
     PdfTransformationPayload,
 )
+from pydantic import JsonValue
 
 if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
+    from docling_core.types.doc.items.table.table import TableItem
+    from docling_core.types.doc.items.table.table_data import RichTableCell
+    from docling_parse.pdf_parser import PdfMarkedContentTag
+
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
     DocumentEdge,
@@ -143,6 +149,12 @@ class _TableFragmentSpec:
     row_count: int
     column_count: int
     cells: tuple[_TableCellSpec, ...]
+
+
+@dataclass(frozen=True)
+class _ReferenceTableGroup:
+    regions: tuple[_LayoutRegion, ...]
+    member_keys: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -320,6 +332,10 @@ class DoclingPdfParser(PdfDocumentParser):
         try:
             page_geometry = _page_geometry_from_preflight(source_preflight)
             table_fragments: tuple[_TableFragmentSpec, ...] = ()
+            reference_table_groups: tuple[_ReferenceTableGroup, ...] = ()
+            tagged_scope_pages: tuple[
+                tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+            ] = ()
             if len(selected_ocr_pages) == source_preflight.page_count:
                 embedded_items: tuple[_LayoutItem, ...] = ()
             else:
@@ -331,6 +347,7 @@ class DoclingPdfParser(PdfDocumentParser):
                     pdf_format_option_type,
                 ) = _load_docling_components()
                 from docling.datamodel.accelerator_options import AcceleratorDevice
+                from docling.datamodel.backend_options import PdfBackendOptions
 
                 if self._config.enable_table_structure:
                     _pin_docling_model_runtime()
@@ -342,11 +359,19 @@ class DoclingPdfParser(PdfDocumentParser):
                 pipeline_options.table_batch_size = 1
                 pipeline_options.do_ocr = False
                 pipeline_options.do_table_structure = self._config.enable_table_structure
+                format_option = pdf_format_option_type(
+                    pipeline_options=pipeline_options,
+                    backend_options=PdfBackendOptions.model_validate(
+                        {"do_char_normalization": _DOCLING_CHARACTER_NORMALIZATION}
+                    ),
+                )
+                if not self._config.enable_table_structure:
+                    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
+
+                    format_option.backend = TaggedScopePdfBackend
                 converter = document_converter_type(
                     allowed_formats=[input_format.PDF],
-                    format_options={
-                        input_format.PDF: pdf_format_option_type(pipeline_options=pipeline_options),
-                    },
+                    format_options={input_format.PDF: format_option},
                 )
                 conversion = converter.convert(
                     document_stream_type(
@@ -375,6 +400,14 @@ class DoclingPdfParser(PdfDocumentParser):
                     )
                 if _conversion_failed(conversion):
                     raise RuntimeError("Docling conversion returned a processor failure status.")
+                if not self._config.enable_table_structure:
+                    tagged_scope_pages = tuple(
+                        (page, rows, tags)
+                        for page, rows, tags in getattr(
+                            conversion.input._backend, "tagged_scope_pages", ()
+                        )
+                        if page not in selected_ocr_pages
+                    )
                 docling_page_geometry = tuple(
                     page
                     for page in _page_geometry_from_document(conversion.document)
@@ -384,15 +417,15 @@ class DoclingPdfParser(PdfDocumentParser):
                     page for page in page_geometry if page.page_number not in selected_ocr_pages
                 )
                 _validate_docling_page_geometry(docling_page_geometry, embedded_page_geometry)
+                table_items, table_fragments, reference_table_groups = _table_layout_from_document(
+                    conversion.document,
+                    page_geometry,
+                    excluded_pages=frozenset(selected_ocr_pages),
+                )
                 ordinary_items = tuple(
                     item
                     for item in _layout_items_from_document(conversion.document, page_geometry)
                     if item.regions[0].page_number not in selected_ocr_pages
-                )
-                table_items, table_fragments = _table_layout_from_document(
-                    conversion.document,
-                    page_geometry,
-                    excluded_pages=frozenset(selected_ocr_pages),
                 )
                 embedded_items = _preserve_standalone_paragraph(
                     (*ordinary_items, *table_items), source_preflight.pages
@@ -454,6 +487,8 @@ class DoclingPdfParser(PdfDocumentParser):
             parser_version=parser_version,
             config=self._config,
             table_fragments=table_fragments,
+            reference_table_groups=reference_table_groups,
+            tagged_scope_pages=tagged_scope_pages,
         )
         if prepared.warning == "source_repaired_with_versioned_transformation":
             bundle = _mark_repaired_bundle_degraded(bundle)
@@ -1020,6 +1055,9 @@ def _docling_version() -> str:
         ) from exc
 
 
+_DOCLING_CHARACTER_NORMALIZATION = False
+
+
 def _parser_configuration(
     config: DoclingPdfParserConfig,
     policy_id: str,
@@ -1028,6 +1066,8 @@ def _parser_configuration(
     return {
         "enable_ocr": config.enable_ocr,
         "enable_table_structure": config.enable_table_structure,
+        "docling_parse_character_normalization": _DOCLING_CHARACTER_NORMALIZATION,
+        "docling_parse_version": version("docling-parse"),
         "ocr_language": config.ocr_language,
         "ocr_render_scale": config.ocr_render_scale,
         "ocr_text_score": config.ocr_text_score,
@@ -1039,7 +1079,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v5",
+        "layout_contract_version": "canonical_pdf_layout_v7",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1161,8 +1201,10 @@ def _table_layout_from_document(
     page_geometry: tuple[_PageGeometry, ...],
     *,
     excluded_pages: frozenset[int],
-) -> tuple[tuple[_LayoutItem, ...], tuple[_TableFragmentSpec, ...]]:
-    native_tables = _native_table_layouts(
+) -> tuple[
+    tuple[_LayoutItem, ...], tuple[_TableFragmentSpec, ...], tuple[_ReferenceTableGroup, ...]
+]:
+    native_tables, reference_groups = _native_table_layouts(
         document,
         page_geometry,
         excluded_pages=excluded_pages,
@@ -1319,7 +1361,7 @@ def _table_layout_from_document(
                 cells=tuple(sorted(specs, key=lambda spec: (spec.row_index, spec.column_index))),
             )
         )
-    return tuple(items), tuple(fragments)
+    return tuple(items), tuple(fragments), reference_groups
 
 
 def _native_table_layouts(
@@ -1327,11 +1369,14 @@ def _native_table_layouts(
     page_geometry: tuple[_PageGeometry, ...],
     *,
     excluded_pages: frozenset[int],
-) -> tuple[_NativeTableLayout, ...]:
+) -> tuple[tuple[_NativeTableLayout, ...], tuple[_ReferenceTableGroup, ...]]:
+    from docling_core.types.doc.items.table.table_data import RichTableCell
+
     geometry_by_page = {page.page_number: page for page in page_geometry}
     native_tables: list[_NativeTableLayout] = []
-    for native_table_index, table in enumerate(cast(Any, document).tables, start=1):
-        provenance = tuple(cast(Any, getattr(table, "prov", ())))
+    reference_groups: list[_ReferenceTableGroup] = []
+    for native_table_index, table in enumerate(document.tables, start=1):
+        provenance = tuple(table.prov)
         if not provenance:
             raise ValueError("Docling table has no PDF provenance.")
         regions = tuple(
@@ -1344,6 +1389,24 @@ def _native_table_layouts(
         raw_cells = tuple(data.table_cells)
         row_count = int(data.num_rows)
         column_count = int(data.num_cols)
+        # Docling wraps a zero-grid region with children in a geometry-free RichTableCell.
+        if row_count == column_count == len(raw_cells) == 1:
+            cell = raw_cells[0]
+            if (
+                isinstance(cell, RichTableCell)
+                and not cell.text
+                and cell.bbox is None
+                and not (cell.row_header or cell.column_header or cell.row_section)
+                and cell.row_span == cell.col_span == 1
+                and cell.start_row_offset_idx == cell.start_col_offset_idx == 0
+                and cell.end_row_offset_idx == cell.end_col_offset_idx == 1
+            ):
+                reference_groups.append(
+                    _ReferenceTableGroup(
+                        regions, _reference_table_member_keys(document, table, cell)
+                    )
+                )
+                continue
         if row_count <= 0 or column_count <= 0 or not raw_cells:
             raise ValueError("Docling table structure has no canonical rows or cells.")
         column_header_rows = tuple(
@@ -1371,7 +1434,26 @@ def _native_table_layouts(
                 ),
             )
         )
-    return tuple(native_tables)
+    return tuple(native_tables), tuple(reference_groups)
+
+
+def _reference_table_member_keys(
+    document: DoclingDocument, table: TableItem, cell: RichTableCell
+) -> tuple[str, ...]:
+    from docling_core.types.doc.items.group import GroupItem
+
+    try:
+        group = cell.ref.resolve(document)
+    except (AttributeError, IndexError, RuntimeError) as exc:
+        raise ValueError("Docling reference-backed table has an unresolved group.") from exc
+    if not isinstance(group, GroupItem) or group.parent != table.get_ref():
+        raise ValueError("Docling reference-backed table does not own its referenced group.")
+    member_keys = tuple(child.cref for child in group.children)
+    if not member_keys or len(set(member_keys)) != len(member_keys):
+        raise ValueError(
+            "Docling reference-backed table has missing or repeated member references."
+        )
+    return member_keys
 
 
 def _table_row_signature(
@@ -2656,6 +2738,10 @@ def build_docling_representation_bundle(
     parser_version: str,
     config: DoclingPdfParserConfig,
     table_fragments: tuple[_TableFragmentSpec, ...] = (),
+    reference_table_groups: tuple[_ReferenceTableGroup, ...] = (),
+    tagged_scope_pages: tuple[
+        tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+    ] = (),
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -2728,7 +2814,10 @@ def build_docling_representation_bundle(
         nodes=nodes,
         text_views=(logical_view, display_view),
     )
-    source_regions = (*source_regions, *table_source_regions)
+    reference_regions, unavailable_grids = _reference_table_records(
+        reference_table_groups, layout_items, nodes[1:], representation_id, representation_key
+    )
+    source_regions = (*source_regions, *table_source_regions, *reference_regions)
     contains_edges = tuple(
         DocumentEdge(
             id=f"deg_{representation_key}_contains_{node.order_index:04d}",
@@ -2758,6 +2847,13 @@ def build_docling_representation_bundle(
         )
     )
     edges = (*contains_edges, *reading_order_edges)
+    if tagged_scope_pages:
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_header_edges
+
+        edges = (
+            *edges,
+            *tagged_header_edges(tagged_scope_pages, layout_items, nodes[1:], representation_id),
+        )
     quality_report = _quality_report(
         quality_id=quality_id,
         representation_id=representation_id,
@@ -2769,6 +2865,7 @@ def build_docling_representation_bundle(
         tables=tables,
         table_cells=table_cells,
         table_fragments=canonical_fragments,
+        unavailable_table_grids=unavailable_grids,
     )
     template = DocumentRepresentation(
         id=representation_id,
@@ -2906,21 +3003,7 @@ def _canonical_layout_records(
         for region_index, region in enumerate(item.regions, start=1):
             region_id = f"srg_{representation_key}_{order_index:04d}_{region_index:02d}"
             region_ids.append(region_id)
-            source_regions.append(
-                SourceRegion(
-                    id=region_id,
-                    representation_id=representation_id,
-                    coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
-                    page_number=region.page_number,
-                    page_width=region.page_width,
-                    page_height=region.page_height,
-                    left=region.left,
-                    top=region.top,
-                    right=region.right,
-                    bottom=region.bottom,
-                    rotation_applied=region.rotation_applied,
-                )
-            )
+            source_regions.append(_canonical_source_region(region_id, representation_id, region))
         structural_path = (
             *parent_paths[parent_id],
             f"{item.node_type}:{order_index:04d}",
@@ -2955,6 +3038,69 @@ def _canonical_layout_records(
         elif item.node_type == "list_item":
             list_stack.append((min(region.left for region in item.regions), node.id))
     return logical_text, display_text, tuple(nodes), tuple(source_regions), semantic_node_ids
+
+
+def _canonical_source_region(
+    region_id: str, representation_id: str, region: _LayoutRegion
+) -> SourceRegion:
+    return SourceRegion(
+        id=region_id,
+        representation_id=representation_id,
+        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
+        page_number=region.page_number,
+        page_width=region.page_width,
+        page_height=region.page_height,
+        left=region.left,
+        top=region.top,
+        right=region.right,
+        bottom=region.bottom,
+        rotation_applied=region.rotation_applied,
+    )
+
+
+def _reference_table_records(
+    groups: tuple[_ReferenceTableGroup, ...],
+    items: tuple[_LayoutItem, ...],
+    nodes: tuple[DocumentNode, ...],
+    representation_id: str,
+    representation_key: str,
+) -> tuple[tuple[SourceRegion, ...], list[JsonValue]]:
+    if not groups:
+        return (), []
+    wanted = {key for group in groups for key in group.member_keys}
+    members: dict[str, DocumentNode] = {}
+    for item, node in zip(items, nodes, strict=True):
+        key = item.source_item_key
+        if key is not None and key in wanted and node.node_type != "furniture":
+            if key in members:
+                raise ValueError("Docling reference-backed table member is repeated in layout.")
+            members[key] = node
+
+    regions: list[SourceRegion] = []
+    unavailable_grids: list[JsonValue] = []
+    for index, group in enumerate(groups, start=1):
+        pages = {region.page_number for region in group.regions}
+        group_nodes = [members[key] for key in group.member_keys if key in members]
+        if len(group_nodes) != len(group.member_keys) or any(
+            not pages.issuperset(node.source_page_numbers) for node in group_nodes
+        ):
+            raise ValueError("Docling reference-backed table member lacks matching source layout.")
+        region_ids = [
+            f"srg_{representation_key}_table_group_{index:02d}_{ordinal:02d}"
+            for ordinal in range(1, len(group.regions) + 1)
+        ]
+        regions.extend(
+            _canonical_source_region(region_id, representation_id, region)
+            for region_id, region in zip(region_ids, group.regions, strict=True)
+        )
+        group_record: dict[str, JsonValue] = {
+            "source_region_ids": list(region_ids),
+            "member_node_ids": [
+                node.id for node in sorted(group_nodes, key=lambda n: n.order_index)
+            ],
+        }
+        unavailable_grids.append(group_record)
+    return tuple(regions), unavailable_grids
 
 
 def _canonical_table_records(
@@ -3015,21 +3161,7 @@ def _canonical_table_records(
                     f"{fragment.fragment_index:02d}_{region_index:02d}"
                 )
                 fragment_region_ids.append(region_id)
-                table_regions.append(
-                    SourceRegion(
-                        id=region_id,
-                        representation_id=representation_id,
-                        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
-                        page_number=region.page_number,
-                        page_width=region.page_width,
-                        page_height=region.page_height,
-                        left=region.left,
-                        top=region.top,
-                        right=region.right,
-                        bottom=region.bottom,
-                        rotation_applied=region.rotation_applied,
-                    )
-                )
+                table_regions.append(_canonical_source_region(region_id, representation_id, region))
             cells_by_row: dict[int, list[_TableCellSpec]] = {}
             for cell in fragment.cells:
                 cells_by_row.setdefault(cell.row_index, []).append(cell)
@@ -3362,6 +3494,7 @@ def _quality_report(
     tables: tuple[DocumentTable, ...] = (),
     table_cells: tuple[DocumentTableCell, ...] = (),
     table_fragments: tuple[DocumentTableFragment, ...] = (),
+    unavailable_table_grids: list[JsonValue] | None = None,
 ) -> ParseQualityReport:
     expected_pages = {page.page_number for page in page_geometry}
     covered_pages = {region.page_number for region in source_regions}
@@ -3399,6 +3532,11 @@ def _quality_report(
             "table_count": len(tables),
             "table_cell_count": len(table_cells),
             "table_fragment_count": len(table_fragments),
+            **(
+                {"unavailable_table_grids": unavailable_table_grids}
+                if unavailable_table_grids
+                else {}
+            ),
         },
         issues=tuple(issues),
         analyzability=(

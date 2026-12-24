@@ -205,6 +205,7 @@ def derive_clause_content(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
+    relative_time_clause_head_id: str | None = None,
 ) -> ClauseContent | None:
     """Derive the same contiguous object for preview and saved recomposition."""
     head = trigger_head_token(*trigger_span, tokens)
@@ -233,11 +234,13 @@ def derive_clause_content(
             t not in (subjects[0], clauses[0])
             and t.dependency_relation != "punct"
             and not (
-                reported
-                and (
-                    t.dependency_relation in {"obl", "obl:unmarked"}
-                    or (t.dependency_relation == "discourse" and t.text.isdecimal())
-                )
+                t.dependency_relation == "advcl" and t.token_id == relative_time_clause_head_id
+            )
+            and not (reported and t.dependency_relation in {"obl", "obl:unmarked"})
+            and not (
+                (reported or relative_time_clause_head_id is not None)
+                and t.dependency_relation == "discourse"
+                and t.text.isdecimal()
             )
             for t in dependents
         )

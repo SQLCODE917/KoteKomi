@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from io import StringIO
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -42,6 +42,7 @@ from kotekomi_application import (
     hybrid_event_semantics_preview_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
+    ingestion_runs,
 )
 from kotekomi_application.context_planning import load_context_manifest
 from kotekomi_application.extraction_stage_trace import (
@@ -78,6 +79,7 @@ from kotekomi_domain import (
     ModelRunStatus,
 )
 from kotekomi_domain.models import JsonValue
+from kotekomi_pipelines import hybrid_document_ingestion
 from kotekomi_pipelines.cli import ingest_user_file, main
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
@@ -696,6 +698,111 @@ def test_user_ingest_reuses_the_committed_markdown_revision_parent(
         }
 
 
+@pytest.mark.parametrize(
+    ("closure_failure", "terminal_failure", "clock_reversal"),
+    [(True, True, False), (True, False, False), (True, False, True), (False, False, True)],
+    ids=["double-fault", "closure-fault", "closure-fault-with-skew", "closure-with-skew"],
+)
+def test_user_ingest_preserves_revision_and_truthful_terminal_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    closure_failure: bool,
+    terminal_failure: bool,
+    clock_reversal: bool,
+) -> None:
+    config = write_fixture_ingestion_config(tmp_path)
+    source = tmp_path / "versions.md"
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    command = ["--config", str(config), "ingest", str(source), "--url", SOURCE_URL]
+    source.write_text("# Versions\n\nVersion 1.\n")
+    assert main(command) == 0
+    first_output = capsys.readouterr()
+    previous_id = first_output.out.splitlines()[0].removeprefix("Ingestion run: ")
+
+    with sqlite3.connect(ledger_path) as connection:
+        if closure_failure:
+            connection.execute(
+                """
+                CREATE TRIGGER force_analysis_failure BEFORE INSERT ON analysis_runs
+                BEGIN SELECT RAISE(ABORT, '/private/analysis-detail'); END
+                """
+            )
+        if terminal_failure:
+            connection.execute(
+                """
+                CREATE TRIGGER force_terminal_failure BEFORE UPDATE ON ingestion_runs
+                WHEN NEW.status = 'error'
+                BEGIN SELECT RAISE(ABORT, '/private/terminal-detail'); END
+                """
+            )
+    if clock_reversal:
+        started_at = datetime.now(UTC)
+        rolled_back_at = started_at - timedelta(milliseconds=60)
+        observed_times = iter((started_at,))
+
+        class StepWallClock:
+            @staticmethod
+            def now(_zone: tzinfo) -> datetime:
+                return next(observed_times, rolled_back_at)
+
+        monkeypatch.setattr(ingestion_runs, "datetime", StepWallClock)
+        monkeypatch.setattr(hybrid_document_ingestion, "datetime", StepWallClock)
+
+    source.write_text("# Versions\n\nVersion 2.\n")
+    assert main(command) == int(closure_failure)
+    output = capsys.readouterr()
+    assert "/private/" not in output.err
+    second_id = output.out.splitlines()[0].removeprefix("Ingestion run: ")
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        previous = ledger.get_ingestion_run(previous_id)
+        second = ledger.get_ingestion_run(second_id)
+        assert previous is not None and second is not None
+        assert len(ledger.list_ingestion_runs()) == 2
+        (relation,) = ledger.list_document_revision_relations()
+        assert len(ledger.list_document_representations()) == 2
+        assert relation.earlier_document_id == previous.document_id
+        assert ledger.get_document(relation.later_document_id) is not None
+        assert previous.status is IngestionRunStatus.CAPTURED
+        assert previous.analysis_run_id is not None
+        if not closure_failure:
+            assert second.analysis_run_id is not None
+            assert second.ingestion_change_set_id is not None
+            analysis = ledger.get_analysis_run(second.analysis_run_id)
+            change_set = ledger.get_ingestion_change_set(second.ingestion_change_set_id)
+            assert analysis is not None and change_set is not None
+            assert second.completed_at == analysis.completed_at == change_set.closed_at
+            assert second.status is IngestionRunStatus.CAPTURED
+            assert "[CAPTURED]" in output.out
+            assert output.err == ""
+
+    if closure_failure:
+        assert "Extraction:" not in output.out
+        assert "[CAPTURED]" not in output.out
+        assert second.analysis_run_id is None
+        assert second.ingestion_change_set_id is None
+        diagnostics = ["Automatic extraction could not complete (IntegrityError)."]
+        if terminal_failure:
+            diagnostics.append(
+                "Unable to persist the ingestion failure (IntegrityError). "
+                "The run may still be recorded as running."
+            )
+            assert second.status is IngestionRunStatus.RUNNING
+            assert second.failure_code is None
+            assert second.completed_at is None
+        else:
+            assert second.status is IngestionRunStatus.ERROR
+            assert second.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+        assert output.err.splitlines() == diagnostics
+    if not terminal_failure:
+        assert second.document_id == relation.later_document_id
+        assert second.completed_at is not None
+        assert second.completed_at >= second.started_at
+        if clock_reversal:
+            assert second.completed_at > second.started_at
+
+
 def test_user_ingest_accepts_project_pdf_and_text_files(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
@@ -768,44 +875,77 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
     views = {view.id: view.text for view in bundle.text_views}
     replay = {p.paragraph_node_id: p.text for p in paragraphs}
     assert len(replay) == len(paragraphs)
-    # Each row identifies one saved region and the original units it touches.
-    # The image in 02 has no text node. The two parts of 04 route separately.
-    release_date = "For Immediate Release March 18, 2025"
+    nodes = {node.id: node for node in bundle.nodes if node.node_type != "document"}
+    remaining = {
+        key: views[node.text_view_id][node.start_char : node.end_char]
+        for key, node in nodes.items()
+    }
+    release_heading, date = "For Immediate Release", "March 18, 2025"
+    split = release_heading in remaining.values()
+    date_paragraph = date if split else f"{release_heading} {date}"
+    release = (
+        ("PRESS RELEASE", release_heading, date_paragraph)
+        if split
+        else (
+            "PRESS RELEASE",
+            date_paragraph,
+        )
+    )
+    contact = (
+        ("Contact: Jamie Gade", "Social Determinants of Health Coordinator", "Phone: 319-688-5865")
+        if split
+        else (
+            "Contact",
+            ": Jamie Gade",
+            "Social Determinants of Health",
+            "Coordinator",
+            "Phone",
+            ":  319-688-5865",
+        )
+    )
+    quote = '"' if split else "'"
+    # Each row identifies one exact source surface or anchor and its original units.
+    # The image in 02 has no text node. The heading and date in 04 route separately.
     regions = (
         ((1,), "A community where all"),
         ((3,), "Danielle Pettit-Majewski, Director"),
-        ((4,), "PRESS RELEASE"),
-        ((4,), release_date),
-        ((5,), "Contact"),
-        ((5,), ": Jamie Gade"),
-        ((5,), "Social Determinants of Health"),
-        ((5,), "Coordinator"),
-        ((5,), "Phone"),
-        ((5,), ":  319-688-5865"),
+        *(((4,), surface) for surface in release),
+        *(((5,), surface) for surface in contact),
         ((6,), "Johnson County Public Health's HealthyJoCo Releases"),
         ((7,), "IOWA CITY, Iowa"),
         ((8,), "The CHIP highlights"),
-        ((9,), "'Our community is full"),
+        ((9,), f"{quote}Our community is full"),
         ((10,), "HealthyJoCo invites"),
         ((11,), "HealthyJoCo is a collaborative effort"),
         ((12,), "###"),
         ((13, 14), "Learn more about Johnson County Public Health Follow us on"),
         ((15,), "855 S. DUBUQUE STREET"),
     )
-    remaining = {
-        n.id: views[n.text_view_id][n.start_char : n.end_char]
-        for n in bundle.nodes
-        if n.node_type != "document"
-    }
     touched: set[int] = set()
     skipped: set[int] = set()
+    previous_release = None
     for units, anchor in regions:
-        matches = [key for key, text in remaining.items() if text.startswith(anchor)]
+        matches = [
+            key
+            for key, text in remaining.items()
+            if (text == anchor if units in {(4,), (5,)} else text.startswith(anchor))
+        ]
         assert len(matches) == 1, anchor
         key = matches[0]
         text = remaining.pop(key)
         if units == (4,):
-            assert (key in replay) == (anchor == release_date), anchor
+            node = nodes[key]
+            is_date = anchor == date_paragraph
+            assert (key in replay) == is_date, anchor
+            assert node.node_type == ("paragraph" if is_date else "heading"), anchor
+            assert node.source_page_numbers == (1,) and node.source_region_ids, anchor
+            if previous_release is not None:
+                assert node.order_index == previous_release.order_index + 1, anchor
+                assert node.text_view_id == previous_release.text_view_id, anchor
+                assert (
+                    views[node.text_view_id][previous_release.end_char : node.start_char] == "\n"
+                ), anchor
+            previous_release = node
         if key in replay:
             assert replay.pop(key) == text
             touched.update(units)
@@ -893,6 +1033,26 @@ def test_saved_pdf_checkpoint_accounts_for_every_release_region(
     saved_pdf_paragraphs: tuple[ParagraphInput, ...],
 ) -> None:
     _check_release_coverage(saved_pdf_paragraphs)
+
+
+@pytest.mark.parametrize("change", ["shifted-date", "omitted-date", "unrouted-date"])
+def test_release_region_accounting_rejects_changed_date(
+    saved_pdf_paragraphs: tuple[ParagraphInput, ...], change: str
+) -> None:
+    bundle = saved_pdf_paragraphs[0].bundle
+    assert bundle is not None
+    (date,) = [p for p in saved_pdf_paragraphs if p.text.endswith("March 18, 2025")]
+    if change == "unrouted-date":
+        damaged = tuple(p for p in saved_pdf_paragraphs if p != date)
+    else:
+        remaining = tuple(node for node in bundle.nodes if node.id != date.paragraph_node_id)
+        if change == "shifted-date":
+            (node,) = [node for node in bundle.nodes if node.id == date.paragraph_node_id]
+            remaining = (*remaining, node.model_copy(update={"order_index": node.order_index + 1}))
+        altered = bundle.model_copy(update={"nodes": remaining})
+        damaged = tuple(replace(p, bundle=altered) for p in saved_pdf_paragraphs)
+    with pytest.raises(AssertionError, match="March 18, 2025"):
+        _check_release_coverage(damaged)
 
 
 def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
