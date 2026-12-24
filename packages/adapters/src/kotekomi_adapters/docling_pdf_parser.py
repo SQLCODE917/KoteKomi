@@ -125,6 +125,7 @@ class _LayoutItem:
     semantic_key: str | None = None
     source_item_key: str | None = None
     source_heading_parent_key: str | None = None
+    source_page_header: bool = False
 
 
 @dataclass(frozen=True)
@@ -1079,7 +1080,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v7",
+        "layout_contract_version": "canonical_pdf_layout_v8",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1607,8 +1608,11 @@ def _finalize_layout_items(
 ) -> tuple[_LayoutItem, ...]:
     if not layout_items:
         raise ValueError("PDF processing produced no usable text items.")
-    classified_items = _classify_repeated_furniture(layout_items)
-    leveled_items = _assign_heading_levels(classified_items)
+    recurring = _repeated_furniture_keys(layout_items)
+    classified_items = _classify_repeated_furniture(layout_items, recurring)
+    leveled_items = _assign_heading_levels(
+        _restore_corroborated_headings(classified_items, recurring)
+    )
     return _order_layout_items(leveled_items, page_geometry)
 
 
@@ -1664,6 +1668,7 @@ def _layout_item_from_docling_item(
         regions=regions,
         heading_level=int(heading_level) if heading_level is not None else None,
         marker=str(marker) if marker else None,
+        source_page_header=label == "page_header",
     )
 
 
@@ -1841,9 +1846,11 @@ def _canonical_json_digest(value: object) -> str:
     ).hexdigest()
 
 
-def _classify_repeated_furniture(
-    layout_items: tuple[_LayoutItem, ...],
-) -> tuple[_LayoutItem, ...]:
+def _furniture_key(text: str) -> str:
+    return re.sub(r"\d+", "#", " ".join(text.casefold().split()))
+
+
+def _repeated_furniture_keys(layout_items: tuple[_LayoutItem, ...]) -> set[str]:
     occurrences: dict[str, set[int]] = {}
     for item in layout_items:
         if item.node_type.startswith("table_"):
@@ -1854,15 +1861,76 @@ def _classify_repeated_furniture(
         )
         if not near_page_edge:
             continue
-        key = re.sub(r"\d+", "#", " ".join(item.text.casefold().split()))
+        key = _furniture_key(item.text)
         occurrences.setdefault(key, set()).add(region.page_number)
-    repeated_keys = {key for key, pages in occurrences.items() if len(pages) >= 2}
+    return {key for key, pages in occurrences.items() if len(pages) >= 2}
+
+
+def _classify_repeated_furniture(
+    layout_items: tuple[_LayoutItem, ...], repeated_keys: set[str]
+) -> tuple[_LayoutItem, ...]:
     return tuple(
         replace(item, node_type="furniture")
-        if not item.node_type.startswith("table_")
-        and re.sub(r"\d+", "#", " ".join(item.text.casefold().split())) in repeated_keys
+        if not item.node_type.startswith("table_") and _furniture_key(item.text) in repeated_keys
         else item
         for item in layout_items
+    )
+
+
+def _heading_position(region: _LayoutRegion) -> tuple[float, float, int, float, float, float]:
+    return (
+        region.page_width,
+        region.page_height,
+        region.rotation_applied,
+        region.left,
+        region.top,
+        region.bottom,
+    )
+
+
+def _restore_corroborated_headings(
+    layout_items: tuple[_LayoutItem, ...], recurring: set[str]
+) -> tuple[_LayoutItem, ...]:
+    """Keep an exact header item when a leading heading corroborates its placement."""
+
+    first_body_top: dict[int, float] = {}
+    for item in layout_items:
+        if item.node_type != "furniture":
+            for region in item.regions:
+                first_body_top[region.page_number] = min(
+                    region.top, first_body_top.get(region.page_number, region.top)
+                )
+    leading_heading_positions = {
+        _heading_position(item.regions[0])
+        for item in layout_items
+        if item.node_type == "heading"
+        and len(item.regions) == 1
+        and item.regions[0].top == first_body_top[item.regions[0].page_number]
+    }
+    # Recurring marginal text must stay furniture even if another page uses that position
+    # for a heading. Use the same recurrence keys and bounds as the furniture classifier.
+    candidates: dict[int, list[int]] = {}
+    for index, item in enumerate(layout_items):
+        if (
+            item.node_type != "furniture"
+            or not item.source_page_header
+            or len(item.regions) != 1
+            or _furniture_key(item.text) in recurring
+            or not _has_semantic_heading_text(item.text)
+        ):
+            continue
+        region = item.regions[0]
+        body_top = first_body_top.get(region.page_number)
+        if (
+            body_top is not None
+            and region.bottom <= body_top
+            and _heading_position(region) in leading_heading_positions
+        ):
+            candidates.setdefault(region.page_number, []).append(index)
+    recovered = {indices[0] for indices in candidates.values() if len(indices) == 1}
+    return tuple(
+        replace(item, node_type="heading") if index in recovered else item
+        for index, item in enumerate(layout_items)
     )
 
 

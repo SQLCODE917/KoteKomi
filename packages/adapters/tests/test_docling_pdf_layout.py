@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -15,9 +16,11 @@ from kotekomi_adapters import (
 )
 from kotekomi_adapters.docling_pdf_parser import (
     _canonical_layout_records,
+    _finalize_layout_items,
     _has_semantic_heading_text,
     _LayoutItem,
     _LayoutRegion,
+    _PageGeometry,
     _preserve_standalone_paragraph,
 )
 from kotekomi_application import (
@@ -116,6 +119,56 @@ def test_short_embedded_sentence_remains_reviewable_without_flattening_headings(
     assert _preserve_standalone_paragraph((sentence,), (ordinary,)) == (sentence,)
     second = PdfPagePreflight(2, 612, 792, 0, 0)
     assert _preserve_standalone_paragraph((sentence,), (page, second)) == (sentence,)
+
+
+def test_corroborated_page_heading_respects_recurrence_and_ambiguous_furniture() -> None:
+    region = _LayoutRegion(1, 612, 792, 54, 50, 300, 70, 0)
+    pages = tuple(_PageGeometry(page, 612, 792, 0) for page in range(1, 10))
+
+    def header(text: str, page: int, *, left: float = 54, bottom: float = 70) -> _LayoutItem:
+        return _LayoutItem(
+            text,
+            "furniture",
+            (replace(region, page_number=page, left=left, bottom=bottom),),
+            source_page_header=True,
+        )
+
+    leading = _LayoutItem("Council minutes", "heading", (region,))
+    repeated = (header("Council record 2", 2), header("Council record 3", 3))
+    shifted = header("Unique notice", 4, left=40)
+    duplicate = header("Two identical items", 5)
+    restored = header("Budget hearing", 6)
+    footer = replace(header("Stand-alone footer", 7), source_page_header=False)
+    overlapping = header("Same position as body", 8, bottom=110)
+    punctuation = header("###", 9)
+    bodies = tuple(
+        _LayoutItem(
+            "Committee discussion on this page.",
+            "paragraph",
+            (replace(region, page_number=page, top=100, bottom=115),),
+        )
+        for page in range(1, 10)
+    )
+    output = _finalize_layout_items(
+        (
+            leading,
+            *repeated,
+            shifted,
+            duplicate,
+            duplicate,
+            restored,
+            footer,
+            overlapping,
+            punctuation,
+            *bodies,
+        ),
+        pages,
+    )
+    headings = [(item.text, item.regions) for item in output if item.node_type == "heading"]
+    assert headings == [(leading.text, leading.regions), (restored.text, restored.regions)]
+    assert {item.text for item in output if item.node_type == "furniture"} == {
+        item.text for item in (*repeated, shifted, duplicate, footer, overlapping, punctuation)
+    }
 
 
 def test_canonical_layout_preserves_heading_ancestry_across_page_boundaries() -> None:
