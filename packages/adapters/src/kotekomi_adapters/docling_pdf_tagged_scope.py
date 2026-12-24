@@ -38,30 +38,34 @@ def _cell_refs(cell: PdfStructureElement) -> Iterator[PdfMarkedContentRef]:
             yield from _cell_refs(child)
 
 
+def _standard_role(structure: PdfStructure, element: PdfStructureElement) -> str:
+    name, namespace = structure.resolve_role(element)
+    return (
+        name.lstrip("/")
+        if namespace in {"http://iso.org/pdf/ssn", "http://iso.org/pdf2/ssn"}
+        else ""
+    )
+
+
 def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
     if not structure.marked:
         return
 
-    def role(element: PdfStructureElement) -> str:
-        name, namespace = structure.resolve_role(element)
-        return (
-            name.lstrip("/")
-            if namespace
-            in {
-                "http://iso.org/pdf/ssn",
-                "http://iso.org/pdf2/ssn",
-            }
-            else ""
-        )
-
     for table in structure.iter_elements():
-        if role(table) != "Table":
+        if _standard_role(structure, table) != "Table":
             continue
         for row in table.kids:
-            if not isinstance(row, PdfStructureElement) or role(row) != "TR" or not row.id:
+            if (
+                not isinstance(row, PdfStructureElement)
+                or _standard_role(structure, row) != "TR"
+                or not row.id
+            ):
                 continue
             cells = tuple(cell for cell in row.kids if isinstance(cell, PdfStructureElement))
-            if len(cells) != 2 or tuple(map(role, cells)) != ("TH", "TD"):
+            if len(cells) != 2 or tuple(_standard_role(structure, cell) for cell in cells) != (
+                "TH",
+                "TD",
+            ):
                 continue
             header, value = cells
             header_attrs = header.attributes.get("/Table", {})
@@ -193,3 +197,71 @@ def tagged_header_edges(
                 )
             )
     return tuple(edges)
+
+
+type TaggedTableRows = tuple[tuple[int, ...], ...]
+type TaggedTablePage = tuple[int, TaggedTableRows, tuple[PdfMarkedContentTag, ...]]
+
+
+def tagged_table_rows(structure: PdfStructure) -> Iterator[tuple[int, TaggedTableRows]]:
+    """Read simple rectangular tables with explicit, distinct marked cells."""
+
+    if not structure.marked:
+        return
+    for table in structure.iter_elements():
+        if _standard_role(structure, table) != "Table":
+            continue
+        rows: list[tuple[PdfMarkedContentRef, ...]] = []
+        for row in table.kids:
+            if not isinstance(row, PdfStructureElement) or _standard_role(structure, row) != "TR":
+                break
+            refs: list[PdfMarkedContentRef] = []
+            for cell in row.kids:
+                if (
+                    not isinstance(cell, PdfStructureElement)
+                    or _standard_role(structure, cell) not in ({"TH"} if not rows else {"TH", "TD"})
+                    or any(
+                        cell.attributes.get("/Table", {}).get(span, 1) != 1
+                        for span in ("/RowSpan", "/ColSpan")
+                    )
+                ):
+                    break
+                found = tuple(_cell_refs(cell))
+                if len(found) != 1:
+                    break
+                refs.append(found[0])
+            if len(refs) != len(row.kids) or not refs or (rows and len(refs) != len(rows[0])):
+                break
+            rows.append(tuple(refs))
+        if len(rows) != len(table.kids) or len(rows) < 2:
+            continue
+        pages = {ref.page_no for row in rows for ref in row}
+        mcids = tuple(tuple(ref.mcid for ref in row) for row in rows)
+        distinct = {mcid for row in mcids for mcid in row}
+        if len(pages) == 1 and len(distinct) == len(rows) * len(rows[0]):
+            (page,) = pages
+            if page is not None and page > 0:
+                yield page, mcids
+
+
+class TaggedTablePdfBackend(ThreadedDoclingParseDocumentBackend):
+    """Capture the source grid and glyph links before Docling releases a page."""
+
+    def iter_pages(self) -> Iterator[ThreadedDoclingParsePageBackend]:
+        annotations = self.parser.get_annotations(self.doc_key)
+        structure = annotations.structure if annotations is not None else None
+        grids: dict[int, list[TaggedTableRows]] = defaultdict(list)
+        if structure is not None:
+            for number, rows in tagged_table_rows(structure):
+                grids[number].append(rows)
+        self.tagged_table_pages: list[TaggedTablePage] = []
+        for page in super().iter_pages():
+            number = page.page_no
+            if number in grids:
+                marks = page._result.get_marked_content()
+                for rows in grids[number]:
+                    wanted = {mcid for row in rows for mcid in row}
+                    self.tagged_table_pages.append(
+                        (number, rows, tuple(mark for mark in marks if mark.mcid in wanted))
+                    )
+            yield page

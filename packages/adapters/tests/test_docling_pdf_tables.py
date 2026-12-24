@@ -1,6 +1,7 @@
 # pyright: reportPrivateUsage=false
 
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +63,8 @@ from kotekomi_domain import (
     TableEvidenceSelector,
     canonical_representation_digest,
 )
+
+from .pdf_subprocess import run_pdf_test_in_subprocess
 
 FIXTURE = Path(__file__).parent / "fixtures" / "pdf" / "tables" / "complex_table_v1.pdf"
 RAW_PDF = FIXTURE.read_bytes()
@@ -431,6 +434,139 @@ def test_nist_table_continuation_is_one_logical_table_with_three_page_fragments(
         if cell.row_index == 1 and cell.column_index == 0
     )
     assert page_two_first_data_cell.column_header_cell_ids
+
+
+def test_tagged_grid_requires_observed_blanks_and_unambiguous_whole_nodes() -> None:
+    from docling_core.types.doc.page import BoundingRectangle
+    from docling_parse.pdf_parser import PdfMarkedContentTag
+    from kotekomi_adapters.docling_pdf_parser import _LayoutItem, _LayoutRegion, _tagged_grid_cells
+
+    def mark(index: int, text: str, left: float) -> PdfMarkedContentTag:
+        return PdfMarkedContentTag(
+            index=index,
+            text=text,
+            mcid=index,
+            rect=BoundingRectangle(
+                r_x0=left,
+                r_y0=780,
+                r_x1=left + 3,
+                r_y1=780,
+                r_x2=left + 3,
+                r_y2=784,
+                r_x3=left,
+                r_y3=784,
+            ),
+        )
+
+    page = _PageGeometry(3, 612, 792, 0)
+    alpha = _LayoutItem("A", "paragraph", (_LayoutRegion(3, 612, 792, 10, 8, 14, 12, 0),))
+    beta = _LayoutItem("B", "paragraph", (_LayoutRegion(3, 612, 792, 20, 8, 24, 12, 0),))
+    marks = (mark(1, "A", 10), mark(2, " ", 15), mark(3, "B", 20))
+    grid = (3, ((1,), (2,), (3,)), marks)
+    result = _tagged_grid_cells(grid, page, (alpha, beta))
+    assert result is not None
+    cells, consumed = result
+    assert [cell.text for cell in cells] == ["A", " ", "B"]
+    assert consumed == {0, 1}
+    assert _tagged_grid_cells((3, grid[1], (marks[0], marks[2])), page, (alpha, beta)) is None
+    assert _tagged_grid_cells(grid, page, (alpha, alpha, beta)) is None
+    assert _tagged_grid_cells(grid, page, (replace(alpha, text="AX"), beta)) is None
+
+
+def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    if run_pdf_test_in_subprocess(request):
+        return
+
+    from typing import Any
+
+    from docling.datamodel.base_models import Cluster, Page
+    from docling.models.stages.layout.layout_object_detection_model import (
+        LayoutObjectDetectionModel,
+    )
+
+    observed_middle: list[int] = []
+    raw_clusters = LayoutObjectDetectionModel._predictions_to_clusters
+
+    def without_middle_table(
+        model: LayoutObjectDetectionModel, page: Page, image: Any, engine_output: Any
+    ) -> list[Cluster]:
+        clusters = raw_clusters(model, page, image, engine_output)
+        if page.page_no != 3:
+            return clusters
+        remaining = [cluster for cluster in clusters if cluster.label != DocItemLabel.TABLE]
+        observed_middle.append(len(clusters) - len(remaining))
+        return remaining
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(
+        LayoutObjectDetectionModel, "_predictions_to_clusters", without_middle_table
+    )
+
+    raw = (FIXTURE.parent / "nist-srm-2259-certificate.pdf").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == "f3dcad66dcba49e3cd17215abe5fa1e350303073ae8480506d9aba95a51ca5cd"
+    capture_request = replace(
+        _capture_request(), payload=raw, storage_locator=f"sources/raw/blb_{digest}.bin"
+    )
+    archive = LocalArchiveStore(tmp_path / "archive")
+    archive.initialize()
+    db = tmp_path / "ledger.db"
+    SQLiteLedgerInitializer(db).initialize()
+    identity = capture_identity(capture_request, StableSourceIdentityPolicy())
+    archive.put_if_absent_or_identical(identity.raw_blob_id, raw, digest)
+    with sqlite_ledger_transaction(db) as ledger:
+        capture = capture_source(capture_request, ledger, StableSourceIdentityPolicy())
+        result = ingest_pdf(
+            PdfIngestInput(
+                document_id=capture.document.id,
+                raw_bytes=raw,
+                policy_id="cross_page_table_v1",
+                ingested_at=NOW,
+                raw_blob_id=capture.raw_blob.id,
+                build_identity=BuildIdentity("table-gap", "table-gap", "d" * 64, "1"),
+            ),
+            ledger,
+            DoclingPdfParser(DoclingPdfParserConfig(enable_table_structure=True)),
+            Uuid4ProcessingAttemptIdFactory(),
+        )
+        assert result.representation_id is not None
+        original = ledger.get_document_representation_bundle(result.representation_id)
+    (removed,) = observed_middle
+    if removed:
+        print(f"Removed {removed} raw page 3 table prediction(s)")
+    else:
+        print("Page 3 prediction ran with the table already absent")
+    with sqlite_ledger_transaction(db) as ledger:
+        bundle = ledger.get_document_representation_bundle(result.representation_id)
+    assert bundle is not None and bundle == original
+    assert archive.read_raw_source(capture.raw_blob.id) == raw
+    (table,) = bundle.tables
+    fragments = {fragment.id: fragment for fragment in bundle.table_fragments}
+    assert tuple(fragments[f].page_numbers for f in table.fragment_ids) == ((2,), (3,), (4,))
+    middle = fragments[table.fragment_ids[1]]
+    assert middle.continued_from_fragment_id == table.fragment_ids[0]
+    assert fragments[table.fragment_ids[2]].continued_from_fragment_id == middle.id
+    cells = [cell for cell in bundle.table_cells if cell.fragment_id == middle.id]
+    assert len(cells) == 225
+    assert len({cell.row_index for cell in cells}) == 45
+    assert {cell.column_index for cell in cells} == set(range(5))
+    assert sum(cell.node_id is None for cell in cells) == 43
+    values = [cell for cell in cells if cell.node_id is not None]
+    assert len({cell.node_id for cell in values}) == 182
+    assert all(cell.source_region_ids for cell in values)
+    nodes = {node.id: node for node in bundle.nodes}
+    assert all(
+        cell.node_id is not None and nodes[cell.node_id].source_page_numbers == (3,)
+        for cell in values
+    )
+    text = [
+        _node_text(bundle, node.id)
+        for node in bundle.nodes
+        if node.source_page_numbers == (3,) and node.node_type != "furniture"
+    ]
+    assert sum(value.count("52663-61-3") for value in text) == 1
 
 
 @pytest.mark.parametrize("invalid_reference", [False, True])
