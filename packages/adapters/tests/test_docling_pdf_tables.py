@@ -474,9 +474,11 @@ def test_tagged_grid_requires_observed_blanks_and_unambiguous_whole_nodes() -> N
 
 
 def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if run_pdf_test_in_subprocess(request):
+    if run_pdf_test_in_subprocess(
+        __file__, test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read
+    ):
         return
 
     from typing import Any

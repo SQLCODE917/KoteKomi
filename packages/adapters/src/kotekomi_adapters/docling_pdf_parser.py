@@ -1422,8 +1422,7 @@ def _tagged_grid_cells(
     _, rows, tags = grid
     by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
     for tag in tags:
-        if tag.mcid is not None:
-            by_mark[tag.mcid].append(tag)
+        by_mark[tag.mcid].append(tag)
     page_nodes = {
         index: item
         for index, item in enumerate(ordinary_items)

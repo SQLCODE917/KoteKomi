@@ -3,14 +3,18 @@
 import os
 import subprocess
 import sys
-
-from pytest import FixtureRequest
+from collections.abc import Callable
+from pathlib import Path
 
 _ISOLATED_TEST = "KOTEKOMI_ISOLATED_PDF_TEST"
 
 
-def run_pdf_test_in_subprocess(request: FixtureRequest) -> bool:
-    node_id = request.node.nodeid
+def run_pdf_test_in_subprocess(
+    test_file: str, test: Callable[..., None], *, parameter: str | None = None
+) -> bool:
+    node_id = f"{Path(test_file).resolve()}::{test.__name__}"
+    if parameter is not None:
+        node_id += f"[{parameter}]"
     if os.environ.get(_ISOLATED_TEST) == node_id:
         return False
 
@@ -18,7 +22,6 @@ def run_pdf_test_in_subprocess(request: FixtureRequest) -> bool:
     env.pop("PYTEST_CURRENT_TEST", None)
     result = subprocess.run(
         [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-s", "-q", node_id],
-        cwd=request.config.rootpath,
         env=env,
         check=False,
         stdout=subprocess.PIPE,

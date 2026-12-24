@@ -88,9 +88,12 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     page_header_label: bool,
-    request: pytest.FixtureRequest,
 ) -> None:
-    if page_header_label and run_pdf_test_in_subprocess(request):
+    if page_header_label and run_pdf_test_in_subprocess(
+        __file__,
+        test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart,
+        parameter="relabeled-heading",
+    ):
         return
 
     assert hashlib.sha256(RAW_PDF).hexdigest() == RAW_DIGEST
