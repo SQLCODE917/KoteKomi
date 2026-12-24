@@ -91,6 +91,7 @@ from kotekomi_application import (
     HybridPreviewStatus,
     HybridReferencePreviewCommand,
     HybridStageId,
+    IngestionRunClock,
     IngestionRunIdFactory,
     IngestionSummary,
     InspectIngestionInput,
@@ -2574,6 +2575,7 @@ def run_user_ingestion(
         print("The requested path must identify a file.", file=err)
         return UserIngestionResult(2)
 
+    clock = UtcIngestionRunClock()
     try:
         with sqlite_ledger_transaction(config.ledger_path) as repository:
             run = start_ingestion_run(
@@ -2588,7 +2590,7 @@ def run_user_ingestion(
                     if ingestion_run_id_factory is None
                     else ingestion_run_id_factory
                 ),
-                clock=UtcIngestionRunClock(),
+                clock=clock,
             )
     except (OSError, ValueError):
         print("Unable to start the ingestion run.", file=err)
@@ -2603,6 +2605,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.ARCHIVE,
             failure_code=IngestionFailureCode.ARCHIVE_INITIALIZATION_FAILED,
             safe_failure_message="Unable to initialize the local Archive.",
@@ -2613,6 +2616,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.UNSUPPORTED_FILE_TYPE,
             safe_failure_message="The deposited file type is not supported.",
@@ -2624,6 +2628,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.SOURCE_URL_INVALID,
             safe_failure_message="The Source URL must be an absolute HTTPS URL.",
@@ -2635,6 +2640,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
             failure_code=IngestionFailureCode.FILE_NOT_FOUND,
             safe_failure_message="The requested deposited file was not found.",
@@ -2645,6 +2651,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited file could not be read.",
@@ -2690,6 +2697,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited source could not be captured.",
@@ -2714,6 +2722,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
             failure_code=(
                 IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
@@ -2741,6 +2750,7 @@ def run_user_ingestion(
                 ledger_path=config.ledger_path,
                 stderr=err,
                 run=run,
+                clock=clock,
                 failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
                 failure_code=IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED,
                 safe_failure_message="The deposited PDF representation is incomplete.",
@@ -2762,6 +2772,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited source did not produce a capture result.",
@@ -2784,6 +2795,7 @@ def run_user_ingestion(
             ),
             config=config,
             archive=archive_store,
+            clock=clock,
             progress=(
                 paragraph_progress
                 if paragraph_progress is not None
@@ -2799,6 +2811,7 @@ def run_user_ingestion(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
+            clock=clock,
             failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
             failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
             safe_failure_message=(
@@ -3636,6 +3649,7 @@ def _record_user_ingestion_error(
     ledger_path: Path,
     stderr: TextIO | None = None,
     run: IngestionRun,
+    clock: IngestionRunClock,
     failure_stage: IngestionFailureStage,
     failure_code: IngestionFailureCode,
     safe_failure_message: str,
@@ -3645,6 +3659,8 @@ def _record_user_ingestion_error(
     representation_id: str | None = None,
     provenance_activity_id: str | None = None,
 ) -> UserIngestionResult:
+    err = sys.stderr if stderr is None else stderr
+    print(safe_failure_message, file=err)
     try:
         with sqlite_ledger_transaction(ledger_path) as repository:
             persisted = complete_ingestion_run_as_error(
@@ -3660,15 +3676,15 @@ def _record_user_ingestion_error(
                     provenance_activity_id=provenance_activity_id,
                 ),
                 repository=repository,
-                clock=UtcIngestionRunClock(),
+                clock=clock,
             )
-    except (OSError, ValueError):
+    except (OSError, sqlite3.Error, ValueError) as error:
         print(
-            "Unable to persist the ingestion failure.",
-            file=sys.stderr if stderr is None else stderr,
+            f"Unable to persist the ingestion failure ({type(error).__name__}). "
+            "The run may still be recorded as running.",
+            file=err,
         )
         return UserIngestionResult(1, run=run)
-    print(safe_failure_message, file=sys.stderr if stderr is None else stderr)
     return UserIngestionResult(1, run=persisted)
 
 
