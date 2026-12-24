@@ -19,6 +19,7 @@ from kotekomi_application.event_construction_review import (
     validate_packet_bindings,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -150,6 +151,77 @@ def _synthetic_time(
             )
         )
     return tuple(tokens)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_time"),
+    [
+        ("carrier_only", None),
+        ("with_date", "in 2024"),
+        ("with_place", None),
+        ("unverified", None),
+        ("shifted", None),
+        ("foreign_text", None),
+        ("foreign_predicate", None),
+        ("competing_origin", None),
+    ],
+)
+def test_reporting_carrier_consumes_only_the_exact_predicate_oblique(
+    case: str, expected_time: str | None
+) -> None:
+    carrier = "According to Beacon Wire"
+    source = f"{carrier}, delegates objected"
+    head_id = "t9" if case == "foreign_predicate" else "t7"
+    specs: tuple[tuple[str, str, str | None], ...] = (
+        ("According", "case", "t4"),
+        ("to", "fixed", "t1"),
+        ("Beacon", "compound", "t4"),
+        ("Wire", "obl", head_id),
+        (",", "punct", "t4"),
+        ("delegates", "nsubj", "t7"),
+        ("objected", "root", None),
+    )
+    if case == "foreign_predicate":
+        source += " and protested"
+        specs += (("and", "cc", head_id), ("protested", "conj", "t7"))
+    if case == "with_date":
+        source += " in 2024"
+        specs += (("in", "case", "t9"), ("2024", "obl", "t7"))
+    if case == "with_place":
+        source += " in Capital"
+        specs += (("in", "case", "t9"), ("Capital", "obl", "t7"))
+    if case == "competing_origin":
+        source += " according to Delta News"
+        specs += (
+            ("according", "case", "t11"),
+            ("to", "fixed", "t8"),
+            ("Delta", "compound", "t11"),
+            ("News", "obl", "t7"),
+        )
+    tokens = _synthetic_time(source, specs)
+    head = tokens[6]
+    proof = SourceRange(start=0, end=len(carrier), text=carrier)
+    if case == "shifted":
+        proof = SourceRange(start=1, end=len(carrier), text=carrier[1:])
+    elif case == "foreign_text":
+        proof = SourceRange(start=0, end=len(carrier), text=carrier.replace("Beacon", "Marble"))
+
+    def derive() -> str | None:
+        result = derive_trigger_arguments(
+            event_id="sge_test",
+            source_text=source,
+            tokens=tokens,
+            trigger_head_start=head.start,
+            trigger_head_end=head.end,
+            reporting_carrier=proof if case != "unverified" else None,
+        )
+        return None if result.time is None else result.time.exact_range.text
+
+    if case in {"carrier_only", "with_date"}:
+        assert derive() == expected_time
+    else:
+        with pytest.raises(TriggerTimeUnsupported):
+            derive()
 
 
 @pytest.mark.parametrize(

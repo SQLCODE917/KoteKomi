@@ -170,6 +170,7 @@ def derive_trigger_arguments(
     *,
     review_recipient: bool = False,
     exact_arguments: ExactArgumentInterpretation | None = None,
+    reporting_carrier: SourceRange | None = None,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -260,6 +261,29 @@ def derive_trigger_arguments(
             or (clauses and child.dependency_relation == "obl:unmarked")
         )
     ]
+    if reporting_carrier is not None:
+        sentence = tuple(token for token in tokens if token.sentence_id == head.sentence_id)
+        matches = [
+            adjunct
+            for adjunct in adjuncts
+            if adjunct.dependency_relation == _TRIGGER_ADJUNCT_RELATION
+            and reporting_carrier.end <= head.start
+            and source_exact_range(
+                source_text,
+                tuple(
+                    token
+                    for token in dependency_subtree(adjunct, children)
+                    if token.dependency_relation != "punct"
+                ),
+                sentence,
+            )
+            == reporting_carrier
+        ]
+        if len(matches) != 1:
+            raise TriggerTimeUnsupported(
+                "The reporting carrier must match one exact trigger oblique."
+            )
+        adjuncts.remove(matches[0])
     relative = _leading_relative_time_clause(source_text, head, tokens, children)
     if relative is not None:
         if adjuncts:

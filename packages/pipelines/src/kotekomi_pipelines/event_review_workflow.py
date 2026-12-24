@@ -38,6 +38,7 @@ from kotekomi_application import (
     select_source_grounded_constituents,
     validate_packet_bindings,
 )
+from kotekomi_application.attributed_statement_construction import AttributedStatementFailureReason
 from kotekomi_application.clause_content import derive_clause_content, governed_action_source_ranges
 from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
@@ -299,7 +300,7 @@ def _packet_from_evidence(
         if include_saved_hold
         else None
     )
-    return _build_event_review_packet(
+    packet = _build_event_review_packet(
         ledger_path=ledger_path,
         ingestion_run_id=ingestion_run_id,
         context=context,
@@ -307,6 +308,49 @@ def _packet_from_evidence(
         ledger=ledger,
         include_source_review_evidence=include_source_review_evidence,
     )
+    # This read-side diagnosis relies on source evidence. It grants no approval
+    # or authority to the separate decision and recomposition paths.
+    if (
+        packet.existing_review_id is not None
+        or packet.hold_reason != DecontextualizationHoldReason.UNSUPPORTED_TIME_PLACE
+        or context.argument_span != (packet.trigger_start, packet.trigger_end)
+    ):
+        return packet
+    origin = packet.reporting_origin_evidence
+    if origin is None and ledger is not None:
+        origin = _reporting_origin_evidence(
+            context, _event_review_support(context, packet.source_id, ledger)
+        )
+    if origin is None:
+        return packet
+
+    try:
+        arguments = derive_trigger_arguments(
+            review_recipient=not context.covered_by_nominal,
+            exact_arguments=context.inventory.exact_arguments,
+            reporting_carrier=origin.carrier,
+            event_id=packet.event_id,
+            source_text=packet.source_text,
+            tokens=context.artifact.tokens,
+            trigger_head_start=packet.trigger_start,
+            trigger_head_end=packet.trigger_end,
+        )
+    except TriggerTimeUnsupported:
+        return packet
+    time = arguments.time.exact_range if arguments.time is not None else None
+    projected = replace(
+        packet,
+        reporting_origin_evidence=origin,
+        statement_start=min(packet.statement_start, time.start) if time else packet.statement_start,
+        statement_end=max(packet.statement_end, time.end) if time else packet.statement_end,
+        time_qualifier_start=time.start if time else None,
+        time_qualifier_end=time.end if time else None,
+        time_qualifier_text=time.text if time else None,
+        required_decisions=(),
+        hold_reason=AttributedStatementFailureReason.ATTRIBUTION_UNRESOLVED.value,
+    )
+    validate_packet_bindings(projected)
+    return projected
 
 
 def _load_event_review_evidence(
