@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
     from docling_core.types.doc.items.table.table_data import RichTableCell
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
-    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow, TaggedTablePage
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
     DocumentEdge,
@@ -365,10 +366,16 @@ class DoclingPdfParser(PdfDocumentParser):
                         {"do_char_normalization": _DOCLING_CHARACTER_NORMALIZATION}
                     ),
                 )
-                if not self._config.enable_table_structure:
-                    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
+                from kotekomi_adapters.docling_pdf_tagged_scope import (
+                    TaggedScopePdfBackend,
+                    TaggedTablePdfBackend,
+                )
 
-                    format_option.backend = TaggedScopePdfBackend
+                format_option.backend = (
+                    TaggedTablePdfBackend
+                    if self._config.enable_table_structure
+                    else TaggedScopePdfBackend
+                )
                 converter = document_converter_type(
                     allowed_formats=[input_format.PDF],
                     format_options={input_format.PDF: format_option},
@@ -417,15 +424,21 @@ class DoclingPdfParser(PdfDocumentParser):
                     page for page in page_geometry if page.page_number not in selected_ocr_pages
                 )
                 _validate_docling_page_geometry(docling_page_geometry, embedded_page_geometry)
-                table_items, table_fragments, reference_table_groups = _table_layout_from_document(
-                    conversion.document,
-                    page_geometry,
-                    excluded_pages=frozenset(selected_ocr_pages),
-                )
                 ordinary_items = tuple(
                     item
                     for item in _layout_items_from_document(conversion.document, page_geometry)
                     if item.regions[0].page_number not in selected_ocr_pages
+                )
+                table_items, table_fragments, reference_table_groups, ordinary_items = (
+                    _table_layout_with_source_tables(
+                        conversion.document,
+                        page_geometry,
+                        excluded_pages=frozenset(selected_ocr_pages),
+                        tagged_table_pages=getattr(
+                            conversion.input._backend, "tagged_table_pages", ()
+                        ),
+                        ordinary_items=ordinary_items,
+                    )
                 )
                 embedded_items = _preserve_standalone_paragraph(
                     (*ordinary_items, *table_items), source_preflight.pages
@@ -1079,7 +1092,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v7",
+        "layout_contract_version": "canonical_pdf_layout_v8_tagged_table_gap",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1204,13 +1217,45 @@ def _table_layout_from_document(
 ) -> tuple[
     tuple[_LayoutItem, ...], tuple[_TableFragmentSpec, ...], tuple[_ReferenceTableGroup, ...]
 ]:
-    native_tables, reference_groups = _native_table_layouts(
+    items, fragments, groups, _ = _table_layout_with_source_tables(
         document,
         page_geometry,
         excluded_pages=excluded_pages,
+        tagged_table_pages=(),
+        ordinary_items=(),
     )
-    recovered_header_indexes = _recovered_column_header_indexes(native_tables)
+    return items, fragments, groups
+
+
+def _table_layout_with_source_tables(
+    document: DoclingDocument,
+    page_geometry: tuple[_PageGeometry, ...],
+    *,
+    excluded_pages: frozenset[int],
+    tagged_table_pages: tuple[TaggedTablePage, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+) -> tuple[
+    tuple[_LayoutItem, ...],
+    tuple[_TableFragmentSpec, ...],
+    tuple[_ReferenceTableGroup, ...],
+    tuple[_LayoutItem, ...],
+]:
+    native_tables, reference_groups = _native_table_layouts(
+        document, page_geometry, excluded_pages=excluded_pages
+    )
     geometry_by_page = {page.page_number: page for page in page_geometry}
+    if tagged_table_pages:
+        native_tables, ordinary_items = _fill_tagged_table_gaps(
+            native_tables,
+            tagged_table_pages,
+            ordinary_items,
+            geometry_by_page,
+            excluded_pages
+            | frozenset(
+                region.page_number for group in reference_groups for region in group.regions
+            ),
+        )
+    recovered_header_indexes = _recovered_column_header_indexes(native_tables)
     items: list[_LayoutItem] = []
     fragments: list[_TableFragmentSpec] = []
     prior_signature: tuple[tuple[int, str], ...] | None = None
@@ -1361,7 +1406,148 @@ def _table_layout_from_document(
                 cells=tuple(sorted(specs, key=lambda spec: (spec.row_index, spec.column_index))),
             )
         )
-    return tuple(items), tuple(fragments), reference_groups
+    return tuple(items), tuple(fragments), reference_groups, ordinary_items
+
+
+def _text_marks(text: str) -> Counter[str]:
+    return Counter(character for character in text if not character.isspace())
+
+
+def _tagged_grid_cells(
+    grid: TaggedTablePage, page: _PageGeometry, ordinary_items: tuple[_LayoutItem, ...]
+) -> tuple[tuple[Any, ...], frozenset[int]] | None:
+    from docling_core.types.doc.items.table.table_data import TableCell
+
+    _, rows, tags = grid
+    by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
+    for tag in tags:
+        if tag.mcid is not None:
+            by_mark[tag.mcid].append(tag)
+    page_nodes = {
+        index: item
+        for index, item in enumerate(ordinary_items)
+        if all(region.page_number == page.page_number for region in item.regions)
+    }
+    owners: dict[int, Counter[str]] = defaultdict(Counter)
+    cells: list[TableCell] = []
+    for row, marks in enumerate(rows):
+        for column, mcid in enumerate(marks):
+            glyphs = sorted(by_mark[mcid], key=lambda tag: tag.index)
+            if not glyphs or any(tag.artifact_type is not None for tag in glyphs):
+                return None
+            boxes = []
+            for tag in glyphs:
+                if not tag.text.strip():
+                    continue
+                if tag.rect is None:
+                    return None
+                box = tag.rect.to_bounding_box().to_top_left_origin(page.height)
+                x, y = (box.l + box.r) / 2, (box.t + box.b) / 2
+                hits = [
+                    index
+                    for index, item in page_nodes.items()
+                    if any(
+                        region.left <= x <= region.right and region.top <= y <= region.bottom
+                        for region in item.regions
+                    )
+                ]
+                if len(hits) != 1 or page_nodes[hits[0]].node_type == "furniture":
+                    return None
+                owners[hits[0]].update(_text_marks(tag.text))
+                boxes.append(box)
+            bbox = (
+                boxes[0].model_copy(
+                    update={
+                        "l": min(box.l for box in boxes),
+                        "r": max(box.r for box in boxes),
+                        "t": min(box.t for box in boxes),
+                        "b": max(box.b for box in boxes),
+                    }
+                )
+                if boxes
+                else None
+            )
+            cells.append(
+                TableCell(
+                    bbox=bbox,
+                    text="".join(tag.text for tag in glyphs),
+                    start_row_offset_idx=row,
+                    end_row_offset_idx=row + 1,
+                    start_col_offset_idx=column,
+                    end_col_offset_idx=column + 1,
+                    column_header=row == 0,
+                )
+            )
+    if any(marks != _text_marks(page_nodes[index].text) for index, marks in owners.items()):
+        return None
+    return tuple(cells), frozenset(owners)
+
+
+def _fill_tagged_table_gaps(
+    native_tables: tuple[_NativeTableLayout, ...],
+    tagged_pages: tuple[TaggedTablePage, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+    geometry: dict[int, _PageGeometry],
+    excluded_pages: frozenset[int],
+) -> tuple[tuple[_NativeTableLayout, ...], tuple[_LayoutItem, ...]]:
+    grids: dict[int, list[TaggedTablePage]] = defaultdict(list)
+    for grid in tagged_pages:
+        grids[grid[0]].append(grid)
+    tables: list[_NativeTableLayout] = []
+    consumed: set[int] = set()
+    next_index = max((table.native_table_index for table in native_tables), default=0) + 1
+    for left, right in zip(native_tables, native_tables[1:], strict=False):
+        tables.append(left)
+        page = left.page_numbers[-1] + 1
+        signature = left.declared_header_signature
+        if (
+            right.page_numbers[0] != page + 1
+            or page in excluded_pages
+            or not signature
+            or signature != right.declared_header_signature
+            or len(grids[page]) != 1
+            or page not in geometry
+        ):
+            continue
+        (grid,) = grids[page]
+        recovered = _tagged_grid_cells(grid, geometry[page], ordinary_items)
+        if recovered is None:
+            continue
+        cells, indexes = recovered
+        rows = grid[1]
+        tagged_signature = _table_row_signature(cells, row_index=0, column_headers_only=True)
+        if tuple((col, "".join(text.split())) for col, text in tagged_signature) != tuple(
+            (col, "".join(text.split())) for col, text in signature
+        ):
+            continue
+        boxes = [cell.bbox for cell in cells if cell.bbox is not None]
+        region = boxes[0].model_copy(
+            update={
+                "l": min(box.l for box in boxes),
+                "r": max(box.r for box in boxes),
+                "t": min(box.t for box in boxes),
+                "b": max(box.b for box in boxes),
+            }
+        )
+        tables.append(
+            _NativeTableLayout(
+                native_table_index=next_index,
+                page_numbers=(page,),
+                regions=(_layout_region_from_bbox(region, geometry[page]),),
+                raw_cells=cells,
+                row_count=len(rows),
+                column_count=len(rows[0]),
+                declared_header_signature=signature,
+                leading_row_index=0,
+                leading_row_signature=tagged_signature,
+            )
+        )
+        next_index += 1
+        consumed.update(indexes)
+    tables.extend(native_tables[-1:])
+    return tuple(tables), tuple(
+        item for index, item in enumerate(ordinary_items) if index not in consumed
+    )
 
 
 def _native_table_layouts(
