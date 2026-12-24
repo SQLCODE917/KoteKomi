@@ -89,3 +89,9 @@ If the primary text passes unchanged, update the pinned extraction dependency an
 If KoteKomi replaces Docling, replace the single authoritative producer through an accepted TDD.
 
 Do not combine strings from the old and new producers.
+
+## Current local intake fixture
+
+Use anthropic-dod-dispute-v2 for current local intake regression on the separately locked December user deposit. Follow the fixture instructions and provide a fresh state root. The historical August scenario retains its v1 lock and suites. Its bytes are currently unavailable. A December result has its own fixture identity and does not certify the August suite or the separate semantic extraction gate.
+
+[December PDF intake fixture](../../.agent/scenarios/anthropic-dod-dispute-v2/README.md)
