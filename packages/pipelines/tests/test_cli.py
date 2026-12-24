@@ -338,6 +338,13 @@ def test_review_decide_classification_parser_offers_only_supported_choices() -> 
     assert parsed.source_authority == "secondary"
     assert parsed.attribution_basis == "direct_document"
     assert parsed.object_title_choice is None
+    assert parsed.subject_reference_choice is None
+    assert (
+        parser.parse_args(
+            [*_review_decide_arguments(), "--subject-reference-choice", "b" * 64]
+        ).subject_reference_choice
+        == "b" * 64
+    )
     assert (
         parser.parse_args(
             [*_review_decide_arguments(), "--object-title-choice", "a" * 64]

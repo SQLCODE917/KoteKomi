@@ -61,6 +61,7 @@ from kotekomi_application.event_construction_review import (
     ReportingOriginEvidence,
     apply_reviewed_object_title,
     controller_reference_evidence,
+    subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -79,7 +80,10 @@ from kotekomi_application.evidence_targets import (
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
-from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityStatus,
+    HybridEntityGroundingPreview,
+)
 from kotekomi_application.hybrid_event_semantics import (
     EVENT_SCOPE_UNRESOLVED,
     HybridEventSemanticsPreview,
@@ -664,6 +668,7 @@ def _build_event_review_packet(
         time_hold = "unsupported_time_place"
     time_range = time_qualifier.exact_range if time_qualifier is not None else None
     object_completion = None
+    clause = None
     complement_hold: str | None = None
     try:
         clause = derive_clause_content(
@@ -765,6 +770,16 @@ def _build_event_review_packet(
             key=lambda item: (not item.subject_role, item.start),
         )
     )
+    can_offer_subject_reference = (
+        event.scope_prerequisite is None
+        and relative_time_clause_head_id is not None
+        and preview_hold is None
+        and clause is not None
+        and clause.action_verb is not None
+        and not members
+        and recipient is None
+        and not any(candidate.subject_role for candidate in candidates)
+    )
     continued_quote = (
         inventory.exact_arguments.continued_attribution
         if inventory.exact_arguments is not None and preview_hold is None
@@ -792,9 +807,32 @@ def _build_event_review_packet(
         source_id = document.source_id
         event_support = (
             _event_review_support(context, source_id, repository)
-            if include_source_review_evidence
+            if include_source_review_evidence or can_offer_subject_reference
             else None
         )
+    subject_reference = None
+    if (
+        can_offer_subject_reference
+        and event_support is not None
+        and subject_range is not None
+        and (review is None or review.reviewed_subject_reference_id is not None)
+    ):
+        draft, _, _, support = event_support
+        subject_reference = _controller_reference(
+            context, draft, support, subject_range, candidates
+        )
+        if subject_reference is not None:
+            candidates = (
+                ReviewCandidateIdentity(
+                    start=subject_range.start,
+                    end=subject_range.end,
+                    exact_text=subject_range.text,
+                    eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+                    alternatives=(),
+                    subject_role=True,
+                ),
+                *candidates,
+            )
     # Before review, the packet shows its actionable structural preview. After
     # review, the persisted recomposition result is the authoritative readback.
     hold_reason = quotation_hold or (
@@ -824,6 +862,8 @@ def _build_event_review_packet(
         predicate_candidate=candidate_phrase,
         reviewed_predicate_phrase=review.predicate_phrase if review else None,
         reviewed_object_title_id=review.reviewed_object_title_id if review else None,
+        subject_reference=subject_reference,
+        reviewed_subject_reference_id=review.reviewed_subject_reference_id if review else None,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         paragraph_node_id=paragraph.paragraph_node_id,
@@ -1115,6 +1155,13 @@ def recompose_reviewed_event(
                 event_id,
                 artifact.source_text_sha256,
                 DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
+            )
+        if (
+            review.reviewed_subject_reference_id is not None
+            and review.reviewed_subject_reference_id != subject_reference_choice_id(packet)
+        ):
+            raise EventConstructionReviewError(
+                "The reviewed subject reference no longer matches this Event."
             )
         title_predecessor = _title_predecessor_proposal(
             context, packet, review, repository, now=now

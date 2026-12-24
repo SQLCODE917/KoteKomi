@@ -1402,6 +1402,13 @@ def test_resolved_reference_inherits_known_antecedent_denotation_without_interpr
     assert projected.reference_decision_id == reference.id
     assert projected.denotation_decision_id == decision.id
     assert projected.identity_status == "unverified"
+    competing = selection.model_copy(update={"mentions": (*selection.mentions, resolved)})
+    assert (
+        controller_reference_evidence(
+            competing, paragraph, antecedent.text_view_id, support, controller, (eligible,)
+        )
+        is None
+    )
     for candidates in (
         (),
         (eligible, eligible),

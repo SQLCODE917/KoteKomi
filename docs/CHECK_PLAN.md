@@ -266,6 +266,10 @@ The accepted Assertion retains its statement EvidenceTarget.
 - Verify leading relative-time review with `uv run pytest packages/pipelines/tests/test_leading_relative_time_review.py -q`.
   The governing action retains the exact relative time and the held action remains content only.
   A legacy approval with narrower source support must refuse recomposition before writing.
+- For a governed Event with a resolved subject reference, `review event-packet` exposes the exact
+  source occurrence and unverified antecedent. `review decide --subject-reference-choice <id>`
+  requires a separately explicit identity decision and refuses a choice from another source,
+  Event or occurrence. The subordinate Event retains its scope prerequisite.
 - Verify an explicit quoted signing title with
   `uv run pytest packages/pipelines/tests/test_order_title_review.py -q`. Reviewers select the
   current packet's exact option with `review decide --object-title-choice <choice_id>`.
