@@ -1,43 +1,37 @@
-name: CI
+name: Docling native font diagnostic
 
 on:
   push:
-  pull_request:
+    branches: [diagnostic/docling-native-fonts-dec24]
+
+permissions:
+  contents: read
 
 jobs:
-  fast:
-    name: fast
+  docling-native-font-diagnostic-only:
+    name: Docling native font evidence (disposable)
+    if: github.repository == 'SQLCODE917/KoteKomi' && github.run_attempt == 1 && github.event.created && !github.event.forced
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
-      - name: Check Intelligence Viewer compatibility and repository types
-        run: ./scripts/verify.sh typecheck
-      - name: Run schema checks, Ruff and the smoke selection
-        run: ./scripts/verify.sh fast-smoke
-
-  shard:
-    name: shard ${{ matrix.shard }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [core, pipelines, journeys]
-    steps:
+          path: diagnostic
+          persist-credentials: false
       - uses: actions/checkout@v4
-      - name: Read the shard plan
-        id: shard_plan
-        shell: bash
+        with:
+          ref: 3db46366f0418fa2090841d9ed370350b15de13f
+          path: adoption
+          persist-credentials: false
+      - name: Initialize public fixture receipts
         run: |
-          set -euo pipefail
-          printf 'needs_pdf_tools=%s\n' \
-            "$(./scripts/verify.sh shard-needs-pdf-tools '${{ matrix.shard }}')" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/docling-native-fonts"
+          mkdir -p "$out"
+          printf 'diagnostic=%s\nimage_os=%s\nimage_version=%s\n' \
+            "$GITHUB_SHA" "$ImageOS" "$ImageVersion" > "$out/runner.txt"
+          uname -a >> "$out/runner.txt"
+          lscpu >> "$out/runner.txt"
       - name: Install PDF tools from Ubuntu repositories
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
         timeout-minutes: 5
         shell: bash
         run: |
@@ -89,15 +83,18 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Provision and verify pinned Docling snapshots
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
+      - name: Prepare the unchanged adoption lock
+        working-directory: adoption
         run: |
-          uv sync --frozen
-          .venv/bin/python -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" provision
-      - name: Run the PDF pytest shard without external networking
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'true'
+          test "$(git rev-parse HEAD)" = 3db46366f0418fa2090841d9ed370350b15de13f
+          uv sync --frozen > "$RUNNER_TEMP/docling-native-fonts/sync.log" 2>&1
+      - name: Capture two public pages offline without layout inference
+        working-directory: adoption
         shell: bash
         run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/docling-native-fonts"
+          capture="$GITHUB_WORKSPACE/diagnostic/scripts/docling_native_fonts/capture.py"
           sudo -n /usr/bin/unshare --net -- /usr/bin/bash -euc '
             /usr/sbin/ip link set lo up
             user="$1"
@@ -105,25 +102,13 @@ jobs:
             exec /usr/sbin/runuser -u "$user" -- /usr/bin/env "$@"
           ' _ "$USER" PATH="$PATH" HOME="$HOME" UV_NO_SYNC=1 UV_OFFLINE=1 \
             KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE" \
-            GITHUB_SHA="$GITHUB_SHA" RUNNER_OS="$RUNNER_OS" CI=true \
-            "$PWD/.venv/bin/python" -B scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" run \
-            ./scripts/verify.sh shard "${{ matrix.shard }}"
-      - name: Run the pytest shard without PDF tooling
-        if: steps.shard_plan.outputs.needs_pdf_tools == 'false'
-        run: ./scripts/verify.sh shard "${{ matrix.shard }}"
-
-  verify:
-    name: verify
-    if: always()
-    needs: [fast, shard]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Require every required job to succeed
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./scripts/verify.sh aggregate \
-            "fast=${{ needs.fast.result }}" \
-            "shard=${{ needs.shard.result }}"
+            CI=true CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 \
+            "$PWD/.venv/bin/python" -B "$capture" "$out" > "$out/driver.log" 2>&1
+      - name: Upload diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-native-fonts-public-page3
+          path: ${{ runner.temp }}/docling-native-fonts/
+          if-no-files-found: error
+          retention-days: 7
