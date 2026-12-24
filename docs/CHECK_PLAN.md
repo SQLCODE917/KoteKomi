@@ -263,6 +263,9 @@ The accepted Assertion retains its statement EvidenceTarget.
 - verify the supported operator commands with `uv run kotekomi --config <config> review event-packet|decide|recompose --run <igr_...> --event <sge_...>`; the operator supplies decisions only, and IDs, evidence selectors, tokens, and recomposition inputs come from stored records
 - Run `uv run pytest packages/pipelines/tests/test_event_scope_prerequisite.py -q` to verify the exact governing verb and action in the Archive, the ProposedChange reference, and the hold through fresh CLI review and recomposition. The test exercises the governing Event and an independent neighbor as controls.
 - Verify Event review readiness with `uv run pytest packages/pipelines/tests/test_event_scope_prerequisite.py packages/pipelines/tests/test_quoted_subject_review.py packages/pipelines/tests/test_governed_quotation_review.py -q`. The saved Review Queue and Intelligence Viewer use the same Event packet, preserve proposal IDs and replay with unchanged Ledger and Archive bytes.
+- Verify leading relative-time review with `uv run pytest packages/pipelines/tests/test_leading_relative_time_review.py -q`.
+  The governing action retains the exact relative time and the held action remains content only.
+  A legacy approval with narrower source support must refuse recomposition before writing.
 - Verify an explicit quoted signing title with
   `uv run pytest packages/pipelines/tests/test_order_title_review.py -q`. Reviewers select the
   current packet's exact option with `review decide --object-title-choice <choice_id>`.
