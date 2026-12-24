@@ -6,7 +6,9 @@ governed content clause without invoking a model. It recognizes two narrow patte
 - Attribution adjunct (``advcl`` / ``obl`` / ``nmod`` / ``parataxis`` / ``discourse`` /
   ``advmod``): a reporting predicate modifies the Event clause and names the reporter, so
   the reporting carrier is the reporting predicate's subtree and the governed complement
-  is the remainder of the clause. Example: ``According to Semafor, Trump officials
+  is the remainder of the clause. A named oblique can instead carry a case-marked
+  reporting phrase attached directly to the Event predicate. Example:
+  ``According to Semafor, Trump officials
   chastised ...``.
 - Reporting verb with a clausal complement (``ccomp`` / ``xcomp``): the Event head sits
   inside the complement of a reporting verb, so the reporting carrier is the reporting
@@ -112,6 +114,9 @@ class TriggerScopeSplit(BaseModel):
     status: TriggerScopeStatus
     reporting_carrier: TriggerScopeSourceRange | None = None
     governed_complement: TriggerScopeSourceRange | None = None
+    reporting_origin: TriggerScopeSourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     hold_reason: TriggerScopeHoldReason | None = None
 
     @model_validator(mode="after")
@@ -126,8 +131,23 @@ class TriggerScopeSplit(BaseModel):
                 or self.governed_complement.end <= self.reporting_carrier.start
             ):
                 raise ValueError("Trigger-scope parts must not overlap.")
+            if self.reporting_origin is not None and not (
+                self.reporting_carrier.start <= self.reporting_origin.start
+                and self.reporting_origin.end <= self.reporting_carrier.end
+                and self.reporting_carrier.text[
+                    self.reporting_origin.start
+                    - self.reporting_carrier.start : self.reporting_origin.end
+                    - self.reporting_carrier.start
+                ]
+                == self.reporting_origin.text
+            ):
+                raise ValueError("Reporting origin must be exact within the reporting carrier.")
         else:
-            if self.reporting_carrier is not None or self.governed_complement is not None:
+            if (
+                self.reporting_carrier is not None
+                or self.governed_complement is not None
+                or self.reporting_origin is not None
+            ):
                 raise ValueError("A held trigger-scope split cannot carry a part.")
             if self.hold_reason is None:
                 raise ValueError("A held trigger-scope split requires a hold reason.")
@@ -159,8 +179,14 @@ def split_trigger_scope(
     sentence_tokens = [
         token for token in linguistic_evidence.tokens if token.sentence_id == head_token.sentence_id
     ]
-    candidates = _reporting_predicate_candidates(head_token, sentence_tokens, by_id)
-    distinct = {candidate.token.token_id: candidate for candidate in candidates}
+    candidates = _reporting_predicate_candidates(head_token, sentence_tokens, by_id, children)
+    distinct = {
+        (
+            candidate.token.token_id,
+            candidate.case_marker.token_id if candidate.case_marker else None,
+        ): candidate
+        for candidate in candidates
+    }
     if not distinct:
         return _held(
             TriggerScopeHoldReason.REPORTING_PREDICATE_MISSING, event, trigger, linguistic_evidence
@@ -197,14 +223,32 @@ def split_trigger_scope(
     ]
 
     carrier_range = _source_range(source_text, carrier_tokens, sentence_tokens)
-    complement_range = _source_range(source_text, complement_tokens, sentence_tokens)
-    if carrier_range is None or complement_range is None:
+    origin_range = None
+    if candidate.case_marker is not None and carrier_range is not None:
+        origin_range, complement_range = _case_adjunct_ranges(
+            source_text,
+            candidate,
+            head_token,
+            children,
+            carrier_ids,
+            carrier_range,
+            sentence_tokens,
+        )
+    else:
+        complement_range = _source_range(source_text, complement_tokens, sentence_tokens)
+    if (
+        carrier_range is None
+        or complement_range is None
+        or (candidate.case_marker is not None and origin_range is None)
+    ):
         return _held(
             TriggerScopeHoldReason.GOVERNED_COMPLEMENT_MISSING, event, trigger, linguistic_evidence
         )
 
     return TriggerScopeSplit(
-        id=_split_id(event.id, trigger.id, "complete", carrier_range, complement_range, None),
+        id=_split_id(
+            event.id, trigger.id, "complete", carrier_range, complement_range, None, origin_range
+        ),
         source_grounded_event_id=event.id,
         trigger_id=trigger.id,
         source_segment_id=event.source_segment_id,
@@ -212,6 +256,7 @@ def split_trigger_scope(
         status=TriggerScopeStatus.COMPLETE,
         reporting_carrier=carrier_range,
         governed_complement=complement_range,
+        reporting_origin=origin_range,
     )
 
 
@@ -219,6 +264,7 @@ class _ReportingPredicate(NamedTuple):
     kind: str
     token: EventEntityLinguisticToken
     complement_child: EventEntityLinguisticToken | None
+    case_marker: EventEntityLinguisticToken | None = None
 
 
 def _validate_inputs(
@@ -273,6 +319,7 @@ def _split_id(
     carrier: TriggerScopeSourceRange | None,
     complement: TriggerScopeSourceRange | None,
     hold_reason: TriggerScopeHoldReason | None,
+    origin: TriggerScopeSourceRange | None = None,
 ) -> str:
     value = {
         "event_id": event_id,
@@ -284,6 +331,8 @@ def _split_id(
         else None,
         "hold_reason": hold_reason.value if hold_reason else None,
     }
+    if origin is not None:
+        value["reporting_origin"] = [origin.start, origin.end, origin.text]
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return "tss_" + hashlib.sha256(payload).hexdigest()[:24]
 
@@ -322,6 +371,7 @@ def _reporting_predicate_candidates(
     head_token: EventEntityLinguisticToken,
     sentence_tokens: list[EventEntityLinguisticToken],
     by_id: dict[str, EventEntityLinguisticToken],
+    children: dict[str, list[EventEntityLinguisticToken]],
 ) -> list[_ReportingPredicate]:
     ancestors = _clause_ancestors(head_token, by_id)
     ancestor_ids = {token.token_id for token in ancestors}
@@ -346,6 +396,28 @@ def _reporting_predicate_candidates(
     for token in sentence_tokens:
         if token.token_id in known:
             continue
+        if (
+            token.head_token_id == head_token.token_id
+            and token.dependency_relation == "obl"
+            and token.part_of_speech == "PROPN"
+        ):
+            markers = [
+                marker
+                for marker in children.get(token.token_id, ())
+                if marker.dependency_relation == "case"
+                and marker.lemma.casefold() in {"accord", "according"}
+                and any(
+                    child.dependency_relation == "fixed"
+                    and child.lemma.casefold() == "to"
+                    and marker.end <= child.start < child.end <= token.start
+                    for child in children.get(marker.token_id, ())
+                )
+            ]
+            if markers:
+                candidates.extend(
+                    _ReportingPredicate("adjunct", token, None, marker) for marker in markers
+                )
+                continue
         if token.lemma.casefold() not in REPORTING_PREDICATE_LEMMAS:
             continue
         if token.head_token_id not in ancestor_ids:
@@ -354,6 +426,55 @@ def _reporting_predicate_candidates(
             continue
         candidates.append(_ReportingPredicate("adjunct", token, None))
     return candidates
+
+
+def _case_adjunct_ranges(
+    source_text: str,
+    candidate: _ReportingPredicate,
+    head: EventEntityLinguisticToken,
+    children: dict[str, list[EventEntityLinguisticToken]],
+    carrier_ids: frozenset[str],
+    carrier: TriggerScopeSourceRange,
+    sentence: list[EventEntityLinguisticToken],
+) -> tuple[TriggerScopeSourceRange | None, TriggerScopeSourceRange | None]:
+    assert candidate.case_marker is not None
+    marker_ids = _subtree_ids(candidate.case_marker, children)
+    names = [
+        token
+        for token in sentence
+        if token.token_id in carrier_ids - marker_ids and token.dependency_relation != "punct"
+    ]
+    if any(
+        name.part_of_speech != "PROPN"
+        or (
+            name.token_id != candidate.token.token_id
+            and name.dependency_relation not in {"compound", "flat", "flat:name"}
+        )
+        for name in names
+    ):
+        return None, None
+
+    # A preposed carrier may follow citation markers. Earlier clause content
+    # could carry subject, polarity, or modality and cannot be discarded.
+    clause_ids = _subtree_ids(head, children) - carrier_ids
+    clause = [token for token in sentence if token.token_id in clause_ids]
+    if head.start < carrier.end or any(
+        token.start < carrier.end
+        and token.text not in {"[", "]"}
+        and not (token.part_of_speech == "NUM" and token.dependency_relation == "discourse")
+        for token in clause
+    ):
+        return None, None
+    complement = [token for token in clause if token.start >= carrier.end]
+    first_content = next((token.start for token in complement if token.text != ","), None)
+    if first_content is None:
+        return None, None
+    return (
+        _source_range(source_text, names, sentence),
+        _source_range(
+            source_text, [token for token in complement if token.start >= first_content], sentence
+        ),
+    )
 
 
 def _subtree_ids(

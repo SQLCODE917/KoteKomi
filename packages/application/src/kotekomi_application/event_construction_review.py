@@ -92,6 +92,25 @@ class GovernedActionEvidence(BaseModel):
     support: SourceRange
 
 
+class ReportingOriginEvidence(BaseModel):
+    """Exact reporting origin and governed source wording for operator review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    split_id: str
+    source_segment_id: str
+    source_text_sha256: str
+    linguistic_trace_id: str
+    support_evidence_target_id: str
+    mention_candidate_id: str
+    mention_interpretation_id: str
+    identity_status: Literal["unverified"] = "unverified"
+    origin: SourceRange
+    carrier: SourceRange
+    governed_clause: SourceRange
+    support: SourceRange
+
+
 @dataclass(frozen=True)
 class EventReviewPacket:
     """One Event's review packet assembled from stored ingestion records."""
@@ -139,6 +158,7 @@ class EventReviewPacket:
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
     scope_prerequisite: EventScopePrerequisite | None = None
     governed_action_evidence: GovernedActionEvidence | None = None
+    reporting_origin_evidence: ReportingOriginEvidence | None = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -209,6 +229,31 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         packet.trigger_end,
         packet.source_text[packet.trigger_start : packet.trigger_end],
     )
+    if packet.reporting_origin_evidence is not None:
+        reporting = packet.reporting_origin_evidence
+        origin, carrier, clause, support = (
+            reporting.origin,
+            reporting.carrier,
+            reporting.governed_clause,
+            reporting.support,
+        )
+        if hashlib.sha256(
+            support.text.encode()
+        ).hexdigest() != reporting.source_text_sha256 or not (
+            support.start
+            <= carrier.start
+            <= origin.start
+            < origin.end
+            <= carrier.end
+            <= clause.start
+            <= packet.trigger_start
+            < packet.trigger_end
+            <= clause.end
+            <= support.end
+        ):
+            raise EventConstructionReviewError("Reporting origin evidence differs from its Event.")
+        for span in (origin, carrier, clause, support):
+            _check_span(packet, span.start, span.end, span.text)
     if packet.governed_action_evidence is not None:
         evidence = packet.governed_action_evidence
         scope = packet.scope_prerequisite
