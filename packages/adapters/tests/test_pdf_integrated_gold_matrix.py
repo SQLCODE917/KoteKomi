@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -66,6 +66,7 @@ from kotekomi_application import (
     freeze_analysis_plan,
     generation_parameters_digest,
     ingest_pdf,
+    load_context_manifest,
     model_identity_snapshot_digest,
     plan_analysis_units,
     record_analysis_item_attempt,
@@ -455,15 +456,15 @@ def _complete_analysis(
     repository: Any,
     archive: LocalArchiveStore,
 ) -> tuple[str, dict[str, ContextManifest]]:
-    plan = plan_analysis_units(
-        AnalysisUnitPlanningInput(
-            bundle.representation.id,
-            f"pdf_gold_plan_{row_id}_v1",
-            "claim_extraction",
-            max_focus_nodes_per_unit=64,
-        ),
-        repository,
+    planning = AnalysisUnitPlanningInput(
+        bundle.representation.id,
+        f"pdf_gold_plan_{row_id}_v1",
+        "claim_extraction",
+        max_focus_nodes_per_unit=64,
     )
+    if row_id == "adversarial_layout":
+        planning = replace(planning, focus_node_types=(*planning.focus_node_types, "list_item"))
+    plan = plan_analysis_units(planning, repository)
     frozen = freeze_analysis_plan(plan, repository)
     manifests: dict[str, ContextManifest] = {}
     runs: dict[str, BoundedExtractionOutcome] = {}
@@ -597,6 +598,22 @@ def _assert_specialized_gold(
         positions = [logical.text.index(text) for text in gold["logical_analysis_lines"]]
         assert positions == sorted(positions)
         assert all(text not in logical.text for text in gold["forbidden_logical_lines"])
+        nodes = {node.id: node for node in bundle.nodes}
+        ordered_focus: list[DocumentNode] = []
+        for manifest in manifests.values():
+            ids = manifest.analysis_unit_payload["focus_node_ids"]
+            assert isinstance(ids, list)
+            for node_id in ids:
+                assert isinstance(node_id, str)
+                ordered_focus.append(nodes[node_id])
+        assert all(node.text_view_id == logical.id for node in ordered_focus)
+        starts = [node.start_char for node in ordered_focus]
+        assert starts == sorted(set(starts))
+        assert [
+            logical.text[node.start_char : node.end_char]
+            for node in ordered_focus
+            if node.node_type == "list_item"
+        ] == [child for _, child in gold["hierarchy"]]
 
 
 @pytest.mark.parametrize("row", ROWS, ids=lambda row: cast(dict[str, Any], row)["row_id"])
@@ -613,6 +630,7 @@ def test_integrated_pdf_gold_matrix(row: dict[str, Any], tmp_path: Path) -> None
     evidence_id: str | None = None
     validation_id: str | None = None
     admission: PdfAnalysisAdmissionOutcome | None = None
+    manifests: dict[str, ContextManifest] = {}
 
     if row.get("parser_mode") == "invalid_coordinates":
         parser = _InvalidCoordinateParser()
@@ -791,6 +809,14 @@ def test_integrated_pdf_gold_matrix(row: dict[str, Any], tmp_path: Path) -> None
                 assert analysis_run_id is not None
                 assert evidence_id is not None
                 assert validation_id is not None
+                if row["row_id"] == "adversarial_layout":
+                    assert replayed_bundle is not None
+                    cold_manifests = {
+                        unit: load_context_manifest(manifest.id, repository)
+                        for unit, manifest in manifests.items()
+                    }
+                    assert cold_manifests == manifests
+                    _assert_specialized_gold(row, replayed_bundle, cold_manifests)
                 assert (
                     build_coverage_report(analysis_run_id, repository).report_digest
                     == report_identity
