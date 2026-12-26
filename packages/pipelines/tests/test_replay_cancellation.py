@@ -51,9 +51,9 @@ from kotekomi_domain import (
     IngestionFailureStage,
     IngestionRunStatus,
 )
-from kotekomi_pipelines.cli import ingest_user_file
 from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
+from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 from kotekomi_pipelines.replay_reader.live import (
     LiveIngestionInspection,
     finalize_stopped_ingestion,

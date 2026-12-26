@@ -8,6 +8,7 @@ Ingestion, composition, persistence, and replay run through production code.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -35,7 +36,7 @@ from kotekomi_application.ingestion_execution import (
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_domain import IngestionRunStatus
-from kotekomi_pipelines import cli
+from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.replay_reader import ingestion_worker, live, transport
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
@@ -48,6 +49,24 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
 )
 
 SOURCE_URL = "https://example.test/pdf"
+
+
+def test_ingestion_workflow_does_not_import_cli() -> None:
+    workflow = Path(__file__).resolve().parents[1] / "src/kotekomi_pipelines/ingestion_workflow.py"
+    cli_imports: list[int] = []
+    for node in ast.walk(ast.parse(workflow.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            if any(alias.name == "kotekomi_pipelines.cli" for alias in node.names):
+                cli_imports.append(node.lineno)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level == 1:
+                module = ".".join(part for part in ("kotekomi_pipelines", module) if part)
+            if module == "kotekomi_pipelines.cli" or (
+                module == "kotekomi_pipelines" and any(alias.name == "cli" for alias in node.names)
+            ):
+                cli_imports.append(node.lineno)
+    assert not cli_imports, f"{workflow.name} imports the CLI at lines {cli_imports}"
 
 
 class _ChosenAnalyzer(ChosenAnalyzer):
@@ -492,7 +511,7 @@ def _ingestion_run_ids(ledger_path: Path) -> list[str]:
 def test_failure_reports_on_the_error_stream_only(tmp_path: Path) -> None:
     """Characterization: a missing source reports on the error stream."""
     out, err = io.StringIO(), io.StringIO()
-    code = cli.ingest_user_file(
+    code = ingestion_workflow.ingest_user_file(
         config_path=write_fixture_ingestion_config(tmp_path),
         source_file_path=tmp_path / "missing.txt",
         source_url=SOURCE_URL,

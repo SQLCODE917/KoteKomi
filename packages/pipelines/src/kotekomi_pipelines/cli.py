@@ -7,15 +7,14 @@ import contextlib
 import hashlib
 import io
 import json
-import os
 import shlex
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO, cast
+from typing import TYPE_CHECKING, cast
 
 from kotekomi_adapters import (
     DebertaNliAdapter,
@@ -60,9 +59,7 @@ from kotekomi_adapters.refined_entity_linking import (
 from kotekomi_application import (
     CROSS_PLANE_QUERY_POLICY_ID,
     HYBRID_STAGE_ORDER,
-    AuthoritativeCaptureOutcome,
     AuthoritativeCaptureRequest,
-    AuthoritativePdfCaptureOutcome,
     AuthoritativePdfCaptureRequest,
     BriefingGenerationInput,
     BuildDocumentRetrievalProjectionCommand,
@@ -71,7 +68,6 @@ from kotekomi_application import (
     BuildEvidenceGraphProjectionCommand,
     BuildKnowledgeGraphProjectionCommand,
     BuildLedgerRetrievalProjectionCommand,
-    CompleteIngestionRunErrorInput,
     ContextModelProfile,
     EmbeddingPort,
     EmbeddingProfile,
@@ -91,7 +87,6 @@ from kotekomi_application import (
     HybridPreviewStatus,
     HybridReferencePreviewCommand,
     HybridStageId,
-    IngestionRunIdFactory,
     IngestionSummary,
     InspectIngestionInput,
     InspectIngestionResult,
@@ -134,10 +129,7 @@ from kotekomi_application import (
     ReviewQueueInput,
     ReviewReadinessInput,
     ReviewReadinessStatus,
-    StartIngestionRunInput,
-    UtcIngestionRunClock,
     UtcProcessingClock,
-    Uuid4IngestionRunIdFactory,
     Uuid4ModelRunIdFactory,
     Uuid4ProcessingAttemptIdFactory,
     approve_proposed_change,
@@ -148,7 +140,6 @@ from kotekomi_application import (
     build_ledger_retrieval_projection,
     commit_authoritative_capture,
     commit_authoritative_pdf_capture,
-    complete_ingestion_run_as_error,
     edit_proposed_change,
     explain_evidence_graph_relationship,
     export_review_editable_record,
@@ -196,7 +187,6 @@ from kotekomi_application import (
     run_next_result_to_json,
     run_review_drain,
     run_review_next_decision,
-    start_ingestion_run,
     validate_review_drain_selection,
 )
 from kotekomi_application.candidate_wiki import (
@@ -213,20 +203,13 @@ from kotekomi_application.hybrid_event_semantics import source_grounded_event_re
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
 )
-from kotekomi_application.ingestion_inspection import (
-    HybridParagraphProgress,
-    HybridParagraphStageProgress,
-)
 from kotekomi_application.review_queue_packet import with_event_review_readiness
 from kotekomi_briefing import MarkdownBriefingRenderer
 from kotekomi_domain import (
     AssertionStatus,
     DocumentRepresentationBundle,
     EvidenceGraphViewKind,
-    IngestionFailureCode,
-    IngestionFailureStage,
     IngestionRun,
-    IngestionRunStatus,
     LedgerRetrievalRecordType,
     ReviewStatus,
 )
@@ -239,7 +222,6 @@ from kotekomi_pipelines.config import (
     ProcessingConfigurationError,
     initialize_user_processing_config,
     load_config,
-    load_ingestion_config,
     load_processing_config,
     load_processing_storage_config,
 )
@@ -250,10 +232,6 @@ from kotekomi_pipelines.event_attribution_stage_local import (
 from kotekomi_pipelines.event_review_workflow import (
     paragraph_event_review_readiness,
     validate_event_proposal_acceptance,
-)
-from kotekomi_pipelines.hybrid_document_ingestion import (
-    HybridDocumentIngestionInput,
-    run_hybrid_document_ingestion,
 )
 from kotekomi_pipelines.ingestion_composition_inspection import (
     InspectCompositionOutcomesInput,
@@ -288,7 +266,6 @@ from kotekomi_pipelines.source_lineage import propose_verbatim_republication_rel
 
 if TYPE_CHECKING:
     from kotekomi_application import EventReviewPacket, ReviewCandidateIdentity
-    from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_application.supplemental_candidates import CandidateSnapshot
 
     from kotekomi_pipelines.event_review_workflow import ReviewDecision
@@ -2491,344 +2468,6 @@ def add_source_file(
     return 0
 
 
-@dataclass(frozen=True)
-class UserIngestionResult:
-    """The admitted Run and the configuration used for a successful capture."""
-
-    code: int
-    run: IngestionRun | None = None
-    config: PipelineConfig | None = None
-
-
-def ingest_user_file(
-    *,
-    config_path: Path | None,
-    source_file_path: Path,
-    source_url: str,
-    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
-    paragraph_progress: Callable[[HybridParagraphProgress], None] | None = None,
-    stdout: TextIO | None = None,
-    stderr: TextIO | None = None,
-    ingestion_run_id_factory: IngestionRunIdFactory | None = None,
-) -> int:
-    """Run user ingestion and return its command exit code."""
-    return run_user_ingestion(
-        config_path=config_path,
-        source_file_path=source_file_path,
-        source_url=source_url,
-        stage_progress=stage_progress,
-        paragraph_progress=paragraph_progress,
-        stdout=stdout,
-        stderr=stderr,
-        ingestion_run_id_factory=ingestion_run_id_factory,
-    ).code
-
-
-def run_user_ingestion(
-    *,
-    config_path: Path | None,
-    source_file_path: Path,
-    source_url: str,
-    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
-    paragraph_progress: Callable[[HybridParagraphProgress], None] | None = None,
-    stdout: TextIO | None = None,
-    stderr: TextIO | None = None,
-    ingestion_run_id_factory: IngestionRunIdFactory | None = None,
-    inspection_ledger_path: Path | None = None,
-    prepare_inspection: Callable[[PipelineConfig, IngestionRun], InspectionSession] | None = None,
-) -> UserIngestionResult:
-    """Return the admitted Run and pass its configuration to Composition on success."""
-    out = sys.stdout if stdout is None else stdout
-    err = sys.stderr if stderr is None else stderr
-    try:
-        config, build_identity = load_ingestion_config(
-            config_path=config_path, inspection_ledger_path=inspection_ledger_path
-        )
-        if config.model_execution.adapter != "fixture":
-            resource_report = inspect_configured_model_resources(config)
-            if not resource_report.ready:
-                print("model_resources_not_ready", file=err)
-                print(
-                    model_resource_report_text(resource_report, config_path=config_path),
-                    file=err,
-                )
-                return UserIngestionResult(1)
-        SQLiteLedgerInitializer(config.ledger_path).initialize()
-    except ProcessingConfigurationError as error:
-        print(str(error), file=err)
-        return UserIngestionResult(1)
-    except (OSError, sqlite3.Error) as error:
-        print(f"Unable to open KoteKomi storage: {error}", file=err)
-        return UserIngestionResult(1)
-
-    display_filename = source_file_path.name
-    if not display_filename:
-        print("The requested path must identify a file.", file=err)
-        return UserIngestionResult(2)
-
-    try:
-        with sqlite_ledger_transaction(config.ledger_path) as repository:
-            run = start_ingestion_run(
-                input=StartIngestionRunInput(
-                    requested_path=str(source_file_path),
-                    display_filename=display_filename,
-                    requested_source_url=source_url,
-                ),
-                repository=repository,
-                id_factory=(
-                    Uuid4IngestionRunIdFactory()
-                    if ingestion_run_id_factory is None
-                    else ingestion_run_id_factory
-                ),
-                clock=UtcIngestionRunClock(),
-            )
-    except (OSError, ValueError):
-        print("Unable to start the ingestion run.", file=err)
-        return UserIngestionResult(1)
-    print(f"Ingestion run: {run.id}", file=out)
-
-    archive_store = LocalArchiveStore(config.archive_path)
-    try:
-        archive_store.initialize()
-    except OSError:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.ARCHIVE,
-            failure_code=IngestionFailureCode.ARCHIVE_INITIALIZATION_FAILED,
-            safe_failure_message="Unable to initialize the local Archive.",
-        )
-
-    if source_file_path.suffix.lower() not in {".pdf", ".md", ".txt"}:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
-            failure_code=IngestionFailureCode.UNSUPPORTED_FILE_TYPE,
-            safe_failure_message="The deposited file type is not supported.",
-        )
-    try:
-        normalized_source_url = normalize_source_url(source_url)
-    except ValueError:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
-            failure_code=IngestionFailureCode.SOURCE_URL_INVALID,
-            safe_failure_message="The Source URL must be an absolute HTTPS URL.",
-        )
-    try:
-        raw_bytes = source_file_path.read_bytes()
-    except FileNotFoundError:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_VALIDATION,
-            failure_code=IngestionFailureCode.FILE_NOT_FOUND,
-            safe_failure_message="The requested deposited file was not found.",
-            normalized_source_url=normalized_source_url,
-        )
-    except OSError:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
-            failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
-            safe_failure_message="The deposited file could not be read.",
-            normalized_source_url=normalized_source_url,
-        )
-
-    text_capture_result: AuthoritativeCaptureOutcome | None = None
-    pdf_capture_result: AuthoritativePdfCaptureOutcome | None = None
-    try:
-        with sqlite_ledger_transaction(config.ledger_path) as repository:
-            if source_file_path.suffix.lower() == ".pdf":
-                pdf_capture_result = commit_authoritative_pdf_capture(
-                    AuthoritativePdfCaptureRequest(
-                        local_file_path=str(source_file_path),
-                        filename=display_filename,
-                        raw_bytes=raw_bytes,
-                        source_url=normalized_source_url,
-                        ingested_at=datetime.now(UTC),
-                        build_identity=build_identity,
-                    ),
-                    archive_store,
-                    repository,
-                    DoclingPdfParser(DoclingPdfParserConfig()),
-                    Uuid4ProcessingAttemptIdFactory(),
-                )
-            else:
-                text_capture_result = commit_authoritative_capture(
-                    AuthoritativeCaptureRequest(
-                        local_file_path=str(source_file_path),
-                        filename=display_filename,
-                        raw_bytes=raw_bytes,
-                        ingested_at=datetime.now(UTC),
-                        build_identity=build_identity,
-                        source_url=normalized_source_url,
-                    ),
-                    archive_store,
-                    repository,
-                    Uuid4ProcessingAttemptIdFactory(),
-                    ingestion_run=run,
-                )
-    except Exception:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
-            failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
-            safe_failure_message="The deposited source could not be captured.",
-            normalized_source_url=normalized_source_url,
-        )
-
-    if pdf_capture_result is not None and (
-        pdf_capture_result.failed or pdf_capture_result.blocking_reasons
-    ):
-        if pdf_capture_result.parser_diagnostic is not None:
-            from kotekomi_adapters.docling_pdf_parser import cached_docling_model_snapshots
-
-            runner = os.environ.get("RUNNER_OS")
-            runner_info = f" runner_os={runner}" if runner in {"Linux", "macOS", "Windows"} else ""
-            print(
-                f"PDF parser classification: {pdf_capture_result.parser_diagnostic} "
-                f"sha={build_identity.source_revision}{runner_info} "
-                f"{' '.join(cached_docling_model_snapshots())}",
-                file=err,
-            )
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
-            failure_code=(
-                IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
-                if pdf_capture_result.failed
-                else IngestionFailureCode.DOCUMENT_REPRESENTATION_BLOCKED
-            ),
-            safe_failure_message=(
-                "The deposited PDF representation failed."
-                if pdf_capture_result.failed
-                else "The deposited PDF representation is blocked."
-            ),
-            normalized_source_url=normalized_source_url,
-            source_id=pdf_capture_result.source_id,
-            document_id=pdf_capture_result.document_id,
-            representation_id=pdf_capture_result.representation_id,
-            provenance_activity_id=pdf_capture_result.provenance_activity_id,
-        )
-
-    if pdf_capture_result is not None:
-        if (
-            pdf_capture_result.representation_id is None
-            or pdf_capture_result.provenance_activity_id is None
-        ):
-            return _record_user_ingestion_error(
-                ledger_path=config.ledger_path,
-                stderr=err,
-                run=run,
-                failure_stage=IngestionFailureStage.DOCUMENT_REPRESENTATION,
-                failure_code=IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED,
-                safe_failure_message="The deposited PDF representation is incomplete.",
-                normalized_source_url=normalized_source_url,
-                source_id=pdf_capture_result.source_id,
-                document_id=pdf_capture_result.document_id,
-            )
-        source_id = pdf_capture_result.source_id
-        document_id = pdf_capture_result.document_id
-        representation_id = pdf_capture_result.representation_id
-        provenance_activity_id = pdf_capture_result.provenance_activity_id
-    elif text_capture_result is not None:
-        source_id = text_capture_result.source_id
-        document_id = text_capture_result.document_id
-        representation_id = text_capture_result.representation_id
-        provenance_activity_id = text_capture_result.provenance_activity_id
-    else:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.SOURCE_CAPTURE,
-            failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
-            safe_failure_message="The deposited source did not produce a capture result.",
-            normalized_source_url=normalized_source_url,
-        )
-
-    try:
-        if prepare_inspection is not None:
-            presenter = prepare_inspection(config, run)
-            stage_progress = presenter.on_stage_progress
-            paragraph_progress = presenter.on_paragraph_progress
-        extraction = run_hybrid_document_ingestion(
-            input=HybridDocumentIngestionInput(
-                ingestion_run_id=run.id,
-                source_id=source_id,
-                document_id=document_id,
-                representation_id=representation_id,
-                capture_provenance_activity_id=provenance_activity_id,
-                normalized_source_url=normalized_source_url,
-            ),
-            config=config,
-            archive=archive_store,
-            progress=(
-                paragraph_progress
-                if paragraph_progress is not None
-                else lambda item: _print_hybrid_paragraph_progress(item, stream=out)
-            ),
-            stage_progress=stage_progress,
-            model_run_id_factory=Uuid4ModelRunIdFactory(),
-        )
-        captured = extraction.closure.ingestion_run
-    except (ModelRuntimeError, OSError, sqlite3.Error, ValueError) as error:
-        diagnostic = error.safe_failure_message if isinstance(error, ModelRuntimeError) else None
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
-            failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
-            safe_failure_message=(
-                diagnostic or f"Automatic extraction could not complete ({type(error).__name__})."
-            ),
-            normalized_source_url=normalized_source_url,
-            source_id=source_id,
-            document_id=document_id,
-            representation_id=representation_id,
-            provenance_activity_id=provenance_activity_id,
-        )
-    print(_user_ingestion_row(captured), file=out)
-    report = extraction.closure.report
-    print(
-        "Extraction: "
-        f"{len(extraction.closure.change_set.proposed_change_ids)} proposed changes; "
-        f"{report.complete_paragraph_count}/{report.required_paragraph_count} paragraphs complete; "
-        f"{report.gap_paragraph_count} gaps; "
-        f"{extraction.reused_paragraph_count} reused; "
-        f"{len(extraction.closure.reconciliation_preview.clusters)} candidate identities; "
-        f"reconciliation {extraction.closure.reconciliation_preview.id}; "
-        f"proposal plan {extraction.closure.document_proposal_plan.id}",
-        file=out,
-    )
-    return UserIngestionResult(0, run=captured, config=config)
-
-
-def _print_hybrid_paragraph_progress(
-    progress: HybridParagraphProgress, *, stream: TextIO | None = None
-) -> None:
-    disposition = "reused" if progress.receipt_reused else "executed"
-    print(
-        f"Extraction paragraph {progress.checkpoint.ordinal + 1}/{progress.total}: "
-        f"{progress.receipt.status.value} ({disposition})",
-        file=sys.stdout if stream is None else stream,
-    )
-
-
 def preview_hybrid_mentions(
     *,
     config: PipelineConfig,
@@ -3621,57 +3260,6 @@ def list_model_run_history(
     for entry in result.entries:
         print(_model_run_log_row(entry))
     return 0
-
-
-def _record_user_ingestion_error(
-    *,
-    ledger_path: Path,
-    stderr: TextIO | None = None,
-    run: IngestionRun,
-    failure_stage: IngestionFailureStage,
-    failure_code: IngestionFailureCode,
-    safe_failure_message: str,
-    normalized_source_url: str | None = None,
-    source_id: str | None = None,
-    document_id: str | None = None,
-    representation_id: str | None = None,
-    provenance_activity_id: str | None = None,
-) -> UserIngestionResult:
-    try:
-        with sqlite_ledger_transaction(ledger_path) as repository:
-            persisted = complete_ingestion_run_as_error(
-                input=CompleteIngestionRunErrorInput(
-                    ingestion_run_id=run.id,
-                    failure_stage=failure_stage,
-                    failure_code=failure_code,
-                    safe_failure_message=safe_failure_message,
-                    normalized_source_url=normalized_source_url,
-                    source_id=source_id,
-                    document_id=document_id,
-                    representation_id=representation_id,
-                    provenance_activity_id=provenance_activity_id,
-                ),
-                repository=repository,
-                clock=UtcIngestionRunClock(),
-            )
-    except (OSError, ValueError):
-        print(
-            "Unable to persist the ingestion failure.",
-            file=sys.stderr if stderr is None else stderr,
-        )
-        return UserIngestionResult(1, run=run)
-    print(safe_failure_message, file=sys.stderr if stderr is None else stderr)
-    return UserIngestionResult(1, run=persisted)
-
-
-def _user_ingestion_row(run: IngestionRun) -> str:
-    status = {
-        IngestionRunStatus.RUNNING: "[RUNNING]",
-        IngestionRunStatus.CAPTURED: "[CAPTURED]",
-        IngestionRunStatus.ERROR: "[ERROR]",
-    }[run.status]
-    timestamp = run.started_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
-    return f"{run.display_filename}\t{status}\t{timestamp}"
 
 
 def _ingestion_summary_text(summary: IngestionSummary) -> str:

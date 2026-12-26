@@ -38,6 +38,9 @@ Before changing code, read:
 
 ## Development Workflow
 
+Follow the command from the operator action through its callers, typed inputs and results, decisions,
+persistence, and consumers. [Follow the Command](docs/agent/implement-tdd-workflow.md#follow-the-command)
+
 Use [Implementing a TDD](docs/agent/implement-tdd-workflow.md) for ordinary PR work.
 The Agile package evolves with code on the same branch.
 Its explicit behavior changes supersede earlier TDD requirements for that behavior.

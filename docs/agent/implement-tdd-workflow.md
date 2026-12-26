@@ -20,15 +20,18 @@ Older Harness commands and their historical evidence are not prerequisites for t
 Older TDD workflow requirements are superseded by this guide; their product behavior and regression tests remain useful.
 Do not run two orchestration listeners against the same agent conversation.
 
+## Follow the Command
+
+Start with the operator action and follow its actual callers through the visible result and finalization.
+Identify the typed inputs and results, who decides, and what the Ledger or Archive retains.
+Follow consumers that reopen the saved state and callers that finalize the operation.
+Check affected interfaces and a failure that could invalidate the change, such as a failed write or cancellation.
+Stop when the affected owners, contracts, and next safe step are clear.
+Record any consequential unknowns with the verification result.
+
 ## Understand and adapt
 
-Trace one representative operation from the operator action through the visible result and finalization.
-Distinguish runtime flow, decision ownership, and state lifecycle: what executes, who decides, and what persists or needs cleanup?
-Follow state read outside the returned value and the callers that finalize the operation.
-Challenge the proposed change with a variation that could invalidate it, such as existing output, a failed write, or cancellation.
-Expand the investigation only when it could change the implementation decision or required evidence.
-Stop when the affected owners, contracts, and next safe implementation step are clear; keep consequential unknowns explicit.
-No separate codebase map or investigation report is required.
+Expand the investigation when it could change the implementation decision or required evidence.
 
 When evidence contradicts a proposal, trace the affected boundary and make the smallest contract-preserving correction.
 Update the owning design section on the same branch, cite the source or test behind the correction, and continue.

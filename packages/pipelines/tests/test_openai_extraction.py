@@ -24,7 +24,7 @@ from kotekomi_application import (
     generation_parameters_digest,
 )
 from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
-from kotekomi_pipelines import cli, hybrid_document_ingestion, model_runtime
+from kotekomi_pipelines import cli, hybrid_document_ingestion, ingestion_workflow, model_runtime
 from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _RuntimeResources,  # pyright: ignore[reportPrivateUsage]
@@ -522,7 +522,7 @@ def test_ingest_saves_provider_failure_after_the_budget_stops(
     def ready(_config: PipelineConfig) -> SimpleNamespace:
         return SimpleNamespace(ready=True)
 
-    monkeypatch.setattr(cli, "inspect_configured_model_resources", ready)
+    monkeypatch.setattr(ingestion_workflow, "inspect_configured_model_resources", ready)
 
     base = ["--config", str(config_path)]
     assert cli.main([*base, "ingest", str(source), "--url", "https://example.test/synthetic"]) == 1

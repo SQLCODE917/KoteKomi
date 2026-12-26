@@ -36,7 +36,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
 )
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
-from kotekomi_pipelines import cli, model_runtime
+from kotekomi_pipelines import ingestion_workflow, model_runtime
 from kotekomi_pipelines.cli import _RetrievalValidationTokenizer
 from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 from kotekomi_pipelines.hybrid_document_ingestion import (
@@ -229,7 +229,9 @@ def evaluate(root: Path, models: Path, budget: OpenAIExperimentBudget) -> None:
     resources = _RuntimeResources
     with (
         patch.object(
-            cli, "inspect_configured_model_resources", return_value=SimpleNamespace(ready=True)
+            ingestion_workflow,
+            "inspect_configured_model_resources",
+            return_value=SimpleNamespace(ready=True),
         ),
         patch.object(
             model_runtime, "OpenAIModelRuntime", partial(OpenAIModelRuntime, budget=budget)

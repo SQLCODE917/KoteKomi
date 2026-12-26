@@ -54,7 +54,7 @@ from kotekomi_domain import (
     ReviewStatus,
     SourceAuthority,
 )
-from kotekomi_pipelines import cli
+from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import record_review_decision
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
 from kotekomi_pipelines.ingestion_token_artifact import (
@@ -241,7 +241,7 @@ def test_reviewed_quotation_carries_value_and_speaker_into_pending_proposal(
     def parser(_config: DoclingPdfParserConfig) -> QuotationPdfParser:
         return QuotationPdfParser(case.source)
 
-    monkeypatch.setattr(cli, "DoclingPdfParser", parser)
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     stderr = StringIO()
     ingest = run_ingestion_workflow(
         config_path=journey.config,

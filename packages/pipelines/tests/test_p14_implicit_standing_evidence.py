@@ -26,7 +26,7 @@ from kotekomi_application.hybrid_standing_facts import (
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
 from kotekomi_domain.models import JsonValue
-from kotekomi_pipelines import cli
+from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
@@ -83,7 +83,7 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
     def propose(_: _FixtureMentionProposer, proposal: MentionProposalInput) -> MentionProposalBatch:
         return named_mentions(("Beacon",), proposal)
 
-    monkeypatch.setattr(cli, "DoclingPdfParser", parser)
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
     previous = FixtureModelTaskRuntime.run_model_task
     tasks: list[str] = []
