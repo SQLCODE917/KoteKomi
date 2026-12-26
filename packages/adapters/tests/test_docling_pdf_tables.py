@@ -64,6 +64,7 @@ from kotekomi_domain import (
     canonical_representation_digest,
 )
 
+from .fixtures.pdf.generate_project_fixtures import independent_tagged_tables_pdf
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 FIXTURE = Path(__file__).parent / "fixtures" / "pdf" / "tables" / "complex_table_v1.pdf"
@@ -576,14 +577,9 @@ def test_tagged_grid_requires_observed_blanks_and_unambiguous_whole_nodes() -> N
     assert _tagged_grid_cells(grid, page, (replace(alpha, text="AX"), beta)) is None
 
 
-def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if run_pdf_test_in_subprocess(
-        __file__, test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read
-    ):
-        return
-
+def _observe_table_predictions(
+    monkeypatch: pytest.MonkeyPatch, *, page_number: int, drop: bool
+) -> list[int]:
     from typing import Any
 
     from docling.datamodel.base_models import Cluster, Page
@@ -598,20 +594,21 @@ def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
         model: LayoutObjectDetectionModel, page: Page, image: Any, engine_output: Any
     ) -> list[Cluster]:
         clusters = raw_clusters(model, page, image, engine_output)
-        if page.page_no != 3:
+        if page.page_no != page_number:
             return clusters
         remaining = [cluster for cluster in clusters if cluster.label != DocItemLabel.TABLE]
         observed_middle.append(len(clusters) - len(remaining))
-        return remaining
+        return remaining if drop else clusters
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
     monkeypatch.setattr(
         LayoutObjectDetectionModel, "_predictions_to_clusters", without_middle_table
     )
+    return observed_middle
 
-    raw = (FIXTURE.parent / "nist-srm-2259-certificate.pdf").read_bytes()
+
+def _ingest_table_fixture(tmp_path: Path, raw: bytes) -> DocumentRepresentationBundle:
     digest = hashlib.sha256(raw).hexdigest()
-    assert digest == "f3dcad66dcba49e3cd17215abe5fa1e350303073ae8480506d9aba95a51ca5cd"
     capture_request = replace(
         _capture_request(), payload=raw, storage_locator=f"sources/raw/blb_{digest}.bin"
     )
@@ -638,15 +635,31 @@ def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
         )
         assert result.representation_id is not None
         original = ledger.get_document_representation_bundle(result.representation_id)
+    with sqlite_ledger_transaction(db) as ledger:
+        bundle = ledger.get_document_representation_bundle(result.representation_id)
+    assert bundle is not None and bundle == original
+    assert archive.read_raw_source(capture.raw_blob.id) == raw
+    return bundle
+
+
+def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__, test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read
+    ):
+        return
+
+    observed_middle = _observe_table_predictions(monkeypatch, page_number=3, drop=True)
+    raw = (FIXTURE.parent / "nist-srm-2259-certificate.pdf").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == "f3dcad66dcba49e3cd17215abe5fa1e350303073ae8480506d9aba95a51ca5cd"
+    bundle = _ingest_table_fixture(tmp_path, raw)
     (removed,) = observed_middle
     if removed:
         print(f"Removed {removed} raw page 3 table prediction(s)")
     else:
         print("Page 3 prediction ran with the table already absent")
-    with sqlite_ledger_transaction(db) as ledger:
-        bundle = ledger.get_document_representation_bundle(result.representation_id)
-    assert bundle is not None and bundle == original
-    assert archive.read_raw_source(capture.raw_blob.id) == raw
     (table,) = bundle.tables
     fragments = {fragment.id: fragment for fragment in bundle.table_fragments}
     assert tuple(fragments[f].page_numbers for f in table.fragment_ids) == ((2,), (3,), (4,))
@@ -672,6 +685,85 @@ def test_tagged_middle_table_survives_missing_visual_prediction_and_cold_read(
         if node.source_page_numbers == (3,) and node.node_type != "furniture"
     ]
     assert sum(value.count("52663-61-3") for value in text) == 1
+    for caption, page in (
+        ("Table 1 Continued on Page 3", 2),
+        ("Table 1 Continued", 3),
+        ("Table 1 Continued on Page 4", 3),
+        ("Table 1 Continued", 4),
+    ):
+        matches = [
+            annotation
+            for annotation in bundle.table_annotations
+            if annotation.kind is TableAnnotationKind.CAPTION
+            and _node_text(bundle, annotation.node_id) == caption
+            and nodes[annotation.node_id].source_page_numbers == (page,)
+        ]
+        (annotation,) = matches
+        assert annotation.table_id == table.id
+        assert annotation.fragment_id is not None
+        assert fragments[annotation.fragment_id].page_numbers == (page,)
+
+
+@pytest.mark.parametrize("drop_grid", [False, True], ids=["native", "dropped"])
+def test_independent_tagged_tables_with_equal_headers_stay_separate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_grid: bool
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_independent_tagged_tables_with_equal_headers_stay_separate,
+        parameter="dropped" if drop_grid else "native",
+    ):
+        return
+
+    observed = _observe_table_predictions(monkeypatch, page_number=2, drop=drop_grid)
+    raw = independent_tagged_tables_pdf()
+    bundle = _ingest_table_fixture(tmp_path, raw)
+    (predictions,) = observed
+    assert predictions >= 1, "The real detector must propose the adverse middle grid"
+    fragments = sorted(bundle.table_fragments, key=lambda fragment: fragment.page_numbers)
+    assert [fragment.page_numbers for fragment in fragments] == [(1,), (2,), (3,)]
+    assert all(fragment.continued_from_fragment_id is None for fragment in fragments)
+    assert len(bundle.tables) == 3
+    for index, (fragment, subject) in enumerate(
+        zip(fragments, ("Orchard", "Harbor", "Studio"), strict=True), start=1
+    ):
+        cells = [cell for cell in bundle.table_cells if cell.fragment_id == fragment.id]
+        blank = [cell for cell in cells if cell.node_id is None]
+        headers = [
+            _node_text(bundle, cell.node_id)
+            for cell in cells
+            if cell.is_column_header and cell.node_id is not None
+        ]
+        assert len(cells) == 15 and len(blank) == 1
+        assert headers == ["Item", "Quantity", "Status"]
+        grid = {(cell.row_index, cell.column_index): cell for cell in cells}
+        rows = [
+            tuple(
+                _node_text(bundle, node_id) if (node_id := grid[row, col].node_id) else None
+                for col in range(3)
+            )
+            for row in range(5)
+        ]
+        assert rows == [
+            ("Item", "Quantity", "Status"),
+            (f"{subject} tray", "41", "Ready"),
+            (f"{subject} case", "52", None),
+            (f"{subject} box", "63", "Checked"),
+            (f"{subject} cart", "74", "Stored"),
+        ]
+        assert all(cell.source_region_ids for cell in cells if cell.node_id is not None)
+        (annotation,) = [
+            annotation
+            for annotation in bundle.table_annotations
+            if annotation.kind is TableAnnotationKind.CAPTION
+            and _node_text(bundle, annotation.node_id) == f"Table {index}. {subject} supplies"
+        ]
+        assert annotation.fragment_id == fragment.id and annotation.table_id == fragment.table_id
+        assert f"The {subject.lower()} audit was filed separately." in [
+            _node_text(bundle, node.id)
+            for node in bundle.nodes
+            if node.source_page_numbers == (index,)
+        ]
 
 
 @pytest.mark.parametrize("invalid_reference", [False, True])
@@ -775,4 +867,4 @@ def test_unmatched_adjacent_table_rows_do_not_promote_column_headers() -> None:
         leading_row_signature=((0, "different table"),),
     )
 
-    assert _recovered_column_header_indexes((current, following)) == {}
+    assert _recovered_column_header_indexes((current, following), frozenset({(1, 2)})) == {}

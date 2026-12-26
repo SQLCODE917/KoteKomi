@@ -1120,7 +1120,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v11",
+        "layout_contract_version": "canonical_pdf_layout_v12",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1283,11 +1283,12 @@ def _table_layout_with_source_tables(
                 region.page_number for group in reference_groups for region in group.regions
             ),
         )
-    recovered_header_indexes = _recovered_column_header_indexes(native_tables)
+    continuations = _source_table_continuations(native_tables, reference_groups, ordinary_items)
+    recovered_header_indexes = _recovered_column_header_indexes(native_tables, continuations)
     items: list[_LayoutItem] = []
     fragments: list[_TableFragmentSpec] = []
     prior_signature: tuple[tuple[int, str], ...] | None = None
-    prior_last_page: int | None = None
+    prior_table_index: int | None = None
     logical_table_index = 0
     fragment_index = 0
     for native_table in native_tables:
@@ -1301,20 +1302,18 @@ def _table_layout_with_source_tables(
         header_signature = native_table.declared_header_signature or (
             native_table.leading_row_signature if promoted_header_indexes else ()
         )
-        signature = header_signature
-        first_page = page_numbers[0]
         if (
             header_signature
-            and prior_signature == signature
-            and prior_last_page is not None
-            and first_page == prior_last_page + 1
+            and prior_signature == header_signature
+            and prior_table_index is not None
+            and (prior_table_index, native_table_index) in continuations
         ):
             fragment_index += 1
         else:
             logical_table_index += 1
             fragment_index = 0
-        prior_signature = signature
-        prior_last_page = page_numbers[-1]
+        prior_signature = header_signature
+        prior_table_index = native_table_index
 
         normalized = _normalized_docling_table_cells(
             raw_cells,
@@ -1690,8 +1689,63 @@ def _table_row_signature(
     )
 
 
+def _source_table_continuations(
+    native_tables: tuple[_NativeTableLayout, ...],
+    reference_groups: tuple[_ReferenceTableGroup, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+) -> frozenset[tuple[int, int]]:
+    """Find reciprocal exact captions around otherwise independent page fragments."""
+    table_counts = Counter(page for table in native_tables for page in table.page_numbers)
+    for group in reference_groups:
+        table_counts.update({region.page_number for region in group.regions})
+    caption = re.compile(
+        r"Table\s+([a-z0-9]+(?:[.-][a-z0-9]+)*)\s+Continued"
+        r"(?:\s+on\s+Page\s+([1-9][0-9]*))?\.?",
+        re.IGNORECASE,
+    )
+    notes: dict[int, list[tuple[_LayoutRegion, str, str | None]]] = defaultdict(list)
+    for item in ordinary_items:
+        if item.node_type != "table_caption" or len(item.regions) != 1:
+            continue
+        match = caption.fullmatch(item.text.strip())
+        if match is not None:
+            (region,) = item.regions
+            notes[region.page_number].append((region, match[1].casefold(), match[2]))
+
+    def scoped_note(
+        table: _NativeTableLayout, page: int, *, before: bool
+    ) -> tuple[str, str | None] | None:
+        page_regions = [region for region in table.regions if region.page_number == page]
+        if table_counts[page] != 1 or len(page_regions) != 1:
+            return None
+        (bounds,) = page_regions
+        adjacent = [
+            (label, destination)
+            for region, label, destination in notes[page]
+            if max(bounds.left, region.left) < min(bounds.right, region.right)
+            and (region.bottom <= bounds.top if before else bounds.bottom <= region.top)
+        ]
+        return adjacent[0] if len(adjacent) == 1 else None
+
+    pairs: set[tuple[int, int]] = set()
+    for left, right in zip(native_tables, native_tables[1:], strict=False):
+        left_page, right_page = left.page_numbers[-1], right.page_numbers[0]
+        if right_page != left_page + 1:
+            continue
+        departure = scoped_note(left, left_page, before=False)
+        arrival = scoped_note(right, right_page, before=True)
+        if (
+            arrival is not None
+            and arrival[1] is None
+            and departure == (arrival[0], str(right_page))
+        ):
+            pairs.add((left.native_table_index, right.native_table_index))
+    return frozenset(pairs)
+
+
 def _recovered_column_header_indexes(
     native_tables: tuple[_NativeTableLayout, ...],
+    continuations: frozenset[tuple[int, int]],
 ) -> dict[int, frozenset[int]]:
     recovered: dict[int, frozenset[int]] = {}
     for current, following in zip(native_tables, native_tables[1:], strict=False):
@@ -1699,7 +1753,7 @@ def _recovered_column_header_indexes(
             current.declared_header_signature
             or not current.leading_row_signature
             or current.leading_row_signature != following.declared_header_signature
-            or following.page_numbers[0] != current.page_numbers[-1] + 1
+            or (current.native_table_index, following.native_table_index) not in continuations
         ):
             continue
         recovered[current.native_table_index] = frozenset(
