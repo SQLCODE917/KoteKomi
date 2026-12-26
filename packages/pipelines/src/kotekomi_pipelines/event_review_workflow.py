@@ -38,6 +38,7 @@ from kotekomi_application import (
     select_source_grounded_constituents,
     validate_packet_bindings,
 )
+from kotekomi_application.attributed_statement_construction import AttributedStatementFailureReason
 from kotekomi_application.clause_content import derive_clause_content, governed_action_source_ranges
 from kotekomi_application.composition_inspection import (
     CompositionEventMismatchError,
@@ -831,7 +832,49 @@ def _build_event_review_packet(
             packet,
             quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
         )
-    return packet
+    return _with_reporting_carrier(packet, context)
+
+
+def _with_reporting_carrier(
+    packet: EventReviewPacket, context: _EventReviewContext
+) -> EventReviewPacket:
+    """Expose an exact outlet and preserve the unresolved attribution prerequisite."""
+    if (
+        packet.existing_review_id is not None
+        or packet.hold_reason != "unsupported_time_place"
+        or context.argument_span != (packet.trigger_start, packet.trigger_end)
+    ):
+        return packet
+    try:
+        arguments = derive_trigger_arguments(
+            review_recipient=not context.covered_by_nominal,
+            exact_arguments=context.inventory.exact_arguments,
+            inspect_reporting_carrier=True,
+            event_id=packet.event_id,
+            source_text=packet.source_text,
+            tokens=context.artifact.tokens,
+            trigger_head_start=packet.trigger_start,
+            trigger_head_end=packet.trigger_end,
+        )
+    except TriggerTimeUnsupported:
+        return packet
+    if arguments.reporting_carrier is None:
+        return packet
+
+    time = arguments.time.exact_range if arguments.time is not None else None
+    projected = replace(
+        packet,
+        reporting_carrier=arguments.reporting_carrier,
+        statement_start=min(packet.statement_start, time.start) if time else packet.statement_start,
+        statement_end=max(packet.statement_end, time.end) if time else packet.statement_end,
+        time_qualifier_start=time.start if time else None,
+        time_qualifier_end=time.end if time else None,
+        time_qualifier_text=time.text if time else None,
+        required_decisions=(),
+        hold_reason=AttributedStatementFailureReason.ATTRIBUTION_UNRESOLVED.value,
+    )
+    validate_packet_bindings(projected)
+    return projected
 
 
 def _read_saved_hold(ledger_path: Path, binding: EventCompositionBinding) -> str | None:

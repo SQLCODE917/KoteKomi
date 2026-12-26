@@ -31,6 +31,8 @@ from kotekomi_application.event_entity_connections import (
 )
 from kotekomi_application.hybrid_event_semantics import SourceGroundedEventDraft
 from kotekomi_application.hybrid_event_triggers import EventTriggerDraft
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import dependency_subtree, source_exact_range
 
 _SHA256 = r"^[a-f0-9]{64}$"
 
@@ -132,6 +134,51 @@ class TriggerScopeSplit(BaseModel):
             if self.hold_reason is None:
                 raise ValueError("A held trigger-scope split requires a hold reason.")
         return self
+
+
+def fronted_reporting_carrier(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    dependents: tuple[EventEntityLinguisticToken, ...],
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+    sentence: tuple[EventEntityLinguisticToken, ...],
+) -> tuple[EventEntityLinguisticToken, SourceRange] | None:
+    """Identify one exact case-marked reporting outlet attached to this predicate."""
+    matches: list[tuple[EventEntityLinguisticToken, SourceRange]] = []
+    for outlet in dependents:
+        if (
+            outlet.head_token_id != head.token_id
+            or outlet.sentence_id != head.sentence_id
+            or outlet.dependency_relation != "obl"
+            or outlet.part_of_speech != "PROPN"
+            or outlet.end > head.start
+        ):
+            continue
+        carrier = tuple(
+            token
+            for token in dependency_subtree(outlet, children)
+            if token.dependency_relation != "punct"
+        )
+        if len(carrier) != 3:
+            continue
+        marker, preposition, named_outlet = carrier
+        if (
+            named_outlet != outlet
+            or marker.head_token_id != outlet.token_id
+            or marker.dependency_relation != "case"
+            or marker.text.casefold() != "according"
+            or preposition.head_token_id != marker.token_id
+            or preposition.dependency_relation != "fixed"
+            or preposition.text.casefold() != "to"
+            or not source_text[marker.end : preposition.start].isspace()
+            or not source_text[preposition.end : outlet.start].isspace()
+            or any(token.sentence_id != head.sentence_id for token in carrier)
+        ):
+            continue
+        exact = source_exact_range(source_text, carrier, sentence)
+        if exact is not None:
+            matches.append((outlet, exact))
+    return matches[0] if len(matches) == 1 else None
 
 
 def split_trigger_scope(

@@ -153,6 +153,83 @@ def _synthetic_time(
 
 
 @pytest.mark.parametrize(
+    "case", ("modal", "date", "place", "wrong_attachment", "wrong_marker", "competing", "default")
+)
+def test_reported_origin_does_not_supply_time_place_or_identity(case: str) -> None:
+    marker = "Referring" if case == "wrong_marker" else "According"
+    carrier = f"{marker} to Gazette"
+    text = f"{carrier}, delegates might not object"
+    specs: tuple[tuple[str, str, str | None], ...] = (
+        (marker, "case", "t3"),
+        ("to", "fixed", "t1"),
+        ("Gazette", "obl", "t10" if case == "wrong_attachment" else "t8"),
+        (",", "punct", "t3"),
+        ("delegates", "nsubj", "t8"),
+        ("might", "aux", "t8"),
+        ("not", "advmod", "t8"),
+        ("object", "root", None),
+    )
+    if case == "date":
+        text += " in 2024"
+        specs += (("in", "case", "t10"), ("2024", "obl", "t8"))
+    elif case == "place":
+        text += " in Boise"
+        specs += (("in", "case", "t10"), ("Boise", "obl", "t8"))
+    elif case == "wrong_attachment":
+        text += " and abstain"
+        specs += (("and", "cc", "t10"), ("abstain", "conj", "t8"))
+    elif case == "competing":
+        second = "According to Bulletin, "
+        text = second + text
+        specs = (
+            ("According", "case", "t3"),
+            ("to", "fixed", "t1"),
+            ("Bulletin", "obl", "t12"),
+            (",", "punct", "t3"),
+            ("According", "case", "t7"),
+            ("to", "fixed", "t5"),
+            ("Gazette", "obl", "t12"),
+            (",", "punct", "t7"),
+            ("delegates", "nsubj", "t12"),
+            ("might", "aux", "t12"),
+            ("not", "advmod", "t12"),
+            ("object", "root", None),
+        )
+    tokens = tuple(
+        token.model_copy(update={"part_of_speech": "PROPN"})
+        if token.text in {"Gazette", "Bulletin", "Boise"}
+        else token
+        for token in _synthetic_time(text, specs)
+    )
+    head = next(token for token in tokens if token.text == "object")
+
+    def derive():
+        return derive_trigger_arguments(
+            event_id="sge_test",
+            source_text=text,
+            tokens=tokens,
+            trigger_head_start=head.start,
+            trigger_head_end=head.end,
+            inspect_reporting_carrier=case != "default",
+        )
+
+    if case in {"place", "wrong_marker", "competing", "default"}:
+        with pytest.raises(TriggerTimeUnsupported):
+            derive()
+        return
+    arguments = derive()
+    if case == "wrong_attachment":
+        assert arguments.reporting_carrier is None and arguments.time is None
+        return
+    assert arguments.reporting_carrier is not None
+    assert arguments.reporting_carrier.text == text[: len(carrier)] == carrier
+    assert arguments.reporting_carrier.end < text.index("might not")
+    assert (arguments.time.exact_range.text if arguments.time else None) == (
+        "in 2024" if case == "date" else None
+    )
+
+
+@pytest.mark.parametrize(
     ("source", "specs", "expected"),
     [
         (

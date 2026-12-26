@@ -213,11 +213,16 @@ class EventReviewPacket:
     quoted_reporter_occurrence_ids: tuple[str, ...] = ()
     scope_prerequisite: EventScopePrerequisite | None = None
     governed_action_evidence: GovernedActionEvidence | None = None
+    reporting_carrier: SourceRange | None = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
             raise EventConstructionReviewError(
                 "This Event requires independently resolved source scope."
+            )
+        if self.reporting_carrier is not None:
+            raise EventConstructionReviewError(
+                "This Event requires independently resolved reporting attribution."
             )
 
     @property
@@ -324,6 +329,13 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         packet.trigger_end,
         packet.source_text[packet.trigger_start : packet.trigger_end],
     )
+    if packet.reporting_carrier is not None:
+        carrier = packet.reporting_carrier
+        _check_span(packet, carrier.start, carrier.end, carrier.text)
+        if carrier.end > packet.trigger_start or packet.required_decisions:
+            raise EventConstructionReviewError(
+                "The reporting carrier must precede its Event and remain unresolved."
+            )
     if packet.governed_action_evidence is not None:
         evidence = packet.governed_action_evidence
         scope = packet.scope_prerequisite

@@ -28,6 +28,7 @@ from kotekomi_application.trigger_dependencies import (
     source_exact_range,
     trigger_head_token,
 )
+from kotekomi_application.trigger_scope_split import fronted_reporting_carrier
 
 _EventId = Annotated[
     str, Field(pattern=r"^(?:(?:TGE|AHE)-[0-9]{3}|sge_[A-Za-z0-9][A-Za-z0-9_-]*)$")
@@ -142,6 +143,7 @@ class TriggerArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     time: TriggerTimeQualifier | None = None
+    reporting_carrier: SourceRange | None = None
     relative_time_clause_head_id: str | None = None
     partners: PartnerPair | None = None
     bound: BoundArguments | None = None
@@ -170,6 +172,7 @@ def derive_trigger_arguments(
     *,
     review_recipient: bool = False,
     exact_arguments: ExactArgumentInterpretation | None = None,
+    inspect_reporting_carrier: bool = False,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -260,6 +263,18 @@ def derive_trigger_arguments(
             or (clauses and child.dependency_relation == "obl:unmarked")
         )
     ]
+    reporting_carrier = None
+    if inspect_reporting_carrier:
+        reporting = fronted_reporting_carrier(
+            source_text,
+            head,
+            tuple(adjuncts),
+            children,
+            tuple(token for token in tokens if token.sentence_id == head.sentence_id),
+        )
+        if reporting is not None:
+            outlet, reporting_carrier = reporting
+            adjuncts.remove(outlet)
     relative = _leading_relative_time_clause(source_text, head, tokens, children)
     if relative is not None:
         if adjuncts:
@@ -268,14 +283,15 @@ def derive_trigger_arguments(
         return TriggerArguments(
             time=TriggerTimeQualifier(event_id=event_id, exact_range=time_range),
             relative_time_clause_head_id=clause_id,
+            reporting_carrier=reporting_carrier,
             partners=partners,
         )
     if not adjuncts:
-        return TriggerArguments(partners=partners)
+        return TriggerArguments(partners=partners, reporting_carrier=reporting_carrier)
     if len(adjuncts) > 1:
         raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
     time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
-    return TriggerArguments(time=time, partners=partners)
+    return TriggerArguments(time=time, partners=partners, reporting_carrier=reporting_carrier)
 
 
 def _leading_relative_time_clause(
