@@ -27,6 +27,7 @@ from kotekomi_adapters import (
 )
 from kotekomi_application import (
     HYBRID_STAGE_ORDER,
+    BundleCommitDisposition,
     HybridEventSemanticsPreview,
     HybridParagraphReceipt,
     HybridParagraphStatus,
@@ -43,6 +44,7 @@ from kotekomi_application import (
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
     ingestion_runs,
+    processing,
 )
 from kotekomi_application.context_planning import load_context_manifest
 from kotekomi_application.extraction_stage_trace import (
@@ -77,9 +79,10 @@ from kotekomi_domain import (
     IngestionFailureCode,
     IngestionRunStatus,
     ModelRunStatus,
+    PdfPageAccountingBundle,
+    ProcessingAttemptStatus,
 )
 from kotekomi_domain.models import JsonValue
-from kotekomi_pipelines import hybrid_document_ingestion
 from kotekomi_pipelines.cli import main
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
@@ -195,6 +198,57 @@ def test_ingest_reports_the_first_safe_pdf_parser_failure(
         (run,) = repository.list_ingestion_runs()
     assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
     assert run.ingestion_change_set_id is None
+
+
+def test_pdf_ingest_closes_valid_processing_attempt_after_wall_clock_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started_at = datetime.now(UTC)
+    stepped_back = False
+
+    class WallClock:
+        @staticmethod
+        def now(_zone: tzinfo) -> datetime:
+            return started_at - timedelta(milliseconds=60) if stepped_back else started_at
+
+    commit_accounting = SQLiteLedgerRepository.commit_pdf_page_accounting
+
+    def commit_then_roll_back_clock(
+        repository: SQLiteLedgerRepository, page_accounting: PdfPageAccountingBundle
+    ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
+        nonlocal stepped_back
+        committed = commit_accounting(repository, page_accounting)
+        stepped_back = True
+        return committed
+
+    monkeypatch.setattr(processing, "datetime", WallClock)
+    monkeypatch.setattr(
+        SQLiteLedgerRepository, "commit_pdf_page_accounting", commit_then_roll_back_clock
+    )
+    config_path = write_fixture_ingestion_config(tmp_path)
+    source = FIXTURE_PATH.with_name("led-the-way.pdf")
+    assert main(["--config", str(config_path), "ingest", str(source), "--url", PDF_SOURCE_URL]) == 0
+    assert stepped_back
+    assert "[CAPTURED]" in capsys.readouterr().out
+    assert "Processing wall clock moved backwards." in caplog.text
+
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db", create=False) as repository:
+        (run,) = repository.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.CAPTURED
+        assert run.representation_id is not None
+        representation = repository.get_document_representation(run.representation_id)
+        assert representation is not None
+        (attempt,) = repository.list_processing_attempts(
+            representation.processing_task_fingerprint_id
+        )
+        outcome = repository.get_processing_attempt_outcome(attempt.id)
+        assert outcome is not None
+        assert outcome.status is ProcessingAttemptStatus.SUCCEEDED
+        assert attempt.started_at == started_at
+        assert outcome.finished_at > attempt.started_at
 
 
 def test_user_ingest_auto_initializes_storage_and_records_history(
@@ -708,6 +762,7 @@ def test_user_ingest_preserves_revision_and_truthful_terminal_state(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     closure_failure: bool,
     terminal_failure: bool,
     clock_reversal: bool,
@@ -748,12 +803,12 @@ def test_user_ingest_preserves_revision_and_truthful_terminal_state(
                 return next(observed_times, rolled_back_at)
 
         monkeypatch.setattr(ingestion_runs, "datetime", StepWallClock)
-        monkeypatch.setattr(hybrid_document_ingestion, "datetime", StepWallClock)
 
     source.write_text("# Versions\n\nVersion 2.\n")
     assert main(command) == int(closure_failure)
     output = capsys.readouterr()
     assert "/private/" not in output.err
+    assert ("IngestionRun wall clock moved backwards." in caplog.text) == clock_reversal
     second_id = output.out.splitlines()[0].removeprefix("Ingestion run: ")
 
     with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
