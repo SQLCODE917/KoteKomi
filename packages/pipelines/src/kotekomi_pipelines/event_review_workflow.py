@@ -60,8 +60,10 @@ from kotekomi_application.event_construction_review import (
     ControllerReferenceEvidence,
     GovernedActionEvidence,
     RenewalValidator,
+    ReportingOriginEvidence,
     apply_reviewed_object_title,
     controller_reference_evidence,
+    source_bound_reporting_origin,
     subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
@@ -271,7 +273,7 @@ def build_event_review_packet(
         ingestion_run_id,
         evidence,
         include_saved_hold=include_saved_hold,
-        include_governed_action_evidence=True,
+        include_source_review_evidence=True,
     )
 
 
@@ -281,7 +283,7 @@ def _packet_from_evidence(
     evidence: _EventReviewEvidence,
     *,
     include_saved_hold: bool,
-    include_governed_action_evidence: bool = False,
+    include_source_review_evidence: bool = False,
     ledger: SQLiteLedgerRepository | None = None,
 ) -> EventReviewPacket:
     context = _build_event_review_context(evidence)
@@ -299,7 +301,7 @@ def _packet_from_evidence(
         context=context,
         saved_hold=saved_hold,
         ledger=ledger,
-        include_governed_action_evidence=include_governed_action_evidence,
+        include_source_review_evidence=include_source_review_evidence,
     )
 
 
@@ -428,6 +430,33 @@ def _event_review_support(
     return draft, target, SourceRange(start=start, end=end, text=text)
 
 
+def _reporting_origin_evidence(
+    context: _EventReviewContext,
+    source_id: str,
+    repository: SQLiteLedgerRepository,
+    carrier: SourceRange,
+) -> ReportingOriginEvidence | None:
+    stages = context.paragraph.stage_outputs
+    mentions = stages.get("hp1_mentions")
+    triggers = stages.get("hp4_event_triggers")
+    if not isinstance(mentions, HybridExtractionPreview) or not isinstance(
+        triggers, HybridEventTriggerPreview
+    ):
+        return None
+    event_support = _event_review_support(context, source_id, repository)
+    if event_support is None:
+        return None
+    draft, target, support = event_support
+    return source_bound_reporting_origin(
+        draft=draft,
+        support_evidence_target_id=target.id,
+        support=support,
+        carrier=carrier,
+        triggers=triggers,
+        mentions=mentions,
+    )
+
+
 def _governed_action_evidence(
     context: _EventReviewContext,
     object_range: SourceRange | None,
@@ -526,7 +555,7 @@ def _build_event_review_packet(
     context: _EventReviewContext,
     saved_hold: str | None = None,
     ledger: SQLiteLedgerRepository | None = None,
-    include_governed_action_evidence: bool = False,
+    include_source_review_evidence: bool = False,
 ) -> EventReviewPacket:
     """Build a packet without reloading the command's validated ingestion inputs."""
     paragraph = context.paragraph
@@ -744,7 +773,17 @@ def _build_event_review_packet(
                     )
         governed_action = (
             _governed_action_evidence(context, object_range, source_id, repository, candidates)
-            if include_governed_action_evidence
+            if include_source_review_evidence
+            else None
+        )
+        origin = (
+            _reporting_origin_evidence(
+                context, source_id, repository, reporting_arguments.reporting_carrier
+            )
+            if include_source_review_evidence
+            and review is None
+            and reporting_arguments is not None
+            and reporting_arguments.reporting_carrier is not None
             else None
         )
     # Before review, the packet shows its actionable structural preview. After
@@ -863,11 +902,13 @@ def _build_event_review_packet(
             packet,
             quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
         )
-    return _with_reporting_carrier(packet, reporting_arguments)
+    return _with_reporting_carrier(packet, reporting_arguments, origin)
 
 
 def _with_reporting_carrier(
-    packet: EventReviewPacket, arguments: TriggerArguments | None
+    packet: EventReviewPacket,
+    arguments: TriggerArguments | None,
+    origin: ReportingOriginEvidence | None = None,
 ) -> EventReviewPacket:
     """Expose an exact outlet and preserve the unresolved attribution prerequisite."""
     if (
@@ -881,6 +922,7 @@ def _with_reporting_carrier(
     projected = replace(
         packet,
         reporting_carrier=arguments.reporting_carrier,
+        reporting_origin_evidence=origin,
         statement_start=min(packet.statement_start, time.start) if time else packet.statement_start,
         statement_end=max(packet.statement_end, time.end) if time else packet.statement_end,
         time_qualifier_start=time.start if time else None,

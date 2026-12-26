@@ -32,7 +32,11 @@ from kotekomi_application.event_entity_connections import (
 from kotekomi_application.hybrid_event_semantics import SourceGroundedEventDraft
 from kotekomi_application.hybrid_event_triggers import EventTriggerDraft
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import dependency_subtree, source_exact_range
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    dependency_subtree,
+    source_exact_range,
+)
 
 _SHA256 = r"^[a-f0-9]{64}$"
 
@@ -114,6 +118,9 @@ class TriggerScopeSplit(BaseModel):
     status: TriggerScopeStatus
     reporting_carrier: TriggerScopeSourceRange | None = None
     governed_complement: TriggerScopeSourceRange | None = None
+    reporting_origin: TriggerScopeSourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     hold_reason: TriggerScopeHoldReason | None = None
 
     @model_validator(mode="after")
@@ -128,8 +135,25 @@ class TriggerScopeSplit(BaseModel):
                 or self.governed_complement.end <= self.reporting_carrier.start
             ):
                 raise ValueError("Trigger-scope parts must not overlap.")
+            if self.reporting_origin is not None and not (
+                self.reporting_carrier.start
+                <= self.reporting_origin.start
+                < self.reporting_origin.end
+                <= self.reporting_carrier.end
+                and self.reporting_carrier.text[
+                    self.reporting_origin.start
+                    - self.reporting_carrier.start : self.reporting_origin.end
+                    - self.reporting_carrier.start
+                ]
+                == self.reporting_origin.text
+            ):
+                raise ValueError("Reporting origin must be exact within the carrier.")
         else:
-            if self.reporting_carrier is not None or self.governed_complement is not None:
+            if (
+                self.reporting_carrier is not None
+                or self.governed_complement is not None
+                or self.reporting_origin is not None
+            ):
                 raise ValueError("A held trigger-scope split cannot carry a part.")
             if self.hold_reason is None:
                 raise ValueError("A held trigger-scope split requires a hold reason.")
@@ -179,6 +203,73 @@ def fronted_reporting_carrier(
         if exact is not None:
             matches.append((outlet, exact))
     return matches[0] if len(matches) == 1 else None
+
+
+def inspect_fronted_reporting_scope(
+    *,
+    source_text: str,
+    trigger: EventTriggerDraft,
+    event: SourceGroundedEventDraft,
+    linguistic_evidence: EventEntityLinguisticEvidence,
+    expected_carrier: SourceRange,
+) -> TriggerScopeSplit | None:
+    """Rebind an already-recognized carrier to exact HP4 source for review only.
+
+    Unlike the attribution-construction splitter, this does not grant authority
+    to construct or publish a statement.
+    """
+    _validate_inputs(source_text, trigger, event, linguistic_evidence)
+    tokens = linguistic_evidence.tokens
+    by_id = {token.token_id: token for token in tokens}
+    head = _trigger_head_token(trigger, by_id)
+    if head is None:
+        return None
+    children = children_by_head(tokens)
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    reporting = fronted_reporting_carrier(
+        source_text, head, children.get(head.token_id, ()), children, sentence
+    )
+    if reporting is None or reporting[1] != expected_carrier:
+        return None
+    outlet, carrier = reporting
+    # Other reporting predicates may not be collapsed into this source witness.
+    if _reporting_predicate_candidates(head, list(sentence), by_id):
+        return None
+    carrier_ids = {t.token_id for t in dependency_subtree(outlet, children)}
+    clause = [t for t in dependency_subtree(head, children) if t.token_id not in carrier_ids]
+    # Permit leading citation marks, never discard preceding semantic content.
+    if any(
+        t.sentence_id != head.sentence_id
+        or (
+            t.start < carrier.end
+            and t.text not in {"[", "]"}
+            and not (t.part_of_speech == "NUM" and t.dependency_relation == "discourse")
+        )
+        for t in clause
+    ):
+        return None
+    clause = [t for t in clause if t.start >= carrier.end]
+    start = next((t.start for t in clause if t.text != ","), None)
+    if start is None:
+        return None
+    governed = _source_range(source_text, [t for t in clause if t.start >= start], list(sentence))
+    if governed is None or not (governed.start <= trigger.start < trigger.end <= governed.end):
+        return None
+    origin = _source_range(source_text, [outlet], list(sentence))
+    if origin is None:
+        return None
+    exact_carrier = TriggerScopeSourceRange(start=carrier.start, end=carrier.end, text=carrier.text)
+    return TriggerScopeSplit(
+        id=_split_id(event.id, trigger.id, "complete", exact_carrier, governed, None, origin),
+        source_grounded_event_id=event.id,
+        trigger_id=trigger.id,
+        source_segment_id=event.source_segment_id,
+        source_text_sha256=event.source_text_sha256,
+        status=TriggerScopeStatus.COMPLETE,
+        reporting_carrier=exact_carrier,
+        governed_complement=governed,
+        reporting_origin=origin,
+    )
 
 
 def split_trigger_scope(
@@ -320,6 +411,7 @@ def _split_id(
     carrier: TriggerScopeSourceRange | None,
     complement: TriggerScopeSourceRange | None,
     hold_reason: TriggerScopeHoldReason | None,
+    origin: TriggerScopeSourceRange | None = None,
 ) -> str:
     value = {
         "event_id": event_id,
@@ -331,6 +423,8 @@ def _split_id(
         else None,
         "hold_reason": hold_reason.value if hold_reason else None,
     }
+    if origin is not None:
+        value["reporting_origin"] = [origin.start, origin.end, origin.text]
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return "tss_" + hashlib.sha256(payload).hexdigest()[:24]
 
