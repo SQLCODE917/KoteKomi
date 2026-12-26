@@ -3695,12 +3695,10 @@ def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
     )
 
 
-def _partition_tagged_cells(
+def _tagged_cell_patterns(
     items: tuple[_LayoutItem, ...],
     cells_by_page: dict[int, tuple[TaggedCellEvidence, ...]],
-    protected_item_keys: frozenset[str],
-) -> tuple[_LayoutItem, ...]:
-    """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
+) -> dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]]:
     regions_by_page = {
         item.regions[0].page_number: item.regions[0] for item in items if len(item.regions) == 1
     }
@@ -3728,6 +3726,16 @@ def _partition_tagged_cells(
                 bottom=max(b.b for b in boxes),
             )
             source_cells[number].append((row, pattern, box))
+    return source_cells
+
+
+def _partition_tagged_cells(
+    items: tuple[_LayoutItem, ...],
+    cells_by_page: dict[int, tuple[TaggedCellEvidence, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
+    source_cells = _tagged_cell_patterns(items, cells_by_page)
 
     result: list[_LayoutItem] = []
     for item in items:

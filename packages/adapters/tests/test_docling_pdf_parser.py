@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import sys
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,10 +14,11 @@ from kotekomi_application import PdfParseInput, PdfProcessingError
 from kotekomi_application.pdf_ingest import MISSING_FONT_MAP, STANDARD_LATIN_WITHOUT_MAP
 from kotekomi_domain import Document, TextViewKind
 
+from .pdf_layout_faults import merge_source_lines, source_covering_items
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 if TYPE_CHECKING:
-    from docling_core.types.doc.document import DoclingDocument
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedCellEvidence
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
 FIXTURE_PDF = (
@@ -252,15 +252,22 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr(wording: str) -> 
     assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)
 
 
+@pytest.mark.parametrize("partial_input", [False, True], ids=["native-input", "partial-input"])
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
 def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     monkeypatch: pytest.MonkeyPatch,
     ambiguous: bool,
+    partial_input: bool,
 ) -> None:
     if run_pdf_test_in_subprocess(
         __file__,
         test_tagged_press_release_keeps_exact_regions_after_layout_merge,
-        parameter="ambiguous" if ambiguous else "complete",
+        parameter="-".join(
+            (
+                "ambiguous" if ambiguous else "complete",
+                "partial-input" if partial_input else "native-input",
+            )
+        ),
     ):
         return
 
@@ -273,47 +280,42 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
         "Social Determinants of Health Coordinator",
         "Phone: 319-688-5865",
     )
-    native_items = docling_pdf_parser._layout_items_from_document
-    interleaved = " ".join(surfaces)
+    partition = docling_pdf_parser._partition_tagged_cells
     injected_text: list[str] = []
 
     def merged_release_cells(
-        document: DoclingDocument, geometry: tuple[docling_pdf_parser._PageGeometry, ...]
+        items: tuple[docling_pdf_parser._LayoutItem, ...],
+        tags: dict[int, tuple[TaggedCellEvidence, ...]],
+        protected: frozenset[str],
     ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
-        items = native_items(document, geometry)
-        already_merged = [item for item in items if all(s in item.text for s in surfaces)]
-        if already_merged:
-            (native_merge,) = already_merged
-            combined_text = f"{native_merge.text} {surfaces[0]}" if ambiguous else native_merge.text
-            injected_text.append(combined_text)
-            return tuple(
-                replace(item, text=combined_text) if item is native_merge else item
-                for item in items
-            )
-        matching = {item.text: item for item in items if item.text in surfaces}
-        assert set(matching) == set(surfaces)
-        bounds = tuple(matching[surface].regions[0] for surface in surfaces)
-        combined = replace(
-            bounds[0],
-            left=min(region.left for region in bounds),
-            right=max(region.right for region in bounds),
-            top=min(region.top for region in bounds),
-            bottom=max(region.bottom for region in bounds),
+        patterns = docling_pdf_parser._tagged_cell_patterns(items, tags)[1]
+        source = {
+            text: (pattern, region)
+            for text in surfaces
+            for _, pattern, region in patterns
+            if pattern.fullmatch(text)
+        }
+        assert source.keys() == set(surfaces)
+        lines = tuple(
+            docling_pdf_parser._LayoutItem(text, "paragraph", (source[text][1],))
+            for text in surfaces
         )
-        # Hosted Docling merged the decoded rows into one ordinary paragraph.
-        combined_text = f"{interleaved} {surfaces[0]}" if ambiguous else interleaved
-        injected_text.append(combined_text)
-        merged = replace(
-            matching[surfaces[0]],
-            node_type="paragraph",
-            text=combined_text,
-            regions=(combined,),
-            heading_level=None,
+        selected = source_covering_items(items, source)
+        if partial_input:
+            # Hosted layout put four cells in one paragraph and left the phone isolated.
+            partial = merge_source_lines(selected[0], lines[:-1])
+            items = (*tuple(item for item in items if item not in selected), partial, lines[-1])
+            selected = source_covering_items(items, source)
+            assert len(selected) == 2
+
+        merged = merge_source_lines(selected[0], lines + (lines[:1] if ambiguous else ()))
+        injected_text.append(merged.text)
+        return partition(
+            (*tuple(item for item in items if item not in selected), merged), tags, protected
         )
-        return (*tuple(item for item in items if item.text not in surfaces), merged)
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
-    monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", merged_release_cells)
+    monkeypatch.setattr(docling_pdf_parser, "_partition_tagged_cells", merged_release_cells)
     raw = FIXTURE_PDF.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == (
         "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"

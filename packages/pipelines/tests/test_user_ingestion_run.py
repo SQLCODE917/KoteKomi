@@ -776,6 +776,11 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
     release_heading, date = "For Immediate Release", "March 18, 2025"
     split = release_heading in remaining.values()
     date_paragraph = date if split else f"{release_heading} {date}"
+    # Check the required date independently of any erroneous heading route.
+    date_keys = [key for key, text in remaining.items() if text == date_paragraph]
+    assert len(date_keys) == 1, date_paragraph
+    (date_key,) = date_keys
+    assert date_key in replay and nodes[date_key].node_type == "paragraph", date_paragraph
     release = (
         ("PRESS RELEASE", release_heading, date_paragraph)
         if split
@@ -828,9 +833,8 @@ def _check_release_coverage(paragraphs: tuple[ParagraphInput, ...]) -> None:
         text = remaining.pop(key)
         if units == (4,):
             node = nodes[key]
-            is_date = anchor == date_paragraph
-            assert (key in replay) == is_date, anchor
-            assert node.node_type == ("paragraph" if is_date else "heading"), anchor
+            if key != date_key:
+                assert key not in replay and node.node_type == "heading", anchor
             assert node.source_page_numbers == (1,) and node.source_region_ids, anchor
             if previous_release is not None:
                 assert node.order_index == previous_release.order_index + 1, anchor
@@ -946,6 +950,27 @@ def test_release_region_accounting_rejects_changed_date(
         damaged = tuple(replace(p, bundle=altered) for p in saved_pdf_paragraphs)
     with pytest.raises(AssertionError, match="March 18, 2025"):
         _check_release_coverage(damaged)
+
+
+def test_release_date_guard_checks_unrouted_date_even_if_heading_was_routed(
+    saved_pdf_paragraphs: tuple[ParagraphInput, ...],
+) -> None:
+    heading_text = "For Immediate Release"
+    bundle = saved_pdf_paragraphs[0].bundle
+    assert bundle is not None
+    views = {view.id: view.text for view in bundle.text_views}
+    (heading,) = (
+        node
+        for node in bundle.nodes
+        if views[node.text_view_id][node.start_char : node.end_char] == heading_text
+    )
+    (date,) = [p for p in saved_pdf_paragraphs if p.text == "March 18, 2025"]
+    wrong_heading = replace(date, paragraph_node_id=heading.id, text=heading_text)
+    without_heading = tuple(p for p in saved_pdf_paragraphs if p.paragraph_node_id != heading.id)
+    with pytest.raises(AssertionError, match=heading_text):
+        _check_release_coverage((*without_heading, wrong_heading))
+    with pytest.raises(AssertionError, match="March 18, 2025"):
+        _check_release_coverage((*tuple(p for p in without_heading if p != date), wrong_heading))
 
 
 def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(

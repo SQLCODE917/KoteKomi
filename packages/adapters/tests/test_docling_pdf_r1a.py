@@ -1152,6 +1152,26 @@ def _assert_persisted_bundle(
     assert actual.quality_report == expected.quality_report
 
 
+def _release_region_receipt(bundle: DocumentRepresentationBundle) -> str:
+    """Expose the exact public fixture's node boundaries if its shape changes."""
+    views = {view.id: view.text for view in bundle.text_views}
+    regions = {
+        region.id: (region.page_number, region.left, region.top, region.right, region.bottom)
+        for region in bundle.source_regions
+    }
+    lines: list[str] = []
+    for node in bundle.nodes:
+        if node.node_type == "document":
+            continue
+        text = views[node.text_view_id][node.start_char : node.end_char]
+        boxes = [regions[ref] for ref in node.source_region_ids]
+        lines.append(
+            f"{node.order_index} {node.node_type} [{node.start_char}:{node.end_char}] "
+            f"{boxes} {text!r}"
+        )
+    return "\n".join(lines)
+
+
 def _assert_r1a_representation(
     bundle: DocumentRepresentationBundle,
     parse_result: PdfParseResult,
@@ -1188,7 +1208,7 @@ def _assert_r1a_representation(
         "table_count": 0,
         "table_cell_count": 0,
         "table_fragment_count": 0,
-    }
+    }, _release_region_receipt(bundle)
     assert len(bundle.text_views) == 2
     views_by_kind = {view.kind: view for view in bundle.text_views}
     assert set(views_by_kind) == {TextViewKind.LOGICAL, TextViewKind.DISPLAY}
@@ -1210,6 +1230,17 @@ def _assert_r1a_representation(
         for node in content_nodes
     )
     assert all(node.source_region_ids for node in content_nodes)
+    if bundle.representation.parser_version == "2.153.0":
+        headings = tuple(
+            views_by_id[node.text_view_id].text[node.start_char : node.end_char]
+            for node in content_nodes
+            if node.node_type == "heading"
+        )
+        assert headings == (
+            "PRESS RELEASE",
+            "For Immediate Release",
+            "Johnson County Public Health's HealthyJoCo Releases Community Health Improvement Plan",
+        ), _release_region_receipt(bundle)
     contains_edges = tuple(edge for edge in bundle.edges if edge.edge_type == "contains")
     assert tuple(edge.to_node_id for edge in contains_edges) == tuple(
         node.id for node in content_nodes

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import product
@@ -49,6 +48,7 @@ from kotekomi_domain import (
     TextViewKind,
 )
 
+from .pdf_layout_faults import merge_source_lines, source_covering_items
 from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
@@ -290,35 +290,6 @@ _COLUMN_GROUPS = (
 )
 
 
-def _merge_source_lines(
-    prototype: _LayoutItem,
-    lines: tuple[_LayoutItem, ...],
-    *,
-    native_marker: bool = False,
-    separate_regions: bool = False,
-) -> _LayoutItem:
-    regions = tuple(line.regions[0] for line in lines)
-    region = replace(
-        regions[0],
-        left=min(box.left for box in regions),
-        right=max(box.right for box in regions),
-        top=min(box.top for box in regions),
-        bottom=max(box.bottom for box in regions),
-    )
-    text = " ".join(line.text for line in lines)
-    marker = None
-    if native_marker:
-        marker, _, text = text.partition(" ")
-    return replace(
-        prototype,
-        text=text,
-        regions=regions if separate_regions else (region,),
-        marker=marker,
-        heading_level=None,
-        node_type="list_item" if native_marker else "paragraph",
-    )
-
-
 def _force_layout_grouping(monkeypatch: pytest.MonkeyPatch, variant: str) -> None:
     """Reassemble exactly the same source lines regardless of native grouping."""
     groups = {
@@ -335,7 +306,6 @@ def _force_layout_grouping(monkeypatch: pytest.MonkeyPatch, variant: str) -> Non
         source_lines: dict[int, tuple[_LayoutItem, ...]],
         protected: frozenset[str],
     ) -> tuple[_LayoutItem, ...]:
-        selected = tuple(item for item in items if any(text in render(item) for text in surfaces))
         source = {
             line.text: line
             for lines in source_lines.values()
@@ -343,15 +313,19 @@ def _force_layout_grouping(monkeypatch: pytest.MonkeyPatch, variant: str) -> Non
             if line.text in surfaces
         }
         assert source.keys() == surfaces
-        assert Counter(" ".join(map(render, selected)).split()) == Counter(
-            " ".join(surfaces).split()
-        ), "Injected groups must cover exactly the original source text"
+        selected = source_covering_items(
+            items,
+            {
+                text: (docling_pdf_parser._source_line_pattern(text), line.regions[0])
+                for text, line in source.items()
+            },
+        )
 
         merged: list[_LayoutItem] = []
         for index, group in enumerate(groups):
             representative = next(item for item in selected if group[0] in render(item))
             merged.append(
-                _merge_source_lines(
+                merge_source_lines(
                     representative,
                     tuple(source[line] for line in group),
                     native_marker=variant == "mixed-list" and index == 0,
@@ -536,7 +510,7 @@ def test_source_list_recovers_all_partitions_without_changing_rendered_markers()
         for mask in product((False, True), repeat=len(lines) - 1):
             cuts = (0, *(i for i, split in enumerate(mask, start=1) if split), len(lines))
             merged = tuple(
-                _merge_source_lines(
+                merge_source_lines(
                     stream[start],
                     stream[start:end],
                     native_marker=native_marker,
@@ -570,7 +544,7 @@ def test_source_list_keeps_ambiguous_or_non_list_input_unchanged(case: str) -> N
         lines = (*lines[:3], duplicate, *lines[3:])
     else:
         lines = (*lines[:-1], replace(lines[-1], text="4. Approval"))
-    merged = _merge_source_lines(lines[0], lines, native_marker=case == "wrapped")
+    merged = merge_source_lines(lines[0], lines, native_marker=case == "wrapped")
     assert docling_pdf_parser._restore_source_list_items((merged,), {1: lines}, frozenset()) == (
         merged,
     )
