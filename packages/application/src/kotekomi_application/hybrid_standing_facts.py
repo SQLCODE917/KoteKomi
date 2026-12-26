@@ -153,7 +153,7 @@ from kotekomi_application.standing_fact_implicit_evidence import (
 from kotekomi_application.trigger_dependencies import selects_subject_possessor, trigger_head_token
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
-HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v6"
+HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v7"
 HYBRID_STANDING_FACT_SCHEMA_ID = STANDING_FACT_SCHEMA_ID
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
 _DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
@@ -469,7 +469,9 @@ class StandingFactPlan(BaseModel):
     paragraph_node_id: Annotated[str, Field(min_length=1)]
     context_manifest_id: str | None = None
     qualification_context_manifest_id: str | None = None
-    policy_id: Literal["hybrid_standing_fact_v6"] = HYBRID_STANDING_FACT_POLICY_ID
+    policy_id: Literal["hybrid_standing_fact_v6", "hybrid_standing_fact_v7"] = (
+        HYBRID_STANDING_FACT_POLICY_ID
+    )
     provenance_activity_id: Annotated[str, Field(pattern=r"^prv_[a-f0-9]{24}$")]
     drafts: tuple[StandingFactDraft, ...] = ()
     propositions: tuple[CompleteProposition, ...] = ()
