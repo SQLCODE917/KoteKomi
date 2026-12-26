@@ -131,7 +131,7 @@ class EventAnnotation:
 @dataclass(frozen=True)
 class StandingFactAnnotation:
     subject_span: Span | None
-    relation_span: Span
+    relation_span: Span | None
     object_span: Span | None
     subject_label: str
     relation_label: str
@@ -496,9 +496,7 @@ def _standing_facts(
         facts.append(
             StandingFactAnnotation(
                 subject_span=_optional_span(segment, draft.subject_start, draft.subject_end),
-                relation_span=normalize_segment_span(
-                    segment=segment, start=draft.relation_start, end=draft.relation_end
-                ),
+                relation_span=_optional_span(segment, draft.relation_start, draft.relation_end),
                 object_span=_optional_span(segment, draft.object_start, draft.object_end),
                 subject_label=draft.subject_label,
                 relation_label=draft.relation_label,
@@ -651,7 +649,8 @@ def build_profile(
     for fact in standing_facts:
         if fact.subject_span is not None:
             _check(fact.subject_span, text)
-        _check(fact.relation_span, text)
+        if fact.relation_span is not None:
+            _check(fact.relation_span, text)
         if fact.object_span is not None:
             _check(fact.object_span, text)
     for proposal in proposals:
@@ -900,8 +899,11 @@ def inspection_records(
                 "hp10_standing_facts",
                 draft.id,
                 "StandingFactDraft",
-                (item.relation_span,)
-                + tuple(s for s in (item.subject_span, item.object_span) if s is not None),
+                tuple(
+                    s
+                    for s in (item.relation_span, item.subject_span, item.object_span)
+                    if s is not None
+                ),
                 {
                     "disposition": decision.disposition.value,
                     "reason_codes": [r.value for r in decision.reason_codes],
@@ -911,7 +913,7 @@ def inspection_records(
                     ],
                     "span_roles": cast(
                         JsonValue,
-                        ["relation"]
+                        (["relation"] if item.relation_span is not None else [])
                         + (["subject"] if item.subject_span is not None else [])
                         + (["object"] if item.object_span is not None else []),
                     ),
@@ -922,7 +924,14 @@ def inspection_records(
                     for x in (decision.qualification_id, decision.proposition_decision_id)
                     if x is not None
                 ),
-                tuple(t.id for t in hp10.traces if draft.model_run_id in t.execution_record_ids),
+                tuple(
+                    t.id
+                    for t in hp10.traces
+                    if draft.model_run_id in t.execution_record_ids
+                    or (
+                        draft.implicit_classification is not None and draft.id in t.input_record_ids
+                    )
+                ),
             )
     return tuple(rows)
 

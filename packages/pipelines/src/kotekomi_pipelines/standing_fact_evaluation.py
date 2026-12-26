@@ -248,6 +248,9 @@ def standing_fact_evidence_from_plan(
         digest_by_segment[trace.source_segment_id] = trace.source_text_sha256
     drafts: list[StandingFactRuntimeDraft] = []
     for item in plan.drafts:
+        # This frozen evaluator compares source-literal predicate spans only.
+        if item.relation_start is None or item.relation_end is None:
+            continue
         source_text_sha256 = digest_by_segment.get(item.source_segment_id)
         if source_text_sha256 is None:
             raise ValueError("Standing Fact draft has no traced SourceSegment digest.")
@@ -266,6 +269,7 @@ def standing_fact_evidence_from_plan(
                 object_end=item.object_end,
             )
         )
+    evaluated_draft_ids = {draft.id for draft in drafts}
     decisions = tuple(
         StandingFactRuntimeDecision(
             id=item.id,
@@ -274,9 +278,18 @@ def standing_fact_evidence_from_plan(
             proposed_change_ids=item.proposed_change_ids,
         )
         for item in plan.decisions
+        if item.draft_id in evaluated_draft_ids
     )
+    excluded_change_ids = {
+        change_id
+        for item in plan.decisions
+        if item.draft_id not in evaluated_draft_ids
+        for change_id in item.proposed_change_ids
+    }
     proposed_records: list[StandingFactRuntimeRecord] = []
     for item in plan.proposed_changes:
+        if item.id in excluded_change_ids:
+            continue
         record = item.proposed_json.get("record")
         if not isinstance(record, dict):
             raise ValueError("Standing Fact ProposedChange has no typed record.")

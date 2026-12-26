@@ -17,6 +17,7 @@ from kotekomi_domain import (
     Event,
     Organization,
     ProposedAssertion,
+    ProposedChange,
 )
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -40,7 +41,9 @@ from kotekomi_application.hybrid_proposed_changes import (
 from kotekomi_application.hybrid_standing_facts import (
     HybridStandingFactArchive,
     HybridStandingFactLedger,
+    StandingFactDisposition,
     StandingFactPlan,
+    StandingFactPublicationArchive,
     canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
 )
@@ -662,6 +665,70 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
+def validate_reconciled_standing_fact_classification(
+    proposal: ProposedChange,
+    ledger: HybridStandingFactLedger,
+    archive: StandingFactPublicationArchive,
+) -> None:
+    """Reopen the actual published HP9 batch and its source-qualified implicit claim."""
+    error = "The implicit classification differs from its published exact Standing Fact binding."
+    reconciliation = proposal.proposed_json.get("identity_reconciliation")
+    if not isinstance(reconciliation, dict):
+        raise ValueError(error)
+    preview_id = reconciliation.get("preview_id")
+    parent_change_id = reconciliation.get("parent_proposed_change_id")
+    activity = (
+        ledger.get_provenance_activity(proposal.provenance_activity_id)
+        if proposal.provenance_activity_id
+        else None
+    )
+    if (
+        not isinstance(preview_id, str)
+        or not isinstance(parent_change_id, str)
+        or activity is None
+        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+        or activity.input_ids != (preview_id,)
+        or proposal.id not in activity.output_ids
+    ):
+        raise ValueError(error)
+    preview = document_entity_reconciliation_preview_from_bytes(
+        archive.read_document_entity_reconciliation_preview(preview_id)
+    )
+    if preview.id != preview_id:
+        raise ValueError(error)
+    plans = tuple(_load_parent_plan(item.plan_id, ledger, archive) for item in preview.parent_plans)
+    parents = [
+        change
+        for plan in plans
+        if isinstance(plan, StandingFactPlan)
+        for draft in plan.drafts
+        if draft.implicit_classification is not None
+        for decision in plan.decisions
+        if decision.draft_id == draft.id
+        and decision.disposition is StandingFactDisposition.PROPOSED
+        for change in plan.proposed_changes
+        if change.id == parent_change_id
+        and change.id in decision.proposed_change_ids
+        and change.proposed_json.get("record_type") == "Assertion"
+    ]
+    if len(parents) != 1 or (
+        parents[0].proposed_json.get("hybrid_lineage")
+        != proposal.proposed_json.get("hybrid_lineage")
+    ):
+        raise ValueError(error)
+    rebuilt = build_reconciled_document_proposal_plan(preview, plans, ledger)
+    matches = [item for item in rebuilt.proposed_changes if item.id == proposal.id]
+    if (
+        rebuilt.provenance_activity_id != activity.id
+        or tuple(item.id for item in rebuilt.proposed_changes) != activity.output_ids
+        or len(matches) != 1
+        or matches[0].proposed_json != proposal.proposed_json
+        or matches[0].source_id != proposal.source_id
+        or matches[0].document_id != proposal.document_id
+    ):
+        raise ValueError(error)
+
+
 def load_document_entity_reconciliation_preview(
     preview_id: str,
     *,
@@ -728,7 +795,7 @@ def _canonical_parent_plan_bytes(plan: ParagraphProposalPlan) -> bytes:
 def _load_parent_plan(
     plan_id: str,
     ledger: HybridProposalLedger,
-    archive: DocumentEntityReconciliationArchive,
+    archive: HybridStandingFactArchive,
 ) -> ParagraphProposalPlan:
     if plan_id.startswith("sfp_"):
         return load_standing_fact_plan(

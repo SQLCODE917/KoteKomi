@@ -27,8 +27,10 @@ from kotekomi_application.hybrid_standing_facts import (
 )
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
+from kotekomi_domain import ProposedAssertion, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
+from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
@@ -63,11 +65,30 @@ ROWS = [
 ]
 
 
-class ProductAnalyzer(ChosenAnalyzer):
+class AppositionAnalyzer(ChosenAnalyzer):
+    def __init__(self, source: str, rows: list[tuple[str, str, str, int]], lemma: str) -> None:
+        super().__init__()
+        self.source = source
+        self.rows = rows
+        self.lemma = lemma
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        if request.source_text != SOURCE:
+        if request.source_text != self.source:
             return super().analyze(request)
-        return dependency_analysis(request.source_text, ROWS, "announce")
+        return dependency_analysis(request.source_text, self.rows, self.lemma)
+
+
+def _install_apposition_source(
+    monkeypatch: pytest.MonkeyPatch, source: str, names: tuple[str, ...]
+) -> None:
+    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
+        return QuotationPdfParser(source)
+
+    def propose(_: _FixtureMentionProposer, proposal: MentionProposalInput) -> MentionProposalBatch:
+        return named_mentions(names, proposal)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
 
 
 @pytest.mark.parametrize("kind", ("product", "person"))
@@ -77,16 +98,9 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
     capsys: pytest.CaptureFixture[str],
     kind: str,
 ) -> None:
-    install_ingestion_analysis_fixtures(monkeypatch, analyzer=ProductAnalyzer())
-
-    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
-        return QuotationPdfParser(SOURCE)
-
-    def propose(_: _FixtureMentionProposer, proposal: MentionProposalInput) -> MentionProposalBatch:
-        return named_mentions(("Beacon",), proposal)
-
-    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
-    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    analyzer = AppositionAnalyzer(SOURCE, ROWS, "announce")
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer)
+    _install_apposition_source(monkeypatch, SOURCE, ("Beacon",))
     previous = FixtureModelTaskRuntime.run_model_task
     tasks: list[str] = []
 
@@ -113,7 +127,7 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
     outcome = run_ingestion_workflow(
         config_path=config,
         source_file_path=PDF_FIXTURE,
-        analyzer=ProductAnalyzer(),
+        analyzer=analyzer,
         source_url="https://example.test/product-apposition",
         stdout=StringIO(),
         stderr=err,
@@ -249,3 +263,203 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
             with pytest.raises(ValueError, match="implicit product evidence is stale"):
                 load_standing_fact_plan(tampered.id, ledger, archive)
+
+
+def test_organization_class_and_association_publish_as_distinct_pending_assertions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = "Mira encouraged Beacon, a rail operator associated with Riley, to open a depot."
+    rows = [
+        ("Mira", "PROPN", "nsubj", 2),
+        ("encouraged", "VERB", "root", 0),
+        ("Beacon", "PROPN", "obj", 2),
+        (",", "PUNCT", "punct", 7),
+        ("a", "DET", "det", 7),
+        ("rail", "NOUN", "compound", 7),
+        ("operator", "NOUN", "appos", 3),
+        ("associated", "VERB", "acl", 7),
+        ("with", "ADP", "case", 10),
+        ("Riley", "PROPN", "obl", 8),
+        (",", "PUNCT", "punct", 13),
+        ("to", "PART", "mark", 13),
+        ("open", "VERB", "advcl", 2),
+        ("a", "DET", "det", 15),
+        ("depot", "NOUN", "obj", 13),
+        (".", "PUNCT", "punct", 2),
+    ]
+    analyzer = AppositionAnalyzer(source, rows, "encourage")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("encouraged", "open"), subjects=("Beacon",)
+    )
+    _install_apposition_source(monkeypatch, source, ("Beacon", "Riley"))
+    previous = FixtureModelTaskRuntime.run_model_task
+    hypotheses: set[str] = set()
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if (
+            task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: Riley" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: specific_entity\ncontextual_kind: person\n"
+                    b"discourse_role: actor\nsupport: s1\n"
+                ),
+            )
+        if (
+            task.execution_spec.schema_id == "event_verb_role_text_v1"
+            and b'Marked verb as a JSON string:\n"associated"' in task.rendered_input
+        ):
+            return replace(reply, raw_output=b"S")
+        if task.task_type == "hybrid_standing_fact_proposal":
+            # Deliberately overrun the relation into the independently bound object.
+            return replace(reply, raw_output=b"fact: c1 | o7-o9 | entity | c2")
+        if task.task_type == "hybrid_standing_fact_qualification":
+            (line,) = [
+                line
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("complete_proposition_json: ")
+            ]
+            hypotheses.add(json.loads(line.split(": ", 1)[1]))
+            return replace(
+                reply, raw_output=b"outcome: supported_standing_fact\nreason: Fixture source."
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingest",
+                str(PDF_FIXTURE),
+                "--url",
+                "https://example.test/organization-apposition",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    (path,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(path.read_bytes())
+    stage = receipt.stages[-1]
+    assert stage.output_id is not None and stage.output_sha256 is not None
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (ingestion,) = ledger.list_ingestion_runs()
+        plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        (classification,) = [draft for draft in plan.drafts if draft.implicit_classification]
+        (association,) = [draft for draft in plan.drafts if draft.rebound_relation_selector]
+        assert (classification.subject_text, classification.object_text) == (
+            "Beacon",
+            "a rail operator",
+        )
+        assert classification.relation_start is classification.relation_end is None
+        assert association.relation_label == "associated with"
+        assert classification.subject_candidate_id == association.subject_candidate_id
+        assert hypotheses == {
+            "The source describes Beacon as a rail operator.",
+            "The source describes Beacon as associated with Riley.",
+        }
+        assert len(plan.propositions) == len(plan.qualifications) == len(plan.nli_observations) == 2
+        assert {decision.disposition.value for decision in plan.decisions} == {"proposed"}
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        (work,) = manifest.work_items
+        assert (
+            validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive).receipt
+            == receipt
+        )
+        pending = [
+            change
+            for change in ledger.list_proposed_changes()
+            if change.proposed_json.get("record_type") == "Assertion"
+        ]
+        claims = {
+            record.relation_label: (change, record)
+            for change in pending
+            for record in (
+                ProposedAssertion.model_validate_json(json.dumps(change.proposed_json["record"])),
+            )
+        }
+        assert set(claims) == {"classification", "associated with"}
+        cls, class_record = claims["classification"]
+        assert cls.review_status is ReviewStatus.PENDING and not ledger.list_assertions()
+        assert class_record.object_value == "a rail operator"
+        assert class_record.subject_entity_id == claims["associated with"][1].subject_entity_id
+        validate = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        validate(cls)
+        for field in ("source", "proof", "claim", "preview"):
+            data = json.loads(json.dumps(cls.proposed_json))
+            altered = cls
+            if field == "source":
+                altered = cls.model_copy(update={"source_id": "src_foreign"})
+            elif field == "proof":
+                data["hybrid_lineage"]["implicit_classification"]["linguistic_trace_id"] = (
+                    "xst_" + "0" * 24
+                )
+            elif field == "claim":
+                data["record"]["object_value"] = "a port operator"
+            else:
+                data["identity_reconciliation"]["preview_id"] = "erp_" + "0" * 24
+            if field != "source":
+                altered = cls.model_copy(update={"proposed_json": data})
+            with pytest.raises(ValueError):
+                validate(altered)
+        (trace,) = [
+            item
+            for item in plan.traces
+            if item.stage_id == "hybrid_standing_fact_qualification"
+            and classification.id in item.input_record_ids
+        ]
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingestions",
+                "paragraph",
+                ingestion.id,
+                "--node",
+                receipt.paragraph_node_id,
+                "--phase",
+                stage.stage_id.value,
+                "--artifact-id",
+                plan.id,
+                "--sha256",
+                stage.output_sha256,
+                "--trace-id",
+                trace.id,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    cold = json.loads(capsys.readouterr().out)
+    assert cold["binding"] == "receipt" and cold["evidence"] == trace.model_dump(mode="json")
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "list",
+                "--run",
+                ingestion.id,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    queue = json.loads(capsys.readouterr().out)
+    assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert not ledger.list_assertions()

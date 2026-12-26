@@ -142,7 +142,10 @@ from kotekomi_application.staged_model_extraction import (
     render_bounded_extraction_input,
     run_bounded_extraction,
 )
-from kotekomi_application.standing_fact_appositive import appositive_relation_range
+from kotekomi_application.standing_fact_appositive import (
+    appositive_relation_range,
+    organization_class_range,
+)
 from kotekomi_application.standing_fact_implicit_evidence import (
     IMPLICIT_PRODUCT_EVIDENCE_STAGE,
     ImplicitProductEvidence,
@@ -151,7 +154,7 @@ from kotekomi_application.standing_fact_implicit_evidence import (
 from kotekomi_application.trigger_dependencies import selects_subject_possessor, trigger_head_token
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
-HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v7"
+HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v8"
 HYBRID_STANDING_FACT_SCHEMA_ID = STANDING_FACT_SCHEMA_ID
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
 _DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
@@ -200,6 +203,16 @@ class StandingFactObjectMapping(StrEnum):
     COMPLETED_POST_RELATION = "completed_post_relation"
 
 
+class ImplicitOrganizationClassification(BaseModel):
+    """A typed relation proved by an exact HP4 apposition, without predicate characters."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["classification"] = "classification"
+    source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
+    linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
+
+
 class StandingFactDraft(BaseModel):
     """One parsed model proposal with deterministic source mapping."""
 
@@ -216,8 +229,11 @@ class StandingFactDraft(BaseModel):
     subject_start: Annotated[int, Field(ge=0)] | None = None
     subject_end: Annotated[int, Field(gt=0)] | None = None
     relation_label: Annotated[str, Field(min_length=1, max_length=160)]
-    relation_start: Annotated[int, Field(ge=0)]
-    relation_end: Annotated[int, Field(gt=0)]
+    relation_start: Annotated[int, Field(ge=0)] | None
+    relation_end: Annotated[int, Field(gt=0)] | None
+    implicit_classification: ImplicitOrganizationClassification | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     rebound_relation_selector: (
         Annotated[str, Field(pattern=r"^o[1-9][0-9]*-o[1-9][0-9]*$")] | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -228,13 +244,39 @@ class StandingFactDraft(BaseModel):
     object_start: Annotated[int, Field(ge=0)] | None = None
     object_end: Annotated[int, Field(gt=0)] | None = None
     object_candidate_id: str | None = None
-    extraction_task_id: Annotated[str, Field(min_length=1)]
-    model_run_id: Annotated[str, Field(min_length=1)]
+    extraction_task_id: Annotated[str, Field(min_length=1)] | None
+    model_run_id: Annotated[str, Field(min_length=1)] | None
 
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
-        if self.relation_end - self.relation_start != len(self.relation_label):
-            raise ValueError("StandingFactDraft relation range does not match its text.")
+        proof = self.implicit_classification
+        if proof is None:
+            if (
+                self.relation_start is None
+                or self.relation_end is None
+                or self.relation_end - self.relation_start != len(self.relation_label)
+                or self.extraction_task_id is None
+                or self.model_run_id is None
+            ):
+                raise ValueError("StandingFactDraft requires its exact relation and execution.")
+        elif (
+            any(
+                value is not None
+                for value in (
+                    self.relation_start,
+                    self.relation_end,
+                    self.extraction_task_id,
+                    self.model_run_id,
+                    self.rebound_relation_selector,
+                )
+            )
+            or self.relation_label != proof.kind
+            or self.subject_candidate_id is None
+            or self.object_kind is not StandingFactObjectKind.LITERAL
+        ):
+            raise ValueError(
+                "Implicit classification requires exact roles and source-only lineage."
+            )
         subject_values = (self.subject_text, self.subject_start, self.subject_end)
         if self.subject_label.startswith("o"):
             if self.subject_candidate_id is not None or any(
@@ -296,10 +338,14 @@ class StandingFactDraft(BaseModel):
             str(self.object_start) if self.object_start is not None else "",
             str(self.object_end) if self.object_end is not None else "",
             self.object_candidate_id or "",
-            self.extraction_task_id,
-            self.model_run_id,
+            self.extraction_task_id or "",
+            self.model_run_id or "",
             *((self.rebound_relation_selector,) if self.rebound_relation_selector else ()),
         )
+        if proof is not None:
+            expected = _classification_draft_id(
+                self.source_segment_id, self.subject_candidate_id or "", self.object_selector, proof
+            )
         if self.id != expected:
             raise ValueError("StandingFactDraft ID does not match its contents.")
         return self
@@ -334,7 +380,7 @@ class StandingFactCandidateProposition(BaseModel):
     coordinate_system: Literal["source_segment"] = "source_segment"
     subject: SourceRange
     subject_kind: Literal["literal", "Actor", "Organization"]
-    relation: SourceRange
+    relation: SourceRange | ImplicitOrganizationClassification
     object: SourceRange
     object_kind: Literal["literal", "Actor", "Organization"]
     proposed_scope: None = None
@@ -349,7 +395,13 @@ class StandingFactCandidateProposition(BaseModel):
 
     @model_validator(mode="after")
     def validate_order(self) -> Self:
-        if self.subject.end > self.relation.start or self.relation.end > self.object.start:
+        if (
+            self.subject.end > self.object.start
+            or isinstance(self.relation, SourceRange)
+            and (self.subject.end > self.relation.start or self.relation.end > self.object.start)
+            or isinstance(self.relation, ImplicitOrganizationClassification)
+            and (self.subject_kind != "Organization" or self.object_kind != "literal")
+        ):
             raise ValueError("Standing Fact candidate role ranges must be ordered and disjoint.")
         return self
 
@@ -471,9 +523,9 @@ class StandingFactPlan(BaseModel):
     paragraph_node_id: Annotated[str, Field(min_length=1)]
     context_manifest_id: str | None = None
     qualification_context_manifest_id: str | None = None
-    policy_id: Literal["hybrid_standing_fact_v6", "hybrid_standing_fact_v7"] = (
-        HYBRID_STANDING_FACT_POLICY_ID
-    )
+    policy_id: Literal[
+        "hybrid_standing_fact_v6", "hybrid_standing_fact_v7", "hybrid_standing_fact_v8"
+    ] = HYBRID_STANDING_FACT_POLICY_ID
     provenance_activity_id: Annotated[str, Field(pattern=r"^prv_[a-f0-9]{24}$")]
     drafts: tuple[StandingFactDraft, ...] = ()
     propositions: tuple[CompleteProposition, ...] = ()
@@ -781,9 +833,11 @@ def run_hybrid_standing_fact_plan(
         )
 
     source_syntax = _source_linguistic_evidence(
-        context, {o.segment_id for o in observations if o.batch and o.batch.proposals}
+        context,
+        set(candidates_by_segment)
+        | {o.segment_id for o in observations if o.batch and o.batch.proposals},
     )
-    mapped_drafts: list[StandingFactDraft] = []
+    mapped_drafts = list(_classification_drafts(context, candidates_by_segment, source_syntax))
     mapping_diagnostics: list[str] = []
     mapping_rejections_by_run: dict[str, list[_MappingRejection]] = defaultdict(list)
     for observation in observations:
@@ -1445,6 +1499,85 @@ def _eligible_candidates(
     }
 
 
+def _classification_draft_id(
+    segment_id: str,
+    subject_id: str,
+    object_selector: str,
+    proof: ImplicitOrganizationClassification,
+) -> str:
+    return _id("sfd", segment_id, subject_id, object_selector, proof.model_dump_json())
+
+
+def _classification_drafts(
+    context: _SourceContext,
+    candidates: Mapping[str, tuple[_EligibleMention, ...]],
+    syntax: Mapping[str, EventEntityLinguisticEvidence],
+) -> tuple[StandingFactDraft, ...]:
+    drafts: list[StandingFactDraft] = []
+    for segment_id, evidence in syntax.items():
+        source = _segment_by_id(context, segment_id).exact_text
+        copy = derive_source_copy_view(source)
+        occurrences = source_occurrences(copy)
+        for role in candidates.get(segment_id, ()):
+            if (
+                role.record_type != "Organization"
+                or role.interpretation.contextual_kind is not ContextualKind.ORGANIZATION
+                or role.interpretation.referentiality is not Referentiality.SPECIFIC_ENTITY
+            ):
+                continue
+            mention = role.candidate
+            focus = SourceRange(start=mention.start, end=mention.end, text=mention.text)
+            value = organization_class_range(source, evidence.tokens, focus)
+            if value is None:
+                continue
+            selector = _exact_class_selector(copy, occurrences, value)
+            if selector is None:
+                continue
+            proof = ImplicitOrganizationClassification(
+                source_text_sha256=evidence.source_text_sha256,
+                linguistic_trace_id=evidence.trace_id,
+            )
+            drafts.append(
+                StandingFactDraft(
+                    id=_classification_draft_id(segment_id, mention.id, selector, proof),
+                    source_segment_id=segment_id,
+                    subject_label=role.label,
+                    subject_candidate_id=mention.id,
+                    subject_text=focus.text,
+                    subject_start=focus.start,
+                    subject_end=focus.end,
+                    relation_label=proof.kind,
+                    relation_start=None,
+                    relation_end=None,
+                    implicit_classification=proof,
+                    object_kind=StandingFactObjectKind.LITERAL,
+                    object_mapping=StandingFactObjectMapping.EXACT_SELECTOR,
+                    object_selector=selector,
+                    object_text=value.text,
+                    object_start=value.start,
+                    object_end=value.end,
+                    extraction_task_id=None,
+                    model_run_id=None,
+                )
+            )
+    return tuple(drafts)
+
+
+def _exact_class_selector(
+    copy: SourceCopyView,
+    occurrences: tuple[SourceOccurrence, ...],
+    value: SourceRange,
+) -> str | None:
+    mapped = [
+        (item.occurrence_id, copy.authoritative_range(item.start, item.end)) for item in occurrences
+    ]
+    starts = [key for key, (start, _) in mapped if start == value.start]
+    ends = [key for key, (_, end) in mapped if end == value.end]
+    if len(starts) != 1 or len(ends) != 1:
+        return None
+    return starts[0] if starts == ends else f"{starts[0]}-{ends[0]}"
+
+
 def _build_manifest(
     context: _SourceContext,
     profile: ContextModelProfile,
@@ -1866,11 +1999,15 @@ def build_standing_fact_proposition(
         )
     assert draft.subject_start is not None
     assert draft.object_end is not None
-    text = (
-        f"The source describes {draft.subject_text} as {draft.relation_label} {draft.object_text}"
-        if draft.rebound_relation_selector is not None
-        else source_text[draft.subject_start : draft.object_end].strip()
-    )
+    if draft.implicit_classification is not None:
+        text = f"The source describes {draft.subject_text} as {draft.object_text}"
+    elif draft.rebound_relation_selector is not None:
+        text = (
+            f"The source describes {draft.subject_text} as "
+            f"{draft.relation_label} {draft.object_text}"
+        )
+    else:
+        text = source_text[draft.subject_start : draft.object_end].strip()
     if text[-1] not in ".?!":
         text += "."
     return build_complete_proposition(
@@ -1907,6 +2044,15 @@ def build_standing_fact_candidate_proposition(
     )
     if subject_kind is None or object_kind is None:
         raise ValueError("Standing Fact candidate role lacks an eligible mention kind.")
+    relation = draft.implicit_classification
+    exact_relation = None
+    if relation is None:
+        assert draft.relation_start is not None and draft.relation_end is not None
+        exact_relation = SourceRange(
+            start=draft.relation_start, end=draft.relation_end, text=draft.relation_label
+        )
+    binding = relation if relation is not None else exact_relation
+    assert binding is not None
     candidate = StandingFactCandidateProposition(
         draft_id=draft.id,
         source_segment_id=draft.source_segment_id,
@@ -1914,15 +2060,14 @@ def build_standing_fact_candidate_proposition(
             start=draft.subject_start, end=draft.subject_end, text=draft.subject_text
         ),
         subject_kind=subject_kind,
-        relation=SourceRange(
-            start=draft.relation_start, end=draft.relation_end, text=draft.relation_label
-        ),
+        relation=binding,
         object=SourceRange(start=draft.object_start, end=draft.object_end, text=draft.object_text),
         object_kind=object_kind,
     )
     if any(
         source_text[span.start : span.end] != span.text
-        for span in (candidate.subject, candidate.relation, candidate.object)
+        for span in (candidate.subject, exact_relation, candidate.object)
+        if span is not None
     ):
         raise ValueError("Standing Fact candidate role differs from exact Source text.")
     return candidate
@@ -1935,7 +2080,8 @@ def _validate_qualification_bindings(
     # requires full closure, independently of any single trace's declared version.
     traces = tuple(trace for trace in plan.traces if trace.stage_id == _QUALIFICATION_TASK)
     requires_bound = plan.schema_version == _BOUND_STANDING_FACT_PLAN_VERSION or any(
-        draft.rebound_relation_selector is not None for draft in plan.drafts
+        draft.rebound_relation_selector is not None or draft.implicit_classification is not None
+        for draft in plan.drafts
     )
     requires_rows = (
         requires_bound
@@ -2153,63 +2299,76 @@ def _validate_qualification_bindings(
 
 
 def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext) -> None:
-    drafts = tuple(d for d in plan.drafts if d.rebound_relation_selector is not None)
+    drafts = tuple(
+        d
+        for d in plan.drafts
+        if d.rebound_relation_selector is not None or d.implicit_classification is not None
+    )
     if not drafts:
         return
     eligible = _eligible_candidates(context)
     syntax = _draft_linguistic_evidence(context, drafts)
+    classifications = {
+        draft.id: draft for draft in _classification_drafts(context, eligible, syntax)
+    }
     decisions = {d.draft_id: d for d in plan.decisions}
     propositions = {p.subject_record_id: p for p in plan.propositions}
     semantic_decisions = {d.id: d for d in plan.proposition_decisions}
     nli_observations = {n.id: n for n in plan.nli_observations}
     changes = {c.id: c for c in plan.proposed_changes}
     for draft in drafts:
-        selector = draft.rebound_relation_selector
-        assert selector is not None
         text = _segment_by_id(context, draft.source_segment_id).exact_text
         source_digest = hashlib.sha256(text.encode()).hexdigest()
-        owners = [
-            t
-            for t in plan.traces
-            if t.stage_id == "hybrid_standing_fact_proposal"
-            and t.source_segment_id == draft.source_segment_id
-            and t.source_text_sha256 == source_digest
-            and t.execution_record_ids == (draft.extraction_task_id, draft.model_run_id)
-        ]
-        if len(owners) != 1:
-            raise ValueError("Rebound Standing Fact lacks its exact source proposal.")
-        proposals = owners[0].output.get("parsed_proposals")
-        role_key = {
-            "subject_label": draft.subject_label,
-            "object_kind": draft.object_kind.value,
-            "object_selector": draft.object_selector,
-        }
-        matching = (
-            [
-                row
-                for row in proposals
-                if isinstance(row, dict) and all(row.get(k) == v for k, v in role_key.items())
+        roles = {m.label: m for m in eligible.get(draft.source_segment_id, ())}
+        if draft.implicit_classification is not None:
+            if classifications.get(draft.id) != draft:
+                raise ValueError(
+                    "Implicit organization classification differs from its source proof."
+                )
+        else:
+            selector = draft.rebound_relation_selector
+            assert selector is not None and draft.model_run_id and draft.extraction_task_id
+            owners = [
+                t
+                for t in plan.traces
+                if t.stage_id == "hybrid_standing_fact_proposal"
+                and t.source_segment_id == draft.source_segment_id
+                and t.source_text_sha256 == source_digest
+                and t.execution_record_ids == (draft.extraction_task_id, draft.model_run_id)
             ]
-            if isinstance(proposals, list)
-            else []
-        )
-        if matching != [dict(role_key, relation_selector=selector)]:
-            raise ValueError("Rebound Standing Fact proposal is missing or ambiguous.")
-        roles = {m.label: m for m in eligible[draft.source_segment_id]}
-        replayed = build_standing_fact_draft(
-            source_segment_id=draft.source_segment_id,
-            source_text=text,
-            occurrences=source_occurrences(derive_source_copy_view(text)),
-            candidates_by_label={label: m.candidate for label, m in roles.items()},
-            proposal=StandingFactProposal(
-                draft.subject_label, selector, draft.object_kind, draft.object_selector
-            ),
-            extraction_task_id=draft.extraction_task_id,
-            model_run_id=draft.model_run_id,
-            linguistic_evidence=syntax.get(draft.source_segment_id),
-        )
-        if replayed != draft:
-            raise ValueError("Rebound Standing Fact differs from its source roles.")
+            if len(owners) != 1:
+                raise ValueError("Rebound Standing Fact lacks its exact source proposal.")
+            proposals = owners[0].output.get("parsed_proposals")
+            role_key = {
+                "subject_label": draft.subject_label,
+                "object_kind": draft.object_kind.value,
+                "object_selector": draft.object_selector,
+            }
+            matching = (
+                [
+                    row
+                    for row in proposals
+                    if isinstance(row, dict) and all(row.get(k) == v for k, v in role_key.items())
+                ]
+                if isinstance(proposals, list)
+                else []
+            )
+            if matching != [dict(role_key, relation_selector=selector)]:
+                raise ValueError("Rebound Standing Fact proposal is missing or ambiguous.")
+            replayed = build_standing_fact_draft(
+                source_segment_id=draft.source_segment_id,
+                source_text=text,
+                occurrences=source_occurrences(derive_source_copy_view(text)),
+                candidates_by_label={label: m.candidate for label, m in roles.items()},
+                proposal=StandingFactProposal(
+                    draft.subject_label, selector, draft.object_kind, draft.object_selector
+                ),
+                extraction_task_id=draft.extraction_task_id,
+                model_run_id=draft.model_run_id,
+                linguistic_evidence=syntax.get(draft.source_segment_id),
+            )
+            if replayed != draft:
+                raise ValueError("Rebound Standing Fact differs from its source roles.")
         decision = decisions[draft.id]
         proposition = propositions.get(draft.id)
         semantic = semantic_decisions.get(decision.proposition_decision_id or "")
@@ -2225,11 +2384,28 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
             continue
         if proposition is None or semantic is None or nli is None:
             raise ValueError("Rebound Standing Fact pending Assertion lacks its judges.")
+        if draft.implicit_classification is not None:
+            qualification = next(
+                (q for q in plan.qualifications if q.id == decision.qualification_id), None
+            )
+            if qualification is None or semantic != build_proposition_decision(
+                proposition_id=proposition.id,
+                qwen_judgment_id=_qualification_judgment_id(qualification),
+                nli_observation=nli,
+                qwen_directly_supported=qualification.outcome
+                is StandingFactQualificationOutcome.SUPPORTED_STANDING_FACT,
+                entailment_threshold=HYBRID_STANDING_FACT_NLI_ENTAILMENT_THRESHOLD,
+            ):
+                raise ValueError(
+                    "Implicit classification judges differ from their retained outcomes."
+                )
         assertion = build_standing_fact_assertion(
             draft=draft,
             representation_id=plan.representation_id,
             subject_entity_id=_entity_id(plan.representation_id, roles[draft.subject_label]),
-            object_entity_id=_entity_id(plan.representation_id, roles[draft.object_selector]),
+            object_entity_id=_entity_id(plan.representation_id, roles[draft.object_selector])
+            if draft.object_candidate_id is not None
+            else None,
             source_id=context.source_id,
             evidence_target_id=proposition.evidence_target_id,
         )
@@ -2362,6 +2538,8 @@ def _hold_reasons(
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
     segment = _segment_by_id(context, draft.source_segment_id)
+    if draft.implicit_classification is not None and linguistic_evidence is None:
+        return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)
     return _standing_fact_source_hold_reasons(
         draft,
         segment.exact_text,
@@ -2394,6 +2572,7 @@ def _draft_trigger_ids(
 
 class StandingFactPublicationArchive(HybridStandingFactArchive, Protocol):
     def read_model_run_output(self, model_run_id: str) -> bytes: ...
+    def read_document_entity_reconciliation_preview(self, preview_id: str) -> bytes: ...
 
 
 def validate_standing_fact_publication(
@@ -2404,6 +2583,17 @@ def validate_standing_fact_publication(
     """Apply current exact-source routing without updating the historical proposal."""
     lineage = proposal.proposed_json.get("hybrid_lineage")
     if not isinstance(lineage, dict) or "hp10_standing_fact_draft_id" not in lineage:
+        return
+
+    if "implicit_classification" in lineage:
+        # The new source-only route has no proposal ModelRun. Reopen its actual
+        # document reconciliation authority, which validates the parent HP10 plan
+        # (including its source proof and both judges) and the exact pending payload.
+        from kotekomi_application.document_entity_reconciliation import (
+            validate_reconciled_standing_fact_classification,
+        )
+
+        validate_reconciled_standing_fact_classification(proposal, ledger, archive)
         return
 
     error = "The Standing Fact proposal no longer matches its exact retained binding."
@@ -2519,6 +2709,8 @@ def _existing_events(
 def _intersecting_trigger_ids(
     draft: StandingFactDraft, trigger_ranges: tuple[tuple[int, int, str], ...]
 ) -> tuple[str, ...]:
+    if draft.relation_start is None or draft.relation_end is None:
+        return ()
     return tuple(
         trigger_id
         for start, end, trigger_id in trigger_ranges
@@ -2540,6 +2732,8 @@ def _source_trigger_ids(
         or draft.object_kind is not StandingFactObjectKind.LITERAL
         or draft.object_start is None
         or draft.object_end is None
+        or draft.relation_start is None
+        or draft.relation_end is None
         or draft.relation_end > draft.object_start
         or not _source_span_matches(
             source_text, draft.relation_start, draft.relation_end, draft.relation_label
@@ -2615,6 +2809,43 @@ def _standing_fact_source_hold_reasons(
     mention_ranges: tuple[tuple[int, int, str], ...],
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
+    if draft.implicit_classification is not None:
+        if (
+            draft.subject_end is None
+            or draft.object_start is None
+            or draft.subject_end > draft.object_start
+            or not _source_span_matches(
+                source_text, draft.subject_start, draft.subject_end, draft.subject_text
+            )
+            or not _source_span_matches(
+                source_text, draft.object_start, draft.object_end, draft.object_text
+            )
+            or draft.implicit_classification.source_text_sha256
+            != hashlib.sha256(source_text.encode()).hexdigest()
+        ):
+            return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)
+        # Rendering is pure. The production admission and cold Plan replay own
+        # the retained syntax proof, while a caller with syntax must match it.
+        if linguistic_evidence is None:
+            return ()
+        if (
+            draft.implicit_classification.linguistic_trace_id != linguistic_evidence.trace_id
+            or linguistic_evidence.source_text_sha256
+            != draft.implicit_classification.source_text_sha256
+        ):
+            return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)
+        assert draft.subject_start is not None and draft.subject_text is not None
+        assert draft.subject_end is not None and draft.object_end is not None
+        focus = SourceRange(
+            start=draft.subject_start, end=draft.subject_end, text=draft.subject_text
+        )
+        value = organization_class_range(source_text, linguistic_evidence.tokens, focus)
+        if value != SourceRange(
+            start=draft.object_start, end=draft.object_end, text=draft.object_text
+        ):
+            return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)
+        return ()
+    assert draft.relation_start is not None and draft.relation_end is not None
     reasons: set[StandingFactHoldReason] = set()
     if draft.subject_label.startswith("c") and draft.subject_candidate_id is None:
         reasons.add(StandingFactHoldReason.UNKNOWN_SUBJECT)
@@ -3298,7 +3529,7 @@ def _assertion_lineage(
     draft: StandingFactDraft, context: _SourceContext, proposition: CompleteProposition
 ) -> dict[str, JsonValue]:
     lineage = _lineage_json(draft, context)
-    if draft.rebound_relation_selector is not None:
+    if draft.rebound_relation_selector is not None or draft.implicit_classification is not None:
         lineage["standing_fact_complete_proposition_id"] = proposition.id
     return lineage
 
@@ -3313,8 +3544,19 @@ def _lineage_json(
         "hp7_plan_id": context.parent_plan.id,
         "hp10_standing_fact_draft_id": draft.id,
         "source_segment_id": draft.source_segment_id,
-        "model_run_ids": [draft.model_run_id],
-        "extraction_task_ids": [draft.extraction_task_id],
+        "model_run_ids": [draft.model_run_id] if draft.model_run_id is not None else [],
+        "extraction_task_ids": [draft.extraction_task_id]
+        if draft.extraction_task_id is not None
+        else [],
+        **(
+            {
+                "implicit_classification": cast(
+                    JsonValue, draft.implicit_classification.model_dump(mode="json")
+                )
+            }
+            if draft.implicit_classification is not None
+            else {}
+        ),
     }
 
 
