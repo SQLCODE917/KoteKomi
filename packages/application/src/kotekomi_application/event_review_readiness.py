@@ -57,6 +57,8 @@ def _review_blocker(packet: EventReviewPacket) -> str | None:
             if packet.quoted_reporter_occurrence_ids
             else AssertionBlockReason.UNRESOLVED_REPORTER.value
         )
+    if packet.source_subject_option is not None:
+        return None
     subjects = tuple(
         candidate
         for candidate in packet.candidates

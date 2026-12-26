@@ -63,6 +63,7 @@ from kotekomi_application.event_construction_review import (
     ReportingOriginEvidence,
     apply_reviewed_object_title,
     controller_reference_evidence,
+    offer_source_subject_review,
     source_bound_reporting_origin,
     subject_reference_choice_id,
 )
@@ -96,6 +97,7 @@ from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_standing_facts import validate_standing_fact_publication
+from kotekomi_application.identity_occurrence_acceptance import source_local_actor_id
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -889,6 +891,10 @@ def _build_event_review_packet(
         existing_review_id=None if review is None else review.id,
         evidence_target_id=None if review is None else review.evidence_target_id,
     )
+    if head is not None and preview_hold is None and inventory.exact_arguments is None:
+        packet = replace(
+            packet, source_subject_option=offer_source_subject_review(packet, head, artifact.tokens)
+        )
     validate_packet_bindings(packet)
     if (
         recipient is not None
@@ -1033,9 +1039,32 @@ def record_review_decision(
         )
 
 
-def _require_reviewed_subject_reference(
-    packet: EventReviewPacket, review: EventConstructionReview
+def _require_reviewed_subject_choice(
+    packet: EventReviewPacket, review: EventConstructionReview, repository: SQLiteLedgerRepository
 ) -> None:
+    if review.source_subject_option_id is not None:
+        option = packet.source_subject_option
+        if (
+            option is None
+            or option.id != review.source_subject_option_id
+            or review.subject_identity_id != source_local_actor_id(review.evidence_target_id)
+            or not review.subjects
+        ):
+            raise EventConstructionReviewError(
+                "The reviewed source subject no longer matches this Event."
+            )
+        validate_reviewed_subject_occurrence(
+            packet, review.subjects[0], option.occurrence, repository
+        )
+        evidence = repository.get_evidence_target(review.evidence_target_id)
+        if evidence is None or (
+            evidence.start_char != packet.node_start_char + option.occurrence.start
+            or evidence.end_char != packet.node_start_char + option.occurrence.end
+            or evidence.exact_text != option.occurrence.text
+        ):
+            raise EventConstructionReviewError(
+                "The source-local Actor occurrence differs from its review."
+            )
     if (
         review.reviewed_subject_reference_id is not None
         and review.reviewed_subject_reference_id != subject_reference_choice_id(packet)
@@ -1056,7 +1085,7 @@ def _compose_review_packet(
     paragraph = context.paragraph
     artifact = context.artifact
     event_id = packet.event_id
-    _require_reviewed_subject_reference(packet, review)
+    _require_reviewed_subject_choice(packet, review, repository)
     if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
         review.predicate
     ):
@@ -1530,7 +1559,8 @@ def validate_event_proposal_acceptance(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
         if (
-            review.reviewed_subject_reference_id is not None
+            review.source_subject_option_id is not None
+            or review.reviewed_subject_reference_id is not None
             or review.reviewed_object_title_id is not None
             or signing_title_trigger(context.argument_span, artifact.tokens) is not None
         ):
@@ -1540,7 +1570,19 @@ def validate_event_proposal_acceptance(
                 context=context,
                 ledger=repository,
             )
-            _require_reviewed_subject_reference(packet, review)
+            if review.source_subject_option_id is not None:
+                _require_reviewed_statement(packet, review, repository)
+                replay = _compose_review_packet(
+                    context, packet, review, repository, now=proposal.created_at
+                )
+                if replay.assertion is None or proposal.proposed_json != _proposal_payload(
+                    replay.assertion, review, _statement_validation_attempt_id(target_id)
+                ):
+                    raise EventConstructionReviewError(
+                        "The proposed source-local Actor differs from its exact reviewed Event."
+                    )
+            else:
+                _require_reviewed_subject_choice(packet, review, repository)
             if (
                 review.reviewed_object_title_id is not None
                 or packet.object_title_option is not None

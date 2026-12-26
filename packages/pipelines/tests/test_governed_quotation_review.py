@@ -14,12 +14,21 @@ from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_application import (
     LinguisticAnalysis,
     LinguisticAnalysisInput,
+    ModelTaskRequest,
+    ModelTaskResponse,
     record_event_construction_decision,
 )
+from kotekomi_application.event_construction_review import EventConstructionReviewError
+from kotekomi_application.event_review_readiness import event_review_readiness
+from kotekomi_application.identity_occurrence_acceptance import source_local_actor_id
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
-from kotekomi_domain import AssertionStatus
-from kotekomi_pipelines.event_review_workflow import _upsert_assertion_proposal
+from kotekomi_domain import AssertionStatus, ProposedAssertion, ReviewStatus
+from kotekomi_pipelines.event_review_workflow import (
+    _upsert_assertion_proposal,
+    validate_event_proposal_acceptance,
+)
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
+from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     ChosenAnalyzer,
@@ -48,14 +57,14 @@ class _ReportingAnalyzer(ChosenAnalyzer):
                 ("The", "DET", "det", 2),
                 ("plan", "NOUN", "nsubj", 4),
                 ("is", "AUX", "cop", 4),
-                ("available", "ADJ", "advcl", 11),
+                ("available", "ADJ", "root", 0),
                 ("at", "ADP", "case", 7),
                 ("River", "PROPN", "compound", 7),
                 ("Hall", "PROPN", "obl", 4),
-                (",", "PUNCT", "punct", 4),
+                (",", "PUNCT", "punct", 11),
                 ("but", "CCONJ", "cc", 11),
                 ("officials", "NOUN", "nsubj", 11),
-                ("called", "VERB", "root", 0),
+                ("called", "VERB", "conj", 4),
                 ("the", "DET", "det", 13),
                 ("project", "NOUN", "obj", 11),
                 ('"', "PUNCT", "punct", 17),
@@ -65,10 +74,10 @@ class _ReportingAnalyzer(ChosenAnalyzer):
                 ('"', "PUNCT", "punct", 17),
                 ("and", "CCONJ", "cc", 21),
                 ("supporters", "NOUN", "nsubj", 21),
-                ("applauded", "VERB", "conj", 11),
+                ("applauded", "VERB", "conj", 4),
                 ("the", "DET", "det", 23),
                 ("decision", "NOUN", "obj", 21),
-                (".", "PUNCT", "punct", 11),
+                (".", "PUNCT", "punct", 4),
             ],
             "call",
         )
@@ -81,12 +90,12 @@ class _ReportingAnalyzer(ChosenAnalyzer):
         )
 
 
-def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _ingest_reporting_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...] = SUBJECTS
+) -> tuple[Journey, dict[str, str]]:
     analyzer = _ReportingAnalyzer()
     install_ingestion_fixtures(
-        monkeypatch, analyzer=analyzer, subjects=SUBJECTS, event_verb=("called", "applauded")
+        monkeypatch, analyzer=analyzer, subjects=names, event_verb=("called", "applauded")
     )
     original = _FixtureMentionProposer.propose
 
@@ -94,7 +103,7 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
         provider: _FixtureMentionProposer, request: MentionProposalInput
     ) -> MentionProposalBatch:
         if REPORT in request.source_segments[0].exact_text:
-            return named_mentions(SUBJECTS, request)
+            return named_mentions(names, request)
         return original(provider, request)
 
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
@@ -108,6 +117,14 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
         journey.event_id = item.event_id
         packet = journey.packet()
         events[packet.source_text[packet.trigger_start : packet.trigger_end]] = item.event_id
+
+    return journey, events
+
+
+def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journey, events = _ingest_reporting_pdf(tmp_path, monkeypatch)
 
     def inspect(trigger: str) -> dict[str, Any]:
         journey.event_id = events[trigger]
@@ -286,3 +303,120 @@ def test_review_cli_cannot_propose_a_report_without_its_governed_quote(
         else:
             assert refused.returncode == 2 and "omits a governed quotation" in refused.stderr
         assert (historical.ledger.read_bytes(), outcome.read_bytes()) == saved
+
+
+def test_source_local_actor_review_preserves_the_independent_additive_clause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = FixtureModelTaskRuntime.run_model_task
+
+    def run(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = original(runtime, task)
+        if task.task_type == "hybrid_mention_proposal":
+            return replace(reply, raw_output=b"mention: s1 | o6 | o7\nmention: s1 | o9 | o9\n")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", run)
+    journey, events = _ingest_reporting_pdf(tmp_path, monkeypatch, ("River Hall", "officials"))
+    journey.event_id = events["applauded"]
+    packet = journey.packet()
+    assert packet.subject_text == "supporters"
+    assert all(c.exact_text != "supporters" for c in packet.candidates)
+    assert event_review_readiness(packet).status == "ready"
+    option = packet.source_subject_option
+    assert option is not None
+    assert (option.occurrence.start, option.occurrence.end, option.occurrence.text) == (
+        90,
+        100,
+        "supporters",
+    )
+    assert not journey.assertion_proposals()
+    choice = (
+        "--candidate-text",
+        "supporters",
+        "--candidate-start",
+        "90",
+        "--identity-kind",
+        "actor",
+        "--identity",
+        "new:supporters",
+        "--predicate",
+        "applaud",
+        "--assertion-type",
+        "reported_observation",
+        "--source-authority",
+        "secondary",
+        "--attribution-basis",
+        "direct_document",
+        "--reviewer",
+        "TEST-source-local-actor",
+    )
+    before = journey.ledger.read_bytes()
+    for options in ((), ("--source-subject-option", "sro_" + "0" * 24)):
+        refused = _fresh_review_cli(journey, "decide", *choice, *options)
+        assert refused.returncode == 2, refused.stderr
+    assert _fresh_review_cli(journey, "recompose").returncode == 2
+    assert journey.ledger.read_bytes() == before
+    option_args = ("--source-subject-option", option.id)
+    for flag, wrong in (
+        ("--identity-kind", "organization"),
+        ("--identity", "new:other"),
+        ("--identity", "existing:act_other"),
+        ("--predicate", "endorse"),
+        ("--candidate-start", "41"),
+    ):
+        refused = _fresh_review_cli(journey, "decide", *choice, flag, wrong, *option_args)
+        assert refused.returncode == 2, refused.stderr
+    assert journey.ledger.read_bytes() == before
+    selected = _fresh_review_cli(journey, "decide", *choice, *option_args)
+    assert selected.returncode == 0, selected.stderr
+    reviewed_bytes = journey.ledger.read_bytes()
+    repeated = _fresh_review_cli(journey, "decide", *choice, *option_args)
+    assert repeated.returncode == 0 and repeated.stdout == selected.stdout
+    assert journey.ledger.read_bytes() == reviewed_bytes
+    replay = _fresh_review_cli(journey, "recompose")
+    assert replay.returncode == 0, replay.stderr
+    assert _fresh_review_cli(journey, "recompose").stdout == replay.stdout
+    (proposal,) = journey.assertion_proposals()
+    record = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+    assert proposal.review_status is ReviewStatus.PENDING
+    assert (record.relation_label, record.object_value, record.attributed_to_id) == (
+        "applaud",
+        "the decision",
+        None,
+    )
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        review = repository.get_event_construction_review_for_event(journey.event_id)
+        assert review is not None and review.source_subject_option_id == option.id
+        assert review.subject_identity_id == source_local_actor_id(review.evidence_target_id)
+        assert record.subject_entity_id == review.subject_identity_id
+        target = repository.get_evidence_target(review.statement_evidence_target_id)
+        assert target is not None and target.exact_text == "supporters applauded the decision"
+        assert record.evidence_target_ids == (target.id,)
+        assert repository.list_assertions() == ()
+        validator = validate_event_proposal_acceptance(journey.ledger, journey.archive, repository)
+        validator(proposal)
+        forged = json.loads(json.dumps(proposal.proposed_json))
+        forged["record"]["object_value"] = "the project"
+        with pytest.raises(
+            EventConstructionReviewError, match="differs from its exact reviewed Event"
+        ):
+            validator(proposal.model_copy(update={"proposed_json": forged}))
+        repository.save_event_construction_review(
+            review.model_copy(update={"source_subject_option_id": "sro_" + "0" * 24})
+        )
+    before = journey.ledger.read_bytes()
+    refused = _fresh_review_cli(journey, "recompose")
+    assert refused.returncode == 2 and "source subject no longer matches" in refused.stderr
+    approval = _fresh_review_command(
+        journey,
+        "approve",
+        "--proposed-change-id",
+        proposal.id,
+        "--reviewer",
+        "TEST",
+        "--canonical-predicate",
+        "applaud",
+    )
+    assert approval.returncode == 2 and "source subject no longer matches" in approval.stderr
+    assert journey.ledger.read_bytes() == before

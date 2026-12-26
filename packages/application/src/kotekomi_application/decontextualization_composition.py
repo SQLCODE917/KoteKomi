@@ -56,7 +56,9 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.quoted_reporting import (
     adjacent_quotation,
+    closed_characterization_before,
     continued_quotation_attribution,
+    has_quotation_delimiter,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
@@ -1218,6 +1220,164 @@ def _derive_attribution(
         kind=DecontextualizationAttributionKind.TARGETED,
         exact_carrier=carrier,
         reporter_ref=reporter,
+    )
+
+
+def _independent_additive_report(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    coordinator: EventEntityLinguisticToken,
+    sentence: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Prove the supported copular statement, closed characterization, then additive action."""
+    by_id = {t.token_id: t for t in sentence}
+    children = children_by_head(sentence)
+    prior = tuple(t for t in sentence if t.start < coordinator.start)
+    roots = tuple(t for t in prior if t.dependency_relation == "root")
+    reports = tuple(t for t in prior if t.lemma.casefold() == "call" and t.part_of_speech == "VERB")
+    if len(roots) != 1 or len(reports) != 1:
+        return False
+    root, report = roots[0], reports[0]
+    if (
+        root.part_of_speech != "ADJ"
+        or report.dependency_relation != "conj"
+        or report.head_token_id != root.token_id
+        or by_id.get(head.head_token_id or "") not in (root, report)
+    ):
+        return False
+
+    def args(token: EventEntityLinguisticToken) -> tuple[EventEntityLinguisticToken, ...]:
+        return tuple(t for t in direct_dependents(token, sentence) if t != head and t != report)
+
+    def single(
+        items: tuple[EventEntityLinguisticToken, ...], relation: str
+    ) -> EventEntityLinguisticToken | None:
+        found = tuple(t for t in items if t.dependency_relation == relation)
+        return found[0] if len(found) == 1 else None
+
+    root_args = tuple(t for t in args(root) if t.dependency_relation != "punct")
+    root_subject, cop, location = (single(root_args, rel) for rel in ("nsubj", "cop", "obl"))
+    report_args = tuple(t for t in args(report) if t.dependency_relation != "punct")
+    report_subject, report_object, complement, contrast = (
+        single(report_args, rel) for rel in ("nsubj", "obj", "xcomp", "cc")
+    )
+    if (
+        len(root_args) != 3
+        or root_subject is None
+        or cop is None
+        or location is None
+        or cop.text.casefold() not in {"is", "are", "was", "were"}
+        or len(report_args) != 4
+        or report_subject is None
+        or report_object is None
+        or complement is None
+        or contrast is None
+        or contrast.text.casefold() != "but"
+        or not root_subject.start
+        < cop.start
+        < root.start
+        < location.start
+        < contrast.start
+        < report_subject.start
+        < report.start
+        < report_object.start
+        < complement.start
+        < coordinator.start
+    ):
+        return False
+    location_parts = dependency_subtree(location, children)
+    if sum(
+        t.dependency_relation == "case" and t.text.casefold() == "at" for t in location_parts
+    ) != 1 or any(
+        t.dependency_relation not in {"obl", "case", "compound", "flat", "det"}
+        for t in location_parts
+    ):
+        return False
+    for nominal in (root_subject, report_subject, report_object):
+        if nominal.part_of_speech not in {"NOUN", "PROPN"} or any(
+            t != nominal and t.dependency_relation not in {"det", "compound", "flat", "amod"}
+            for t in dependency_subtree(nominal, children)
+        ):
+            return False
+    covered = {root.token_id, cop.token_id, report.token_id, contrast.token_id}
+    for branch in (root_subject, location, report_subject, report_object, complement):
+        covered.update(t.token_id for t in dependency_subtree(branch, children))
+    return all(
+        t.token_id in covered or t.text == "," for t in prior
+    ) and closed_characterization_before(source_text, complement, coordinator, sentence)
+
+
+def has_source_subject_report_scope(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    subject: EventEntityLinguisticToken,
+    object_range: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Prove a plain direct report before offering an explicit source-local Actor."""
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    if has_quotation_delimiter(source_text[: min(t.start for t in sentence)]):
+        return False
+    dependents = direct_dependents(head, sentence)
+    args = tuple(t for t in dependents if t.dependency_relation not in {"cc", "punct"})
+    objects = tuple(t for t in args if t.dependency_relation == "obj")
+    if (
+        len(args) != 2
+        or subject not in args
+        or len(objects) != 1
+        or not source_text[subject.end : head.start].isspace()
+        or not source_text[head.end : object_range.start].isspace()
+    ):
+        return False
+    obj = objects[0]
+    children = children_by_head(sentence)
+    object_tokens = dependency_subtree(obj, children)
+    next_sentence = min(
+        (
+            t.start
+            for t in tokens
+            if t.start >= object_range.end and t.sentence_id != head.sentence_id
+        ),
+        default=len(source_text),
+    )
+    if (
+        obj.part_of_speech not in {"NOUN", "PROPN"}
+        or any(
+            t.dependency_relation not in {"obj", "det", "amod", "compound", "flat", "nummod"}
+            for t in object_tokens
+        )
+        or source_exact_range(source_text, object_tokens, sentence) != object_range
+        or source_text[object_range.end : next_sentence].strip() not in {"", "."}
+        or has_quotation_delimiter(source_text[subject.start : object_range.end])
+    ):
+        return False
+    coordinators = tuple(t for t in dependents if t.dependency_relation == "cc")
+    if head.dependency_relation == "root":
+        prior = max(
+            (t.end for t in tokens if t.end <= subject.start and t.sentence_id != head.sentence_id),
+            default=0,
+        )
+        if (
+            coordinators
+            or any(t.start < subject.start for t in sentence)
+            or source_text[prior : subject.start].strip()
+        ):
+            return False
+    elif head.dependency_relation == "conj" and len(coordinators) == 1:
+        coordinator = coordinators[0]
+        if (
+            coordinator.text.casefold() != "and"
+            or not coordinator.end <= subject.start
+            or not source_text[coordinator.end : subject.start].isspace()
+            or not _independent_additive_report(source_text, head, coordinator, sentence)
+        ):
+            return False
+    else:
+        return False
+    attribution = _derive_attribution(source_text, head, tokens, None, ())
+    return (
+        attribution is not None
+        and attribution.kind is DecontextualizationAttributionKind.SOURCE_NARRATOR
     )
 
 
