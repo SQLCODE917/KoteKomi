@@ -30,6 +30,10 @@ Stop when the affected owners, contracts, and next safe step are clear.
 Record any consequential unknowns with the verification result.
 No separate codebase map or investigation report is required.
 
+When changing a feature, trace the affected command path and include the smallest behavior-preserving refactor that improves it,
+such as reusing the existing owner and typed handoff or removing redundant work and unnecessary test coupling.
+Leave already-aligned code alone, keep cleanup within the affected path, and record larger or riskier corrections as concrete follow-ups in the existing tracker.
+
 From the repository root, trace `kotekomi ingest` by searching for its dispatch, callers, and definitions.
 
 ```sh
