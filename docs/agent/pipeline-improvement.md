@@ -67,6 +67,8 @@ Name the tested revision, inputs, assessed population, and limitations beside a 
 | Evidence | Permitted conclusion |
 | --- | --- |
 | Engineering tests pass | The tested contracts hold |
+| Exact Source context or a typed hold verified | The tested stage preserves the declared Source binding or reports the blocker |
+| Scripted model response replayed | The tested production boundary behaves as observed for that fixture |
 | Event discovered | The Pipeline identified a possible happening |
 | Proposition composed | Current structural rules accepted that proposition |
 | Complete meaning and evidence assessed | That particular result satisfies the declared semantic rubric |
@@ -74,8 +76,8 @@ Name the tested revision, inputs, assessed population, and limitations beside a 
 | Reserved cases improve | The comparison provides transfer evidence within that assessed set |
 | Human effort measured under a fixed protocol | That protocol permits an operator-effort comparison |
 
-Structural acceptance cannot establish semantic completeness.
-Counterfactual counts identify mechanisms and opportunities; they do not establish correct, complete Assertions without assessment.
+Credit semantic progress when the production path yields a result with assessed meaning, essential qualifiers, and Source evidence.
+Label scripted responses and counterfactual counts as fixture or diagnostic evidence.
 Distinct live runs can differ in model outputs and machine load.
 Equal model-call counts do not prove equal outputs or explain a timing difference.
 Use captured-input replay to isolate deterministic behavior changes when a causal claim requires it.
@@ -85,8 +87,9 @@ Finite case evidence does not establish general extraction reliability.
 
 Choose evidence that can reliably distinguish the promised result from a plausible incorrect result.
 Use the narrowest sufficient boundary; cost alone does not justify weaker proof.
-Reuse captured source inputs and parses for deterministic selection and composition changes.
-Verify that a capture passes the production boundary validators before relying on it.
+Reuse captured Source inputs and parses for deterministic selection and composition changes.
+Verify the exact Source context, policy version and receipt digests through the production boundary validators.
+For a review-dependent result, verify the saved decision and the exact evidence it authorizes.
 Run fresh ingestion when the changed boundary or acceptance claim requires fresh execution.
 Do not repeat a full ingestion solely to regenerate unchanged intermediate inputs.
 Follow [Long-Running Operations](long-running-operations.md) for authorized live runs and expensive checks.
@@ -119,7 +122,8 @@ Renaming an experiment, repairing tests, or refining a report does not reset a c
 Before an experiment, name the implementation decision each possible result will change.
 Specify the next implementation action for an inconclusive result.
 If every result leads only to more investigation, revise or omit the experiment.
-After an unsuccessful corrective attempt, stop that approach and compare feasible corrections across stages again.
+When a bounded attempt leaves the promised outcome held or unchanged, record the first unresolved boundary.
+Close that attempt and compare feasible corrections across stages again.
 Resolve a safety defect or revert its change even when the cycle budget is exhausted.
 Do not start another cycle after the package limit without an explicit scope decision.
 

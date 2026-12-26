@@ -1,9 +1,7 @@
-Warning: truncated output (original token count: 36178)
-Total output lines: 565
-
 # KoteKomi Check Plan
 
 Ordinary PR work runs focused tests while editing and `./scripts/verify.sh fast` before review.
+Use the [local verification workflow](agent/implement-tdd-workflow.md#implement-and-verify) to bind results to the tested checkout.
 Full PR CI runs the complete suite; a second local full run or independent receipt is not required.
 The agent runs checks that exercise the changed behavior under [Long-Running Operations](agent/long-running-operations.md).
 For workflow changes, walk through a routine check, a failed or stale CI run and a disputed extraction.

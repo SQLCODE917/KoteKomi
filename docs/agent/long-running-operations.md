@@ -47,8 +47,11 @@ Gate the credentialed step on the successful no-key preflight.
    If only status queries exist, use spaced checks with backoff under the same deadline.
    Continue independent work while waiting. Avoid busy loops.
 4. Inspect the terminal status and expected outputs before claiming success.
-   Diagnose a failure, correct it within scope and rerun affected checks.
-   Count retries against the agreed limits.
+   Preserve the first exception and error output before cleanup. Keep later persistence failures separate.
+   If a batch failure stays unexplained after an isolated pass, reproduce its order and shared state.
+   For suspected clock regressions, capture wall and monotonic timestamps at the failing transition.
+   Verify a known repair against the same fault before proposing another.
+   Correct within scope and rerun affected checks. Count retries against the agreed limits.
 5. On interruption or timeout, look up the original operation by identifier before considering a retry.
    A wait timeout leaves the result unknown unless the runner confirms termination.
    Never duplicate an uncertain write or paid invocation.
@@ -71,19 +74,21 @@ Link the GitHub Actions run as supporting evidence.
 ## Retrospective
 
 For every task lasting more than one hour, include a brief retrospective in the existing handoff.
+At every retrospective, re-evaluate the guidance used.
+Retire obsolete or unnecessary guidance to history, consolidate or rewrite guidance that misled the work, and retain guidance that the evidence shows is effective.
 Use raw logs, test results, or run links to ground consequential decisions, surprises, and rework.
 Compare decisions with the evidence available at the time and explain justified deviations.
 Keep unresolved hypotheses separate from findings and name the evidence that would resolve them.
 
 For each proposed action, name the owner, give Fibonacci points and the main complexity driver, and state a pass or fail criterion.
-Record adopted changes in Git and link each action to its disposition in Git or the existing repository backlog.
+Record adopted changes in Git and link each action to its disposition in Git or the existing tracker.
+Link Pipeline follow-up in the [active backlog](https://github.com/SQLCODE917/KoteKomi/issues/67).
+Use the [velocity ledger](https://github.com/SQLCODE917/KoteKomi/issues/82) for accepted points and timing.
 
-Re-evaluate the guidance you used. Keep, rewrite, consolidate, relocate, or remove it.
-Keep each instruction in one authoritative home and link to it where needed.
-Fix the underlying tool, code, or fixture when that addresses the cause. Keep one-off lessons with the task.
-Change shared guidance for likely recurrences or serious failures worth preventing.
-Replace the smallest instruction that needs to change and state when to depart from the new default.
-Close without changing guidance when the evidence supports keeping it.
+Fix the underlying tool, code, or fixture when it addresses the cause.
+For a likely recurrence or serious failure, change the smallest instruction that would alter the next decision.
+State its scope and keep it in one authoritative home.
+Keep one-off findings in the existing handoff.
 
 ## Durable Evidence
 
