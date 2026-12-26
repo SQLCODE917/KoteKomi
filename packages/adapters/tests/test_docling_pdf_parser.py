@@ -258,38 +258,27 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr(wording: str) -> 
     assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)
 
 
-@pytest.mark.parametrize("partial_input", [False, True], ids=["native-input", "partial-input"])
-@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
-def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
-    monkeypatch: pytest.MonkeyPatch,
-    ambiguous: bool,
-    partial_input: bool,
-) -> None:
-    if run_pdf_test_in_subprocess(
-        __file__,
-        test_tagged_press_release_keeps_exact_regions_after_layout_merge,
-        parameter="-".join(
-            (
-                "ambiguous" if ambiguous else "complete",
-                "partial-input" if partial_input else "native-input",
-            )
-        ),
-    ):
-        return
+RELEASE_SURFACES = (
+    "For Immediate Release",
+    "Contact: Jamie Gade",
+    "March 18, 2025",
+    "Social Determinants of Health Coordinator",
+    "Phone: 319-688-5865",
+)
+RELEASE_BYLINE = "Danielle Pettit-Majewski, Director"
 
+
+def _install_native_release_group_fault(
+    monkeypatch: pytest.MonkeyPatch, *, ambiguous: bool, partial_input: bool
+) -> list[str]:
+    """Group the exact authored cells at native output, independently of their visual labels."""
     from dataclasses import replace
 
     from kotekomi_adapters import docling_pdf_parser
     from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
 
-    surfaces = (
-        "For Immediate Release",
-        "Contact: Jamie Gade",
-        "March 18, 2025",
-        "Social Determinants of Health Coordinator",
-        "Phone: 319-688-5865",
-    )
-    byline = "Danielle Pettit-Majewski, Director"
+    surfaces = RELEASE_SURFACES
+    byline = RELEASE_BYLINE
     native = docling_pdf_parser._layout_items_from_document
     iterator = TaggedScopePdfBackend.iter_pages
     partition = docling_pdf_parser._partition_tagged_cells
@@ -381,6 +370,33 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     monkeypatch.setattr(TaggedScopePdfBackend, "iter_pages", capture_marks)
     monkeypatch.setattr(docling_pdf_parser, "_partition_tagged_cells", trace_partition)
     monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", merged_native_cells)
+    return injected_text
+
+
+@pytest.mark.parametrize("partial_input", [False, True], ids=["native-input", "partial-input"])
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
+def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    ambiguous: bool,
+    partial_input: bool,
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_tagged_press_release_keeps_exact_regions_after_layout_merge,
+        parameter="-".join(
+            (
+                "ambiguous" if ambiguous else "complete",
+                "partial-input" if partial_input else "native-input",
+            )
+        ),
+    ):
+        return
+
+    surfaces = RELEASE_SURFACES
+    byline = RELEASE_BYLINE
+    injected_text = _install_native_release_group_fault(
+        monkeypatch, ambiguous=ambiguous, partial_input=partial_input
+    )
     raw = FIXTURE_PDF.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == (
         "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
@@ -423,41 +439,56 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     assert abs(left.top - contact.top) < 0.005
 
 
+@pytest.mark.parametrize("partial_native", [False, True], ids=["native", "grouped"])
 @pytest.mark.parametrize("tag_authority", [True, False], ids=["tagged", "unbound"])
 def test_release_layout_roles_require_exact_preamble_source(
-    monkeypatch: pytest.MonkeyPatch, tag_authority: bool
+    monkeypatch: pytest.MonkeyPatch, tag_authority: bool, partial_native: bool
 ) -> None:
     if run_pdf_test_in_subprocess(
         __file__,
         test_release_layout_roles_require_exact_preamble_source,
-        parameter="tagged" if tag_authority else "unbound",
+        parameter="-".join(
+            ("tagged" if tag_authority else "unbound", "grouped" if partial_native else "native")
+        ),
     ):
         return
 
     from dataclasses import replace
 
     from kotekomi_adapters import docling_pdf_parser
-    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
 
-    byline = "Danielle Pettit-Majewski, Director"
-    label = "For Immediate Release"
+    byline = RELEASE_BYLINE
+    label = RELEASE_SURFACES[0]
     banner = "PRESS RELEASE"
-    date = "March 18, 2025"
-    original = docling_pdf_parser._layout_items_from_document
+    date = RELEASE_SURFACES[2]
+    if partial_native:
+        _install_native_release_group_fault(monkeypatch, ambiguous=False, partial_input=True)
+    restore = docling_pdf_parser._restore_tagged_release_preamble
     injected: dict[str, docling_pdf_parser._LayoutRegion] = {}
 
     def flip_roles(
-        document: DoclingDocument,
-        geometry: tuple[docling_pdf_parser._PageGeometry, ...],
+        items: tuple[docling_pdf_parser._LayoutItem, ...],
+        cells: docling_pdf_parser._TaggedBlockPatterns,
+        paragraphs: docling_pdf_parser._TaggedBlockPatterns,
+        protected: frozenset[str],
     ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
-        items = original(document, geometry)
+        # Role binding consumes whole authored surfaces, not native visual groups.
+        # Retain all partition inputs; suppress authority only for the rule under test.
         for item in items:
             if item.text in {byline, label}:
                 (region,) = item.regions
                 assert item.text not in injected
                 injected[item.text] = region
         assert injected.keys() == {byline, label}
-        return tuple(
+        label_item, peer = (
+            next(item for item in items if item.text == text) for text in RELEASE_SURFACES[:2]
+        )
+        row = docling_pdf_parser._whole_tagged_block_ids(label_item, cells)
+        assert len(row) == 1
+        assert docling_pdf_parser._whole_tagged_block_ids(peer, cells) == row
+        (owner,) = tuple(item for item in items if item.text == byline)
+        assert len(docling_pdf_parser._whole_tagged_block_ids(owner, paragraphs)) == 1
+        flipped = tuple(
             replace(item, node_type="heading", heading_level=1)
             if item.text == byline
             else replace(item, node_type="paragraph", heading_level=None)
@@ -465,22 +496,10 @@ def test_release_layout_roles_require_exact_preamble_source(
             else item
             for item in items
         )
-
-    if not tag_authority:
-        iterator = TaggedScopePdfBackend.iter_pages
-
-        def pages_without_tagged_cells(
-            self: TaggedScopePdfBackend,
-        ) -> Iterator[ThreadedDoclingParsePageBackend]:
-            for page in iterator(self):
-                assert self.tagged_cell_pages
-                self.tagged_cell_pages.clear()
-                yield page
-
-        monkeypatch.setattr(TaggedScopePdfBackend, "iter_pages", pages_without_tagged_cells)
+        return restore(flipped, cells if tag_authority else {}, paragraphs, protected)
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
-    monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", flip_roles)
+    monkeypatch.setattr(docling_pdf_parser, "_restore_tagged_release_preamble", flip_roles)
     raw = FIXTURE_PDF.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     assert digest == "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
