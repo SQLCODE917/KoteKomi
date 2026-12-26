@@ -844,6 +844,11 @@ def _candidate(source: str, *, start: int, end: int) -> MentionCandidate:
         "matrix_scope",
         "embedded_matrix",
         "quote",
+        "curly_double_quote",
+        "curly_single_quote",
+        "guillemets",
+        "single_guillemets",
+        "unmatched_quote",
         "swapped",
         "ordinary",
     ],
@@ -852,8 +857,17 @@ def test_overrun_uses_independent_appositive_roles_without_changing_ordinary_cla
     contrast: str,
 ) -> None:
     source = "The notice caused Alder, a firm affiliated with Mira, to suspend work."
-    if contrast == "quote":
-        source = f'"{source}"'
+    marks = {
+        "quote": ('"', '"'),
+        "curly_double_quote": ("\u201c", "\u201d"),
+        "curly_single_quote": ("\u2018", "\u2019"),
+        "guillemets": ("\u00ab", "\u00bb"),
+        "single_guillemets": ("\u2039", "\u203a"),
+        "unmatched_quote": ("\u201c", ""),
+    }
+    if contrast in marks:
+        opening, closing = marks[contrast]
+        source = f"{opening}{source}{closing}"
     evidence = _subject_evidence(
         source,
         (

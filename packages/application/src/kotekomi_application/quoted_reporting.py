@@ -21,6 +21,14 @@ _QUOTE_PAIRS = {
     "\u201c": "\u201d",
 }
 _CLOSING_QUOTES = frozenset(_QUOTE_PAIRS.values())
+_QUOTATION_DELIMITERS = (
+    frozenset(_QUOTE_PAIRS) | _CLOSING_QUOTES | frozenset("\u00ab\u00bb\u2039\u203a")
+)
+
+
+def has_quotation_delimiter(source_text: str) -> bool:
+    """Detect possible quoted scope, including incomplete pairs."""
+    return not _QUOTATION_DELIMITERS.isdisjoint(source_text)
 
 
 def _paired_quotation(

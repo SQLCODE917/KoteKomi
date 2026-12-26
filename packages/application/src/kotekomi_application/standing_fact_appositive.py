@@ -1,6 +1,7 @@
 """Exact appositive adjunct roles that can disambiguate a selector overrun."""
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.quoted_reporting import has_quotation_delimiter
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -19,7 +20,7 @@ def appositive_relation_range(
     """Bind one detached relation when the selected end runs into its exact object."""
     if not (subject.end <= selected.start < object_.start < selected.end <= object_.end):
         return None
-    if any(ch in source for ch in '"???????') or "'" in source:
+    if "?" in source or has_quotation_delimiter(source):
         return None
     if len({t.sentence_id for t in tokens}) != 1:
         return None
