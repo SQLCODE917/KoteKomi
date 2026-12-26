@@ -85,6 +85,7 @@ from kotekomi_domain import (
 )
 
 from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_press_release_capture import press_release_capture
 
 FIXTURE_PATH = (
     Path(__file__).parent
@@ -97,11 +98,6 @@ RAW_PDF_DIGEST = "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43
 NOW = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
 BUILD_IDENTITY = BuildIdentity("r1a-pdf", "r1a-pdf", "a" * 64, "1")
 POLICY_ID = "r1a_born_digital_pdf_v1"
-PRIORITY_SENTENCE = (
-    "The CHIP highlights four key health prioritieshealthcare access, mental health, housing, "
-    "and food security -identified through community input and data collection in the "
-    "community health assessment."
-)
 PRIORITY_SUFFIX = " These priorities reflect HealthyJoCo's shared vision"
 
 
@@ -125,14 +121,15 @@ class FixtureProcessingClock:
 
 
 def _priority_paragraph(bundle: DocumentRepresentationBundle) -> DocumentNode:
-    views_by_id = {view.id: view for view in bundle.text_views}
-    return next(
+    sentence = press_release_capture(bundle.representation.parser_version).priority_sentence
+    views_by_id = {view.id: view.text for view in bundle.text_views}
+    (paragraph,) = (
         node
         for node in bundle.nodes
         if node.node_type == "paragraph"
-        and PRIORITY_SENTENCE
-        in views_by_id[node.text_view_id].text[node.start_char : node.end_char]
+        and views_by_id[node.text_view_id][node.start_char : node.end_char].startswith(sentence)
     )
+    return paragraph
 
 
 class FixtureExactTokenizer:
@@ -370,8 +367,11 @@ def test_docling_r1b_replays_the_priority_sentence_after_review_and_restart(
             ),
             repository,
         )
+        snapshot = press_release_capture(bundle.representation.parser_version)
         batch = submit_grounded_candidate_batch(
-            _priority_sentence_batch(capture.source.id, capture.document.id, manifest),
+            _priority_sentence_batch(
+                capture.source.id, capture.document.id, manifest, snapshot.priority_sentence
+            ),
             repository,
         )
         approve_proposed_change(
@@ -424,9 +424,9 @@ def test_docling_r1b_replays_the_priority_sentence_after_review_and_restart(
 
     assert reopened_archive.read_raw_source(capture.raw_blob.id) == RAW_PDF
     assert assertion.id == review.accepted_record_id
-    assert evidence.exact_text == PRIORITY_SENTENCE
-    assert text_view.text.count(PRIORITY_SENTENCE) == 1
-    assert text_view.text[evidence.start_char : evidence.end_char] == PRIORITY_SENTENCE
+    assert evidence.exact_text == snapshot.priority_sentence
+    assert text_view.text.count(snapshot.priority_sentence) == 1
+    assert text_view.text[evidence.start_char : evidence.end_char] == snapshot.priority_sentence
     assert (
         priority_node.start_char
         <= evidence.start_char
@@ -438,7 +438,7 @@ def test_docling_r1b_replays_the_priority_sentence_after_review_and_restart(
     assert (priority_region.page_width, priority_region.page_height) == (612.0, 792.0)
     assert abs(priority_region.left - 72.024) < 0.000001
     assert abs(priority_region.top - 344.09288) < 0.000001
-    assert abs(priority_region.right - 539.12056) < 0.000001
+    assert abs(priority_region.right - snapshot.priority_right) < 0.000001
     assert abs(priority_region.bottom - 404.6349670718232) < 0.000001
 
 
@@ -1094,13 +1094,14 @@ def _priority_sentence_batch(
     source_id: str,
     document_id: str,
     manifest: GroundedCandidateContext,
+    sentence: str,
 ) -> GroundedCandidateBatchInput:
     assert len(manifest.text_views) == 1
     assert len(manifest.nodes) == 1
     text_view = manifest.text_views[0]
     priority_node = manifest.nodes[0]
-    start_char = text_view.text.index(PRIORITY_SENTENCE)
-    end_char = start_char + len(PRIORITY_SENTENCE)
+    start_char = text_view.text.index(sentence)
+    end_char = start_char + len(sentence)
     return GroundedCandidateBatchInput(
         task_fingerprint="d" * 64,
         source_id=source_id,
@@ -1117,7 +1118,7 @@ def _priority_sentence_batch(
                 text_view_id=text_view.id,
                 start_char=start_char,
                 end_char=end_char,
-                exact_text=PRIORITY_SENTENCE,
+                exact_text=sentence,
                 node_ids=(priority_node.id,),
                 pdf_region_ids=priority_node.source_region_ids,
                 suffix_text=PRIORITY_SUFFIX,
@@ -1176,19 +1177,14 @@ def _assert_r1a_representation(
 
     assert bundle.quality_report.analyzability is RepresentationAnalyzability.ACCEPTABLE
     assert bundle.quality_report.issues == ()
+    snapshot = press_release_capture(bundle.representation.parser_version)
     assert bundle.quality_report.metric_values == {
+        **snapshot.metrics,
         "page_count": 1,
         "covered_page_count": 1,
-        "logical_text_char_count": 2328,
-        "display_text_char_count": 2481,
-        "reading_order_node_count": 17,
-        "heading_node_count": 2,
-        "paragraph_node_count": 15,
         "list_item_node_count": 0,
         "furniture_node_count": 2,
-        "embedded_node_count": 19,
         "ocr_node_count": 0,
-        "source_region_count": 19,
         "table_count": 0,
         "table_cell_count": 0,
         "table_fragment_count": 0,
@@ -1231,10 +1227,13 @@ def _assert_r1a_representation(
         assert 0 <= region.left < region.right <= page.width
         assert 0 <= region.top < region.bottom <= page.height
 
-    selected_paragraph = next(
+    (selected_paragraph,) = (
         node
         for node in content_nodes
-        if text_view.text[node.start_char : node.end_char].startswith("IOWA CITY, Iowa")
+        if node.node_type == "paragraph"
+        and node.text_view_id == text_view.id
+        and hashlib.sha256(text_view.text[node.start_char : node.end_char].encode()).hexdigest()
+        == snapshot.iowa_paragraph_sha256
     )
     selected_region = next(
         region
@@ -1244,5 +1243,5 @@ def _assert_r1a_representation(
     assert selected_region.page_number == 1
     assert abs(selected_region.left - 72.024) < 0.000001
     assert abs(selected_region.top - 268.25288) < 0.000001
-    assert abs(selected_region.right - 538.12912) < 0.000001
+    assert abs(selected_region.right - snapshot.iowa_right) < 0.000001
     assert abs(selected_region.bottom - 328.67496707182323) < 0.000001

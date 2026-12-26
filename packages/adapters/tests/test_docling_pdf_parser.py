@@ -199,7 +199,12 @@ def test_short_page_requires_the_whole_font_inventory(second_font: str, expected
     assert docling_pdf_parser._font_mapping_warnings((first, second_font.split())) == (expected,)
 
 
-def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
+@pytest.mark.parametrize(
+    "wording",
+    ["The board made little progress.", "The board met in 2021\u20132022."],
+    ids=("ascii", "en-dash"),
+)
+def test_short_winansi_page_keeps_embedded_wording_without_ocr(wording: str) -> None:
     from kotekomi_domain import PdfExtractionPath, TextViewKind
 
     from .fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
@@ -211,7 +216,7 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.2756 841.8898] "
             b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-            _stream(b"BT /F1 14 Tf 72 720 Td (The board made little progress.) Tj ET\n"),
+            _stream(f"BT /F1 14 Tf 72 720 Td ({wording}) Tj ET\n".encode("cp1252")),
         )
     )
     result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
@@ -232,7 +237,7 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
     bundle = result.representation_bundle
     assert bundle is not None
     (logical,) = (v for v in bundle.text_views if v.kind is TextViewKind.LOGICAL)
-    assert logical.text == "The board made little progress."
+    assert logical.text == wording
     assert bundle.source_regions
     content = [node for node in bundle.nodes if node.parent_node_id is not None]
     assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)

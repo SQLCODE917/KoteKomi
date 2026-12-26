@@ -1,0 +1,195 @@
+"""Bind explicit tagged PDF row headers to text already owned by Docling."""
+# pyright: reportPrivateUsage=false
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from docling.backend.docling_parse_backend import (
+    ThreadedDoclingParseDocumentBackend,
+    ThreadedDoclingParsePageBackend,
+)
+from docling_parse.pdf_parser import PdfMarkedContentRef, PdfMarkedContentTag, PdfStructureElement
+from kotekomi_application.context_planning import PDF_TAGGED_ROW_HEADER_EDGE
+from kotekomi_domain import DocumentEdge, DocumentEdgeProvenanceKind, DocumentNode
+
+if TYPE_CHECKING:
+    from docling_parse.pdf_parser import PdfStructure
+
+    from kotekomi_adapters.docling_pdf_parser import _LayoutItem
+
+
+@dataclass(frozen=True)
+class TaggedRow:
+    page: int
+    object_id: str
+    header_mcids: tuple[int, ...]
+    value_mcids: tuple[int, ...]
+
+
+def _cell_refs(cell: PdfStructureElement) -> Iterator[PdfMarkedContentRef]:
+    for child in cell.kids:
+        if isinstance(child, PdfMarkedContentRef):
+            yield child
+        elif isinstance(child, PdfStructureElement):
+            yield from _cell_refs(child)
+
+
+def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
+    if not structure.marked:
+        return
+
+    def role(element: PdfStructureElement) -> str:
+        name, namespace = structure.resolve_role(element)
+        return (
+            name.lstrip("/")
+            if namespace
+            in {
+                "http://iso.org/pdf/ssn",
+                "http://iso.org/pdf2/ssn",
+            }
+            else ""
+        )
+
+    for table in structure.iter_elements():
+        if role(table) != "Table":
+            continue
+        for row in table.kids:
+            if not isinstance(row, PdfStructureElement) or role(row) != "TR" or not row.id:
+                continue
+            cells = tuple(cell for cell in row.kids if isinstance(cell, PdfStructureElement))
+            if len(cells) != 2 or tuple(map(role, cells)) != ("TH", "TD"):
+                continue
+            header, value = cells
+            header_attrs = header.attributes.get("/Table", {})
+            value_attrs = value.attributes.get("/Table", {})
+            refs = value_attrs.get("/Headers")
+            if (
+                header_attrs.get("/Scope") != "/Row"
+                or not header.element_id
+                or not isinstance(refs, list)
+                or header.element_id not in refs
+                or any(
+                    attrs.get(span, 1) != 1
+                    for attrs in (header_attrs, value_attrs)
+                    for span in ("/ColSpan", "/RowSpan")
+                )
+            ):
+                continue
+            hrefs, vrefs = tuple(_cell_refs(header)), tuple(_cell_refs(value))
+            pages = {item.page_no for item in (*hrefs, *vrefs)}
+            if not hrefs or not vrefs or len(pages) != 1:
+                continue
+            page = next(iter(pages))
+            hm = tuple(dict.fromkeys(item.mcid for item in hrefs))
+            vm = tuple(dict.fromkeys(item.mcid for item in vrefs))
+            if page is not None and page > 0 and set(hm).isdisjoint(vm):
+                yield TaggedRow(page, row.id, hm, vm)
+
+
+class TaggedScopePdfBackend(ThreadedDoclingParseDocumentBackend):
+    """Capture tag links before the existing threaded page decoder is released."""
+
+    def iter_pages(self) -> Iterator[ThreadedDoclingParsePageBackend]:
+        annotations = self.parser.get_annotations(self.doc_key)
+        structure = annotations.structure if annotations is not None else None
+        rows_by_page: dict[int, list[TaggedRow]] = defaultdict(list)
+        if structure is not None:
+            for row in tagged_rows(structure):
+                rows_by_page[row.page].append(row)
+        self.tagged_scope_pages: list[
+            tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]]
+        ] = []
+        for page in super().iter_pages():
+            number = page._result.page_number
+            rows = rows_by_page.get(number)
+            if rows:
+                wanted = {mcid for row in rows for mcid in (*row.header_mcids, *row.value_mcids)}
+                tags = tuple(tag for tag in page._result.get_marked_content() if tag.mcid in wanted)
+                self.tagged_scope_pages.append((number, tuple(rows), tags))
+            yield page
+
+
+def _whole_nodes(
+    mcids: tuple[int, ...],
+    tags: tuple[PdfMarkedContentTag, ...],
+    items: dict[str, _LayoutItem],
+) -> tuple[str, ...]:
+    text_by_node: dict[str, list[str]] = defaultdict(list)
+    cell_tags = sorted((tag for tag in tags if tag.mcid in mcids), key=lambda tag: tag.index)
+    for tag in cell_tags:
+        if not tag.text.strip():
+            continue
+        if tag.rect is None:
+            return ()
+        bounds = tag.rect.to_bounding_box()
+        x = (bounds.l + bounds.r) / 2
+        hits: list[str] = []
+        for node_id, item in items.items():
+            region = item.regions[0]
+            bbox = bounds.to_top_left_origin(region.page_height)
+            y = (bbox.t + bbox.b) / 2
+            if region.left <= x <= region.right and region.top <= y <= region.bottom:
+                hits.append(node_id)
+        if len(hits) != 1:
+            return ()
+        text_by_node[hits[0]].append(tag.text)
+    if any(
+        "".join("".join(text).split()) != "".join(items[node_id].text.split())
+        for node_id, text in text_by_node.items()
+    ):
+        return ()
+    return tuple(text_by_node)
+
+
+def tagged_header_edges(
+    tagged_scope_pages: tuple[
+        tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+    ],
+    items: tuple[_LayoutItem, ...],
+    nodes: tuple[DocumentNode, ...],
+    representation_id: str,
+) -> tuple[DocumentEdge, ...]:
+    if not tagged_scope_pages:
+        return ()
+    scopes: list[tuple[TaggedRow, str, tuple[str, ...]]] = []
+    for page, rows, tags in tagged_scope_pages:
+        page_items = {
+            node.id: item
+            for item, node in zip(items, nodes, strict=True)
+            if node.node_type == "paragraph"
+            and len(item.regions) == 1
+            and item.regions[0].page_number == page
+            and item.source_item_key is not None
+        }
+        observed_mcids = {tag.mcid for tag in tags}
+        for row in rows:
+            # Require the complete header. A known value fragment can own a
+            # header dependency even when another value reference has no glyphs.
+            if not observed_mcids.issuperset(row.header_mcids):
+                continue
+            headers = _whole_nodes(row.header_mcids, tags, page_items)
+            values = _whole_nodes(row.value_mcids, tags, page_items)
+            if len(headers) > 1 and len(values) == 1 and values[0] not in headers:
+                scopes.append((row, values[0], headers))
+    focus_counts = Counter(value for _, value, _ in scopes)
+    edges: list[DocumentEdge] = []
+    for row, value, headers in scopes:
+        if focus_counts[value] != 1:
+            continue
+        for header in headers:
+            edges.append(
+                DocumentEdge(
+                    id=f"deg_{representation_id.removeprefix('rep_')}_tagged_header_{len(edges):04d}",
+                    representation_id=representation_id,
+                    from_node_id=value,
+                    to_node_id=header,
+                    edge_type=PDF_TAGGED_ROW_HEADER_EDGE,
+                    provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+                    provenance_id=f"docling_tagged_row_v1:page_{row.page}:object_{row.object_id}",
+                )
+            )
+    return tuple(edges)

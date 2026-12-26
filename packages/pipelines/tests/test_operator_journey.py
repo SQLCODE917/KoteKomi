@@ -56,6 +56,7 @@ from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     install_ingestion_fixtures,
+    load_release_share_paragraph,
     write_fixture_ingestion_config,
 )
 
@@ -193,7 +194,8 @@ def test_normal_ingestion_persists_event_candidate_and_hold(journey: Journey) ->
     """IRA-01-B/C: prerequisites and the visible hold precede any review."""
     packet = journey.packet()
 
-    assert packet.paragraph_node_id.endswith("_0012")
+    target = load_release_share_paragraph(journey.ledger, journey.archive)
+    assert packet.paragraph_node_id == target.paragraph_node_id
     assert packet.subject_text == "HealthyJoCo"
     assert (packet.subject_start, packet.subject_end) == (49, 60)
     assert packet.object_text == "Plan"
