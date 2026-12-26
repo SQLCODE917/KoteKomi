@@ -203,6 +203,103 @@ def _complex_table_pdf() -> bytes:
     )
 
 
+def independent_tagged_tables_pdf() -> bytes:
+    """Three independent source Tables with equal column headers and real empty cells."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 3 0 R /MarkInfo << /Marked true >> >>",
+        b"",
+        b"",
+        b"",
+        (
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+            b"/Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>"
+        ),
+        (
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
+            b"/Encoding /WinAnsiEncoding /ToUnicode 7 0 R >>"
+        ),
+        _unicode_cmap(),
+    ]
+
+    def references(ids: list[int]) -> str:
+        return " ".join(f"{object_id} 0 R" for object_id in ids)
+
+    pages: list[int] = []
+    tables: list[int] = []
+    parents: list[str] = []
+    for page_index, subject in enumerate(("Orchard", "Harbor", "Studio")):
+        page, stream, table = range(len(objects) + 1, len(objects) + 4)
+        pages.append(page)
+        tables.append(table)
+        objects.extend((b"", b"", b""))
+        caption = f"Table {page_index + 1}. {subject} supplies"
+        commands = [
+            b"BT /F2 16 Tf 72 690 Td " + _pdf_string(caption) + b" Tj ET",
+            b"0.92 g 72 600 420 40 re f 0 g 0.8 w",
+            *(f"{x} 640 m {x} 440 l S".encode() for x in (72, 212, 352, 492)),
+            *(f"72 {y} m 492 {y} l S".encode() for y in range(640, 439, -40)),
+        ]
+        values = (
+            ("Item", "Quantity", "Status"),
+            (f"{subject} tray", "41", "Ready"),
+            (f"{subject} case", "52", " "),
+            (f"{subject} box", "63", "Checked"),
+            (f"{subject} cart", "74", "Stored"),
+        )
+        row_ids: list[int] = []
+        cell_ids: list[int] = []
+        for row_index, row in enumerate(values):
+            row_id = len(objects) + 1
+            row_ids.append(row_id)
+            objects.append(b"")
+            role = "TH" if row_index == 0 else "TD"
+            font = "F2" if row_index == 0 else "F1"
+            row_cells: list[int] = []
+            for column, value in enumerate(row):
+                mcid = len(cell_ids)
+                cell_id = len(objects) + 1
+                cell_ids.append(cell_id)
+                row_cells.append(cell_id)
+                x, y = 90 + column * 140, 616 - row_index * 40
+                commands.append(
+                    f"/{role} << /MCID {mcid} >> BDC BT /{font} 12 Tf {x} {y} Td ".encode()
+                    + _pdf_string(value)
+                    + b" Tj ET EMC"
+                )
+                objects.append(
+                    (
+                        f"<< /Type /StructElem /S /{role} /P {row_id} 0 R "
+                        f"/Pg {page} 0 R /K {mcid} >>"
+                    ).encode()
+                )
+            objects[row_id - 1] = (
+                f"<< /Type /StructElem /S /TR /P {table} 0 R /Pg {page} 0 R "
+                f"/K [{references(row_cells)}] >>"
+            ).encode()
+        commands.append(
+            b"BT /F1 11 Tf 72 385 Td "
+            + _pdf_string(f"The {subject.lower()} audit was filed separately.")
+            + b" Tj ET"
+        )
+        objects[page - 1] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /StructParents {page_index} "
+            f"/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents {stream} 0 R >>".encode()
+        )
+        objects[stream - 1] = _stream(b"\n".join(commands) + b"\n")
+        objects[table - 1] = (
+            f"<< /Type /StructElem /S /Table /P 3 0 R /Pg {page} 0 R /K [{references(row_ids)}] >>"
+        ).encode()
+        parents.append(f"{page_index} [{references(cell_ids)}]")
+
+    objects[1] = f"<< /Type /Pages /Kids [{references(pages)}] /Count {len(pages)} >>".encode()
+    objects[2] = (
+        f"<< /Type /StructTreeRoot /K [{references(tables)}] "
+        f"/ParentTree 4 0 R /ParentTreeNextKey {len(pages)} >>"
+    ).encode()
+    objects[3] = f"<< /Nums [{' '.join(parents)}] >>".encode()
+    return _serialize_pdf(tuple(objects))
+
+
 def _adversarial_layout_pdf() -> bytes:
     """Three-page owned fixture whose stream order contradicts visual order."""
 

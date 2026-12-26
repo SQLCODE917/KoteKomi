@@ -1,15 +1,25 @@
 # pyright: reportPrivateUsage=false
 
+from __future__ import annotations
+
 import hashlib
 import sys
 from datetime import UTC, datetime
+from math import isclose
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
 from kotekomi_application import PdfParseInput, PdfProcessingError
 from kotekomi_application.pdf_ingest import MISSING_FONT_MAP, STANDARD_LATIN_WITHOUT_MAP
-from kotekomi_domain import Document
+from kotekomi_domain import Document, TextViewKind
+
+from .pdf_layout_faults import merge_source_lines, source_covering_items
+from .pdf_subprocess import run_pdf_test_in_subprocess
+
+if TYPE_CHECKING:
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedBlockEvidence
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
 FIXTURE_PDF = (
@@ -199,7 +209,12 @@ def test_short_page_requires_the_whole_font_inventory(second_font: str, expected
     assert docling_pdf_parser._font_mapping_warnings((first, second_font.split())) == (expected,)
 
 
-def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
+@pytest.mark.parametrize(
+    "wording",
+    ["The board made little progress.", "The board met in 2021\u20132022."],
+    ids=("ascii", "en-dash"),
+)
+def test_short_winansi_page_keeps_embedded_wording_without_ocr(wording: str) -> None:
     from kotekomi_domain import PdfExtractionPath, TextViewKind
 
     from .fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
@@ -211,7 +226,7 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.2756 841.8898] "
             b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-            _stream(b"BT /F1 14 Tf 72 720 Td (The board made little progress.) Tj ET\n"),
+            _stream(f"BT /F1 14 Tf 72 720 Td ({wording}) Tj ET\n".encode("cp1252")),
         )
     )
     result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
@@ -232,7 +247,213 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr() -> None:
     bundle = result.representation_bundle
     assert bundle is not None
     (logical,) = (v for v in bundle.text_views if v.kind is TextViewKind.LOGICAL)
-    assert logical.text == "The board made little progress."
+    assert logical.text == wording
     assert bundle.source_regions
     content = [node for node in bundle.nodes if node.parent_node_id is not None]
     assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)
+
+
+@pytest.mark.parametrize("partial_input", [False, True], ids=["native-input", "partial-input"])
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
+def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    ambiguous: bool,
+    partial_input: bool,
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_tagged_press_release_keeps_exact_regions_after_layout_merge,
+        parameter="-".join(
+            (
+                "ambiguous" if ambiguous else "complete",
+                "partial-input" if partial_input else "native-input",
+            )
+        ),
+    ):
+        return
+
+    from kotekomi_adapters import docling_pdf_parser
+
+    surfaces = (
+        "For Immediate Release",
+        "Contact: Jamie Gade",
+        "March 18, 2025",
+        "Social Determinants of Health Coordinator",
+        "Phone: 319-688-5865",
+    )
+    partition = docling_pdf_parser._partition_tagged_cells
+    injected_text: list[str] = []
+
+    def merged_release_cells(
+        items: tuple[docling_pdf_parser._LayoutItem, ...],
+        tags: dict[int, tuple[TaggedBlockEvidence, ...]],
+        protected: frozenset[str],
+    ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
+        patterns = docling_pdf_parser._tagged_block_patterns(items, tags)[1]
+        source = {
+            text: (pattern, region)
+            for text in surfaces
+            for _, pattern, region in patterns
+            if pattern.fullmatch(text)
+        }
+        assert source.keys() == set(surfaces)
+        lines = tuple(
+            docling_pdf_parser._LayoutItem(text, "paragraph", (source[text][1],))
+            for text in surfaces
+        )
+        selected = source_covering_items(items, source)
+        if partial_input:
+            # Hosted layout put four cells in one paragraph and left the phone isolated.
+            partial = merge_source_lines(selected[0], lines[:-1])
+            items = (*tuple(item for item in items if item not in selected), partial, lines[-1])
+            selected = source_covering_items(items, source)
+            assert len(selected) == 2
+
+        merged = merge_source_lines(selected[0], lines + (lines[:1] if ambiguous else ()))
+        injected_text.append(merged.text)
+        return partition(
+            (*tuple(item for item in items if item not in selected), merged), tags, protected
+        )
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(docling_pdf_parser, "_partition_tagged_cells", merged_release_cells)
+    raw = FIXTURE_PDF.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == (
+        "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
+    )
+    document = Document(
+        id="doc_release_cells",
+        source_id="src_release_cells",
+        content_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(document, raw, "pdf_policy_v1", "ptf_release_cells", NOW)
+    )
+    bundle = result.representation_bundle
+    assert bundle is not None
+    logical = next(view for view in bundle.text_views if view.kind is TextViewKind.LOGICAL)
+    nodes = {
+        logical.text[node.start_char : node.end_char]: node
+        for node in bundle.nodes
+        if node.text_view_id == logical.id and node.node_type != "document"
+    }
+    (combined_text,) = injected_text
+    if ambiguous:
+        assert combined_text in nodes
+        assert not set(surfaces).intersection(nodes)
+        return
+    assert combined_text not in nodes
+    assert all(surface in nodes for surface in surfaces)
+    assert all(logical.text.splitlines().count(surface) == 1 for surface in surfaces)
+    assert all(nodes[surface].node_type == "paragraph" for surface in surfaces)
+    assert nodes[surfaces[2]].order_index == nodes[surfaces[0]].order_index + 1
+    assert nodes[surfaces[1]].order_index > nodes[surfaces[2]].order_index
+    regions = {region.id: region for region in bundle.source_regions}
+    left, contact, date = (regions[nodes[surface].source_region_ids[0]] for surface in surfaces[:3])
+    assert left.page_number == contact.page_number == date.page_number == 1
+    assert left.right < contact.left and date.right < contact.left
+    assert left.top < date.top
+    assert abs(left.top - contact.top) < 0.005
+
+
+@pytest.mark.parametrize("native_layout", ["unmodified", "merged", "ambiguous"])
+def test_tagged_release_trailing_paragraphs_keep_source_regions(
+    monkeypatch: pytest.MonkeyPatch, native_layout: str
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_tagged_release_trailing_paragraphs_keep_source_regions,
+        parameter=native_layout,
+    ):
+        return
+
+    from kotekomi_adapters import docling_pdf_parser as parser
+
+    separator = "###"
+    wrapped = (
+        "Learn more about Johnson County Public Health",
+        "Follow us on Facebook and Instagram",
+    )
+    surfaces = (separator, *wrapped)
+    arrange_columns = parser._partition_source_columns
+    injected: list[str] = []
+
+    def merge_trailing_content(
+        items: tuple[parser._LayoutItem, ...],
+        decoded: dict[int, tuple[parser._LayoutItem, ...]],
+        protected: frozenset[str],
+    ) -> tuple[parser._LayoutItem, ...]:
+        lines = {line.text: line for line in decoded[1] if line.text in surfaces}
+        assert lines.keys() == set(surfaces)
+        selected = source_covering_items(
+            items,
+            {
+                text: (parser._source_line_pattern(text), lines[text].regions[0])
+                for text in surfaces
+            },
+        )
+        hosted_lines = tuple(lines[text] for text in surfaces)
+        if native_layout == "ambiguous":
+            hosted_lines += (lines[separator],)
+        merged = merge_source_lines(selected[0], hosted_lines)
+        injected.append(merged.text)
+        return arrange_columns(
+            (*tuple(item for item in items if item not in selected), merged), decoded, protected
+        )
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    if native_layout != "unmodified":
+        monkeypatch.setattr(parser, "_partition_source_columns", merge_trailing_content)
+    raw = FIXTURE_PDF.read_bytes()
+    parsed = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(
+            Document(
+                id="doc_release_trailing",
+                source_id="src_release_trailing",
+                content_sha256=hashlib.sha256(raw).hexdigest(),
+            ),
+            raw,
+            "pdf_policy_v1",
+            "ptf_release_trailing",
+            NOW,
+        )
+    )
+    bundle = parsed.representation_bundle
+    assert bundle is not None
+    logical = next(view for view in bundle.text_views if view.kind is TextViewKind.LOGICAL)
+    paragraphs = {
+        logical.text[node.start_char : node.end_char]: node
+        for node in bundle.nodes
+        if node.text_view_id == logical.id and node.node_type == "paragraph"
+    }
+    assert len(injected) == int(native_layout != "unmodified")
+    wrapped_text = " ".join(wrapped)
+    if native_layout == "ambiguous":
+        assert injected[0] in paragraphs
+        assert separator not in paragraphs and wrapped_text not in paragraphs
+        return
+
+    assert f"{separator} {wrapped_text}" not in paragraphs
+    marker_node, body_node = paragraphs[separator], paragraphs[wrapped_text]
+    assert marker_node.order_index + 1 == body_node.order_index
+    assert logical.text[marker_node.start_char : body_node.end_char] == (
+        f"{separator}\n{wrapped_text}"
+    )
+    assert any(
+        edge.edge_type == "reading_order"
+        and edge.from_node_id == marker_node.id
+        and edge.to_node_id == body_node.id
+        for edge in bundle.edges
+    )
+    regions = {region.id: region for region in bundle.source_regions}
+    (marker_id,) = paragraphs[separator].source_region_ids
+    (wrapped_id,) = paragraphs[wrapped_text].source_region_ids
+    marker, body = regions[marker_id], regions[wrapped_id]
+    assert marker.page_number == body.page_number == 1
+    assert isclose(marker.top, 665.164, abs_tol=0.000001)
+    assert isclose(marker.bottom, 675.9271381215469, abs_tol=0.000001)
+    assert isclose(body.top, 678.964, abs_tol=0.000001)
+    assert isclose(body.bottom, 704.723138121547, abs_tol=0.000001)
+    assert marker.bottom < body.top
+    assert logical.text.count(separator) == logical.text.count(wrapped_text) == 1
+    assert not set(wrapped).intersection(paragraphs)
