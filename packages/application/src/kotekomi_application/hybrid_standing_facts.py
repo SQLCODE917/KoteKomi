@@ -73,8 +73,6 @@ from kotekomi_application.extraction_stage_trace import (
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
     ReferenceStatus,
-    canonical_hybrid_reference_preview_bytes,
-    hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
 from kotekomi_application.hybrid_event_triggers import event_trigger_paragraph_ranges
@@ -88,8 +86,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionCandidate,
     MentionInterpretation,
     Referentiality,
-    canonical_hybrid_extraction_preview_bytes,
-    hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
 from kotekomi_application.hybrid_proposed_changes import (
@@ -710,7 +706,7 @@ def run_hybrid_standing_fact_plan(
 ) -> HybridStandingFactResult:
     """Propose paragraph-local standing facts without writing accepted state."""
     parent = replay_hybrid_proposal_plan(command.parent_plan_id, ledger, archive)
-    context = _load_context(parent, archive)
+    context = _source_context(parent)
     candidates_by_segment = _eligible_candidates(context)
     source_value_subject_segments = frozenset(
         context.segment_ids[segment.label]
@@ -1172,7 +1168,7 @@ def load_standing_fact_plan(
         != plan.parent_plan_sha256
     ):
         raise ValueError("Standing Fact Plan parent digest is stale.")
-    context = _load_context(parent, archive)
+    context = _source_context(parent)
     if (
         context.mentions.id != plan.mention_preview_id
         or context.mention_preview_sha256 != plan.mention_preview_sha256
@@ -1217,28 +1213,11 @@ def standing_fact_plan_from_bytes(payload: bytes) -> StandingFactPlan:
     return plan
 
 
-def _load_context(
-    replayed_parent: ReplayedHybridProposalPlan,
-    archive: HybridStandingFactArchive,
-) -> _SourceContext:
+def _source_context(replayed_parent: ReplayedHybridProposalPlan) -> _SourceContext:
     parent = replayed_parent.plan
     hp4 = replayed_parent.trigger_preview
-    mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
-    mentions = hybrid_extraction_preview_from_bytes(mention_payload)
-    mention_sha256 = hashlib.sha256(mention_payload).hexdigest()
-    if (
-        canonical_hybrid_extraction_preview_bytes(mentions) != mention_payload
-        or mention_sha256 != hp4.mention_preview_sha256
-    ):
-        raise ValueError("HP-10 HP-1 lineage does not match its pinned bytes.")
-    reference_payload = archive.read_hybrid_reference_preview(hp4.reference_preview_id)
-    references = hybrid_reference_preview_from_bytes(reference_payload)
-    reference_sha256 = hashlib.sha256(reference_payload).hexdigest()
-    if (
-        canonical_hybrid_reference_preview_bytes(references) != reference_payload
-        or reference_sha256 != hp4.reference_preview_sha256
-    ):
-        raise ValueError("HP-10 HP-2 lineage does not match its pinned bytes.")
+    mentions = replayed_parent.mention_preview
+    references = replayed_parent.reference_preview
     bundle = replayed_parent.bundle
     node = next((x for x in bundle.nodes if x.id == parent.paragraph_node_id), None)
     if node is None or node.node_type != "paragraph":
@@ -1285,9 +1264,9 @@ def _load_context(
     return _SourceContext(
         parent_plan=parent,
         mentions=mentions,
-        mention_preview_sha256=mention_sha256,
+        mention_preview_sha256=hp4.mention_preview_sha256,
         references=references,
-        reference_preview_sha256=reference_sha256,
+        reference_preview_sha256=hp4.reference_preview_sha256,
         bundle=bundle,
         document_id=replayed_parent.document_id,
         source_id=replayed_parent.source_id,
@@ -2440,7 +2419,7 @@ def validate_standing_fact_publication(
     ):
         raise ValueError(error)
 
-    context = _load_context(replay_hybrid_proposal_plan(parent_id, ledger, archive), archive)
+    context = _source_context(replay_hybrid_proposal_plan(parent_id, ledger, archive))
     segment = _segment_by_id(context, segment_id)
     eligible = _eligible_candidates(context).get(segment_id, ())
     occurrences = source_occurrences(derive_source_copy_view(segment.exact_text))

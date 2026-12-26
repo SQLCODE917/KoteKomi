@@ -50,6 +50,7 @@ from kotekomi_application.extraction_stage_trace import (
     _trace_id,  # pyright: ignore[reportPrivateUsage]
     extraction_stage_trace_from_json,
 )
+from kotekomi_application.hybrid_proposed_changes import replay_hybrid_proposal_plan
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactDisposition,
     StandingFactHoldReason,
@@ -319,8 +320,9 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     _, semantics = archive.read_hybrid_event_semantics_preview(semantics_stage.output_id)
     (source_event,) = semantics.source_grounded_events
     assert semantics.semantic_events == ()
-    assert stage.output_id is not None and stage.output_sha256 is not None
-    encoded = archive.read_standing_fact_plan(stage.output_id)
+    output_id, output_sha256 = stage.output_id, stage.output_sha256
+    assert output_id is not None and output_sha256 is not None
+    encoded = archive.read_standing_fact_plan(output_id)
     plan = standing_fact_plan_from_bytes(encoded)
     assert plan.schema_version == "standing_fact_plan_v7"
     drafts = {draft.id: draft for draft in plan.drafts}
@@ -352,7 +354,24 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
-        assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+        preview_reads: list[tuple[str, str]] = []
+
+        class ObservedPreviewArchive(LocalArchiveStore):
+            def read_hybrid_extraction_preview(self, preview_id: str) -> bytes:
+                preview_reads.append(("hp1", preview_id))
+                return super().read_hybrid_extraction_preview(preview_id)
+
+            def read_hybrid_reference_preview(self, preview_id: str) -> bytes:
+                preview_reads.append(("hp2", preview_id))
+                return super().read_hybrid_reference_preview(preview_id)
+
+        observed_archive = ObservedPreviewArchive(state / "archive")
+        replay_hybrid_proposal_plan(plan.parent_plan_id, ledger, observed_archive)
+        parent_reads = tuple(preview_reads)
+        assert {stage for stage, _ in parent_reads} == {"hp1", "hp2"}
+        preview_reads.clear()
+        assert load_standing_fact_plan(plan.id, ledger, observed_archive) == plan
+        assert tuple(preview_reads) == parent_reads
 
         from kotekomi_domain import ProposedChange
         from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
@@ -500,7 +519,7 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
                 "--artifact-id",
                 plan.id,
                 "--sha256",
-                stage.output_sha256,
+                output_sha256,
             ]
         )
         == 0
