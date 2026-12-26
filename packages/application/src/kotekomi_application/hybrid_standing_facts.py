@@ -150,7 +150,7 @@ from kotekomi_application.standing_fact_implicit_evidence import (
     ImplicitProductEvidence,
     implicit_product_geometry,
 )
-from kotekomi_application.trigger_dependencies import selects_subject_possessor
+from kotekomi_application.trigger_dependencies import selects_subject_possessor, trigger_head_token
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
 HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v6"
@@ -802,8 +802,13 @@ def run_hybrid_standing_fact_plan(
     candidate_kinds: dict[str, Literal["Actor", "Organization"]] = {
         key: item.record_type for key, item in candidates_by_id.items()
     }
-    matching_triggers = {draft.id: _draft_trigger_ids(draft, context) for draft in drafts}
     linguistic_evidence = _draft_linguistic_evidence(context, drafts)
+    matching_triggers = {
+        draft.id: _draft_trigger_ids(
+            draft, context, linguistic_evidence.get(draft.source_segment_id)
+        )
+        for draft in drafts
+    }
     deterministic_reasons = {
         draft.id: _hold_reasons(
             draft,
@@ -1159,8 +1164,14 @@ def load_standing_fact_plan(
     for decision in plan.decisions:
         if decision.event_alternatives:
             draft = drafts_by_id[decision.draft_id]
+            trigger_ids = _draft_trigger_ids(draft, context)
+            if not trigger_ids:
+                linguistic = _draft_linguistic_evidence(context, (draft,))
+                trigger_ids = _draft_trigger_ids(
+                    draft, context, linguistic.get(draft.source_segment_id)
+                )
             if decision.event_alternatives != _existing_events(
-                _draft_trigger_ids(draft, context), context.event_alternatives_by_trigger
+                trigger_ids, context.event_alternatives_by_trigger
             ):
                 raise ValueError("Standing Fact Event alternatives disagree with parent evidence.")
     validate_planned_proposed_changes(plan.proposed_changes, ledger, error_label="HP-10")
@@ -2211,14 +2222,21 @@ def _hold_reasons(
     )
 
 
-def _draft_trigger_ids(draft: StandingFactDraft, context: _SourceContext) -> tuple[str, ...]:
+def _draft_trigger_ids(
+    draft: StandingFactDraft,
+    context: _SourceContext,
+    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
+) -> tuple[str, ...]:
     source = _segment_by_id(context, draft.source_segment_id).exact_text
     if not _source_span_matches(
         source, draft.relation_start, draft.relation_end, draft.relation_label
     ):
         return ()
-    return _intersecting_trigger_ids(
-        draft, context.event_trigger_ranges.get(draft.source_segment_id, ())
+    return _source_trigger_ids(
+        draft,
+        source,
+        context.event_trigger_ranges.get(draft.source_segment_id, ()),
+        linguistic_evidence,
     )
 
 
@@ -2244,6 +2262,67 @@ def _intersecting_trigger_ids(
     )
 
 
+def _source_trigger_ids(
+    draft: StandingFactDraft,
+    source_text: str,
+    trigger_ranges: tuple[tuple[int, int, str], ...],
+    linguistic_evidence: EventEntityLinguisticEvidence | None,
+) -> tuple[str, ...]:
+    direct = _intersecting_trigger_ids(draft, trigger_ranges)
+    if (
+        direct
+        or not trigger_ranges
+        or linguistic_evidence is None
+        or draft.object_kind is not StandingFactObjectKind.LITERAL
+        or draft.object_start is None
+        or draft.object_end is None
+        or draft.relation_end > draft.object_start
+        or not _source_span_matches(
+            source_text, draft.relation_start, draft.relation_end, draft.relation_label
+        )
+        or not _source_span_matches(
+            source_text, draft.object_start, draft.object_end, draft.object_text
+        )
+    ):
+        return direct
+    # A nominal subject cannot serve as the relation while its actual Event
+    # predicate is mapped as the first token of a literal object.
+    _validate_draft_linguistic_source(draft, source_text, linguistic_evidence)
+    tokens = linguistic_evidence.tokens
+    nominal = trigger_head_token(draft.relation_start, draft.relation_end, tokens)
+    if (
+        nominal is None
+        or (nominal.start, nominal.end) != (draft.relation_start, draft.relation_end)
+        or nominal.dependency_relation != "nsubj"
+        or nominal.part_of_speech not in {"NOUN", "PROPN"}
+    ):
+        return ()
+    predicate = next((token for token in tokens if token.token_id == nominal.head_token_id), None)
+    if (
+        predicate is None
+        or predicate.part_of_speech != "VERB"
+        or predicate.sentence_id != nominal.sentence_id
+        or predicate.start != draft.object_start
+        or predicate.end > draft.object_end
+    ):
+        return ()
+    return tuple(
+        trigger_id
+        for start, end, trigger_id in trigger_ranges
+        if (start, end) == (predicate.start, predicate.end)
+    )
+
+
+def _validate_draft_linguistic_source(
+    draft: StandingFactDraft, source_text: str, evidence: EventEntityLinguisticEvidence
+) -> None:
+    if (
+        evidence.source_segment_id != draft.source_segment_id
+        or evidence.source_text_sha256 != hashlib.sha256(source_text.encode()).hexdigest()
+    ):
+        raise ValueError("Standing Fact linguistic evidence differs from its Source segment.")
+
+
 def standing_fact_source_hold_reasons(
     draft: StandingFactDraft,
     source_text: str,
@@ -2256,7 +2335,9 @@ def standing_fact_source_hold_reasons(
     return _standing_fact_source_hold_reasons(
         draft,
         source_text,
-        trigger_ids=_intersecting_trigger_ids(draft, event_trigger_ranges),
+        trigger_ids=_source_trigger_ids(
+            draft, source_text, event_trigger_ranges, linguistic_evidence
+        ),
         mention_ranges=mention_ranges,
         linguistic_evidence=linguistic_evidence,
     )
@@ -2335,12 +2416,7 @@ def _standing_fact_source_hold_reasons(
     if trigger_ids:
         reasons.add(StandingFactHoldReason.EVENT_ROUTE_REQUIRED)
     if not reasons and linguistic_evidence is not None:
-        if (
-            linguistic_evidence.source_segment_id != draft.source_segment_id
-            or linguistic_evidence.source_text_sha256
-            != hashlib.sha256(source_text.encode()).hexdigest()
-        ):
-            raise ValueError("Standing Fact linguistic evidence differs from its Source segment.")
+        _validate_draft_linguistic_source(draft, source_text, linguistic_evidence)
         assert draft.subject_start is not None and draft.subject_end is not None
         if selects_subject_possessor(
             linguistic_evidence.tokens,
