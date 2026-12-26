@@ -157,10 +157,17 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             )
         )
     for item in profile.standing_facts:
-        related = tuple(span for span in (item.subject_span, item.object_span) if span is not None)
+        anchor = item.relation_span or item.object_span
+        if anchor is None:
+            raise ValueError("Standing fact display requires source evidence.")
+        related = tuple(
+            span
+            for span in (item.subject_span, item.object_span)
+            if span is not None and span != anchor
+        )
         entries["hp10_standing_facts"].append(
             (
-                item.relation_span,
+                anchor,
                 f"Standing fact · {item.relation_label} · {item.disposition}",
                 f"{item.subject_label} --{item.relation_label}-> {item.object_selector}\n"
                 f"Disposition: {item.disposition}",

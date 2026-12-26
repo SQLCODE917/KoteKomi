@@ -565,7 +565,7 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
     _install_fixtures(monkeypatch)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
-    legacy_policy = "hybrid_standing_fact_v6"
+    legacy_policy = "hybrid_standing_fact_v7"
 
     def retained(run_id: str) -> tuple[tuple[str, str, bytes], ...]:
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
@@ -602,7 +602,9 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
         snapshot.receipt_reused for snapshot in second.snapshots()
     )
     current = retained("igr_policy_after")
-    assert {policy for _, policy, _ in current} == {"hybrid_standing_fact_v7"}
+    assert {policy for _, policy, _ in current} == {
+        hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
+    }
     assert {receipt for receipt, _, _ in original}.isdisjoint(receipt for receipt, _, _ in current)
 
     third = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_again")
