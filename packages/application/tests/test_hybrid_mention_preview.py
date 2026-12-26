@@ -8,7 +8,6 @@ import pytest
 from kotekomi_application import (
     ContextModelProfile,
     ExecutionSetting,
-    HybridExtractionPreview,
     HybridMentionPreviewCommand,
     HybridPreviewStatus,
     MentionProposal,
@@ -25,6 +24,8 @@ from kotekomi_application import (
 )
 from kotekomi_application.context_planning import SourceSegment
 from kotekomi_application.hybrid_mention_interpretation import (
+    HybridExtractionPreview,
+    MentionExtractionReceipt,
     hybrid_source_segment_id,
     run_recorded_mention_proposer,
 )
@@ -401,7 +402,7 @@ class FixtureArchive:
 
     def put_hybrid_extraction_preview(
         self,
-        preview: HybridExtractionPreview,
+        preview: MentionExtractionReceipt,
         payload: bytes,
         expected_sha256: str,
     ) -> ArchivePutOutcome:
@@ -963,6 +964,7 @@ def test_interpretation_reuse_does_not_cross_segment_or_literal_boundaries(suppo
         (candidate.id,) for candidate in result.preview.candidates
     }
     assert all(b"candidate: c1" not in task.rendered_input for task in interpretation_requests)
+    assert isinstance(result.preview, HybridExtractionPreview)
     paragraph_node_id = result.preview.paragraph_node_id
     own, supporting = (
         hybrid_source_segment_id(result.preview.representation_id, paragraph_node_id, segment)

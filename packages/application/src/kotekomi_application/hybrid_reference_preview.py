@@ -27,9 +27,10 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_sha256,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
+    HybridExtractionPreview,
     PreviewStore,
     canonical_hybrid_extraction_preview_bytes,
-    hybrid_extraction_preview_from_bytes,
+    mention_extraction_receipt_from_bytes,
 )
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_reference_challenge_model_output import (
@@ -155,7 +156,11 @@ def run_hybrid_reference_preview(
 ) -> HybridReferencePreviewResult:
     """Run deterministic HP-2 resolution and publish one immutable Preview."""
     parent_payload = archive.read_hybrid_extraction_preview(command.parent_preview_id)
-    parent = hybrid_extraction_preview_from_bytes(parent_payload)
+    parent = mention_extraction_receipt_from_bytes(parent_payload)
+    if not isinstance(parent, HybridExtractionPreview):
+        raise ValueError(
+            "Heading mentions cannot enter paragraph reference and Standing Fact review."
+        )
     if parent.id != command.parent_preview_id:
         raise ValueError("HP-2 parent Preview identity does not match its Archive path.")
     if canonical_hybrid_extraction_preview_bytes(parent) != parent_payload:

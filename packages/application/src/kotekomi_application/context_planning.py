@@ -18,6 +18,7 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     RepresentationAnalyzability,
     TextView,
+    TextViewKind,
     canonical_representation_digest,
 )
 from kotekomi_domain.models import JsonValue
@@ -33,6 +34,9 @@ FOCUS_NODE_EVIDENCE_SELECTION_V1 = "focus_node_evidence_v1"
 DIRECT_PROSE_EVIDENCE_SELECTION_V1 = "direct_prose_evidence_v1"
 PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1 = "paragraph_hypothesis_evidence_v1"
 HYBRID_MENTION_EVIDENCE_SELECTION_V1 = "hybrid_mention_evidence_v1"
+HEADING_MENTION_FOCUS_V1 = "hybrid_heading_mention_focus_v1"
+HEADING_MENTION_EVIDENCE_SELECTION_V1 = "hybrid_heading_mention_evidence_v1"
+HEADING_SEGMENT_V1 = "heading_segment_v1"
 PARAGRAPH_SEGMENT_V1 = "paragraph_segment_v1"
 PARAGRAPH_SEGMENT_V2 = "paragraph_segment_v2"
 PARAGRAPH_SEGMENT_V3 = "paragraph_segment_v3"
@@ -177,7 +181,7 @@ class EvidenceCandidate:
 
 @dataclass(frozen=True)
 class SourceSegment:
-    """One task-local, exact source span inside an authoritative Paragraph."""
+    """One task-local, exact source span inside an authoritative node."""
 
     label: str
     start_char: int
@@ -250,6 +254,13 @@ def paragraph_source_segments(
         )
         for index, (start, end) in enumerate(zip(starts, ends, strict=True), start=1)
     )
+
+
+def heading_source_segment(text: str) -> SourceSegment:
+    """Keep a heading whole, including punctuation and qualifiers."""
+    if not text.strip():
+        raise ValueError("Heading source text must not be empty.")
+    return SourceSegment("s1", 0, len(text), text)
 
 
 def derive_source_copy_view(text: str) -> SourceCopyView:
@@ -572,7 +583,17 @@ def build_context_manifest(
     bundle = _load_acceptable_bundle(unit.representation_id, ledger_repository)
     _require_unit_matches_representation(unit, bundle)
     _require_persisted_analysis_unit(unit, ledger_repository)
+    heading_scope = _require_heading_evidence_scope(
+        unit,
+        bundle,
+        manifest_input.evidence_selection_policy_id,
+        manifest_input.source_segment_policy_id,
+    )
     candidates = _context_candidates(unit, bundle, tokenizer)
+    if heading_scope:
+        candidates = tuple(
+            candidate for candidate in candidates if candidate.role is ContextCandidateRole.FOCUS
+        )
     token_budget = (
         manifest_input.model_profile.model_context_limit
         - manifest_input.model_profile.reserved_output_tokens
@@ -912,6 +933,9 @@ def _render_node(
     )
     if source_segment_policy_id is None or evidence_candidate_id is None:
         rendered_text = text
+    elif source_segment_policy_id == HEADING_SEGMENT_V1:
+        segment = heading_source_segment(text)
+        rendered_text = f"SOURCE SEGMENT: {segment.label}\n{segment.exact_text}"
     elif source_segment_policy_id in {
         PARAGRAPH_SEGMENT_V1,
         PARAGRAPH_SEGMENT_V2,
@@ -940,6 +964,39 @@ def _render_source_segment_text(segment: SourceSegment, policy_id: str) -> str:
     return segment.exact_text
 
 
+def _require_heading_evidence_scope(
+    unit: AnalysisUnit,
+    bundle: DocumentRepresentationBundle,
+    evidence_policy: str | None,
+    segment_policy: str | None,
+) -> bool:
+    if (
+        evidence_policy != HEADING_MENTION_EVIDENCE_SELECTION_V1
+        and segment_policy != HEADING_SEGMENT_V1
+    ):
+        if unit.planner_policy_id == HEADING_MENTION_FOCUS_V1 and segment_policy is not None:
+            raise ValueError("An explicit heading focus cannot use a paragraph segment policy.")
+        return False
+    if (
+        evidence_policy != HEADING_MENTION_EVIDENCE_SELECTION_V1
+        or segment_policy != HEADING_SEGMENT_V1
+        or unit.planner_policy_id != HEADING_MENTION_FOCUS_V1
+        or unit.task_type != "hybrid_heading_mention_focus"
+        or unit.source_segment_label is not None
+        or len(unit.focus_node_ids) != 1
+    ):
+        raise ValueError("Heading evidence requires one explicitly planned whole heading.")
+    node = _node_by_id(bundle, unit.focus_node_ids[0])
+    if (
+        node.node_type != "heading"
+        or _text_view_by_id(bundle, node.text_view_id).kind is not TextViewKind.LOGICAL
+    ):
+        raise ValueError(
+            "Heading evidence requires a heading in the authoritative logical TextView."
+        )
+    return True
+
+
 def _evidence_candidates_for_context(
     policy_id: str | None,
     candidates: tuple[ContextCandidate, ...],
@@ -952,6 +1009,7 @@ def _evidence_candidates_for_context(
         DIRECT_PROSE_EVIDENCE_SELECTION_V1,
         PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
         HYBRID_MENTION_EVIDENCE_SELECTION_V1,
+        HEADING_MENTION_EVIDENCE_SELECTION_V1,
     }:
         raise ValueError(f"Unsupported evidence selection policy: {policy_id}")
     focus_nodes = tuple(
@@ -1567,6 +1625,23 @@ def _validate_context_manifest_artifact(
         or bundle.quality_report.analyzability is not RepresentationAnalyzability.ACCEPTABLE
     ):
         raise ValueError("ContextManifest verified bundle binding is invalid.")
+    if (
+        manifest.evidence_selection_policy_id == HEADING_MENTION_EVIDENCE_SELECTION_V1
+        or manifest.source_segment_policy_id == HEADING_SEGMENT_V1
+    ):
+        unit = load_analysis_unit(manifest.analysis_unit_id, ledger_repository)
+        if _analysis_unit_payload(unit) != manifest.analysis_unit_payload:
+            raise ValueError("Heading ContextManifest does not match its persisted focus.")
+        _require_heading_evidence_scope(
+            unit, bundle, manifest.evidence_selection_policy_id, manifest.source_segment_policy_id
+        )
+        if manifest.status is ContextManifestStatus.READY and (
+            len(manifest.selected_candidates) != 1
+            or manifest.selected_candidates[0].role is not ContextCandidateRole.FOCUS
+            or manifest.selected_candidates[0].node_id != unit.focus_node_ids[0]
+            or len(manifest.evidence_candidates) != 1
+        ):
+            raise ValueError("Heading ContextManifest must render exactly its selected heading.")
     _validate_evidence_candidates(manifest, bundle)
     rendered_candidates = _rendered_candidates(
         manifest.selected_candidates,
@@ -1776,6 +1851,7 @@ def _validate_evidence_candidates(
         DIRECT_PROSE_EVIDENCE_SELECTION_V1,
         PARAGRAPH_HYPOTHESIS_EVIDENCE_SELECTION_V1,
         HYBRID_MENTION_EVIDENCE_SELECTION_V1,
+        HEADING_MENTION_EVIDENCE_SELECTION_V1,
     }:
         raise ValueError("ContextManifest references an unsupported evidence selection policy.")
     if manifest.status is not ContextManifestStatus.READY:
@@ -1791,6 +1867,7 @@ def _validate_evidence_candidates(
         raise ValueError("ContextManifest evidence candidate catalogue is corrupted.")
     if manifest.source_segment_policy_id not in {
         None,
+        HEADING_SEGMENT_V1,
         PARAGRAPH_SEGMENT_V1,
         PARAGRAPH_SEGMENT_V2,
         PARAGRAPH_SEGMENT_V3,

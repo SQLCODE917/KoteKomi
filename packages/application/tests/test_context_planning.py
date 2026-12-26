@@ -28,7 +28,12 @@ from kotekomi_application import (
     source_copy_view,
     verify_context_manifest,
 )
-from kotekomi_application.context_planning import _definition_nodes_for_focus
+from kotekomi_application.context_planning import (
+    HEADING_MENTION_EVIDENCE_SELECTION_V1,
+    HEADING_MENTION_FOCUS_V1,
+    HEADING_SEGMENT_V1,
+    _definition_nodes_for_focus,
+)
 from kotekomi_domain import (
     AnalysisUnitArtifact,
     ContextManifestArtifact,
@@ -666,3 +671,57 @@ def test_context_planning_rejects_caller_invented_analysis_unit_identity() -> No
         build_context_manifest(
             _manifest_input(invented, limit=256), ledger, ExactWhitespaceTokenizer()
         )
+
+
+def test_explicit_heading_evidence_is_one_cold_verified_segment() -> None:
+    ledger = FakeContextPlanningLedger()
+    tokenizer = ExactWhitespaceTokenizer()
+    representation = ledger.bundle.representation.id
+    unit = create_analysis_unit_from_retrieval_selection(
+        RetrievalSelectionAnalysisUnitInput(
+            representation,
+            ("nod_context_heading",),
+            HEADING_MENTION_FOCUS_V1,
+            "hybrid_heading_mention_focus",
+        ),
+        ledger,
+    )
+    base = _manifest_input(unit, limit=512)
+    command = replace(
+        base,
+        evidence_selection_policy_id=HEADING_MENTION_EVIDENCE_SELECTION_V1,
+        source_segment_policy_id=HEADING_SEGMENT_V1,
+    )
+    manifest = build_context_manifest(command, ledger, tokenizer).manifest
+    assert manifest.status is ContextManifestStatus.READY
+    assert b"[heading]\nSOURCE SEGMENT: s1\nImprovement Plan" in manifest.rendered_input
+    assert b"Community Health" not in manifest.rendered_input
+    (evidence,) = manifest.evidence_candidates
+    assert evidence.node_id == "nod_context_heading"
+    assert evidence.start_char == LOGICAL_TEXT.index("Improvement Plan")
+    assert evidence.end_char - evidence.start_char == len("Improvement Plan")
+    assert (
+        verify_context_manifest(
+            manifest.id, ledger, tokenizer, command.prompt_bytes, command.schema_bytes
+        ).manifest
+        == manifest
+    )
+
+    with pytest.raises(ValueError, match="explicitly planned whole heading"):
+        build_context_manifest(
+            replace(command, source_segment_policy_id=PARAGRAPH_SEGMENT_V2), ledger, tokenizer
+        )
+    paragraph_policy = replace(base, source_segment_policy_id=PARAGRAPH_SEGMENT_V2)
+    with pytest.raises(ValueError, match="cannot use a paragraph segment policy"):
+        build_context_manifest(paragraph_policy, ledger, tokenizer)
+    paragraph_unit = create_analysis_unit_from_retrieval_selection(
+        RetrievalSelectionAnalysisUnitInput(
+            representation,
+            ("nod_context_focus",),
+            HEADING_MENTION_FOCUS_V1,
+            "hybrid_heading_mention_focus",
+        ),
+        ledger,
+    )
+    with pytest.raises(ValueError, match="requires a heading"):
+        build_context_manifest(replace(command, analysis_unit=paragraph_unit), ledger, tokenizer)

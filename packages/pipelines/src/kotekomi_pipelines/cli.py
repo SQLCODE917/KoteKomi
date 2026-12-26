@@ -202,6 +202,12 @@ from kotekomi_application.candidate_wiki import (
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
+    HybridHeadingExtractionPreview,
+)
+from kotekomi_application.hybrid_mention_preview import (
+    HybridHeadingMentionPreviewCommand,
+    plan_heading_mention_evidence,
+    plan_heading_mention_focus,
 )
 from kotekomi_application.review_queue_packet import with_event_review_readiness
 from kotekomi_briefing import MarkdownBriefingRenderer
@@ -597,6 +603,39 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "extraction" and args.extraction_command == "preview-mentions":
+        if args.heading_receipt_id is not None and args.heading_span is None:
+            raise ValueError(
+                "Heading mention execution requires --heading-span with --heading-receipt-id."
+            )
+        if args.heading_span is not None and args.heading_receipt_id is None:
+            from dataclasses import asdict
+
+            config = load_config(
+                config_path=args.config,
+                ledger_path_override=args.ledger_path,
+                archive_path_override=args.archive_path,
+            )
+            start_char, end_char = args.heading_span
+            with sqlite_ledger_transaction(config.ledger_path, create=False) as repository:
+                heading_focus = plan_heading_mention_focus(
+                    representation_id=args.representation_id,
+                    node_id=args.node_id,
+                    start_char=start_char,
+                    end_char=end_char,
+                    ledger=repository,
+                )
+                evidence_plan = plan_heading_mention_evidence(
+                    heading_focus.analysis_unit,
+                    ledger=repository,
+                    tokenizer=_RetrievalValidationTokenizer(),
+                    model_profile=ContextModelProfile(
+                        "heading-evidence-inspection-v1", 16_384, 512, 128
+                    ),
+                    proposal_prompt_bytes=_mention_occurrence_prompt(),
+                )
+            payload = {**asdict(heading_focus), "evidence_plan": asdict(evidence_plan)}
+            print(json.dumps(payload, sort_keys=True))
+            return 1
         config = _load_model_config(
             config_path=args.config,
             ledger_path_override=args.ledger_path,
@@ -609,6 +648,21 @@ def main(argv: list[str] | None = None) -> int:
             model_context_tokens=args.model_context_tokens,
             model_max_output_tokens=args.model_max_output_tokens,
         )
+        if args.heading_receipt_id is not None and args.heading_span is not None:
+            start_char, end_char = args.heading_span
+            return preview_hybrid_mentions(
+                config=config,
+                representation_id=args.representation_id,
+                heading_command=HybridHeadingMentionPreviewCommand(
+                    representation_id=args.representation_id,
+                    heading_node_id=args.node_id,
+                    start_char=start_char,
+                    end_char=end_char,
+                    evidence_manifest_id=args.heading_receipt_id,
+                    model_profile=_mention_model_profile(config),
+                    generation_parameters=generation_parameters(config.model_execution),
+                ),
+            )
         return preview_hybrid_mentions(
             config=config,
             representation_id=args.representation_id,
@@ -1354,10 +1408,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview_mentions_parser = extraction_subparsers.add_parser(
         "preview-mentions",
-        help="Interpret broad mention candidates from one authoritative paragraph.",
+        help="Interpret mentions from one paragraph or an explicitly selected heading.",
     )
     preview_mentions_parser.add_argument("--representation-id", required=True)
     preview_mentions_parser.add_argument("--node-id", required=True)
+    preview_mentions_parser.add_argument(
+        "--heading-span",
+        nargs=2,
+        type=int,
+        metavar=("START", "END"),
+        help="Plan the heading at absolute, end-exclusive offsets and show its extraction hold.",
+    )
+    preview_mentions_parser.add_argument(
+        "--heading-receipt-id",
+        help="Run HP-1 for the exact heading with the verified evidence context ID.",
+    )
     preview_mentions_parser.add_argument("--ledger-path", type=Path, default=None)
     preview_mentions_parser.add_argument("--archive-path", type=Path, default=None)
     _add_model_runtime_arguments(preview_mentions_parser, include_fixture=True)
@@ -2468,21 +2533,48 @@ def add_source_file(
     return 0
 
 
-def preview_hybrid_mentions(
-    *,
-    config: PipelineConfig,
-    representation_id: str,
-    paragraph_node_id: str,
-) -> int:
-    """Run HP-1 and print one portable preview result."""
-    archive = LocalArchiveStore(config.archive_path)
-    archive.initialize()
-    runtime = build_model_task_runtime(config.model_execution)
-    proposal_prompt_bytes = (
+def _mention_occurrence_prompt() -> bytes:
+    return (
         Path(__file__).resolve().parents[4]
         / "prompts"
         / "hybrid_mention_occurrence_selection_v2.md"
     ).read_bytes()
+
+
+def _mention_model_profile(config: PipelineConfig) -> ContextModelProfile:
+    return ContextModelProfile(
+        config.model_execution.profile_name or "lm-studio",
+        config.model_execution.context_tokens,
+        config.model_execution.max_output_tokens,
+        256,
+    )
+
+
+def preview_hybrid_mentions(
+    *,
+    config: PipelineConfig,
+    representation_id: str,
+    paragraph_node_id: str | None = None,
+    heading_command: HybridHeadingMentionPreviewCommand | None = None,
+) -> int:
+    """Run HP-1 and print one portable preview result."""
+    if heading_command is None:
+        if paragraph_node_id is None:
+            raise ValueError("A mention preview requires a source node.")
+        command: HybridMentionPreviewCommand | HybridHeadingMentionPreviewCommand = (
+            HybridMentionPreviewCommand(
+                representation_id=representation_id,
+                paragraph_node_id=paragraph_node_id,
+                model_profile=_mention_model_profile(config),
+                generation_parameters=generation_parameters(config.model_execution),
+            )
+        )
+    else:
+        command = heading_command
+    archive = LocalArchiveStore(config.archive_path)
+    archive.initialize()
+    runtime = build_model_task_runtime(config.model_execution)
+    proposal_prompt_bytes = _mention_occurrence_prompt()
     boundary_adjudication_prompt_bytes = (
         Path(__file__).resolve().parents[4]
         / "prompts"
@@ -2498,17 +2590,7 @@ def preview_hybrid_mentions(
     ).read_bytes()
     with sqlite_ledger_transaction(config.ledger_path) as repository:
         result = run_hybrid_mention_preview(
-            command=HybridMentionPreviewCommand(
-                representation_id=representation_id,
-                paragraph_node_id=paragraph_node_id,
-                model_profile=ContextModelProfile(
-                    config.model_execution.profile_name or "lm-studio",
-                    config.model_execution.context_tokens,
-                    config.model_execution.max_output_tokens,
-                    256,
-                ),
-                generation_parameters=generation_parameters(config.model_execution),
-            ),
+            command=command,
             ledger=repository,
             archive=archive,
             proposer=GlinerMentionProposer(
@@ -2522,17 +2604,19 @@ def preview_hybrid_mentions(
             interpretation_prompt_bytes=interpretation_prompt_bytes,
             ontology_card_bytes=ontology_card_bytes,
         )
-    print(
-        json.dumps(
-            {
-                "archive_path": result.archive_path,
-                "preview_id": result.preview.id,
-                "sha256": result.sha256,
-                "status": result.preview.terminal_status.value,
-            },
-            sort_keys=True,
+    payload: dict[str, object] = {
+        "archive_path": result.archive_path,
+        "preview_id": result.preview.id,
+        "sha256": result.sha256,
+        "status": result.preview.terminal_status.value,
+    }
+    if isinstance(result.preview, HybridHeadingExtractionPreview):
+        payload.update(
+            heading_source=result.preview.heading_source.model_dump(mode="json"),
+            review_status="blocked",
+            review_reason="heading_nominal_review_unsupported",
         )
-    )
+    print(json.dumps(payload, sort_keys=True))
     for diagnostic in result.preview.diagnostics:
         print(diagnostic, file=sys.stderr)
     return 0 if result.preview.terminal_status is HybridPreviewStatus.COMPLETE else 1

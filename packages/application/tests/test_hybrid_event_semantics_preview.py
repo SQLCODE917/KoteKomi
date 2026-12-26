@@ -86,7 +86,9 @@ from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
     event_trigger_id,
 )
-from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
+from kotekomi_application.hybrid_mention_interpretation import (
+    MentionExtractionReceipt,
+)
 from kotekomi_application.hybrid_mention_preview import HybridMentionArchive, HybridMentionLedger
 from kotekomi_application.hybrid_proposed_changes import (
     _canonical_candidate_id,  # pyright: ignore[reportPrivateUsage]
@@ -783,7 +785,7 @@ class _Archive:
         return object()
 
     def put_hybrid_extraction_preview(
-        self, preview: HybridExtractionPreview, payload: bytes, expected: str
+        self, preview: MentionExtractionReceipt, payload: bytes, expected: str
     ) -> ArchivePutOutcome:
         assert hashlib.sha256(payload).hexdigest() == expected
         self.mention_previews[preview.id] = payload
