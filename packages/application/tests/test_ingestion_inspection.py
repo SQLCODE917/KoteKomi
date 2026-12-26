@@ -464,6 +464,39 @@ def test_paragraph_lookup_reads_only_selected_receipt_and_preserves_not_run() ->
     assert result.summary.context and result.summary.context.receipt_id == archive.receipt_reads[0]
 
 
+def test_coverage_reuses_the_verified_source_but_checks_each_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger, archive = closed_fixture()
+    (raw_report,) = archive.reports.values()
+    report = hybrid_document_coverage_report_from_bytes(raw_report)
+    read_bundle = ledger.get_document_representation_bundle
+    source_reads: list[str] = []
+
+    def count_source_read(record_id: str) -> DocumentRepresentationBundle | None:
+        source_reads.append(record_id)
+        return read_bundle(record_id)
+
+    monkeypatch.setattr(ledger, "get_document_representation_bundle", count_source_read)
+
+    def load() -> HybridDocumentCoverageReport:
+        return load_hybrid_document_coverage_report(
+            report.id, cast(HybridDocumentLedger, ledger), cast(HybridDocumentArchive, archive)
+        )
+
+    assert load() == report
+    assert source_reads == [report.representation_id]
+    assert archive.receipt_reads == [record.receipt_id for record in report.records]
+
+    # A later receipt still has to prove its own stage bytes.
+    receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[report.records[-1].receipt_id])
+    preview_id = receipt.stages[0].output_id
+    assert preview_id is not None
+    archive.previews[preview_id] += b" "
+    with pytest.raises(ValueError, match="stage output does not use canonical encoding"):
+        load()
+
+
 def test_coverage_binds_digest_to_the_receipt_it_validated(monkeypatch: pytest.MonkeyPatch) -> None:
     ledger, archive = closed_fixture()
     (raw_report,) = archive.reports.values()

@@ -597,14 +597,17 @@ def read_validated_hybrid_paragraph_receipt(
     work: HybridParagraphWork,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
-    """Validate a receipt and return the digest of the exact bytes read."""
+    """Validate a receipt and return its digest, optionally using the same Ledger snapshot."""
     try:
         payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
     except FileNotFoundError:
         return None
     receipt = hybrid_paragraph_receipt_from_bytes(payload)
-    validated = validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive)
+    validated = validate_hybrid_paragraph_receipt(
+        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+    )
     return validated, hashlib.sha256(payload).hexdigest()
 
 
@@ -715,16 +718,19 @@ def _reconcile_hybrid_document_coverage_report(
         raise ValueError("Hybrid document coverage policy evidence changed.")
     manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
     records: list[HybridDocumentCoverageRecord] = []
+    source_bundle: DocumentRepresentationBundle | None = None
     for work in manifest.work_items:
         loaded = read_validated_hybrid_paragraph_receipt(
             manifest=manifest,
             work=work,
             ledger=ledger,
             archive=archive,
+            source_bundle=source_bundle,
         )
         if loaded is None:
             raise ValueError(f"Hybrid document coverage is missing paragraph {work.ordinal}.")
         validated, receipt_sha256 = loaded
+        source_bundle = validated.bundle
         receipt = validated.receipt
         if replayed_stages is not None:
             replayed_stages.append((receipt, validated.stage_outputs))
