@@ -28,6 +28,19 @@ Follow consumers that reopen the saved state and callers that finalize the opera
 Check affected interfaces and a failure that could invalidate the change, such as a failed write or cancellation.
 Stop when the affected owners, contracts, and next safe step are clear.
 Record any consequential unknowns with the verification result.
+No separate codebase map or investigation report is required.
+
+From the repository root, trace `kotekomi ingest` by searching for its dispatch, callers, and definitions.
+
+```sh
+git grep -n -F -e 'args.command == "ingest"' -e 'run_ingestion_workflow(' \
+  -e 'run_user_ingestion(' -e 'CompleteIngestionRunErrorInput(' \
+  -e 'complete_ingestion_run_as_error(' -e 'show_user_ingestion(' -e 'inspect_ingestion(' \
+  -- packages/pipelines/src packages/application/src
+```
+
+Follow the workflow into `run_user_ingestion` and the typed failure write.
+Then follow `kotekomi ingestions show` to see how `inspect_ingestion` reads the saved run.
 
 ## Understand and adapt
 
