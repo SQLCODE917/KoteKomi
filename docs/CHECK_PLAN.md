@@ -263,6 +263,11 @@ The accepted Assertion retains its statement EvidenceTarget.
 - verify the supported operator commands with `uv run kotekomi --config <config> review event-packet|decide|recompose --run <igr_...> --event <sge_...>`; the operator supplies decisions only, and IDs, evidence selectors, tokens, and recomposition inputs come from stored records
 - Run `uv run pytest packages/pipelines/tests/test_event_scope_prerequisite.py -q` to verify the exact governing verb and action in the Archive, the ProposedChange reference, and the hold through fresh CLI review and recomposition. The test exercises the governing Event and an independent neighbor as controls.
 - Verify Event review readiness with `uv run pytest packages/pipelines/tests/test_event_scope_prerequisite.py packages/pipelines/tests/test_quoted_subject_review.py packages/pipelines/tests/test_governed_quotation_review.py -q`. The saved Review Queue and Intelligence Viewer use the same Event packet, preserve proposal IDs and replay with unchanged Ledger and Archive bytes.
+- Verify an explicit quoted signing title with
+  `uv run pytest packages/pipelines/tests/test_order_title_review.py -q`. Reviewers select the
+  current packet's exact option with `review decide --object-title-choice <choice_id>`.
+  Recomposition must preserve the untitled approval until that selection and carry both the
+  complete object and exact reviewed support after it. The new Assertion remains pending.
 - Run `uv run pytest packages/pipelines/tests/test_operator_journey.py -k 'refuses_changed_analysis or renews_legacy_review'` to verify that changed dependencies with identical Source text block recomposition before any proposal or saved outcome write. Require explicit renewal of a historical review, preserved prior records, and idempotent review and recomposition retries.
 - verify the IRA case screening claim with a read-only probe over the saved run: load each paragraph's stored token artifact, run `select_source_grounded_constituents` for each Event, then `compose_event_from_resolution` with one synthetic accepted reference, and record selection status, realized roles, canonical boundaries, and the composition hold reason; no model call is involved
 

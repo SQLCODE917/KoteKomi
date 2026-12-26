@@ -1928,6 +1928,9 @@ class EventConstructionReview(DomainModel):
     reviewed_subject_reference_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_object_title_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicate: NonEmptyStr
     assertion_type: AssertionType
     source_authority: SourceAuthority
@@ -1973,15 +1976,26 @@ class EventConstructionReview(DomainModel):
         )
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
-        if self.reviewed_subject_reference_id is not None and (
-            self.token_artifact_sha256 is None
-            or self.quoted_subject_value is not None
-            or self.additional_subjects
-            or self.recipient is not None
-            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
-            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
-        ):
-            raise ValueError("A reviewed subject reference requires one analysis-bound subject.")
+        title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
+        if title_or_reference:
+            exact_direct_report = (
+                self.token_artifact_sha256 is not None
+                and self.quoted_subject_value is None
+                and not self.additional_subjects
+                and self.recipient is None
+                and self.assertion_type is AssertionType.REPORTED_OBSERVATION
+                and self.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+            )
+            if self.reviewed_subject_reference_id is not None and not exact_direct_report:
+                raise ValueError(
+                    "A reviewed subject reference requires one analysis-bound subject."
+                )
+            if self.reviewed_object_title_id is not None and (
+                not exact_direct_report or self.predicate_phrase is not None
+            ):
+                raise ValueError(
+                    "A reviewed object title requires a single, analysis-bound signing report."
+                )
         if self.quoted_subject_value is not None:
             if (
                 any(item is not None for item in identity)

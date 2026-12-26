@@ -55,6 +55,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.quoted_reporting import (
+    adjacent_quotation,
     continued_quotation_attribution,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
@@ -197,6 +198,7 @@ class ObjectContentCompletion(BaseModel):
     event_id: str
     selected_object_range: SourceRange
     completed_range: SourceRange
+    quoted_title: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_completion(self) -> Self:
@@ -963,6 +965,100 @@ def _recipient_action_range(
     return SourceRange(start=selected.start, end=cursor, text=source_text[selected.start : cursor])
 
 
+def signing_title_trigger(
+    trigger_span: tuple[int, int], tokens: tuple[EventEntityLinguisticToken, ...]
+) -> EventEntityLinguisticToken | None:
+    """Locate the signing verb whose document title can be reviewed."""
+    head = trigger_head_token(*trigger_span, tokens)
+    if head is None or head.lemma.casefold() != "sign" or head.part_of_speech != "VERB":
+        return None
+    return head
+
+
+def derive_object_title_option(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    selected_object_range: SourceRange,
+    trigger_span: tuple[int, int],
+) -> ObjectContentCompletion | None:
+    """Offer one exact signing-object quote for review, without interpreting its attachment."""
+    head = signing_title_trigger(trigger_span, tokens)
+    if head is None:
+        return None
+    children = children_by_head(tokens)
+    dependents = children.get(head.token_id, ())
+    if _modality(dependents) is not EventModality.ACTUAL:
+        return None
+    objects = tuple(token for token in dependents if token.dependency_relation == "obj")
+    clauses = tuple(token for token in dependents if token.dependency_relation == "advcl")
+    if len(objects) != 1 or len(clauses) != 1:
+        return None
+    sentence = tuple(token for token in tokens if token.sentence_id == head.sentence_id)
+    if (
+        objects[0].part_of_speech != "NOUN"
+        or head.end > selected_object_range.start
+        or source_exact_range(source_text, dependency_subtree(objects[0], children), sentence)
+        != selected_object_range
+    ):
+        return None
+    (clause,) = clauses
+    subtree = dependency_subtree(clause, children)
+    words = tuple(token for token in subtree if token.dependency_relation != "punct")
+    if (
+        not words
+        or clause.part_of_speech != "VERB"
+        or not (clause.text[0].isupper() and clause.text.casefold().endswith("ing"))
+        or any(
+            token.token_id != clause.token_id
+            and (
+                token.part_of_speech in {"VERB", "AUX"}
+                or token.dependency_relation.startswith("nsubj")
+            )
+            for token in words
+        )
+    ):
+        return None
+    start, end = min(token.start for token in words), max(token.end for token in words)
+    quote = adjacent_quotation(
+        source_text=source_text,
+        after=selected_object_range.end,
+        containing_start=start,
+        containing_end=end,
+    )
+    if quote is None or (
+        source_text[quote.start + 1 : start].strip()
+        or source_text[end : quote.end - 1].strip()
+        or any(token.end > quote.end and token.text != "." for token in sentence)
+    ):
+        return None
+    included = tuple(token for token in sentence if quote.start <= token.start < quote.end)
+    if set(included) != set(subtree) or source_exact_range(source_text, subtree, sentence) != quote:
+        return None
+    first, last = (
+        min(included, key=lambda token: token.start),
+        max(included, key=lambda token: token.end),
+    )
+    if (first.start, first.end, last.start, last.end) != (
+        quote.start,
+        quote.start + 1,
+        quote.end - 1,
+        quote.end,
+    ):
+        return None
+    return ObjectContentCompletion(
+        event_id=event_id,
+        selected_object_range=selected_object_range,
+        completed_range=SourceRange(
+            start=selected_object_range.start,
+            end=quote.end,
+            text=source_text[selected_object_range.start : quote.end],
+        ),
+        quoted_title=quote,
+    )
+
+
 def derive_object_content_completion(
     *,
     event_id: str,
@@ -1421,6 +1517,20 @@ def build_decontextualized_proposition(
                     source_text_sha256,
                     DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
                 )
+            if object_completion is not None and object_completion.quoted_title is not None:
+                if required_completion is not None:
+                    raise ValueError(
+                        "A reviewed title cannot replace an existing object complement."
+                    )
+                required_completion = derive_object_title_option(
+                    event_id=event_id,
+                    source_text=source_text,
+                    tokens=tokens,
+                    selected_object_range=fragment,
+                    trigger_span=(trigger_head_start, trigger_head_end),
+                )
+                if object_completion != required_completion:
+                    raise ValueError("The reviewed title no longer matches this Event.")
             if required_completion is not None and object_completion is None:
                 return _held(
                     event_id,

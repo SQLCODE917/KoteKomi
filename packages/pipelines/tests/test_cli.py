@@ -337,6 +337,13 @@ def test_review_decide_classification_parser_offers_only_supported_choices() -> 
     assert parsed.assertion_type == "reported_observation"
     assert parsed.source_authority == "secondary"
     assert parsed.attribution_basis == "direct_document"
+    assert parsed.object_title_choice is None
+    assert (
+        parser.parse_args(
+            [*_review_decide_arguments(), "--object-title-choice", "a" * 64]
+        ).object_title_choice
+        == "a" * 64
+    )
     assert AssertionType(parsed.assertion_type) is AssertionType.REPORTED_OBSERVATION
     assert SourceAuthority(parsed.source_authority) is SourceAuthority.SECONDARY
     assert AttributionBasis(parsed.attribution_basis) is AttributionBasis.DIRECT_DOCUMENT
@@ -431,6 +438,7 @@ def test_review_decide_classification_preserves_valid_command_arguments(
                 subject_identity_id="act_fixture",
                 predicate=selected.predicate,
                 predicate_phrase=None,
+                reviewed_object_title_id=selected.object_title_choice_id,
                 recipient=None,
                 evidence_target_id="evt_fixture",
             ),
@@ -459,7 +467,14 @@ def test_review_decide_classification_preserves_valid_command_arguments(
     assert decision.source_authority is SourceAuthority.SECONDARY
     assert decision.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
     assert decision.reviewer == "analyst"
-    assert json.loads(capsys.readouterr().out)["review_id"] == "ecr_fixture"
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["review_id"] == "ecr_fixture"
+    assert "reviewed_object_title_id" not in payload
+
+    choice = "a" * 64
+    assert main([*_review_decide_arguments(), "--object-title-choice", choice]) == 0
+    assert captured[-1][2].object_title_choice_id == choice
+    assert json.loads(capsys.readouterr().out)["reviewed_object_title_id"] == choice
 
 
 def test_review_decide_classification_help_and_operator_guide_match_parser(
