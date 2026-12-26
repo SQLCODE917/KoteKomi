@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import product
@@ -60,6 +61,57 @@ RAW_DIGEST = "b28397d8a1951927300a18c6350ec17cc2d7a7784ff2ee525a4d41d80ab13dd8"
 NOW = datetime(2026, 7, 13, 12, 0, tzinfo=UTC)
 POLICY_ID = "pdf_layout_authority_v1"
 BUILD_IDENTITY = BuildIdentity("pdf-layout-proof", "pdf-layout-proof", "a" * 64, "1")
+
+
+@pytest.mark.parametrize(
+    "prelude", ["unique", "duplicate-byline", "section-parent", "duplicate-peer"]
+)
+def test_tagged_release_preamble_roles_are_constrained_by_source_layout(prelude: str) -> None:
+    def item(
+        key: str, text: str, left: float, top: float, right: float, level: int | None = None
+    ) -> _LayoutItem:
+        return _LayoutItem(
+            text,
+            "heading" if level is not None else "paragraph",
+            (_LayoutRegion(1, 800, 1000, left, top, right, top + 12, 0),),
+            heading_level=level,
+            source_item_key=key,
+        )
+
+    owner = item("owner", "Priya Das, Municipal Clerk", 560, 62, 763, 3)
+    banner = item("banner", "Press release", 330, 113, 458, 2)
+    label = item("label", "FOR IMMEDIATE RELEASE", 46, 156, 219)
+    peer = item("peer", "Media information", 564, 156, 692)
+    date = item("date", "10 February 2025", 46, 172, 144)
+    title = item("title", "City to announce evening transit", 46, 192, 491, 1)
+    action = item("action", "The council scheduled an evening hearing.", 46, 225, 491)
+    items = [owner, banner, label, peer, date, title, action]
+
+    def mark(key: str, node: _LayoutItem) -> tuple[str, re.Pattern[str], _LayoutRegion]:
+        return key, re.compile(re.escape(node.text)), node.regions[0]
+
+    source_paragraphs = [mark("banner-block", banner), mark("owner-block", owner)]
+    source_cells = [mark("same-row", label), mark("same-row", peer)]
+    if prelude == "duplicate-byline":
+        other = item("other", "Alice Ren, Press Officer", 555, 87, 749, 3)
+        items.append(other)
+        source_paragraphs.append(mark("other-owner", other))
+    elif prelude == "section-parent":
+        items[-1] = replace(action, source_heading_parent_key=owner.source_item_key)
+    elif prelude == "duplicate-peer":
+        other = item("second-peer", "Additional media information", 270, 156, 503)
+        items.append(other)
+        source_cells.append(mark("same-row", other))
+
+    actual = docling_pdf_parser._restore_tagged_release_preamble(
+        tuple(items), {1: source_cells}, {1: source_paragraphs}, frozenset()
+    )
+    expected = list(items)
+    if prelude != "duplicate-peer":
+        expected[2] = replace(label, node_type="heading", heading_level=banner.heading_level)
+    if prelude == "unique":
+        expected[0] = replace(owner, node_type="paragraph", heading_level=None)
+    assert actual == tuple(expected)
 
 
 def _capture_request() -> CaptureRequest:

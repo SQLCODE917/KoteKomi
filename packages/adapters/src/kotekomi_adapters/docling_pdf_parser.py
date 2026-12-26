@@ -454,10 +454,18 @@ class DoclingPdfParser(PdfDocumentParser):
                 table_member_keys = frozenset(
                     key for group in reference_table_groups for key in group.member_keys
                 )
-                ordinary_items = _partition_tagged_cells(
+                source_cells = _tagged_block_patterns(
+                    ordinary_items, getattr(conversion.input._backend, "tagged_cell_pages", {})
+                )
+                source_paragraphs = _tagged_block_patterns(
                     ordinary_items,
-                    getattr(conversion.input._backend, "tagged_cell_pages", {}),
-                    table_member_keys,
+                    getattr(conversion.input._backend, "tagged_paragraph_pages", {}),
+                )
+                ordinary_items = _restore_tagged_release_preamble(
+                    ordinary_items, source_cells, source_paragraphs, table_member_keys
+                )
+                ordinary_items = _partition_tagged_cells(
+                    ordinary_items, source_cells, table_member_keys
                 )
                 source_lines = _decoded_source_lines(
                     embedded_page_geometry,
@@ -468,7 +476,7 @@ class DoclingPdfParser(PdfDocumentParser):
                 )
                 ordinary_items = _partition_tagged_separator(
                     ordinary_items,
-                    getattr(conversion.input._backend, "tagged_paragraph_pages", {}),
+                    source_paragraphs,
                     table_member_keys,
                 )
                 ordinary_items = _restore_source_list_items(
@@ -1132,7 +1140,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v16",
+        "layout_contract_version": "canonical_pdf_layout_v17",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -3707,14 +3715,17 @@ def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
     )
 
 
+type _TaggedBlockPatterns = dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]]
+
+
 def _tagged_block_patterns(
     items: tuple[_LayoutItem, ...],
     blocks_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
-) -> dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]]:
+) -> _TaggedBlockPatterns:
     regions_by_page = {
         item.regions[0].page_number: item.regions[0] for item in items if len(item.regions) == 1
     }
-    source_blocks: dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]] = defaultdict(list)
+    source_blocks: _TaggedBlockPatterns = defaultdict(list)
     for number, blocks in blocks_by_page.items():
         template = regions_by_page.get(number)
         if template is None:
@@ -3741,13 +3752,105 @@ def _tagged_block_patterns(
     return source_blocks
 
 
+def _whole_tagged_block_ids(item: _LayoutItem, patterns: _TaggedBlockPatterns) -> tuple[str, ...]:
+    return tuple(
+        block_id
+        for block_id, pattern, region in patterns.get(item.regions[0].page_number, ())
+        if pattern.fullmatch(item.text.strip()) is not None
+        and any(_region_contains(outer, region) for outer in item.regions)
+    )
+
+
+def _restore_tagged_release_preamble(
+    items: tuple[_LayoutItem, ...],
+    source_cells: _TaggedBlockPatterns,
+    source_paragraphs: _TaggedBlockPatterns,
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate conventional release metadata from prose using authored source bounds."""
+    if 1 not in source_cells or 1 not in source_paragraphs:
+        return items
+    page_items = tuple(
+        item
+        for item in items
+        if item.node_type in {"heading", "paragraph"}
+        and len(item.regions) == 1
+        and item.regions[0].page_number == 1
+        and item.source_item_key not in protected_item_keys
+        and item.source_heading_parent_key is None
+    )
+    banners = tuple(
+        item
+        for item in page_items
+        if item.node_type == "heading" and " ".join(item.text.casefold().split()) == "press release"
+    )
+    labels = tuple(
+        item
+        for item in page_items
+        if " ".join(item.text.casefold().split()) == "for immediate release"
+    )
+    if len(banners) != 1 or len(labels) != 1:
+        return items
+    (banner,), (label,) = banners, labels
+    banner_box, label_box = banner.regions[0], label.regions[0]
+    if (
+        not banner_box.bottom < label_box.top
+        or len(_whole_tagged_block_ids(banner, source_paragraphs)) != 1
+    ):
+        return items
+    row_ids = _whole_tagged_block_ids(label, source_cells)
+    if len(row_ids) != 1:
+        return items
+    peers = tuple(
+        item
+        for item in page_items
+        if label_box.right < item.regions[0].left
+        and max(label_box.top, item.regions[0].top) < min(label_box.bottom, item.regions[0].bottom)
+        and _whole_tagged_block_ids(item, source_cells) == row_ids
+    )
+    if len(peers) != 1:
+        return items
+
+    # A uniquely marked right-hand name/title line before the release banner
+    # belongs to the preamble, not the section hierarchy. Keep section parents.
+    parents = {item.source_heading_parent_key for item in items}
+    bylines = tuple(
+        item
+        for item in page_items
+        if item.regions[0].bottom < banner_box.top
+        and item.regions[0].left >= banner_box.page_width / 2
+        and _is_masthead_byline(item.text)
+        and len(_whole_tagged_block_ids(item, source_paragraphs)) == 1
+        and not _whole_tagged_block_ids(item, source_cells)
+    )
+    byline = bylines[0] if len(bylines) == 1 and bylines[0].source_item_key not in parents else None
+    return tuple(
+        replace(item, node_type="heading", heading_level=banner.heading_level or 1)
+        if item is label and item.node_type != "heading"
+        else replace(item, node_type="paragraph", heading_level=None)
+        if item is byline and item.node_type == "heading"
+        else item
+        for item in items
+    )
+
+
+def _is_masthead_byline(text: str) -> bool:
+    name, separator, title = text.partition(",")
+    return bool(
+        separator
+        and len(name.split()) >= 2
+        and all(character.isalpha() or character in " -'.’" for character in name.strip())
+        and title.strip()
+        and all(character.isalpha() or character in " -&" for character in title.strip())
+    )
+
+
 def _partition_tagged_cells(
     items: tuple[_LayoutItem, ...],
-    cells_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
+    source_cells: _TaggedBlockPatterns,
     protected_item_keys: frozenset[str],
 ) -> tuple[_LayoutItem, ...]:
     """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
-    source_cells = _tagged_block_patterns(items, cells_by_page)
 
     result: list[_LayoutItem] = []
     for item in items:
@@ -3779,11 +3882,10 @@ def _partition_tagged_cells(
 
 def _partition_tagged_separator(
     items: tuple[_LayoutItem, ...],
-    paragraphs_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
+    source_paragraphs: _TaggedBlockPatterns,
     protected_item_keys: frozenset[str],
 ) -> tuple[_LayoutItem, ...]:
     """Separate a tagged marker paragraph from its independently tagged prose."""
-    source_paragraphs = _tagged_block_patterns(items, paragraphs_by_page)
     output: list[_LayoutItem] = []
     owners: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in items:

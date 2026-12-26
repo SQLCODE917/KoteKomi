@@ -19,7 +19,11 @@ from .pdf_layout_faults import merge_source_lines, source_covering_items
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 if TYPE_CHECKING:
-    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedBlockEvidence
+    from collections.abc import Iterator
+
+    from docling.backend.docling_parse_backend import ThreadedDoclingParsePageBackend
+    from docling_core.types.doc.document import DoclingDocument
+
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
 FIXTURE_PDF = (
@@ -286,10 +290,10 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
 
     def merged_release_cells(
         items: tuple[docling_pdf_parser._LayoutItem, ...],
-        tags: dict[int, tuple[TaggedBlockEvidence, ...]],
+        source_cells: docling_pdf_parser._TaggedBlockPatterns,
         protected: frozenset[str],
     ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
-        patterns = docling_pdf_parser._tagged_block_patterns(items, tags)[1]
+        patterns = source_cells[1]
         source = {
             text: (pattern, region)
             for text in surfaces
@@ -312,7 +316,9 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
         merged = merge_source_lines(selected[0], lines + (lines[:1] if ambiguous else ()))
         injected_text.append(merged.text)
         return partition(
-            (*tuple(item for item in items if item not in selected), merged), tags, protected
+            (*tuple(item for item in items if item not in selected), merged),
+            source_cells,
+            protected,
         )
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
@@ -354,6 +360,114 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     assert left.right < contact.left and date.right < contact.left
     assert left.top < date.top
     assert abs(left.top - contact.top) < 0.005
+
+
+@pytest.mark.parametrize("tag_authority", [True, False], ids=["tagged", "unbound"])
+def test_release_layout_roles_require_exact_preamble_source(
+    monkeypatch: pytest.MonkeyPatch, tag_authority: bool
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_release_layout_roles_require_exact_preamble_source,
+        parameter="tagged" if tag_authority else "unbound",
+    ):
+        return
+
+    from dataclasses import replace
+
+    from kotekomi_adapters import docling_pdf_parser
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
+
+    byline = "Danielle Pettit-Majewski, Director"
+    label = "For Immediate Release"
+    banner = "PRESS RELEASE"
+    date = "March 18, 2025"
+    original = docling_pdf_parser._layout_items_from_document
+    injected: dict[str, docling_pdf_parser._LayoutRegion] = {}
+
+    def flip_roles(
+        document: DoclingDocument,
+        geometry: tuple[docling_pdf_parser._PageGeometry, ...],
+    ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
+        items = original(document, geometry)
+        for item in items:
+            if item.text in {byline, label}:
+                (region,) = item.regions
+                assert item.text not in injected
+                injected[item.text] = region
+        assert injected.keys() == {byline, label}
+        return tuple(
+            replace(item, node_type="heading", heading_level=1)
+            if item.text == byline
+            else replace(item, node_type="paragraph", heading_level=None)
+            if item.text == label
+            else item
+            for item in items
+        )
+
+    if not tag_authority:
+        iterator = TaggedScopePdfBackend.iter_pages
+
+        def pages_without_tagged_cells(
+            self: TaggedScopePdfBackend,
+        ) -> Iterator[ThreadedDoclingParsePageBackend]:
+            for page in iterator(self):
+                assert self.tagged_cell_pages
+                self.tagged_cell_pages.clear()
+                yield page
+
+        monkeypatch.setattr(TaggedScopePdfBackend, "iter_pages", pages_without_tagged_cells)
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", flip_roles)
+    raw = FIXTURE_PDF.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
+    document = Document(
+        id="doc_release_roles", source_id="src_release_roles", content_sha256=digest
+    )
+    result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(document, raw, "pdf_policy_v1", "ptf_release_roles", NOW)
+    )
+    bundle = result.representation_bundle
+    assert bundle is not None
+    logical = next(view for view in bundle.text_views if view.kind is TextViewKind.LOGICAL)
+    nodes = {
+        logical.text[node.start_char : node.end_char]: node
+        for node in bundle.nodes
+        if node.text_view_id == logical.id and node.node_type != "document"
+    }
+    assert nodes[byline].node_type == ("paragraph" if tag_authority else "heading")
+    assert nodes[label].node_type == ("heading" if tag_authority else "paragraph")
+    assert nodes[banner].node_type == "heading"
+    assert nodes[date].node_type == "paragraph"
+    assert (
+        sum(
+            text.startswith("Johnson County Public Health's HealthyJoCo Releases")
+            and node.node_type == "heading"
+            for text, node in nodes.items()
+        )
+        == 1
+    )
+    assert (
+        sum(
+            text.startswith("IOWA CITY, Iowa") and node.node_type == "paragraph"
+            for text, node in nodes.items()
+        )
+        == 1
+    )
+    regions = {region.id: region for region in bundle.source_regions}
+    for text, before in injected.items():
+        assert logical.text.splitlines().count(text) == 1
+        (region_id,) = nodes[text].source_region_ids
+        after = regions[region_id]
+        assert (after.page_number, after.left, after.top, after.right, after.bottom) == (
+            before.page_number,
+            before.left,
+            before.top,
+            before.right,
+            before.bottom,
+        )
 
 
 @pytest.mark.parametrize("native_layout", ["unmodified", "merged", "ambiguous"])

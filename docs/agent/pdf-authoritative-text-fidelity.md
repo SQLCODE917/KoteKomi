@@ -83,3 +83,18 @@ Use `anthropic-dod-dispute-v2` for the separately locked December deposit. Follo
 The August `anthropic-dod-dispute-v1` scenario retains its historical lock and suites. The August bytes are currently unavailable for replay. Semantic extraction has its own whole-Document acceptance check.
 
 [December PDF intake fixture](../../.agent/scenarios/anthropic-dod-dispute-v2/README.md)
+
+## Canonical press-release preamble roles
+
+On a tagged page, retain exact source text, bounds, and content order when Docling
+disagrees about a standard press-release preamble's roles.
+The exact top-level banner and release marker must be unique, with the banner backed by
+an authored paragraph and the later marker backed by a tagged row with a
+separate, same-line cell to its right. The release marker is layout metadata;
+the date and peer remain independent.
+A unique, exact, authored name-and-title paragraph before that banner and in
+the right-hand masthead remains prose rather than a section heading unless it
+owns structural descendants. No other heading or paragraph becomes eligible.
+Missing or ambiguous corroboration leaves the native roles unchanged.
+This rule does not recognize an entity, attribute a quote, or change a
+source range. It preserves the existing Paragraph analysis admission contract.
