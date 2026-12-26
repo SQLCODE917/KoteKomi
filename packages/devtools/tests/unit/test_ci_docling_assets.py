@@ -92,3 +92,99 @@ def test_ci_pdf_command_requires_the_exact_snapshot(
             "alias": "missing or incorrect offline revision alias",
         }
         assert diagnosis[fault] in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "diagnostic"),
+    [
+        ("connection", "LocalEntryNotFoundError <- ConnectError"),
+        (
+            "metadata_http",
+            "LocalEntryNotFoundError <- HfHubHTTPError <- HTTPStatusError [HTTP 403]",
+        ),
+        ("corrupt_bytes", "SHA-256 mismatch for model.bin"),
+        ("verified", None),
+    ],
+)
+def test_ci_provision_preserves_safe_download_cause(
+    tmp_path: Path, mode: str, diagnostic: str | None
+) -> None:
+    script = tmp_path / SCRIPT.name
+    script.write_bytes(SCRIPT.read_bytes())
+    revision = "a" * 40
+    repo = "docling-project/test-model"
+    manifest = [
+        {
+            "repo": repo,
+            "alias": "main",
+            "revision": revision,
+            "files": {"model.bin": sha256(b"weights").hexdigest()},
+        }
+    ]
+    script.with_name("ci_docling_snapshots.json").write_text(json.dumps(manifest), encoding="utf-8")
+    home = tmp_path / "models"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import runpy
+import sys
+
+import httpx
+
+os.environ.pop("HF_HUB_OFFLINE", None)
+from huggingface_hub import set_client_factory
+
+script, home, mode, repo, revision = sys.argv[1:]
+
+
+def hub(request):
+    if request.url.path == f"/api/models/{repo}/revision/{revision}":
+        if mode == "connection":
+            raise httpx.ConnectError("private-transport-message", request=request)
+        if mode == "metadata_http":
+            return httpx.Response(403, text="private-transport-message")
+        return httpx.Response(
+            200, json={"id": repo, "sha": revision, "siblings": [{"rfilename": "model.bin"}]}
+        )
+    if request.url.path == f"/api/models/{repo}/tree/{revision}":
+        return httpx.Response(
+            200, json=[{"type": "file", "path": "model.bin", "oid": "b" * 40, "size": 7}]
+        )
+    assert request.url.path == f"/{repo}/resolve/{revision}/model.bin", request.url.path
+    headers = {"x-repo-commit": revision, "etag": "pinned-content", "content-length": "7"}
+    if request.method == "HEAD":
+        return httpx.Response(200, headers=headers)
+    assert request.method == "GET"
+    payload = b"invalid" if mode == "corrupt_bytes" else b"weights"
+    return httpx.Response(200, headers=headers, content=payload)
+
+
+set_client_factory(lambda: httpx.Client(transport=httpx.MockTransport(hub)))
+sys.argv = [script, home, "provision"]
+runpy.run_path(script, run_name="__main__")
+""",
+            str(script),
+            str(home),
+            mode,
+            repo,
+            revision,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diagnostic is None:
+        assert completed.returncode == 0, completed.stderr
+        assert "Docling snapshots verified" in completed.stdout
+        assert (home / "hub/models--docling-project--test-model/refs/main").read_text() == revision
+    else:
+        assert completed.returncode == 1
+        assert diagnostic in completed.stderr
+        assert "private-transport-message" not in completed.stderr
+        assert "https://" not in completed.stderr
+        assert completed.stdout == ""
+        assert not home.exists()
+    assert not list(tmp_path.glob(".docling-*"))
