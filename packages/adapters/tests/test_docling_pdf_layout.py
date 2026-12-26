@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import pytest
 from kotekomi_adapters import (
@@ -49,9 +51,6 @@ from kotekomi_domain import (
 
 from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
 from .pdf_subprocess import run_pdf_test_in_subprocess
-
-if TYPE_CHECKING:
-    from docling_core.types.doc.document import DoclingDocument
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
 PDF_PATH = FIXTURE_ROOT / "layout" / "adversarial_columns_hierarchy_v1.pdf"
@@ -263,64 +262,125 @@ def test_canonical_layout_uses_docling_heading_parent_over_visual_reordering() -
     assert docket.section_path == ("Document title", "Appeal case")
 
 
-@pytest.mark.parametrize("interleaved", [False, True], ids=["native", "merged-columns"])
+_LIST_SURFACES = (
+    "a. Nested item Alpha One",
+    "1. Primary item Alpha",
+    "i. Deep item Alpha One A",
+    "b. Nested item Alpha Two",
+    "2. Primary item Beta",
+)
+_COLUMN_GROUPS = (
+    (
+        "LEFT ONE begins the left narrative.",
+        "RIGHT ONE begins the right narrative.",
+        "RIGHT TWO follows right one.",
+        "LEFT TWO follows left one.",
+    ),
+    ("RIGHT THREE follows right two.", "LEFT THREE follows left two."),
+    (
+        "TWO C1 begins column two.",
+        "ONE C1 begins column one.",
+        "THREE C1 begins column three.",
+    ),
+    (
+        "THREE C2 follows three C1.",
+        "TWO C2 follows two C1.",
+        "ONE C2 follows one C1.",
+    ),
+)
+
+
+def _merge_source_lines(
+    prototype: _LayoutItem,
+    lines: tuple[_LayoutItem, ...],
+    *,
+    native_marker: bool = False,
+    separate_regions: bool = False,
+) -> _LayoutItem:
+    regions = tuple(line.regions[0] for line in lines)
+    region = replace(
+        regions[0],
+        left=min(box.left for box in regions),
+        right=max(box.right for box in regions),
+        top=min(box.top for box in regions),
+        bottom=max(box.bottom for box in regions),
+    )
+    text = " ".join(line.text for line in lines)
+    marker = None
+    if native_marker:
+        marker, _, text = text.partition(" ")
+    return replace(
+        prototype,
+        text=text,
+        regions=regions if separate_regions else (region,),
+        marker=marker,
+        heading_level=None,
+        node_type="list_item" if native_marker else "paragraph",
+    )
+
+
+def _force_layout_grouping(monkeypatch: pytest.MonkeyPatch, variant: str) -> None:
+    """Reassemble exactly the same source lines regardless of native grouping."""
+    groups = {
+        "merged-columns": _COLUMN_GROUPS,
+        "merged-list": (_LIST_SURFACES,),
+        "mixed-list": (_LIST_SURFACES[:2], _LIST_SURFACES[2:4], _LIST_SURFACES[4:]),
+    }[variant]
+    surfaces = {text for group in groups for text in group}
+    native = docling_pdf_parser._partition_source_columns
+    render = docling_pdf_parser._rendered_layout_item_text
+
+    def interleave(
+        items: tuple[_LayoutItem, ...],
+        source_lines: dict[int, tuple[_LayoutItem, ...]],
+        protected: frozenset[str],
+    ) -> tuple[_LayoutItem, ...]:
+        selected = tuple(item for item in items if any(text in render(item) for text in surfaces))
+        source = {
+            line.text: line
+            for lines in source_lines.values()
+            for line in lines
+            if line.text in surfaces
+        }
+        assert source.keys() == surfaces
+        assert Counter(" ".join(map(render, selected)).split()) == Counter(
+            " ".join(surfaces).split()
+        ), "Injected groups must cover exactly the original source text"
+
+        merged: list[_LayoutItem] = []
+        for index, group in enumerate(groups):
+            representative = next(item for item in selected if group[0] in render(item))
+            merged.append(
+                _merge_source_lines(
+                    representative,
+                    tuple(source[line] for line in group),
+                    native_marker=variant == "mixed-list" and index == 0,
+                )
+            )
+        return native(
+            (*tuple(item for item in items if item not in selected), *merged),
+            source_lines,
+            protected,
+        )
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(docling_pdf_parser, "_partition_source_columns", interleave)
+
+
+@pytest.mark.parametrize("variant", ["native", "merged-columns", "merged-list", "mixed-list"])
 def test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_stable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    interleaved: bool,
+    variant: str,
 ) -> None:
-    if interleaved and run_pdf_test_in_subprocess(
-        __file__,
-        test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_stable,
-        parameter="merged-columns",
-    ):
-        return
-    if interleaved:
-        native = docling_pdf_parser._layout_items_from_document
-        groups = (
-            (
-                "LEFT ONE begins the left narrative.",
-                "RIGHT ONE begins the right narrative.",
-                "RIGHT TWO follows right one.",
-                "LEFT TWO follows left one.",
-            ),
-            ("RIGHT THREE follows right two.", "LEFT THREE follows left two."),
-            (
-                "TWO C1 begins column two.",
-                "ONE C1 begins column one.",
-                "THREE C1 begins column three.",
-            ),
-            (
-                "THREE C2 follows three C1.",
-                "TWO C2 follows two C1.",
-                "ONE C2 follows one C1.",
-            ),
-        )
-
-        def interleave(
-            document: DoclingDocument, geometry: tuple[_PageGeometry, ...]
-        ) -> tuple[_LayoutItem, ...]:
-            items = native(document, geometry)
-            for group in groups:
-                if any(all(line in item.text for line in group) for item in items):
-                    # Hosted assembly can already exhibit this exact loss.
-                    continue
-                by_text = {item.text: item for item in items if item.text in group}
-                assert set(by_text) == set(group)
-                regions = tuple(by_text[line].regions[0] for line in group)
-                merged_region = replace(
-                    regions[0],
-                    left=min(box.left for box in regions),
-                    right=max(box.right for box in regions),
-                    top=min(box.top for box in regions),
-                    bottom=max(box.bottom for box in regions),
-                )
-                merged = replace(by_text[group[0]], text=" ".join(group), regions=(merged_region,))
-                items = (*tuple(item for item in items if item.text not in group), merged)
-            return items
-
-        monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
-        monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", interleave)
+    if variant != "native":
+        if run_pdf_test_in_subprocess(
+            __file__,
+            test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_stable,
+            parameter=variant,
+        ):
+            return
+        _force_layout_grouping(monkeypatch, variant)
     assert hashlib.sha256(RAW_PDF).hexdigest() == RAW_DIGEST
     gold = cast(dict[str, object], json.loads(GOLD_PATH.read_text(encoding="utf-8")))
     ledger_path = tmp_path / "ledger.db"
@@ -451,3 +511,66 @@ def test_source_column_partition_requires_complete_unambiguous_spaced_lines(case
     )
     parts = docling_pdf_parser._partition_source_columns((merged,), {1: source_lines}, frozenset())
     assert parts == (source_lines if case == "distinct" else (merged,))
+
+
+def _synthetic_nested_list_lines() -> tuple[_LayoutItem, ...]:
+    return tuple(
+        _LayoutItem(text, "paragraph", (_LayoutRegion(1, 612, 792, x, y, x + 100, y + 9, 0),))
+        for text, x, y in (
+            ("1. Overview", 54, 100),
+            ("a. Permission", 78, 135),
+            ("i. Archive record", 102, 170),
+            ("b. Tests, evidence.", 78, 205),
+            ("2. Approval", 54, 240),
+        )
+    )
+
+
+def test_source_list_recovers_all_partitions_without_changing_rendered_markers() -> None:
+    lines = _synthetic_nested_list_lines()
+    render = docling_pdf_parser._rendered_layout_item_text
+    expected = [(line.text, line.regions, "list_item") for line in lines]
+    for stream, native_marker, separate_regions in product(
+        (lines, (lines[1], lines[0], *lines[2:])), (False, True), (False, True)
+    ):
+        for mask in product((False, True), repeat=len(lines) - 1):
+            cuts = (0, *(i for i, split in enumerate(mask, start=1) if split), len(lines))
+            merged = tuple(
+                _merge_source_lines(
+                    stream[start],
+                    stream[start:end],
+                    native_marker=native_marker,
+                    separate_regions=separate_regions,
+                )
+                for start, end in zip(cuts, cuts[1:], strict=False)
+            )
+            restored = docling_pdf_parser._restore_source_list_items(
+                merged, {1: stream}, frozenset()
+            )
+            ordered = _finalize_layout_items(restored, (_PageGeometry(1, 612, 792, 0),))
+            assert [(render(item), item.regions, item.node_type) for item in ordered] == expected
+
+
+@pytest.mark.parametrize("case", ["numbers", "wrapped", "inline", "duplicate", "unproven"])
+def test_source_list_keeps_ambiguous_or_non_list_input_unchanged(case: str) -> None:
+    lines = _synthetic_nested_list_lines()
+    if case == "numbers":
+        lines = (lines[0], lines[-1])
+    elif case == "wrapped":
+        wrapped = replace(
+            lines[1],
+            text="continues without a second marker",
+            regions=(replace(lines[1].regions[0], top=146, bottom=155),),
+        )
+        lines = (lines[0], lines[1], wrapped, *lines[2:])
+    elif case == "inline":
+        lines = (replace(lines[0], text="Release 1.2 includes a. and b. as inline references."),)
+    elif case == "duplicate":
+        duplicate = replace(lines[2], regions=(replace(lines[2].regions[0], top=180, bottom=189),))
+        lines = (*lines[:3], duplicate, *lines[3:])
+    else:
+        lines = (*lines[:-1], replace(lines[-1], text="4. Approval"))
+    merged = _merge_source_lines(lines[0], lines, native_marker=case == "wrapped")
+    assert docling_pdf_parser._restore_source_list_items((merged,), {1: lines}, frozenset()) == (
+        merged,
+    )

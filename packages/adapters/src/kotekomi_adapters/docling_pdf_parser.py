@@ -84,6 +84,8 @@ HASH_ID_LENGTH = 24
 # pdfinfo -box rounds to hundredths of a point. Allow half one display unit.
 PAGE_GEOMETRY_TOLERANCE_POINTS = 0.005
 COLUMN_START_SEPARATION_FRACTION = 0.15
+LIST_INDENT_TOLERANCE_POINTS = 1.0
+_ORDERED_LIST_PREFIX = re.compile(r"([1-9][0-9]{0,2}|[a-z])\.[ \t]+(?=\S)")
 
 
 @dataclass(frozen=True)
@@ -461,6 +463,9 @@ class DoclingPdfParser(PdfDocumentParser):
                     getattr(conversion.input._backend, "source_line_pages", {}),
                 )
                 ordinary_items = _partition_source_columns(
+                    ordinary_items, source_lines, table_member_keys
+                )
+                ordinary_items = _restore_source_list_items(
                     ordinary_items, source_lines, table_member_keys
                 )
                 ordinary_items = _restore_table_unit_lines(
@@ -1121,7 +1126,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v13",
+        "layout_contract_version": "canonical_pdf_layout_v14",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -3303,7 +3308,7 @@ def _canonical_layout_records(
             list_stack.clear()
         elif item.node_type == "list_item":
             item_left = min(region.left for region in item.regions)
-            while list_stack and item_left <= list_stack[-1][0] + 1.0:
+            while list_stack and item_left <= list_stack[-1][0] + LIST_INDENT_TOLERANCE_POINTS:
                 list_stack.pop()
             parent_id = (
                 list_stack[-1][1]
@@ -3759,7 +3764,7 @@ def _source_line_pattern(text: str) -> re.Pattern[str]:
 def _unique_source_span(
     item: _LayoutItem, pattern: re.Pattern[str], region: _LayoutRegion
 ) -> tuple[int, int, _LayoutRegion] | None:
-    if not _region_contains(item.regions[0], region):
+    if not any(_region_contains(outer, region) for outer in item.regions):
         return None
     matches = tuple(pattern.finditer(item.text))
     if len(matches) != 1:
@@ -3870,6 +3875,85 @@ def _partition_source_columns(
             output.append(item)
             continue
         output.extend(_partition_exact_source_spans(item, pieces))
+    return tuple(output)
+
+
+def _corroborated_list_lines(lines: tuple[_LayoutItem, ...]) -> tuple[_LayoutItem, ...]:
+    """Find numbered siblings with a corroborated alphabetic level between them."""
+    ordered = sorted(lines, key=_layout_item_visual_key)
+    markers = [
+        match[1] if (match := _ORDERED_LIST_PREFIX.match(item.text)) else None for item in ordered
+    ]
+    confirmed: set[_LayoutItem] = set()
+    for start, (first, number) in enumerate(zip(ordered, markers, strict=True)):
+        if number is None or not number.isdecimal():
+            continue
+        (outer,) = first.regions
+        previous_bottom = outer.bottom
+        letters_by_indent: dict[float, str] = {}
+        nested_siblings = False
+        for end in range(start + 1, len(ordered)):
+            (region,) = ordered[end].regions
+            marker = markers[end]
+            indent = region.left - outer.left
+            if (
+                marker is None
+                or region.top < previous_bottom
+                or indent < -LIST_INDENT_TOLERANCE_POINTS
+                or indent > outer.page_width * COLUMN_START_SEPARATION_FRACTION
+            ):
+                break
+            if indent <= LIST_INDENT_TOLERANCE_POINTS:
+                if nested_siblings and marker == str(int(number) + 1):
+                    confirmed.update(ordered[start : end + 1])
+                break
+            previous_bottom = region.bottom
+            if marker.isalpha():
+                key = round(region.left, 2)
+                previous = letters_by_indent.get(key)
+                nested_siblings |= previous is not None and ord(marker) == ord(previous) + 1
+                letters_by_indent[key] = marker
+    return tuple(item for item in ordered if item in confirmed)
+
+
+def _restore_source_list_items(
+    items: tuple[_LayoutItem, ...],
+    source_lines: dict[int, tuple[_LayoutItem, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    evidence = {
+        page: tuple(
+            (_source_line_pattern(line.text), line.regions[0])
+            for line in _corroborated_list_lines(lines)
+        )
+        for page, lines in source_lines.items()
+    }
+    output: list[_LayoutItem] = []
+    for item in items:
+        pages = {region.page_number for region in item.regions}
+        if (
+            item.node_type not in {"paragraph", "list_item"}
+            or len(pages) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (page,) = pages
+        if not (page_evidence := evidence.get(page)):
+            output.append(item)
+            continue
+        # A partial native list item may store its first marker outside the body.
+        rendered = replace(item, text=_rendered_layout_item_text(item), marker=None)
+        spans = [
+            span
+            for pattern, region in page_evidence
+            if (span := _unique_source_span(rendered, pattern, region)) is not None
+        ]
+        parts = _partition_exact_source_spans(rendered, spans)
+        if parts[0] is rendered or (len(parts) == 1 and item.node_type == "list_item"):
+            output.append(item)
+        else:
+            output.extend(replace(part, node_type="list_item") for part in parts)
     return tuple(output)
 
 
