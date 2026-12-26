@@ -4778,6 +4778,11 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             if packet.reporting_carrier is not None
             else {}
         ),
+        **(
+            {"reporting_origin_evidence": packet.reporting_origin_evidence.model_dump(mode="json")}
+            if packet.reporting_origin_evidence is not None
+            else {}
+        ),
         "existing_review_id": packet.existing_review_id,
         "evidence": {
             "mention_evidence_target_id": packet.evidence_target_id,

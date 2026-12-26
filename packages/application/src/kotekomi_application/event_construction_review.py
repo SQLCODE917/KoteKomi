@@ -42,10 +42,24 @@ from kotekomi_application.decontextualization_composition import (
 from kotekomi_application.event_entity_connections import (
     EventEntityCandidateSelection,
     EventEntityDenotationRule,
+    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.evidence_targets import ensure_evidence_target
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_document_references import ReferenceSpan
-from kotekomi_application.hybrid_event_semantics import EventScopePrerequisite
+from kotekomi_application.hybrid_event_semantics import (
+    EventScopePrerequisite,
+    SourceGroundedEventDraft,
+)
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_mention_boundary_adjudication import (
+    effective_mention_candidate_ids,
+)
+from kotekomi_application.hybrid_mention_interpretation import (
+    DiscourseRole,
+    HybridExtractionPreview,
+    Referentiality,
+)
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
     IdentityOccurrenceProposalInput,
@@ -57,6 +71,10 @@ from kotekomi_application.multiword_predicates import reviewed_action_span
 from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_scope_split import (
+    TriggerScopeSourceRange,
+    inspect_fronted_reporting_scope,
+)
 
 if TYPE_CHECKING:
     from kotekomi_application.ingestion_inspection import ParagraphInput
@@ -164,6 +182,120 @@ class GovernedActionEvidence(BaseModel):
     )
 
 
+class ReportingOriginEvidence(BaseModel):
+    """Source-owned origin and governed wording, explicitly not a reporter identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    split_id: str
+    source_segment_id: str
+    source_text_sha256: str
+    linguistic_trace_id: str
+    support_evidence_target_id: str
+    mention_candidate_id: str
+    mention_interpretation_id: str
+    identity_status: Literal["unverified"] = "unverified"
+    origin: SourceRange
+    carrier: SourceRange
+    governed_clause: SourceRange
+    support: SourceRange
+
+
+def source_bound_reporting_origin(
+    *,
+    draft: SourceGroundedEventDraft,
+    support_evidence_target_id: str,
+    support: SourceRange,
+    carrier: SourceRange,
+    triggers: HybridEventTriggerPreview,
+    mentions: HybridExtractionPreview,
+) -> ReportingOriginEvidence | None:
+    """Bind the read-only origin witness to its existing HP1 and HP4 records."""
+    if (
+        triggers.mention_preview_id != mentions.id
+        or not support.start <= carrier.start < carrier.end <= support.end
+        or support.text[carrier.start - support.start : carrier.end - support.start] != carrier.text
+    ):
+        return None
+    traces = [
+        trace
+        for trace in triggers.traces
+        if trace.stage_id == "linguistic_analysis"
+        and trace.source_segment_id == draft.source_segment_id
+        and trace.status is ExtractionStageStatus.COMPLETED
+    ]
+    trigger = next((item for item in triggers.triggers if item.id == draft.trigger_id), None)
+    if len(traces) != 1 or trigger is None:
+        return None
+    parsed = event_entity_linguistic_evidence_from_trace(traces[0], source_text=support.text)
+    split = inspect_fronted_reporting_scope(
+        source_text=support.text,
+        trigger=trigger,
+        event=draft,
+        linguistic_evidence=parsed,
+        expected_carrier=SourceRange(
+            start=carrier.start - support.start,
+            end=carrier.end - support.start,
+            text=carrier.text,
+        ),
+    )
+    if split is None:
+        return None
+    origin, reported, clause = (
+        split.reporting_origin,
+        split.reporting_carrier,
+        split.governed_complement,
+    )
+    if origin is None or reported is None or clause is None:
+        return None
+    eligible = effective_mention_candidate_ids(
+        mentions.boundary_decisions, mentions.boundary_adjudications
+    )
+    candidates = [
+        item
+        for item in mentions.candidates
+        if item.id in eligible
+        and item.source_segment_id == split.source_segment_id
+        and item.source_text_sha256 == split.source_text_sha256
+        and (item.start, item.end, item.text) == (origin.start, origin.end, origin.text)
+    ]
+    if len(candidates) != 1:
+        return None
+    (candidate,) = candidates
+    interpretations = [
+        item
+        for item in mentions.interpretations
+        if item.candidate_id == candidate.id and item.support_segment_id == split.source_segment_id
+    ]
+    if len(interpretations) != 1:
+        return None
+    (interpretation,) = interpretations
+    if (
+        interpretation.discourse_role is not DiscourseRole.ORIGIN
+        or interpretation.referentiality is not Referentiality.SPECIFIC_ENTITY
+    ):
+        return None
+
+    def paragraph_range(span: TriggerScopeSourceRange) -> SourceRange:
+        return SourceRange(
+            start=support.start + span.start, end=support.start + span.end, text=span.text
+        )
+
+    return ReportingOriginEvidence(
+        split_id=split.id,
+        source_segment_id=split.source_segment_id,
+        source_text_sha256=split.source_text_sha256,
+        linguistic_trace_id=parsed.trace_id,
+        support_evidence_target_id=support_evidence_target_id,
+        mention_candidate_id=candidate.id,
+        mention_interpretation_id=interpretation.id,
+        origin=paragraph_range(origin),
+        carrier=carrier,
+        governed_clause=paragraph_range(clause),
+        support=support,
+    )
+
+
 @dataclass(frozen=True)
 class EventReviewPacket:
     """One Event's review packet assembled from stored ingestion records."""
@@ -216,6 +348,7 @@ class EventReviewPacket:
     scope_prerequisite: EventScopePrerequisite | None = None
     governed_action_evidence: GovernedActionEvidence | None = None
     reporting_carrier: SourceRange | None = None
+    reporting_origin_evidence: ReportingOriginEvidence | None = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -380,6 +513,36 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
             raise EventConstructionReviewError(
                 "The reporting carrier must precede its Event and remain unresolved."
             )
+    if packet.reporting_origin_evidence is not None:
+        reporting = packet.reporting_origin_evidence
+        origin, carrier, clause, support = (
+            reporting.origin,
+            reporting.carrier,
+            reporting.governed_clause,
+            reporting.support,
+        )
+        if (
+            carrier != packet.reporting_carrier
+            or packet.required_decisions
+            or packet.existing_review_id is not None
+            or packet.hold_reason != "attribution_unresolved"
+            or hashlib.sha256(support.text.encode()).hexdigest() != reporting.source_text_sha256
+            or not (
+                support.start
+                <= carrier.start
+                <= origin.start
+                < origin.end
+                <= carrier.end
+                <= clause.start
+                <= packet.trigger_start
+                < packet.trigger_end
+                <= clause.end
+                <= support.end
+            )
+        ):
+            raise EventConstructionReviewError("Reporting origin evidence differs from its Event.")
+        for span in (origin, carrier, clause, support):
+            _check_span(packet, span.start, span.end, span.text)
     if packet.governed_action_evidence is not None:
         evidence = packet.governed_action_evidence
         scope = packet.scope_prerequisite
