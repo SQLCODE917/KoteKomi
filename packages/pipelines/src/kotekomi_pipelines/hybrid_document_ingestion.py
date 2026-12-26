@@ -166,6 +166,7 @@ from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
 )
+from kotekomi_application.ingestion_runs import IngestionRunClock
 from kotekomi_application.linguistic_analysis import (
     LinguisticAnalysis,
     LinguisticAnalysisInput,
@@ -564,6 +565,7 @@ def run_hybrid_document_ingestion(
     input: HybridDocumentIngestionInput,
     config: PipelineConfig,
     archive: LocalArchiveStore,
+    clock: IngestionRunClock,
     progress: Callable[[HybridParagraphProgress], None] | None = None,
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     model_run_id_factory: ModelRunIdFactory,
@@ -701,7 +703,7 @@ def run_hybrid_document_ingestion(
                         if reused_count == total
                         else IngestionChangeSetOrigin.EXECUTED
                     ),
-                    closed_at=datetime.now(UTC),
+                    closed_at=clock.now(),
                 ),
                 ledger=ledger,
                 archive=archive,

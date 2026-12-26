@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Protocol
 
 from kotekomi_domain import (
@@ -13,6 +15,8 @@ from kotekomi_domain import (
     IngestionRun,
     IngestionRunStatus,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class IngestionRunClock(Protocol):
@@ -35,8 +39,24 @@ class IngestionRunTransitionConflict(ValueError):
 
 
 class UtcIngestionRunClock:
+    """Use one wall-clock origin and monotonic timer for an in-process ingestion."""
+
+    def __init__(self) -> None:
+        self._origin: tuple[datetime, float] | None = None
+
     def now(self) -> datetime:
-        return datetime.now(UTC)
+        observed_at = datetime.now(UTC)
+        origin = self._origin
+        if origin is None:
+            self._origin = (observed_at, monotonic())
+        elif observed_at < origin[0]:
+            started_at, monotonic_started = origin
+            LOGGER.warning(
+                "IngestionRun wall clock moved backwards. "
+                "Completion time uses monotonic elapsed time."
+            )
+            return started_at + timedelta(seconds=monotonic() - monotonic_started)
+        return observed_at
 
 
 class Uuid4IngestionRunIdFactory:

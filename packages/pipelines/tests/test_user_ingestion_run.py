@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from io import StringIO
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -42,6 +42,7 @@ from kotekomi_application import (
     hybrid_event_semantics_preview_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
+    ingestion_runs,
 )
 from kotekomi_application.context_planning import load_context_manifest
 from kotekomi_application.extraction_stage_trace import (
@@ -78,6 +79,7 @@ from kotekomi_domain import (
     ModelRunStatus,
 )
 from kotekomi_domain.models import JsonValue
+from kotekomi_pipelines import hybrid_document_ingestion
 from kotekomi_pipelines.cli import main
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
@@ -695,6 +697,111 @@ def test_user_ingest_reuses_the_committed_markdown_revision_parent(
         assert {edge.id: edge for edge in ledger.list_document_revision_relations()} == {
             edge.id: edge for edge in (*relations, wrong_parent)
         }
+
+
+@pytest.mark.parametrize(
+    ("closure_failure", "terminal_failure", "clock_reversal"),
+    [(True, True, False), (True, False, False), (True, False, True), (False, False, True)],
+    ids=["double-fault", "closure-fault", "closure-fault-with-skew", "closure-with-skew"],
+)
+def test_user_ingest_preserves_revision_and_truthful_terminal_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    closure_failure: bool,
+    terminal_failure: bool,
+    clock_reversal: bool,
+) -> None:
+    config = write_fixture_ingestion_config(tmp_path)
+    source = tmp_path / "versions.md"
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    command = ["--config", str(config), "ingest", str(source), "--url", SOURCE_URL]
+    source.write_text("# Versions\n\nVersion 1.\n")
+    assert main(command) == 0
+    first_output = capsys.readouterr()
+    previous_id = first_output.out.splitlines()[0].removeprefix("Ingestion run: ")
+
+    with sqlite3.connect(ledger_path) as connection:
+        if closure_failure:
+            connection.execute(
+                """
+                CREATE TRIGGER force_analysis_failure BEFORE INSERT ON analysis_runs
+                BEGIN SELECT RAISE(ABORT, '/private/analysis-detail'); END
+                """
+            )
+        if terminal_failure:
+            connection.execute(
+                """
+                CREATE TRIGGER force_terminal_failure BEFORE UPDATE ON ingestion_runs
+                WHEN NEW.status = 'error'
+                BEGIN SELECT RAISE(ABORT, '/private/terminal-detail'); END
+                """
+            )
+    if clock_reversal:
+        started_at = datetime.now(UTC)
+        rolled_back_at = started_at - timedelta(milliseconds=60)
+        observed_times = iter((started_at,))
+
+        class StepWallClock:
+            @staticmethod
+            def now(_zone: tzinfo) -> datetime:
+                return next(observed_times, rolled_back_at)
+
+        monkeypatch.setattr(ingestion_runs, "datetime", StepWallClock)
+        monkeypatch.setattr(hybrid_document_ingestion, "datetime", StepWallClock)
+
+    source.write_text("# Versions\n\nVersion 2.\n")
+    assert main(command) == int(closure_failure)
+    output = capsys.readouterr()
+    assert "/private/" not in output.err
+    second_id = output.out.splitlines()[0].removeprefix("Ingestion run: ")
+
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        previous = ledger.get_ingestion_run(previous_id)
+        second = ledger.get_ingestion_run(second_id)
+        assert previous is not None and second is not None
+        assert len(ledger.list_ingestion_runs()) == 2
+        (relation,) = ledger.list_document_revision_relations()
+        assert len(ledger.list_document_representations()) == 2
+        assert relation.earlier_document_id == previous.document_id
+        assert ledger.get_document(relation.later_document_id) is not None
+        assert previous.status is IngestionRunStatus.CAPTURED
+        assert previous.analysis_run_id is not None
+        if not closure_failure:
+            assert second.analysis_run_id is not None
+            assert second.ingestion_change_set_id is not None
+            analysis = ledger.get_analysis_run(second.analysis_run_id)
+            change_set = ledger.get_ingestion_change_set(second.ingestion_change_set_id)
+            assert analysis is not None and change_set is not None
+            assert second.completed_at == analysis.completed_at == change_set.closed_at
+            assert second.status is IngestionRunStatus.CAPTURED
+            assert "[CAPTURED]" in output.out
+            assert output.err == ""
+
+    if closure_failure:
+        assert "Extraction:" not in output.out
+        assert "[CAPTURED]" not in output.out
+        assert second.analysis_run_id is None
+        assert second.ingestion_change_set_id is None
+        diagnostics = ["Automatic extraction could not complete (IntegrityError)."]
+        if terminal_failure:
+            diagnostics.append(
+                "Unable to persist the ingestion failure (IntegrityError). "
+                "The run may still be recorded as running."
+            )
+            assert second.status is IngestionRunStatus.RUNNING
+            assert second.failure_code is None
+            assert second.completed_at is None
+        else:
+            assert second.status is IngestionRunStatus.ERROR
+            assert second.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+        assert output.err.splitlines() == diagnostics
+    if not terminal_failure:
+        assert second.document_id == relation.later_document_id
+        assert second.completed_at is not None
+        assert second.completed_at >= second.started_at
+        if clock_reversal:
+            assert second.completed_at > second.started_at
 
 
 def test_user_ingest_accepts_project_pdf_and_text_files(
