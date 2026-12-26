@@ -370,6 +370,7 @@ def test_source_local_actor_review_preserves_the_independent_additive_clause(
     assert journey.ledger.read_bytes() == before
     selected = _fresh_review_cli(journey, "decide", *choice, *option_args)
     assert selected.returncode == 0, selected.stderr
+    assert json.loads(selected.stdout)["source_subject_option_id"] == option.id
     reviewed_bytes = journey.ledger.read_bytes()
     repeated = _fresh_review_cli(journey, "decide", *choice, *option_args)
     assert repeated.returncode == 0 and repeated.stdout == selected.stdout

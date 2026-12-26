@@ -4,7 +4,6 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
 
 import kotekomi_pipelines.cli as cli
@@ -427,21 +426,38 @@ def test_review_decide_classification_preserves_valid_command_arguments(
         decision: Callable[[EventReviewPacket], event_review_workflow.ReviewDecision],
         now: datetime,
     ) -> EventConstructionReview:
-        selected = decision(_review_decide_packet())
+        packet = _review_decide_packet()
+        selected = decision(packet)
         assert isinstance(selected, EventConstructionDecisionInput)
         captured.append((ingestion_run_id, event_id, selected))
-        return cast(
-            EventConstructionReview,
-            SimpleNamespace(
-                id="ecr_fixture",
-                event_id=event_id,
-                subject_identity_id="act_fixture",
-                predicate=selected.predicate,
-                predicate_phrase=None,
-                reviewed_object_title_id=selected.object_title_choice_id,
-                recipient=None,
-                evidence_target_id="evt_fixture",
-            ),
+        return EventConstructionReview(
+            id="ecr_fixture",
+            event_id=event_id,
+            ingestion_run_id=ingestion_run_id,
+            paragraph_node_id=packet.paragraph_node_id,
+            representation_id=packet.representation_id,
+            text_view_id=packet.text_view_id,
+            source_text_sha256=packet.source_text_sha256,
+            token_artifact_sha256=packet.token_artifact_sha256,
+            source_id=packet.source_id,
+            document_id=packet.document_id,
+            evidence_target_id="etg_fixture",
+            statement_evidence_target_id="etg_statement_fixture",
+            identity_occurrence_id="ioc_fixture",
+            subject_identity_id="act_fixture",
+            subject_identity_kind=selected.identity_kind,
+            predicate=selected.predicate,
+            assertion_type=selected.assertion_type,
+            source_authority=selected.source_authority,
+            attribution_basis=selected.attribution_basis,
+            reviewer=selected.reviewer,
+            reviewed_subject_reference_id=selected.subject_reference_choice_id,
+            reviewed_object_title_id=selected.object_title_choice_id,
+            source_subject_option_id=selected.source_subject_option_id,
+            decision_sha256=packet.source_text_sha256,
+            provenance_activity_id="prv_fixture",
+            created_at=now,
+            updated_at=now,
         )
 
     def fake_config(**_: object) -> PipelineConfig:
@@ -468,8 +484,13 @@ def test_review_decide_classification_preserves_valid_command_arguments(
     assert decision.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
     assert decision.reviewer == "analyst"
     payload = json.loads(capsys.readouterr().out)
-    assert payload["review_id"] == "ecr_fixture"
-    assert "reviewed_object_title_id" not in payload
+    assert payload == {
+        "review_id": "ecr_fixture",
+        "event_id": "sge_fixture",
+        "subject_identity_id": "act_fixture",
+        "evidence_target_id": "etg_fixture",
+        "predicate": "criticized",
+    }
 
     choice = "a" * 64
     assert main([*_review_decide_arguments(), "--object-title-choice", choice]) == 0
