@@ -118,7 +118,7 @@ from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
 from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
-from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
+from kotekomi_application.trigger_time_qualifier import TriggerArguments, derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
     EventConstructionReview,
@@ -552,24 +552,32 @@ def _build_event_review_packet(
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
     relative_time_clause_head_id: str | None = None
+    time_qualifier = None
+    partners = None
+    reporting_arguments: TriggerArguments | None = None
     try:
         arguments = derive_trigger_arguments(
             review_recipient=not context.covered_by_nominal,
             exact_arguments=inventory.exact_arguments,
+            inspect_reporting_carrier=context.argument_span
+            == (event.trigger_span.start, event.trigger_span.end),
             event_id=event_id,
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_head_start=start_head,
             trigger_head_end=end_head,
         )
-        if isinstance(arguments.bound, RecipientArguments):
-            recipient = arguments.bound
-        time_qualifier = arguments.time
-        relative_time_clause_head_id = arguments.relative_time_clause_head_id
-        partners = arguments.partners
+        if arguments.reporting_carrier is not None:
+            # Reporting evidence can explain the hold, but cannot supply reviewed arguments.
+            reporting_arguments = arguments
+            time_hold = "unsupported_time_place"
+        else:
+            if isinstance(arguments.bound, RecipientArguments):
+                recipient = arguments.bound
+            time_qualifier = arguments.time
+            relative_time_clause_head_id = arguments.relative_time_clause_head_id
+            partners = arguments.partners
     except TriggerTimeUnsupported:
-        partners = None
-        time_qualifier = None
         time_hold = "unsupported_time_place"
     time_range = time_qualifier.exact_range if time_qualifier is not None else None
     object_completion = None
@@ -854,33 +862,18 @@ def _build_event_review_packet(
             packet,
             quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
         )
-    return _with_reporting_carrier(packet, context)
+    return _with_reporting_carrier(packet, reporting_arguments)
 
 
 def _with_reporting_carrier(
-    packet: EventReviewPacket, context: _EventReviewContext
+    packet: EventReviewPacket, arguments: TriggerArguments | None
 ) -> EventReviewPacket:
     """Expose an exact outlet and preserve the unresolved attribution prerequisite."""
     if (
-        packet.existing_review_id is not None
+        arguments is None
+        or packet.existing_review_id is not None
         or packet.hold_reason != "unsupported_time_place"
-        or context.argument_span != (packet.trigger_start, packet.trigger_end)
     ):
-        return packet
-    try:
-        arguments = derive_trigger_arguments(
-            review_recipient=not context.covered_by_nominal,
-            exact_arguments=context.inventory.exact_arguments,
-            inspect_reporting_carrier=True,
-            event_id=packet.event_id,
-            source_text=packet.source_text,
-            tokens=context.artifact.tokens,
-            trigger_head_start=packet.trigger_start,
-            trigger_head_end=packet.trigger_end,
-        )
-    except TriggerTimeUnsupported:
-        return packet
-    if arguments.reporting_carrier is None:
         return packet
 
     time = arguments.time.exact_range if arguments.time is not None else None

@@ -153,7 +153,7 @@ def _synthetic_time(
 
 
 @pytest.mark.parametrize(
-    "case", ("modal", "date", "place", "wrong_attachment", "wrong_marker", "competing", "default")
+    "case", ("modal", "date", "place", "wrong_attachment", "wrong_marker", "competing")
 )
 def test_reported_origin_does_not_supply_time_place_or_identity(case: str) -> None:
     marker = "Referring" if case == "wrong_marker" else "According"
@@ -203,21 +203,24 @@ def test_reported_origin_does_not_supply_time_place_or_identity(case: str) -> No
     )
     head = next(token for token in tokens if token.text == "object")
 
-    def derive():
+    def derive(*, inspect_reporting_carrier: bool):
         return derive_trigger_arguments(
             event_id="sge_test",
             source_text=text,
             tokens=tokens,
             trigger_head_start=head.start,
             trigger_head_end=head.end,
-            inspect_reporting_carrier=case != "default",
+            inspect_reporting_carrier=inspect_reporting_carrier,
         )
 
-    if case in {"place", "wrong_marker", "competing", "default"}:
+    if case != "wrong_attachment":
         with pytest.raises(TriggerTimeUnsupported):
-            derive()
+            derive(inspect_reporting_carrier=False)
+    if case in {"place", "wrong_marker", "competing"}:
+        with pytest.raises(TriggerTimeUnsupported):
+            derive(inspect_reporting_carrier=True)
         return
-    arguments = derive()
+    arguments = derive(inspect_reporting_carrier=True)
     if case == "wrong_attachment":
         assert arguments.reporting_carrier is None and arguments.time is None
         return

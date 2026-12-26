@@ -179,7 +179,7 @@ def derive_trigger_arguments(
     trigger_head_start: int,
     trigger_head_end: int,
 ) -> TriggerArguments:
-    """Classify direct obliques before interpreting any of them as time."""
+    """Classify direct obliques, optionally recovering reporting evidence after a time hold."""
     if not 0 <= trigger_head_start < trigger_head_end <= len(source_text):
         raise ValueError("Trigger coordinates are outside the source text.")
     for token in tokens:
@@ -263,8 +263,32 @@ def derive_trigger_arguments(
             or (clauses and child.dependency_relation == "obl:unmarked")
         )
     ]
-    reporting_carrier = None
-    if inspect_reporting_carrier:
+    relative = _leading_relative_time_clause(source_text, head, tokens, children)
+
+    def resolve(reporting_carrier: SourceRange | None = None) -> TriggerArguments:
+        if relative is not None and adjuncts:
+            raise TriggerTimeUnsupported("The trigger has competing time attachments.")
+        if len(adjuncts) > 1:
+            raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
+        clause_id = None
+        time = None
+        if relative is not None:
+            clause_id, time_range = relative
+            time = TriggerTimeQualifier(event_id=event_id, exact_range=time_range)
+        elif adjuncts:
+            time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
+        return TriggerArguments(
+            time=time,
+            relative_time_clause_head_id=clause_id,
+            reporting_carrier=reporting_carrier,
+            partners=partners,
+        )
+
+    try:
+        return resolve()
+    except TriggerTimeUnsupported:
+        if not inspect_reporting_carrier:
+            raise
         reporting = fronted_reporting_carrier(
             source_text,
             head,
@@ -272,26 +296,11 @@ def derive_trigger_arguments(
             children,
             tuple(token for token in tokens if token.sentence_id == head.sentence_id),
         )
-        if reporting is not None:
-            outlet, reporting_carrier = reporting
-            adjuncts.remove(outlet)
-    relative = _leading_relative_time_clause(source_text, head, tokens, children)
-    if relative is not None:
-        if adjuncts:
-            raise TriggerTimeUnsupported("The trigger has competing time attachments.")
-        clause_id, time_range = relative
-        return TriggerArguments(
-            time=TriggerTimeQualifier(event_id=event_id, exact_range=time_range),
-            relative_time_clause_head_id=clause_id,
-            reporting_carrier=reporting_carrier,
-            partners=partners,
-        )
-    if not adjuncts:
-        return TriggerArguments(partners=partners, reporting_carrier=reporting_carrier)
-    if len(adjuncts) > 1:
-        raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
-    time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
-    return TriggerArguments(time=time, partners=partners, reporting_carrier=reporting_carrier)
+        if reporting is None:
+            raise
+        outlet, reporting_carrier = reporting
+        adjuncts.remove(outlet)
+        return resolve(reporting_carrier)
 
 
 def _leading_relative_time_clause(
