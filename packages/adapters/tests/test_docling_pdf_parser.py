@@ -356,14 +356,14 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     assert abs(left.top - contact.top) < 0.005
 
 
-@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
+@pytest.mark.parametrize("native_layout", ["unmodified", "merged", "ambiguous"])
 def test_tagged_release_trailing_paragraphs_keep_source_regions(
-    monkeypatch: pytest.MonkeyPatch, ambiguous: bool
+    monkeypatch: pytest.MonkeyPatch, native_layout: str
 ) -> None:
     if run_pdf_test_in_subprocess(
         __file__,
         test_tagged_release_trailing_paragraphs_keep_source_regions,
-        parameter="ambiguous" if ambiguous else "complete",
+        parameter=native_layout,
     ):
         return
 
@@ -393,7 +393,7 @@ def test_tagged_release_trailing_paragraphs_keep_source_regions(
             },
         )
         hosted_lines = tuple(lines[text] for text in surfaces)
-        if ambiguous:
+        if native_layout == "ambiguous":
             hosted_lines += (lines[separator],)
         merged = merge_source_lines(selected[0], hosted_lines)
         injected.append(merged.text)
@@ -402,7 +402,8 @@ def test_tagged_release_trailing_paragraphs_keep_source_regions(
         )
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
-    monkeypatch.setattr(parser, "_partition_source_columns", merge_trailing_content)
+    if native_layout != "unmodified":
+        monkeypatch.setattr(parser, "_partition_source_columns", merge_trailing_content)
     raw = FIXTURE_PDF.read_bytes()
     parsed = DoclingPdfParser(DoclingPdfParserConfig()).parse(
         PdfParseInput(
@@ -425,14 +426,25 @@ def test_tagged_release_trailing_paragraphs_keep_source_regions(
         for node in bundle.nodes
         if node.text_view_id == logical.id and node.node_type == "paragraph"
     }
-    (combined,) = injected
+    assert len(injected) == int(native_layout != "unmodified")
     wrapped_text = " ".join(wrapped)
-    if ambiguous:
-        assert combined in paragraphs
+    if native_layout == "ambiguous":
+        assert injected[0] in paragraphs
         assert separator not in paragraphs and wrapped_text not in paragraphs
         return
 
-    assert combined not in paragraphs
+    assert f"{separator} {wrapped_text}" not in paragraphs
+    marker_node, body_node = paragraphs[separator], paragraphs[wrapped_text]
+    assert marker_node.order_index + 1 == body_node.order_index
+    assert logical.text[marker_node.start_char : body_node.end_char] == (
+        f"{separator}\n{wrapped_text}"
+    )
+    assert any(
+        edge.edge_type == "reading_order"
+        and edge.from_node_id == marker_node.id
+        and edge.to_node_id == body_node.id
+        for edge in bundle.edges
+    )
     regions = {region.id: region for region in bundle.source_regions}
     (marker_id,) = paragraphs[separator].source_region_ids
     (wrapped_id,) = paragraphs[wrapped_text].source_region_ids

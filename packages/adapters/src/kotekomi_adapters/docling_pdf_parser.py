@@ -136,6 +136,7 @@ class _LayoutItem:
     source_item_key: str | None = None
     source_heading_parent_key: str | None = None
     source_page_header: bool = False
+    reading_column_left: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1131,7 +1132,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v15",
+        "layout_contract_version": "canonical_pdf_layout_v16",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -2302,11 +2303,17 @@ def _order_column_segment(
 ) -> tuple[_LayoutItem, ...]:
     if len(items) < 2:
         return items
-    by_left = sorted(items, key=lambda item: item.regions[0].left)
+
+    def column_start(item: _LayoutItem) -> float:
+        return (
+            item.regions[0].left if item.reading_column_left is None else item.reading_column_left
+        )
+
+    by_left = sorted(items, key=column_start)
     columns: list[list[_LayoutItem]] = []
     threshold = page_width * COLUMN_START_SEPARATION_FRACTION
     for item in by_left:
-        if not columns or item.regions[0].left - columns[-1][-1].regions[0].left > threshold:
+        if not columns or column_start(item) - column_start(columns[-1][-1]) > threshold:
             columns.append([item])
         else:
             columns[-1].append(item)
@@ -3778,6 +3785,7 @@ def _partition_tagged_separator(
     """Separate a tagged marker paragraph from its independently tagged prose."""
     source_paragraphs = _tagged_block_patterns(items, paragraphs_by_page)
     output: list[_LayoutItem] = []
+    owners: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in items:
         if (
             item.node_type != "paragraph"
@@ -3787,19 +3795,49 @@ def _partition_tagged_separator(
             output.append(item)
             continue
         (outer,) = item.regions
+        page = outer.page_number
         matches = [
-            span
-            for _, pattern, region in source_paragraphs.get(outer.page_number, ())
+            (block_id, span)
+            for block_id, pattern, region in source_paragraphs.get(page, ())
             if (span := _unique_source_span(item, pattern, region)) is not None
         ]
-        if len(matches) == 2:
-            first, second = sorted(matches, key=lambda match: match[2].top)
+        if len(matches) == 1:
+            block_id, (start, end, _) = matches[0]
+            if not (item.text[:start] + item.text[end:]).strip():
+                owners[page, block_id].append(len(output))
+        elif len(matches) == 2:
+            spans = [span for _, span in matches]
+            first, second = sorted(spans, key=lambda span: span[2].top)
             if first[2].bottom < second[2].top and _has_semantic_heading_text(
                 item.text[first[0] : first[1]]
             ) != _has_semantic_heading_text(item.text[second[0] : second[1]]):
-                output.extend(_partition_exact_source_spans(item, matches))
-                continue
+                parts = _partition_exact_source_spans(item, spans)
+                if len(parts) == 2:
+                    for offset, (block_id, _) in enumerate(
+                        sorted(matches, key=lambda match: match[1][0])
+                    ):
+                        owners[page, block_id].append(len(output) + offset)
+                    output.extend(parts)
+                    continue
         output.append(item)
+
+    # Consecutive tagged paragraphs establish which prose owns a centered separator.
+    # Share its reading column while retaining both exact source boxes.
+    for page, tagged in source_paragraphs.items():
+        for (before, _, above), (after, _, below) in pairwise(tagged):
+            marker_indices = owners.get((page, before), ())
+            body_indices = owners.get((page, after), ())
+            if len(marker_indices) != 1 or len(body_indices) != 1:
+                continue
+            (marker_index,), (body_index,) = marker_indices, body_indices
+            marker, body = output[marker_index], output[body_index]
+            if (
+                below.left <= above.left < above.right <= below.right
+                and 0 < below.top - above.bottom <= above.bottom - above.top
+                and not _has_semantic_heading_text(marker.text)
+                and _has_semantic_heading_text(body.text)
+            ):
+                output[marker_index] = replace(marker, reading_column_left=body.regions[0].left)
     return tuple(output)
 
 
