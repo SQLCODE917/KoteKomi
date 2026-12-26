@@ -1,17 +1,21 @@
 # pyright: reportPrivateUsage=false
 
+from __future__ import annotations
+
 import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+import pytest
 from kotekomi_adapters import (
     DoclingPdfParser,
     DoclingPdfParserConfig,
     LocalArchiveStore,
     SQLiteLedgerInitializer,
+    docling_pdf_parser,
     sqlite_ledger_transaction,
 )
 from kotekomi_adapters.docling_pdf_parser import (
@@ -44,6 +48,10 @@ from kotekomi_domain import (
 )
 
 from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_subprocess import run_pdf_test_in_subprocess
+
+if TYPE_CHECKING:
+    from docling_core.types.doc.document import DoclingDocument
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
 PDF_PATH = FIXTURE_ROOT / "layout" / "adversarial_columns_hierarchy_v1.pdf"
@@ -255,9 +263,64 @@ def test_canonical_layout_uses_docling_heading_parent_over_visual_reordering() -
     assert docket.section_path == ("Document title", "Appeal case")
 
 
+@pytest.mark.parametrize("interleaved", [False, True], ids=["native", "merged-columns"])
 def test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_stable(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interleaved: bool,
 ) -> None:
+    if interleaved and run_pdf_test_in_subprocess(
+        __file__,
+        test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_stable,
+        parameter="merged-columns",
+    ):
+        return
+    if interleaved:
+        native = docling_pdf_parser._layout_items_from_document
+        groups = (
+            (
+                "LEFT ONE begins the left narrative.",
+                "RIGHT ONE begins the right narrative.",
+                "RIGHT TWO follows right one.",
+                "LEFT TWO follows left one.",
+            ),
+            ("RIGHT THREE follows right two.", "LEFT THREE follows left two."),
+            (
+                "TWO C1 begins column two.",
+                "ONE C1 begins column one.",
+                "THREE C1 begins column three.",
+            ),
+            (
+                "THREE C2 follows three C1.",
+                "TWO C2 follows two C1.",
+                "ONE C2 follows one C1.",
+            ),
+        )
+
+        def interleave(
+            document: DoclingDocument, geometry: tuple[_PageGeometry, ...]
+        ) -> tuple[_LayoutItem, ...]:
+            items = native(document, geometry)
+            for group in groups:
+                if any(all(line in item.text for line in group) for item in items):
+                    # Hosted assembly can already exhibit this exact loss.
+                    continue
+                by_text = {item.text: item for item in items if item.text in group}
+                assert set(by_text) == set(group)
+                regions = tuple(by_text[line].regions[0] for line in group)
+                merged_region = replace(
+                    regions[0],
+                    left=min(box.left for box in regions),
+                    right=max(box.right for box in regions),
+                    top=min(box.top for box in regions),
+                    bottom=max(box.bottom for box in regions),
+                )
+                merged = replace(by_text[group[0]], text=" ".join(group), regions=(merged_region,))
+                items = (*tuple(item for item in items if item.text not in group), merged)
+            return items
+
+        monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+        monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", interleave)
     assert hashlib.sha256(RAW_PDF).hexdigest() == RAW_DIGEST
     gold = cast(dict[str, object], json.loads(GOLD_PATH.read_text(encoding="utf-8")))
     ledger_path = tmp_path / "ledger.db"
@@ -357,3 +420,34 @@ def test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_sta
         round(rotated_region.right, 3),
         round(rotated_region.bottom, 3),
     ) == (54.0, 142.102, 327.251, 152.277)
+
+
+@pytest.mark.parametrize("case", ["distinct", "wrapped", "inline", "duplicate", "uncovered"])
+def test_source_column_partition_requires_complete_unambiguous_spaced_lines(case: str) -> None:
+    left = _LayoutRegion(1, 612, 792, 54, 130, 190, 140, 0)
+    right = replace(left, left=330, right=475)
+    lower_delta = 12 if case == "wrapped" else 35
+    text = (
+        "Rainfall, adjusted—2025.",
+        "Warehouse (open): 8.",
+        "Storage remains dry." if case != "duplicate" else "Rainfall, adjusted—2025.",
+        "Supplies: 18.",
+    )
+    boxes = (
+        left,
+        right,
+        replace(left, top=left.top + lower_delta, bottom=left.bottom + lower_delta),
+        replace(right, top=right.top + lower_delta, bottom=right.bottom + lower_delta),
+    )
+    source_lines = tuple(
+        _LayoutItem(value, "paragraph", (box,)) for value, box in zip(text, boxes, strict=True)
+    )
+    if case == "inline":
+        source_lines = source_lines[:2]
+    merged = _LayoutItem(
+        " ".join(line.text for line in source_lines) + (" Unbound." if case == "uncovered" else ""),
+        "paragraph",
+        (replace(left, right=right.right, bottom=source_lines[-1].regions[0].bottom),),
+    )
+    parts = docling_pdf_parser._partition_source_columns((merged,), {1: source_lines}, frozenset())
+    assert parts == (source_lines if case == "distinct" else (merged,))

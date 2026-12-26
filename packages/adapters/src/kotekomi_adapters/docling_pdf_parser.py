@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
-from itertools import combinations
+from itertools import combinations, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -83,6 +83,7 @@ from kotekomi_domain import (
 HASH_ID_LENGTH = 24
 # pdfinfo -box rounds to hundredths of a point. Allow half one display unit.
 PAGE_GEOMETRY_TOLERANCE_POINTS = 0.005
+COLUMN_START_SEPARATION_FRACTION = 0.15
 
 
 @dataclass(frozen=True)
@@ -455,17 +456,17 @@ class DoclingPdfParser(PdfDocumentParser):
                     getattr(conversion.input._backend, "tagged_cell_pages", {}),
                     table_member_keys,
                 )
+                source_lines = _decoded_source_lines(
+                    embedded_page_geometry,
+                    getattr(conversion.input._backend, "source_line_pages", {}),
+                )
+                ordinary_items = _partition_source_columns(
+                    ordinary_items, source_lines, table_member_keys
+                )
                 ordinary_items = _restore_table_unit_lines(
                     ordinary_items,
                     table_fragments,
-                    page_geometry,
-                    {
-                        page: lines
-                        for page, lines in getattr(
-                            conversion.input._backend, "source_unit_pages", {}
-                        ).items()
-                        if page not in selected_ocr_pages
-                    },
+                    source_lines,
                     protected_item_keys=table_member_keys,
                 )
                 embedded_items = _preserve_standalone_paragraph(
@@ -1120,7 +1121,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v12",
+        "layout_contract_version": "canonical_pdf_layout_v13",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -2293,7 +2294,7 @@ def _order_column_segment(
         return items
     by_left = sorted(items, key=lambda item: item.regions[0].left)
     columns: list[list[_LayoutItem]] = []
-    threshold = page_width * 0.15
+    threshold = page_width * COLUMN_START_SEPARATION_FRACTION
     for item in by_left:
         if not columns or item.regions[0].left - columns[-1][-1].regions[0].left > threshold:
             columns.append([item])
@@ -3713,8 +3714,7 @@ def _partition_tagged_cells(
             ]
             if not boxes or len(boxes) != len(glyphs):
                 continue
-            words = "".join(mark.text for mark in ordered).split()
-            pattern = re.compile(r"(?<!\S)" + r"\s+".join(map(re.escape, words)) + r"(?!\S)")
+            pattern = _source_line_pattern("".join(mark.text for mark in ordered))
             box = replace(
                 template,
                 left=min(b.l for b in boxes),
@@ -3736,11 +3736,9 @@ def _partition_tagged_cells(
         outer = item.regions[0]
         pieces: list[tuple[str, int, int, _LayoutRegion]] = []
         for row, pattern, region in source_cells.get(outer.page_number, ()):
-            if _region_contains(outer, region):
-                matches = tuple(pattern.finditer(item.text))
-                if len(matches) == 1:
-                    (match,) = matches
-                    pieces.append((row, match.start(), match.end(), region))
+            span = _unique_source_span(item, pattern, region)
+            if span is not None:
+                pieces.append((row, *span))
         # Separate interleaved rows, while keeping adjacent content within a single row.
         if len({row for row, *_ in pieces}) < 2 or not any(
             a_row == b_row
@@ -3750,26 +3748,135 @@ def _partition_tagged_cells(
         ):
             result.append(item)
             continue
-        pieces.sort(key=lambda part: part[1])
-        cursor = 0
-        parts: list[_LayoutItem] = []
-        for _, start, end, region in pieces:
-            if start < cursor or item.text[cursor:start].strip():
-                break
-            parts.append(replace(item, text=item.text[start:end], regions=(region,)))
-            cursor = end
-        if len(parts) == len(pieces) and not item.text[cursor:].strip():
-            result.extend(parts)
-        else:
-            result.append(item)
+        result.extend(_partition_exact_source_spans(item, [part[1:] for part in pieces]))
     return tuple(result)
+
+
+def _source_line_pattern(text: str) -> re.Pattern[str]:
+    return re.compile(r"(?<!\S)" + r"\s+".join(map(re.escape, text.split())) + r"(?!\S)")
+
+
+def _unique_source_span(
+    item: _LayoutItem, pattern: re.Pattern[str], region: _LayoutRegion
+) -> tuple[int, int, _LayoutRegion] | None:
+    if not _region_contains(item.regions[0], region):
+        return None
+    matches = tuple(pattern.finditer(item.text))
+    if len(matches) != 1:
+        return None
+    (match,) = matches
+    return match.start(), match.end(), region
+
+
+def _partition_exact_source_spans(
+    item: _LayoutItem, pieces: list[tuple[int, int, _LayoutRegion]]
+) -> tuple[_LayoutItem, ...]:
+    cursor = 0
+    parts: list[_LayoutItem] = []
+    for start, end, region in sorted(pieces, key=lambda part: part[0]):
+        if start < cursor or item.text[cursor:start].strip():
+            return (item,)
+        parts.append(replace(item, text=item.text[start:end], regions=(region,)))
+        cursor = end
+    return tuple(parts) if parts and not item.text[cursor:].strip() else (item,)
+
+
+def _decoded_source_lines(
+    pages: tuple[_PageGeometry, ...], decoded: dict[int, tuple[TextCell, ...]]
+) -> dict[int, tuple[_LayoutItem, ...]]:
+    lines_by_page: dict[int, tuple[_LayoutItem, ...]] = {}
+    for page in pages:
+        try:
+            lines_by_page[page.page_number] = tuple(
+                _LayoutItem(
+                    text=line.text.strip(),
+                    node_type="paragraph",
+                    regions=(_layout_region_from_bbox(line.rect.to_bounding_box(), page),),
+                )
+                for line in decoded.get(page.page_number, ())
+                if line.text.strip()
+            )
+        except ValueError:
+            continue
+    return lines_by_page
+
+
+def _partition_source_columns(
+    items: tuple[_LayoutItem, ...],
+    lines_by_page: dict[int, tuple[_LayoutItem, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Split conflated columns only where spaced, aligned source rows prove separable lines."""
+    evidence: dict[int, list[tuple[re.Pattern[str], _LayoutRegion]]] = {}
+    for page, lines in lines_by_page.items():
+        rows: dict[float, list[_LayoutItem]] = defaultdict(list)
+        for line in lines:
+            rows[round(line.regions[0].top, 2)].append(line)
+        confirmed: set[_LayoutItem] = set()
+        for upper, lower in pairwise([rows[top] for top in sorted(rows)]):
+            upper_bounds, lower_bounds = (
+                sorted((line.regions[0] for line in row), key=lambda box: box.left)
+                for row in (upper, lower)
+            )
+            if (
+                len(upper_bounds) < 2
+                or len(upper_bounds) != len(lower_bounds)
+                or any(
+                    abs(a.left - b.left) > PAGE_GEOMETRY_TOLERANCE_POINTS
+                    for a, b in zip(upper_bounds, lower_bounds, strict=True)
+                )
+            ):
+                continue
+            threshold = upper_bounds[0].page_width * COLUMN_START_SEPARATION_FRACTION
+            if any(
+                a.right >= b.left or b.left - a.left <= threshold
+                for row in (upper_bounds, lower_bounds)
+                for a, b in pairwise(row)
+            ):
+                continue
+            # Consecutive lines of wrapped prose are not independent source rows.
+            if min(b.top for b in lower_bounds) - max(b.bottom for b in upper_bounds) <= max(
+                b.bottom - b.top for b in (*upper_bounds, *lower_bounds)
+            ):
+                continue
+            confirmed.update((*upper, *lower))
+        evidence[page] = [
+            (_source_line_pattern(line.text), line.regions[0])
+            for line in lines
+            if line in confirmed
+        ]
+
+    output: list[_LayoutItem] = []
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (outer,) = item.regions
+        pieces = [
+            span
+            for pattern, region in evidence.get(outer.page_number, ())
+            if (span := _unique_source_span(item, pattern, region)) is not None
+        ]
+        column_starts = [bounds.left for _, _, bounds in pieces]
+        if (
+            not column_starts
+            or max(column_starts) - min(column_starts)
+            <= outer.page_width * COLUMN_START_SEPARATION_FRACTION
+        ):
+            output.append(item)
+            continue
+        output.extend(_partition_exact_source_spans(item, pieces))
+    return tuple(output)
 
 
 def _restore_table_unit_lines(
     items: tuple[_LayoutItem, ...],
     fragments: tuple[_TableFragmentSpec, ...],
-    pages: tuple[_PageGeometry, ...],
-    source_pages: dict[int, tuple[TextCell, ...]],
+    source_pages: dict[int, tuple[_LayoutItem, ...]],
     *,
     protected_item_keys: frozenset[str] = frozenset(),
 ) -> tuple[_LayoutItem, ...]:
@@ -3783,21 +3890,7 @@ def _restore_table_unit_lines(
         for item in items
         if item.node_type == "table_caption" and len(item.regions) == 1
     )
-    for page in pages:
-        if page.page_number not in source_pages:
-            continue
-        try:
-            lines = tuple(
-                _LayoutItem(
-                    text=line.text.strip(),
-                    node_type="paragraph",
-                    regions=(_layout_region_from_bbox(line.rect.to_bounding_box(), page),),
-                )
-                for line in source_pages[page.page_number]
-                if line.text.strip()
-            )
-        except ValueError:
-            continue
+    for lines in source_pages.values():
         for line in lines:
             if not _is_table_unit_line(line.text) or not line.text.partition(":")[2].strip():
                 continue

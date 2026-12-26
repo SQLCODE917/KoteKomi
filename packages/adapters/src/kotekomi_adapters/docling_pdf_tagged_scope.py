@@ -118,7 +118,17 @@ def _tagged_cell_ids(structure: PdfStructure) -> dict[int, list[tuple[str, tuple
     return cells
 
 
-class TaggedScopePdfBackend(ThreadedDoclingParseDocumentBackend):
+class _DecodedLinesPdfBackend(ThreadedDoclingParseDocumentBackend):
+    def iter_pages(self) -> Iterator[ThreadedDoclingParsePageBackend]:
+        self.source_line_pages: dict[int, tuple[TextCell, ...]] = {}
+        for page in super().iter_pages():
+            decoded = page.get_segmented_page()
+            if decoded is not None:
+                self.source_line_pages[page.page_no] = tuple(decoded.textline_cells)
+            yield page
+
+
+class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
     """Capture tag links before the existing threaded page decoder is released."""
 
     def iter_pages(self) -> Iterator[ThreadedDoclingParsePageBackend]:
@@ -286,12 +296,10 @@ def tagged_table_rows(structure: PdfStructure) -> Iterator[tuple[int, TaggedTabl
                 yield page, mcids
 
 
-class TaggedTablePdfBackend(ThreadedDoclingParseDocumentBackend):
+class TaggedTablePdfBackend(_DecodedLinesPdfBackend):
     """Capture table evidence from the same decoder before Docling releases a page."""
 
     def iter_pages(self) -> Iterator[ThreadedDoclingParsePageBackend]:
-        from kotekomi_adapters.docling_pdf_parser import _is_table_unit_line
-
         annotations = self.parser.get_annotations(self.doc_key)
         structure = annotations.structure if annotations is not None else None
         grids: dict[int, list[TaggedTableRows]] = defaultdict(list)
@@ -299,14 +307,8 @@ class TaggedTablePdfBackend(ThreadedDoclingParseDocumentBackend):
             for number, rows in tagged_table_rows(structure):
                 grids[number].append(rows)
         self.tagged_table_pages: list[TaggedTablePage] = []
-        self.source_unit_pages: dict[int, tuple[TextCell, ...]] = {}
         for page in super().iter_pages():
             number = page.page_no
-            decoded = page.get_segmented_page()
-            if decoded is not None and any(
-                _is_table_unit_line(line.text) for line in decoded.textline_cells
-            ):
-                self.source_unit_pages[number] = tuple(decoded.textline_cells)
             if number in grids:
                 marks = page._result.get_marked_content()
                 for rows in grids[number]:

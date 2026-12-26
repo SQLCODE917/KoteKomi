@@ -439,6 +439,7 @@ def test_unit_recovery_requires_exact_source_text_and_unique_caption_table_gap()
     from docling_core.types.doc.base import CoordOrigin
     from docling_core.types.doc.page import BoundingRectangle, TextCell
     from kotekomi_adapters.docling_pdf_parser import (
+        _decoded_source_lines,
         _LayoutItem,
         _LayoutRegion,
         _restore_table_unit_lines,
@@ -461,25 +462,22 @@ def test_unit_recovery_requires_exact_source_text_and_unique_caption_table_gap()
             rect=BoundingRectangle.from_bounding_box(box),
         )
 
-    accepted = _restore_table_unit_lines((caption,), (table,), (page,), {1: (line(30, 75),)})
+    def lines(value: TextCell) -> dict[int, tuple[_LayoutItem, ...]]:
+        return _decoded_source_lines((page,), {1: (value,)})
+
+    accepted = _restore_table_unit_lines((caption,), (table,), lines(line(30, 75)))
     assert [(i.node_type, i.text) for i in accepted] == [
         ("table_caption", "Table 2. Rainfall"),
         ("table_unit", "Unit: millimetres"),
     ]
     for unrelated in (line(200, 75), line(30, 330)):
-        assert _restore_table_unit_lines((caption,), (table,), (page,), {1: (unrelated,)}) == (
-            caption,
-        )
-    assert _restore_table_unit_lines((caption,), (table,), (page,), {}) == (caption,)
-    assert _restore_table_unit_lines((caption,), (table, table), (page,), {1: (line(30, 75),)}) == (
-        caption,
-    )
+        assert _restore_table_unit_lines((caption,), (table,), lines(unrelated)) == (caption,)
+    assert _restore_table_unit_lines((caption,), (table,), {}) == (caption,)
+    assert _restore_table_unit_lines((caption,), (table, table), lines(line(30, 75))) == (caption,)
     opaque = _LayoutItem(
         "An unrelated paragraph", "paragraph", (replace(cap_box, top=70, bottom=90),)
     )
-    assert _restore_table_unit_lines(
-        (caption, opaque), (table,), (page,), {1: (line(30, 75),)}
-    ) == (
+    assert _restore_table_unit_lines((caption, opaque), (table,), lines(line(30, 75))) == (
         caption,
         opaque,
     )
