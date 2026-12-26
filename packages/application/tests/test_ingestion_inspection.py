@@ -7,8 +7,10 @@ from dataclasses import replace
 from typing import cast
 
 import pytest
+from kotekomi_application import hybrid_document_orchestration
 from kotekomi_application.analysis_coverage import (
     AnalysisCoverageLedger,
+    FrozenAnalysisPlan,
     freeze_analysis_plan,
     load_frozen_analysis_plan,
 )
@@ -56,7 +58,6 @@ from kotekomi_application.ingestion_inspection_reader import (
 from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
 from kotekomi_application.inspection_session import InspectionSession
 from kotekomi_domain import (
-    AnalysisPlanArtifact,
     AnalysisRun,
     DocumentRepresentationBundle,
     IngestionChangeSet,
@@ -541,6 +542,7 @@ def test_closure_refuses_changed_receipt_or_wrong_plan_before_writing(
     ledger, archive = closed_fixture()
     (raw_report,) = archive.reports.values()
     report = hybrid_document_coverage_report_from_bytes(raw_report)
+    reads_before_admission: list[str] = []
     if fault == "plan":
         manifest = hybrid_pipeline_policy_manifest_from_bytes(
             archive.manifests[report.policy_manifest_id]
@@ -559,16 +561,21 @@ def test_closure_refuses_changed_receipt_or_wrong_plan_before_writing(
         receipt = hybrid_paragraph_receipt_from_bytes(archive.receipts[record.receipt_id])
         first, *rest = receipt.stages
         changed = first.model_copy(update={"diagnostics": ("changed_after_coverage",)})
-        read = ledger.get_analysis_plan_artifact
 
-        def swap_at_closure(record_id: str) -> AnalysisPlanArtifact | None:
+        def swap_after_admission(
+            plan_id: str, repository: AnalysisCoverageLedger, *, expected_sha256: str | None = None
+        ) -> FrozenAnalysisPlan:
+            frozen = load_frozen_analysis_plan(plan_id, repository, expected_sha256=expected_sha256)
+            reads_before_admission.extend(archive.receipt_reads)
             archive.receipts[record.receipt_id] = canonical_hybrid_paragraph_receipt_bytes(
                 receipt.model_copy(update={"stages": (changed, *rest)})
             )
-            return read(record_id)
+            return frozen
 
-        monkeypatch.setattr(ledger, "get_analysis_plan_artifact", swap_at_closure)
-        diagnostic = "does not match its coverage digest"
+        monkeypatch.setattr(
+            hybrid_document_orchestration, "load_frozen_analysis_plan", swap_after_admission
+        )
+        diagnostic = "no longer matches its Paragraph Receipts"
 
     def reject_write(**_kwargs: object) -> None:
         pytest.fail("Closure attempted a Ledger write with invalid planned evidence.")
@@ -593,6 +600,8 @@ def test_closure_refuses_changed_receipt_or_wrong_plan_before_writing(
             ledger=cast(HybridDocumentLedger, ledger),
             archive=cast(HybridDocumentArchive, archive),
         )
+
+    assert reads_before_admission == []
 
 
 @pytest.mark.parametrize("first_read_is_valid", [True, False], ids=["late-swap", "wrong-digest"])

@@ -768,10 +768,9 @@ def close_hybrid_document_ingestion(
 ) -> HybridDocumentClosureResult:
     """Close one fully accounted HP-8 document inside the caller's transaction."""
     coverage_bytes = archive.read_hybrid_document_coverage_report(input.report_id)
-    report = _replay_hybrid_document_coverage_report(
-        input.report_id, coverage_bytes, ledger, archive
+    report, manifest = _load_hybrid_document_coverage_scope(
+        input.report_id, coverage_bytes, archive
     )
-    manifest = load_hybrid_pipeline_policy_manifest(report.policy_manifest_id, archive)
     if (
         report.representation_id != input.representation_id
         or manifest.representation_id != input.representation_id
@@ -785,25 +784,21 @@ def close_hybrid_document_ingestion(
         ledger,
         expected_sha256=manifest.frozen_analysis_plan_sha256,
     )
-    receipts: list[HybridParagraphReceipt] = []
-    model_runs_by_paragraph: list[tuple[tuple[HybridStageId, str], ...]] = []
-    for work, record in zip(manifest.work_items, report.records, strict=True):
-        loaded = read_validated_hybrid_paragraph_receipt(
-            manifest=manifest, work=work, ledger=ledger, archive=archive
-        )
-        if loaded is None:
-            raise ValueError("HP-8 closure lost one validated Paragraph Receipt.")
-        validated, receipt_sha256 = loaded
-        if receipt_sha256 != record.receipt_sha256:
-            raise ValueError("HP-8 closure Paragraph Receipt does not match its coverage digest.")
-        receipts.append(validated.receipt)
-        model_runs_by_paragraph.append(hybrid_stage_model_runs(validated.stage_outputs))
     analysis_run_id = _content_id("arn", {"coverage_report_id": report.id})
     existing_run = ledger.get_analysis_run(analysis_run_id)
     existing_items = (
         tuple(ledger.list_planned_items_for_analysis_run(analysis_run_id))
         if existing_run is not None
         else ()
+    )
+    # Check the receipt bytes after admitting the frozen plan and before writing the closure.
+    replayed_stages: list[ReplayedParagraphStages] = []
+    _verify_hybrid_document_coverage_report(
+        report, manifest, ledger, archive, replayed_stages=replayed_stages
+    )
+    receipts = tuple(receipt for receipt, _ in replayed_stages)
+    model_runs_by_paragraph = tuple(
+        hybrid_stage_model_runs(outputs) for _, outputs in replayed_stages
     )
     closure = _build_hybrid_document_closure_plan(
         input=input,
@@ -812,7 +807,7 @@ def close_hybrid_document_ingestion(
         ingestion_run=ingestion_run,
         analysis_run_id=analysis_run_id,
         frozen_analysis_plan_id=frozen.id,
-        receipts=tuple(receipts),
+        receipts=receipts,
         existing_run=existing_run,
         existing_items=existing_items,
     )
@@ -823,7 +818,7 @@ def close_hybrid_document_ingestion(
         )
     _record_hybrid_analysis_attempts(
         planned_items=closure.planned_items,
-        model_runs_by_paragraph=tuple(model_runs_by_paragraph),
+        model_runs_by_paragraph=model_runs_by_paragraph,
         ledger=ledger,
     )
     parent_plans: list[StandingFactPlan] = []
@@ -971,7 +966,9 @@ def load_hybrid_document_coverage_report(
     archive: HybridDocumentArchive,
 ) -> HybridDocumentCoverageReport:
     payload = archive.read_hybrid_document_coverage_report(report_id)
-    return _replay_hybrid_document_coverage_report(report_id, payload, ledger, archive)
+    report, manifest = _load_hybrid_document_coverage_scope(report_id, payload, archive)
+    _verify_hybrid_document_coverage_report(report, manifest, ledger, archive)
+    return report
 
 
 def replay_hybrid_document_coverage_with_stages(
@@ -981,25 +978,35 @@ def replay_hybrid_document_coverage_with_stages(
     archive: HybridDocumentArchive,
 ) -> tuple[HybridDocumentCoverageReport, tuple[ReplayedParagraphStages, ...]]:
     """Replay the selected coverage bytes and return their independently checked stages."""
+    report, manifest = _load_hybrid_document_coverage_scope(report_id, payload, archive)
     replayed_stages: list[ReplayedParagraphStages] = []
-    report = _replay_hybrid_document_coverage_report(
-        report_id, payload, ledger, archive, replayed_stages=replayed_stages
+    _verify_hybrid_document_coverage_report(
+        report, manifest, ledger, archive, replayed_stages=replayed_stages
     )
     return report, tuple(replayed_stages)
 
 
-def _replay_hybrid_document_coverage_report(
-    report_id: str,
-    payload: bytes,
-    ledger: HybridDocumentLedger,
-    archive: HybridDocumentArchive,
-    *,
-    replayed_stages: list[ReplayedParagraphStages] | None = None,
-) -> HybridDocumentCoverageReport:
+def _load_hybrid_document_coverage_scope(
+    report_id: str, payload: bytes, archive: HybridDocumentArchive
+) -> tuple[HybridDocumentCoverageReport, HybridPipelinePolicyManifest]:
     report = hybrid_document_coverage_report_from_bytes(payload)
     if report.id != report_id:
         raise ValueError("Stored Hybrid coverage identity does not match its path.")
     manifest = load_hybrid_pipeline_policy_manifest(report.policy_manifest_id, archive)
+    manifest_bytes = canonical_hybrid_pipeline_policy_manifest_bytes(manifest)
+    if hashlib.sha256(manifest_bytes).hexdigest() != report.policy_manifest_sha256:
+        raise ValueError("Hybrid coverage policy evidence does not match its digest.")
+    return report, manifest
+
+
+def _verify_hybrid_document_coverage_report(
+    report: HybridDocumentCoverageReport,
+    manifest: HybridPipelinePolicyManifest,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    *,
+    replayed_stages: list[ReplayedParagraphStages] | None = None,
+) -> None:
     rebuilt = _reconcile_hybrid_document_coverage_report(
         manifest=manifest,
         ledger=ledger,
@@ -1008,7 +1015,6 @@ def _replay_hybrid_document_coverage_report(
     )
     if rebuilt != report:
         raise ValueError("Stored Hybrid coverage no longer matches its Paragraph Receipts.")
-    return report
 
 
 def canonical_hybrid_pipeline_policy_manifest_bytes(
