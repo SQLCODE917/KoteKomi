@@ -49,6 +49,7 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
 5. Verify the implementation and assess the complete result separately.
    Trace source content through evidence, the proposed record, persistence, and presentation where those boundaries apply.
    Keep failures visible by source statement or Event.
+   Apply the [retention decision](#completion-and-retention) at the owning boundary before choosing the next correction.
 6. Reassess priorities after each production cycle.
    Continue in the same stage only when current evidence ranks it above feasible alternatives elsewhere.
    Code already written and an almost-passing case are not evidence of user benefit.
@@ -195,23 +196,27 @@ Report these three decisions separately.
 | Decision | Required evidence |
 | --- | --- |
 | Implementation verified | Applicable tests, formatting, lint, typecheck, and contract checks pass |
-| Capability demonstrated | The intended operator behavior works on named cases with assessed meaning and evidence |
+| Capability demonstrated | The changed boundary provides the declared behavior on named cases; assess meaning and evidence for semantic claims |
 | Package target met | The declared package acceptance gates pass on the declared population |
 
 Engineering completion alone does not complete a capability package.
 Maintenance work can finish against its declared engineering and operational requirements without claiming extraction gains.
 Use the existing tracker to distinguish implementation progress from the package result.
-When the allowed evaluation ends below target, close the evaluation as `Target not met` and request a scope decision.
-Do not mark the capability package `Complete`, lower its target, or automatically start a successor experiment.
+When the allowed evaluation ends below target, close it as `Target not met`.
+Keep the declared package target and request a scope decision before starting another experiment outside the approved scope.
 
-A verified partial improvement can be retained through normal review even when the package misses its target.
-Name its demonstrated benefit and limitations separately from package success.
-Revert an unsafe change if its required invariants cannot be restored.
-Revert an unsuccessful change unless review explicitly accepts another demonstrated benefit.
-Closeout ends the local loop; it does not require discarding useful, safe work.
+Retain an independently demonstrated improvement through normal review when it advances the complete operator workflow, even below the package target.
+Verify its owning boundary and preserve existing supported behavior, required invariants, and declared approval gates.
+An unrelated unresolved failure does not block retention.
+Do not claim semantic gains from text fidelity, structural acceptance, or engineering checks alone.
+Block or correct a change that introduces a supported-behavior regression, violates a trust invariant, or fails required checks.
+Revert work that provides no verified benefit or cannot satisfy these conditions.
 
-The next-work recommendation compares remaining addressable failures across the Pipeline.
-It states why the proposed correction outranks alternatives and what remains unknown.
-It does not default to another extension of the component last edited.
+Record the demonstrated guarantee, its owner, tested scope and evidence in the existing tracker.
+Use that guarantee to narrow the next diagnosis to the first remaining unverified or failing boundary on the affected path.
+Reopen an established guarantee only when new evidence contradicts it or a change affects its assumptions.
+Do not extend a guarantee beyond the assessed cases or infer that an untested stage works.
+Compare remaining addressable failures across the Pipeline and select the most valuable bounded correction.
+State why it outranks alternatives and what remains unknown.
 
 For a failure after some Pipeline work can already be saved, use a mixed-state acceptance fixture up front: one result already saved, later work failed or absent, and a unit with no work to do. Check the reported outcome and what remains inspectable. Extend a fixture, not the number of process gates.
