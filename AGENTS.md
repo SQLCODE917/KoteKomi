@@ -51,6 +51,7 @@ Use the workflow's [discovery rules](docs/agent/implement-tdd-workflow.md#unders
 Once the operator authorizes an objective, the implementing agent plans, implements, verifies and fixes the work within scope.
 Run routine checks without further permission, including long checks and CI follow-up.
 Follow [Long-Running Operations](docs/agent/long-running-operations.md) for execution, deadlines, recovery and access limits.
+Bind local checks to the [tested checkout](docs/agent/implement-tdd-workflow.md#implement-and-verify).
 Use [PR verification](docs/agent/implement-tdd-workflow.md#long-checks-and-ci) for the full-suite result.
 
 The agent independently reads Sources, records expected intelligence and checks the local model's work.

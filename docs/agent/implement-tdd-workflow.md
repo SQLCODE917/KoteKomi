@@ -30,9 +30,11 @@ Stop when the affected owners, contracts, and next safe step are clear.
 Record any consequential unknowns with the verification result.
 No separate codebase map or investigation report is required.
 
-When changing a feature, trace the affected command path and include the smallest behavior-preserving refactor that improves it,
-such as reusing the existing owner and typed handoff or removing redundant work and unnecessary test coupling.
-Leave already-aligned code alone, keep cleanup within the affected path, and record larger or riskier corrections as concrete follow-ups in the existing tracker.
+Make the smallest behavior-preserving refactor along the affected command path.
+Carry forward a typed value already verified within the same operation and keep independent checks at trust boundaries.
+Reuse [fixture setup](testing.md#purpose) for cases with the same starting state and keep each case isolated.
+Retain checks for distinct failures. Compare repeated reads, calls, or fixture setup time before and after.
+Leave already-aligned code alone and record larger or riskier corrections in the existing tracker.
 
 From the repository root, trace `kotekomi ingest` by searching for its dispatch, callers, and definitions.
 
@@ -62,9 +64,12 @@ Do not introduce a duplicate implementation or broken intermediate step solely t
 
 Use [Testing Rules](testing.md#evidence-at-the-changed-boundary) to select evidence for the promised behavior.
 Capture a failing regression for a defect or a concrete before-example for an enhancement.
-Run focused tests during editing.
-Run `./scripts/verify.sh fast` before submitting a candidate.
+Run focused tests while editing and `./scripts/verify.sh fast` before submitting a candidate.
 Use the additional checks in [Check Plan](../CHECK_PLAN.md) that exercise the changed behavior.
+For local Python checks, give the checkout its own editable environment and synchronize it with `uv sync --frozen`.
+Record the tested commit or working-tree diff, the `uv.lock` digest, and the actual tool versions in the check evidence.
+Confirm and record that affected imports resolve inside that checkout using the modules' `__file__` paths.
+When a binding differs, correct the environment and rerun the affected check before using the result.
 Commit and push the candidate, then request review with the behavior change, checks, and any remaining question.
 Review the requested commit through Git; a shared checkout need not move for a read-only review.
 Send one consolidated revision request when changes are needed.
@@ -73,7 +78,6 @@ Continue on the same PR and rerun checks affected by the correction.
 Full PR CI supplies the full-suite merge gate.
 A reviewer uses existing results and runs additional probes only to resolve a concrete concern.
 Do not repeat full verification solely to produce an independent receipt.
-A test result describes the commit it tested; new code requires current evidence.
 
 ## Long checks and CI
 
