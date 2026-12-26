@@ -244,6 +244,16 @@ uv run kotekomi --config <config> review decide --run <igr_...> --event <sge_...
   --reviewer <name>
 ```
 
+When a plain directly reported action has an exact subject omitted from grounding,
+the packet may offer `source_subject_option`. Review the displayed subject, action
+and object together. Add `--source-subject-option <id>` to the same command and
+use its exact occurrence, `--identity-kind actor` and `--identity new:<exact text>`.
+This is an explicitly reviewed occurrence-local Actor, not a global name match
+or a new extracted mention. Recomposition proposes a pending Assertion only.
+The option binds the source and analysis; a stale option or changed claim cannot
+approve the Assertion. Modal, attributed, unclosed quoted and otherwise unsupported
+scope remains held.
+
 When the packet lists `subject_members`, select one occurrence for each member.
 Use the candidate text and start offset from that packet.
 Repeat `--also-subject TEXT START KIND IDENTITY` for each additional member.

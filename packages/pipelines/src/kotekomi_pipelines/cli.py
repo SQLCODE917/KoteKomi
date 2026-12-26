@@ -1436,6 +1436,9 @@ def build_parser() -> argparse.ArgumentParser:
     decide_parser.add_argument("--event", dest="event_id", required=True)
     decide_parser.add_argument("--candidate-text", required=True)
     decide_parser.add_argument(
+        "--source-subject-option", help="Review the exact source-local Actor option."
+    )
+    decide_parser.add_argument(
         "--reporter-occurrence",
         help="Review a quoted subject value using an already accepted speaker occurrence ID.",
     )
@@ -4760,6 +4763,18 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             }
             for candidate in packet.candidates
         ],
+        **(
+            {
+                "source_subject_option": {
+                    "id": option.id,
+                    "occurrence": option.occurrence.model_dump(mode="json"),
+                    "predicate_token_id": option.predicate_token_id,
+                    "identity_kind": "actor",
+                }
+            }
+            if (option := packet.source_subject_option) is not None
+            else {}
+        ),
         "accepted_identity_ids": list(packet.accepted_identity_ids),
         "required_decisions": list(packet.required_decisions),
         "hold_reason": packet.hold_reason,
@@ -4819,6 +4834,7 @@ def _choose_event_review_decision(
             or args.identity_kind is not None
             or args.also_subject
             or args.recipient
+            or args.source_subject_option is not None
             or args.subject_reference_choice is not None
             or args.object_title_choice is not None
             or args.attribution_basis != "quoted_statement"
@@ -4841,8 +4857,14 @@ def _choose_event_review_decision(
             "Identity review requires --identity-kind, --identity and direct_document attribution."
         )
 
-    def choice(text: str, start: int | None, identity_kind: str, spec: str) -> ParticipantDecision:
-        candidate = packet.select_candidate(text, start)
+    def choice(
+        text: str, start: int | None, identity_kind: str, spec: str, option_id: str | None = None
+    ) -> ParticipantDecision:
+        candidate = (
+            packet.select_source_subject_option(option_id, text, start).occurrence
+            if option_id is not None
+            else packet.select_candidate(text, start)
+        )
         kind, _, identity = spec.partition(":")
         if kind not in {"new", "existing"} or not identity:
             raise EventConstructionReviewError("--identity requires new:<name> or existing:<id>")
@@ -4851,14 +4873,20 @@ def _choose_event_review_decision(
         return ParticipantDecision(
             candidate_start=candidate.start,
             candidate_end=candidate.end,
-            exact_text=candidate.exact_text,
+            exact_text=text,
             identity_kind=IdentityOccurrenceKind(identity_kind),
             identity_decision="new_identity" if kind == "new" else "existing_identity",
             identity_name=identity if kind == "new" else None,
             existing_identity_id=identity if kind == "existing" else None,
         )
 
-    first = choice(args.candidate_text, args.candidate_start, args.identity_kind, args.identity)
+    first = choice(
+        args.candidate_text,
+        args.candidate_start,
+        args.identity_kind,
+        args.identity,
+        args.source_subject_option,
+    )
 
     def participant(fields: list[str]) -> ParticipantDecision:
         text, offset, kind, spec = fields
@@ -4875,6 +4903,7 @@ def _choose_event_review_decision(
     additional = [participant(fields) for fields in args.also_subject]
     return EventConstructionDecisionInput(
         **asdict(first),
+        source_subject_option_id=args.source_subject_option,
         additional_subjects=tuple(additional),
         subject_reference_choice_id=args.subject_reference_choice,
         object_title_choice_id=args.object_title_choice,
@@ -4933,6 +4962,11 @@ def _review_decide(args: argparse.Namespace) -> int:
                 **(
                     {"reviewed_object_title_id": review.reviewed_object_title_id}
                     if review.reviewed_object_title_id
+                    else {}
+                ),
+                **(
+                    {"source_subject_option_id": review.source_subject_option_id}
+                    if review.source_subject_option_id is not None
                     else {}
                 ),
                 "predicate": review.predicate,

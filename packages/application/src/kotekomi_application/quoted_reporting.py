@@ -71,6 +71,28 @@ class ContinuedQuotationAttribution(BaseModel):
     continuation: SourceRange
 
 
+def closed_characterization_before(
+    source_text: str,
+    complement: EventEntityLinguisticToken,
+    coordinator: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Prove one complete quoted complement owned by the preceding characterization."""
+    ids = _subtree_token_ids(complement, children_by_head(tokens))
+    branch = tuple(sorted((t for t in tokens if t.token_id in ids), key=lambda t: t.start))
+    if len(branch) < 3:
+        return False
+    opening, closing = branch[0], branch[-1]
+    delimiters = tuple(t for t in tokens if t.text in _QUOTATION_DELIMITERS)
+    return (
+        _paired_quotation(opening, closing, branch)
+        and delimiters == (opening, closing)
+        and not source_text[closing.end : coordinator.start].strip()
+        and all(t.token_id in ids for t in tokens if opening.start <= t.start < closing.end)
+        and all(t.text == source_text[t.start : t.end] for t in branch)
+    )
+
+
 def has_unrepresented_governed_quotation(
     *,
     source_text: str,

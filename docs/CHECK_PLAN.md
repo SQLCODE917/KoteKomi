@@ -515,6 +515,10 @@ No human choice improvement, general recall or extraction gain has been establis
 - Run the Domain Core suite, the recipient role tests, the coordinated subject review tests and the operator journey.
 - Compare the stored subject, action, object, recipient and Event participants with their exact evidence and retry both decisions.
 - Check the frozen implementation on unfamiliar constructions and contrasts against the parent.
+- Run `packages/application/tests/test_source_subject_report_scope.py` and
+  `packages/pipelines/tests/test_governed_quotation_review.py`. Require the exact
+  additive-clause Actor, statement evidence and pending-only proposal after explicit
+  review; refuse stale options, changed claims and unresolved scope.
 
 ## 33. Standing similarity and explicit transfers
 
