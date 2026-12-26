@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
     from kotekomi_adapters.docling_pdf_tagged_scope import (
-        TaggedCellEvidence,
+        TaggedBlockEvidence,
         TaggedRow,
         TaggedTablePage,
     )
@@ -464,6 +464,11 @@ class DoclingPdfParser(PdfDocumentParser):
                 )
                 ordinary_items = _partition_source_columns(
                     ordinary_items, source_lines, table_member_keys
+                )
+                ordinary_items = _partition_tagged_separator(
+                    ordinary_items,
+                    getattr(conversion.input._backend, "tagged_paragraph_pages", {}),
+                    table_member_keys,
                 )
                 ordinary_items = _restore_source_list_items(
                     ordinary_items, source_lines, table_member_keys
@@ -1126,7 +1131,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v14",
+        "layout_contract_version": "canonical_pdf_layout_v15",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -3695,19 +3700,19 @@ def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
     )
 
 
-def _tagged_cell_patterns(
+def _tagged_block_patterns(
     items: tuple[_LayoutItem, ...],
-    cells_by_page: dict[int, tuple[TaggedCellEvidence, ...]],
+    blocks_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
 ) -> dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]]:
     regions_by_page = {
         item.regions[0].page_number: item.regions[0] for item in items if len(item.regions) == 1
     }
-    source_cells: dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]] = defaultdict(list)
-    for number, cells in cells_by_page.items():
+    source_blocks: dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]] = defaultdict(list)
+    for number, blocks in blocks_by_page.items():
         template = regions_by_page.get(number)
         if template is None:
             continue
-        for row, marks in cells:
+        for block_id, marks in blocks:
             ordered = sorted(marks, key=lambda mark: mark.index)
             glyphs = [mark for mark in ordered if mark.text.strip()]
             boxes = [
@@ -3725,17 +3730,17 @@ def _tagged_cell_patterns(
                 top=min(b.t for b in boxes),
                 bottom=max(b.b for b in boxes),
             )
-            source_cells[number].append((row, pattern, box))
-    return source_cells
+            source_blocks[number].append((block_id, pattern, box))
+    return source_blocks
 
 
 def _partition_tagged_cells(
     items: tuple[_LayoutItem, ...],
-    cells_by_page: dict[int, tuple[TaggedCellEvidence, ...]],
+    cells_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
     protected_item_keys: frozenset[str],
 ) -> tuple[_LayoutItem, ...]:
     """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
-    source_cells = _tagged_cell_patterns(items, cells_by_page)
+    source_cells = _tagged_block_patterns(items, cells_by_page)
 
     result: list[_LayoutItem] = []
     for item in items:
@@ -3763,6 +3768,39 @@ def _partition_tagged_cells(
             continue
         result.extend(_partition_exact_source_spans(item, [part[1:] for part in pieces]))
     return tuple(result)
+
+
+def _partition_tagged_separator(
+    items: tuple[_LayoutItem, ...],
+    paragraphs_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate a tagged marker paragraph from its independently tagged prose."""
+    source_paragraphs = _tagged_block_patterns(items, paragraphs_by_page)
+    output: list[_LayoutItem] = []
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (outer,) = item.regions
+        matches = [
+            span
+            for _, pattern, region in source_paragraphs.get(outer.page_number, ())
+            if (span := _unique_source_span(item, pattern, region)) is not None
+        ]
+        if len(matches) == 2:
+            first, second = sorted(matches, key=lambda match: match[2].top)
+            if first[2].bottom < second[2].top and _has_semantic_heading_text(
+                item.text[first[0] : first[1]]
+            ) != _has_semantic_heading_text(item.text[second[0] : second[1]]):
+                output.extend(_partition_exact_source_spans(item, matches))
+                continue
+        output.append(item)
+    return tuple(output)
 
 
 def _source_line_pattern(text: str) -> re.Pattern[str]:

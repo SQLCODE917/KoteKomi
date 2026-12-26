@@ -95,27 +95,59 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
                 yield TaggedRow(page, row.id, hm, vm)
 
 
-type TaggedCellEvidence = tuple[str, tuple[PdfMarkedContentTag, ...]]
+type TaggedBlockEvidence = tuple[str, tuple[PdfMarkedContentTag, ...]]
+type _BlockIdsByPage = dict[int, list[tuple[str, tuple[int, ...]]]]
 
 
-def _tagged_cell_ids(structure: PdfStructure) -> dict[int, list[tuple[str, tuple[int, ...]]]]:
-    cells: dict[int, list[tuple[str, tuple[int, ...]]]] = defaultdict(list)
-    if structure.marked:
-        for row in structure.iter_elements():
-            if _standard_role(structure, row) != "TR" or not row.id:
+def _block_mcids(element: PdfStructureElement) -> tuple[int, tuple[int, ...]] | None:
+    refs = tuple(_cell_refs(element))
+    pages = {ref.page_no for ref in refs}
+    if len(pages) != 1:
+        return None
+    (page,) = pages
+    if page is None or page < 1:
+        return None
+    return page, tuple(dict.fromkeys(ref.mcid for ref in refs))
+
+
+def _tagged_block_ids(structure: PdfStructure | None) -> tuple[_BlockIdsByPage, _BlockIdsByPage]:
+    cells: _BlockIdsByPage = defaultdict(list)
+    paragraphs: _BlockIdsByPage = defaultdict(list)
+    if structure is not None and structure.marked:
+        for block in structure.iter_elements():
+            if not block.id:
                 continue
-            for node in row.kids:
+            role = _standard_role(structure, block)
+            if role == "P" and (paragraph := _block_mcids(block)) is not None:
+                page, mcids = paragraph
+                paragraphs[page].append((block.id, mcids))
+            if role != "TR":
+                continue
+            for node in block.kids:
                 if not isinstance(node, PdfStructureElement) or _standard_role(
                     structure, node
                 ) not in {"TH", "TD"}:
                     continue
-                refs = tuple(_cell_refs(node))
-                pages = {ref.page_no for ref in refs}
-                if len(pages) == 1:
-                    (page,) = pages
-                    if page is not None and page > 0:
-                        cells[page].append((row.id, tuple(dict.fromkeys(ref.mcid for ref in refs))))
-    return cells
+                if (cell := _block_mcids(node)) is not None:
+                    page, mcids = cell
+                    cells[page].append((block.id, mcids))
+    return cells, paragraphs
+
+
+def _unique_block_marks(
+    blocks: list[tuple[str, tuple[int, ...]]],
+    marks: tuple[PdfMarkedContentTag, ...],
+) -> tuple[TaggedBlockEvidence, ...]:
+    use_counts = Counter(mcid for _, block in blocks for mcid in block)
+    by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
+    for tag in marks:
+        if use_counts[tag.mcid] == 1 and tag.artifact_type is None:
+            by_mark[tag.mcid].append(tag)
+    return tuple(
+        (block_id, tuple(tag for mcid in block for tag in by_mark[mcid]))
+        for block_id, block in blocks
+        if all(by_mark[mcid] for mcid in block)
+    )
 
 
 class _DecodedLinesPdfBackend(ThreadedDoclingParseDocumentBackend):
@@ -138,17 +170,19 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
         if structure is not None:
             for row in tagged_rows(structure):
                 rows_by_page[row.page].append(row)
-        cells_by_page = _tagged_cell_ids(structure) if structure is not None else {}
-        self.tagged_cell_pages: dict[int, tuple[TaggedCellEvidence, ...]] = {}
+        cells_by_page, paragraphs_by_page = _tagged_block_ids(structure)
+        self.tagged_cell_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
+        self.tagged_paragraph_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_scope_pages: list[
             tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]]
         ] = []
         for page in super().iter_pages():
             number = page._result.page_number
             rows = rows_by_page.get(number)
-            cells = cells_by_page.get(number, ())
-            if rows or cells:
-                marks = page._result.get_marked_content()
+            cells = cells_by_page.get(number, [])
+            paragraphs = paragraphs_by_page.get(number, [])
+            if rows or cells or paragraphs:
+                marks = tuple(page._result.get_marked_content())
                 if rows:
                     wanted = {
                         mcid for row in rows for mcid in (*row.header_mcids, *row.value_mcids)
@@ -156,16 +190,9 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                     tags = tuple(tag for tag in marks if tag.mcid in wanted)
                     self.tagged_scope_pages.append((number, tuple(rows), tags))
                 if cells:
-                    use_counts = Counter(mcid for _, cell in cells for mcid in cell)
-                    by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
-                    for tag in marks:
-                        if use_counts[tag.mcid] == 1 and tag.artifact_type is None:
-                            by_mark[tag.mcid].append(tag)
-                    self.tagged_cell_pages[number] = tuple(
-                        (row, tuple(tag for mcid in cell for tag in by_mark[mcid]))
-                        for row, cell in cells
-                        if all(by_mark[mcid] for mcid in cell)
-                    )
+                    self.tagged_cell_pages[number] = _unique_block_marks(cells, marks)
+                if paragraphs:
+                    self.tagged_paragraph_pages[number] = _unique_block_marks(paragraphs, marks)
             yield page
 
 

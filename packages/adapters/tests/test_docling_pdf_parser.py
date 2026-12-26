@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import sys
 from datetime import UTC, datetime
+from math import isclose
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,7 +19,7 @@ from .pdf_layout_faults import merge_source_lines, source_covering_items
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 if TYPE_CHECKING:
-    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedCellEvidence
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedBlockEvidence
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
 FIXTURE_PDF = (
@@ -285,10 +286,10 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
 
     def merged_release_cells(
         items: tuple[docling_pdf_parser._LayoutItem, ...],
-        tags: dict[int, tuple[TaggedCellEvidence, ...]],
+        tags: dict[int, tuple[TaggedBlockEvidence, ...]],
         protected: frozenset[str],
     ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
-        patterns = docling_pdf_parser._tagged_cell_patterns(items, tags)[1]
+        patterns = docling_pdf_parser._tagged_block_patterns(items, tags)[1]
         source = {
             text: (pattern, region)
             for text in surfaces
@@ -353,3 +354,94 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     assert left.right < contact.left and date.right < contact.left
     assert left.top < date.top
     assert abs(left.top - contact.top) < 0.005
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
+def test_tagged_release_trailing_paragraphs_keep_source_regions(
+    monkeypatch: pytest.MonkeyPatch, ambiguous: bool
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_tagged_release_trailing_paragraphs_keep_source_regions,
+        parameter="ambiguous" if ambiguous else "complete",
+    ):
+        return
+
+    from kotekomi_adapters import docling_pdf_parser as parser
+
+    separator = "###"
+    wrapped = (
+        "Learn more about Johnson County Public Health",
+        "Follow us on Facebook and Instagram",
+    )
+    surfaces = (separator, *wrapped)
+    arrange_columns = parser._partition_source_columns
+    injected: list[str] = []
+
+    def merge_trailing_content(
+        items: tuple[parser._LayoutItem, ...],
+        decoded: dict[int, tuple[parser._LayoutItem, ...]],
+        protected: frozenset[str],
+    ) -> tuple[parser._LayoutItem, ...]:
+        lines = {line.text: line for line in decoded[1] if line.text in surfaces}
+        assert lines.keys() == set(surfaces)
+        selected = source_covering_items(
+            items,
+            {
+                text: (parser._source_line_pattern(text), lines[text].regions[0])
+                for text in surfaces
+            },
+        )
+        hosted_lines = tuple(lines[text] for text in surfaces)
+        if ambiguous:
+            hosted_lines += (lines[separator],)
+        merged = merge_source_lines(selected[0], hosted_lines)
+        injected.append(merged.text)
+        return arrange_columns(
+            (*tuple(item for item in items if item not in selected), merged), decoded, protected
+        )
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(parser, "_partition_source_columns", merge_trailing_content)
+    raw = FIXTURE_PDF.read_bytes()
+    parsed = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(
+            Document(
+                id="doc_release_trailing",
+                source_id="src_release_trailing",
+                content_sha256=hashlib.sha256(raw).hexdigest(),
+            ),
+            raw,
+            "pdf_policy_v1",
+            "ptf_release_trailing",
+            NOW,
+        )
+    )
+    bundle = parsed.representation_bundle
+    assert bundle is not None
+    logical = next(view for view in bundle.text_views if view.kind is TextViewKind.LOGICAL)
+    paragraphs = {
+        logical.text[node.start_char : node.end_char]: node
+        for node in bundle.nodes
+        if node.text_view_id == logical.id and node.node_type == "paragraph"
+    }
+    (combined,) = injected
+    wrapped_text = " ".join(wrapped)
+    if ambiguous:
+        assert combined in paragraphs
+        assert separator not in paragraphs and wrapped_text not in paragraphs
+        return
+
+    assert combined not in paragraphs
+    regions = {region.id: region for region in bundle.source_regions}
+    (marker_id,) = paragraphs[separator].source_region_ids
+    (wrapped_id,) = paragraphs[wrapped_text].source_region_ids
+    marker, body = regions[marker_id], regions[wrapped_id]
+    assert marker.page_number == body.page_number == 1
+    assert isclose(marker.top, 665.164, abs_tol=0.000001)
+    assert isclose(marker.bottom, 675.9271381215469, abs_tol=0.000001)
+    assert isclose(body.top, 678.964, abs_tol=0.000001)
+    assert isclose(body.bottom, 704.723138121547, abs_tol=0.000001)
+    assert marker.bottom < body.top
+    assert logical.text.count(separator) == logical.text.count(wrapped_text) == 1
+    assert not set(wrapped).intersection(paragraphs)
