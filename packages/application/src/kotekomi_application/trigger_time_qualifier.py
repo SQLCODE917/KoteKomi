@@ -25,6 +25,7 @@ from kotekomi_application.trigger_dependencies import (
     announcement_clauses,
     children_by_head,
     dependency_subtree,
+    source_exact_range,
     trigger_head_token,
 )
 
@@ -141,6 +142,7 @@ class TriggerArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     time: TriggerTimeQualifier | None = None
+    relative_time_clause_head_id: str | None = None
     partners: PartnerPair | None = None
     bound: BoundArguments | None = None
     prepositional: PrepositionalPredicateArguments | None = None
@@ -258,12 +260,77 @@ def derive_trigger_arguments(
             or (clauses and child.dependency_relation == "obl:unmarked")
         )
     ]
+    relative = _leading_relative_time_clause(source_text, head, tokens, children)
+    if relative is not None:
+        if adjuncts:
+            raise TriggerTimeUnsupported("The trigger has competing time attachments.")
+        clause_id, time_range = relative
+        return TriggerArguments(
+            time=TriggerTimeQualifier(event_id=event_id, exact_range=time_range),
+            relative_time_clause_head_id=clause_id,
+            partners=partners,
+        )
     if not adjuncts:
         return TriggerArguments(partners=partners)
     if len(adjuncts) > 1:
         raise TriggerTimeUnsupported("The trigger carries more than one oblique dependent.")
     time = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
     return TriggerArguments(time=time, partners=partners)
+
+
+def _leading_relative_time_clause(
+    source_text: str,
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> tuple[str, SourceRange] | None:
+    """Keep a leading before/after clause attached to the independently governed action."""
+    dependents = children.get(head.token_id, ())
+    subjects = tuple(t for t in dependents if t.dependency_relation == "nsubj")
+    if (
+        head.dependency_relation != "root"
+        or head.part_of_speech != "VERB"
+        or len(subjects) != 1
+        or sum(t.dependency_relation == "xcomp" for t in dependents) != 1
+    ):
+        return None
+    clauses = tuple(t for t in dependents if t.dependency_relation == "advcl")
+    if len(clauses) != 1:
+        return None
+    (clause,) = clauses
+    arguments = children.get(clause.token_id, ())
+    markers = tuple(t for t in arguments if t.dependency_relation == "mark")
+    if (
+        clause.part_of_speech != "VERB"
+        or len(markers) != 1
+        or markers[0].part_of_speech != "SCONJ"
+        or markers[0].text.casefold() not in {"after", "before"}
+        or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
+    ):
+        return None
+    subtree = dependency_subtree(clause, children)
+    comma = subtree[-1]
+    subject_tokens = dependency_subtree(subjects[0], children)
+    subject_start = min(t.start for t in subject_tokens)
+    if any(t.sentence_id != head.sentence_id for t in (*subtree, *subject_tokens)):
+        raise TriggerTimeUnsupported("The relative time attachment crosses a sentence boundary.")
+    if (
+        subtree[0] != markers[0]
+        or comma.text != ","
+        or comma.head_token_id != clause.token_id
+        or not comma.end < subject_start < head.start
+    ):
+        return None
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    time = source_exact_range(source_text, subtree[:-1], sentence)
+    if (
+        time is None
+        or time.end > comma.start
+        or source_text[time.end : comma.start].strip()
+        or source_text[comma.end : subject_start].strip()
+    ):
+        return None
+    return clause.token_id, time
 
 
 def _inside_exact_object(

@@ -530,6 +530,7 @@ def _build_event_review_packet(
     object_range = role_ranges.get(DecontextualizationRoleKind.OBJECT)
     recipient: RecipientArguments | None = None
     time_hold: str | None = None
+    relative_time_clause_head_id: str | None = None
     try:
         arguments = derive_trigger_arguments(
             review_recipient=not context.covered_by_nominal,
@@ -543,6 +544,7 @@ def _build_event_review_packet(
         if isinstance(arguments.bound, RecipientArguments):
             recipient = arguments.bound
         time_qualifier = arguments.time
+        relative_time_clause_head_id = arguments.relative_time_clause_head_id
         partners = arguments.partners
     except TriggerTimeUnsupported:
         partners = None
@@ -556,6 +558,7 @@ def _build_event_review_packet(
             source_text=paragraph.text,
             tokens=artifact.tokens,
             trigger_span=(start_head, end_head),
+            relative_time_clause_head_id=relative_time_clause_head_id,
         )
         phrase = partners.phrase if partners is not None else clause.phrase if clause else None
         if phrase is not None:

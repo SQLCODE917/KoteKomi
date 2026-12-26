@@ -1261,6 +1261,7 @@ def build_decontextualized_proposition(
                 source_text=source_text,
                 tokens=tokens,
                 trigger_span=(trigger_head_start, trigger_head_end),
+                relative_time_clause_head_id=arguments.relative_time_clause_head_id,
             )
         except ObjectComplementUnsupported:
             return _held(
