@@ -552,6 +552,66 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
         )
 
 
+def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_adapters import LocalArchiveStore
+    from kotekomi_application import hybrid_standing_facts
+    from kotekomi_application.hybrid_document_orchestration import (
+        hybrid_paragraph_receipt_from_bytes,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion
+
+    _install_fixtures(monkeypatch)
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    legacy_policy = "hybrid_standing_fact_v6"
+
+    def retained(run_id: str) -> tuple[tuple[str, str, bytes], ...]:
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            checkpoints = ledger.list_ingestion_paragraph_checkpoints(run_id)
+            assert checkpoints
+            records: list[tuple[str, str, bytes]] = []
+            for checkpoint in checkpoints:
+                receipt = hybrid_paragraph_receipt_from_bytes(
+                    archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+                )
+                (stage,) = [
+                    record for record in receipt.stages if record.stage_id == "hp10_standing_facts"
+                ]
+                assert stage.output_id is not None
+                raw = archive.read_standing_fact_plan(stage.output_id)
+                plan = hybrid_standing_facts.load_standing_fact_plan(
+                    stage.output_id, ledger, archive
+                )
+                assert hybrid_standing_facts.canonical_standing_fact_plan_bytes(plan) == raw
+                records.append((receipt.id, plan.policy_id, raw))
+        return tuple(records)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
+        legacy.setattr(hybrid_standing_facts, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
+        first = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_before")
+    assert first.code() == 0
+    original = retained("igr_policy_before")
+    assert {policy for _, policy, _ in original} == {legacy_policy}
+
+    second = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_after")
+    assert second.code() == 0
+    assert second.snapshots() and not any(
+        snapshot.receipt_reused for snapshot in second.snapshots()
+    )
+    current = retained("igr_policy_after")
+    assert {policy for _, policy, _ in current} == {"hybrid_standing_fact_v7"}
+    assert {receipt for receipt, _, _ in original}.isdisjoint(receipt for receipt, _, _ in current)
+
+    third = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_again")
+    assert third.code() == 0
+    assert any(snapshot.receipt_reused for snapshot in third.snapshots())
+    assert retained("igr_policy_again") == current
+    assert retained("igr_policy_before") == original
+
+
 def test_reused_event_reports_the_newer_saved_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

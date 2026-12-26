@@ -257,6 +257,8 @@ class HybridProposalResult:
 class ReplayedHybridProposalPlan:
     plan: HybridProposalPlan
     trigger_preview: HybridEventTriggerPreview
+    mention_preview: HybridExtractionPreview
+    reference_preview: HybridReferencePreview
     bundle: DocumentRepresentationBundle
     source_id: str
     document_id: str
@@ -731,13 +733,15 @@ def replay_hybrid_proposal_plan(
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
     return ReplayedHybridProposalPlan(
-        plan,
-        lineage.triggers,
-        lineage.bundle,
-        lineage.source_id,
-        lineage.document_id,
-        lineage.preview.source_grounded_events,
-        lineage.evidence_by_id,
+        plan=plan,
+        trigger_preview=lineage.triggers,
+        mention_preview=lineage.mentions,
+        reference_preview=lineage.references,
+        bundle=lineage.bundle,
+        source_id=lineage.source_id,
+        document_id=lineage.document_id,
+        source_grounded_events=lineage.preview.source_grounded_events,
+        evidence_by_id=lineage.evidence_by_id,
     )
 
 

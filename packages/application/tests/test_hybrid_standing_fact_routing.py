@@ -425,6 +425,100 @@ def test_event_hold_retains_both_overlapping_alternatives_without_selecting_one(
     )
 
 
+def test_event_route_owns_predicate_mapped_as_a_standing_object() -> None:
+    source = "According to Beacon, Orion staff postponed the hearing; the depot remains open."
+    linguistic = _subject_evidence(
+        source,
+        (
+            ("According", "VERB", "case", "t3"),
+            ("to", "ADP", "fixed", "t1"),
+            ("Beacon", "PROPN", "obl", "t7"),
+            (",", "PUNCT", "punct", "t3"),
+            ("Orion", "PROPN", "compound", "t6"),
+            ("staff", "NOUN", "nsubj", "t7"),
+            ("postponed", "VERB", "root", None),
+            ("the", "DET", "det", "t9"),
+            ("hearing", "NOUN", "obj", "t7"),
+            (";", "PUNCT", "punct", "t13"),
+            ("the", "DET", "det", "t12"),
+            ("depot", "NOUN", "nsubj", "t13"),
+            ("remains", "VERB", "parataxis", "t7"),
+            ("open", "ADJ", "xcomp", "t13"),
+            (".", "PUNCT", "punct", "t7"),
+        ),
+    )
+    displaced = _draft(
+        source=source,
+        subject_text="Orion",
+        subject_start=source.index("Orion"),
+        relation="staff",
+        relation_start=source.index("staff"),
+        object_literal="postponed the hearing",
+    )
+    independent = _draft(
+        source=source,
+        subject_text="depot",
+        subject_start=source.index("depot"),
+        relation="remains",
+        relation_start=source.index("remains"),
+        object_literal="open",
+    )
+    predicate, nominal_object = linguistic.tokens[6], linguistic.tokens[8]
+    trigger = (predicate.start, predicate.end, "etd_postponed")
+    nested_trigger = (nominal_object.start, nominal_object.end, "etd_hearing")
+
+    assert standing_fact_source_hold_reasons(
+        displaced,
+        source,
+        event_trigger_ranges=(trigger, nested_trigger),
+        linguistic_evidence=linguistic,
+    ) == (StandingFactHoldReason.EVENT_ROUTE_REQUIRED,)
+    for draft, event_ranges, evidence in (
+        (independent, (trigger, nested_trigger), linguistic),
+        (displaced, (nested_trigger,), linguistic),
+        (displaced, (trigger,), None),
+    ):
+        assert (
+            standing_fact_source_hold_reasons(
+                draft,
+                source,
+                event_trigger_ranges=event_ranges,
+                linguistic_evidence=evidence,
+            )
+            == ()
+        )
+
+    fabricated = displaced.model_copy(update={"object_text": "an unattested action"})
+    assert standing_fact_source_hold_reasons(
+        fabricated,
+        source,
+        event_trigger_ranges=(trigger,),
+        linguistic_evidence=linguistic,
+    ) == (StandingFactHoldReason.LITERAL_NOT_IN_SOURCE,)
+    wrong_sentence = linguistic.model_copy(
+        update={
+            "tokens": tuple(
+                token.model_copy(update={"sentence_id": "s_foreign"})
+                if token == predicate
+                else token
+                for token in linguistic.tokens
+            )
+        }
+    )
+    assert StandingFactHoldReason.EVENT_ROUTE_REQUIRED not in standing_fact_source_hold_reasons(
+        displaced, source, event_trigger_ranges=(trigger,), linguistic_evidence=wrong_sentence
+    )
+
+    wrong_source = linguistic.model_copy(update={"source_segment_id": "seg_unrelated"})
+    with pytest.raises(ValueError, match="differs from its Source segment"):
+        standing_fact_source_hold_reasons(
+            displaced,
+            source,
+            event_trigger_ranges=(trigger,),
+            linguistic_evidence=wrong_source,
+        )
+
+
 def test_standing_relation_selector_reconstructs_exact_authoritative_characters() -> None:
     source = "Dario Amodei serves  as Anthropic's chief executive."
     occurrences = source_occurrences(derive_source_copy_view(source))
@@ -738,3 +832,120 @@ def _candidate(source: str, *, start: int, end: int) -> MentionCandidate:
         observation_ids=("mob_" + "a" * 24,),
         type_hints=(ContextualKind.PERSON,),
     )
+
+
+@pytest.mark.parametrize(
+    "contrast",
+    [
+        "eligible",
+        "missing",
+        "competing",
+        "modifier",
+        "matrix_scope",
+        "embedded_matrix",
+        "quote",
+        "curly_double_quote",
+        "curly_single_quote",
+        "guillemets",
+        "single_guillemets",
+        "unmatched_quote",
+        "swapped",
+        "ordinary",
+    ],
+)
+def test_overrun_uses_independent_appositive_roles_without_changing_ordinary_claims(
+    contrast: str,
+) -> None:
+    source = "The notice caused Alder, a firm affiliated with Mira, to suspend work."
+    marks = {
+        "quote": ('"', '"'),
+        "curly_double_quote": ("\u201c", "\u201d"),
+        "curly_single_quote": ("\u2018", "\u2019"),
+        "guillemets": ("\u00ab", "\u00bb"),
+        "single_guillemets": ("\u2039", "\u203a"),
+        "unmatched_quote": ("\u201c", ""),
+    }
+    if contrast in marks:
+        opening, closing = marks[contrast]
+        source = f"{opening}{source}{closing}"
+    evidence = _subject_evidence(
+        source,
+        (
+            ("The", "DET", "det", "t2"),
+            ("notice", "NOUN", "nsubj", "t3"),
+            ("caused", "VERB", "root", None),
+            ("Alder", "PROPN", "obj", "t3"),
+            (",", "PUNCT", "punct", "t7"),
+            ("a", "DET", "det", "t7"),
+            ("firm", "NOUN", "appos", "t4"),
+            ("affiliated", "VERB", "acl", "t7"),
+            ("with", "ADP", "case", "t10"),
+            ("Mira", "PROPN", "obl", "t8"),
+            (",", "PUNCT", "punct", "t13"),
+            ("to", "PART", "mark", "t13"),
+            ("suspend", "VERB", "advcl", "t3"),
+            ("work", "NOUN", "obj", "t13"),
+            (".", "PUNCT", "punct", "t3"),
+        ),
+    )
+    if contrast in {"competing", "modifier"}:
+        ending = evidence.tokens[13]
+        ending = ending.model_copy(
+            update={
+                "head_token_id": "t7" if contrast == "competing" else "t8",
+                "dependency_relation": "acl" if contrast == "competing" else "advmod",
+            }
+        )
+        evidence = evidence.model_copy(
+            update={"tokens": (*evidence.tokens[:13], ending, *evidence.tokens[14:])}
+        )
+    if contrast in {"matrix_scope", "embedded_matrix"}:
+        index = 13 if contrast == "matrix_scope" else 2
+        scope = evidence.tokens[index].model_copy(
+            update={"head_token_id": "t3", "dependency_relation": "obl"}
+            if contrast == "matrix_scope"
+            else {"head_token_id": "t13", "dependency_relation": "ccomp"}
+        )
+        evidence = evidence.model_copy(
+            update={"tokens": (*evidence.tokens[:index], scope, *evidence.tokens[index + 1 :])}
+        )
+    names = ("Mira", "Alder") if contrast == "swapped" else ("Alder", "Mira")
+    candidates = {
+        f"c{i}": _candidate(source, start=source.index(name), end=source.index(name) + len(name))
+        for i, name in enumerate(names, 1)
+    }
+    occurrences = source_occurrences(derive_source_copy_view(source))
+    draft = build_standing_fact_draft(
+        source_segment_id=evidence.source_segment_id,
+        source_text=source,
+        occurrences=occurrences,
+        candidates_by_label=candidates,
+        proposal=StandingFactProposal(
+            "c1",
+            "o7-o8" if contrast == "ordinary" else "o7-o9",
+            StandingFactObjectKind.ENTITY,
+            "c2",
+        ),
+        extraction_task_id="ext_fixture",
+        model_run_id="mrn_fixture",
+        linguistic_evidence=None if contrast == "missing" else evidence,
+    )
+    reasons = standing_fact_source_hold_reasons(draft, source)
+    if contrast == "eligible":
+        assert reasons == ()
+        assert draft.relation_label == "affiliated with"
+        hypothesis = build_standing_fact_proposition(draft, source, "etg_" + "b" * 24)
+        assert hypothesis.text == "The source describes Alder as affiliated with Mira."
+        task = _qualification_task_input(source, hypothesis).decode()
+        assert json.dumps(source) in task
+        assert json.dumps(hypothesis.text) in task
+    elif contrast == "ordinary":
+        assert reasons == ()
+        assert draft.relation_label == "affiliated with"
+        assert (
+            build_standing_fact_proposition(draft, source, "etg_" + "b" * 24).text
+            == "Alder, a firm affiliated with Mira."
+        )
+    else:
+        assert draft.relation_label == "affiliated with Mira"
+        assert StandingFactHoldReason.PROPOSITION_NOT_SOURCE_ORDERED in reasons
