@@ -1,15 +1,24 @@
 # pyright: reportPrivateUsage=false
 
+from __future__ import annotations
+
 import hashlib
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
 from kotekomi_application import PdfParseInput, PdfProcessingError
 from kotekomi_application.pdf_ingest import MISSING_FONT_MAP, STANDARD_LATIN_WITHOUT_MAP
-from kotekomi_domain import Document
+from kotekomi_domain import Document, TextViewKind
+
+from .pdf_subprocess import run_pdf_test_in_subprocess
+
+if TYPE_CHECKING:
+    from docling_core.types.doc.document import DoclingDocument
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
 FIXTURE_PDF = (
@@ -241,3 +250,104 @@ def test_short_winansi_page_keeps_embedded_wording_without_ocr(wording: str) -> 
     assert bundle.source_regions
     content = [node for node in bundle.nodes if node.parent_node_id is not None]
     assert content and all(node.extraction_path is PdfExtractionPath.EMBEDDED for node in content)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["complete", "ambiguous"])
+def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
+    monkeypatch: pytest.MonkeyPatch,
+    ambiguous: bool,
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__,
+        test_tagged_press_release_keeps_exact_regions_after_layout_merge,
+        parameter="ambiguous" if ambiguous else "complete",
+    ):
+        return
+
+    from kotekomi_adapters import docling_pdf_parser
+
+    surfaces = (
+        "For Immediate Release",
+        "Contact: Jamie Gade",
+        "March 18, 2025",
+        "Social Determinants of Health Coordinator",
+        "Phone: 319-688-5865",
+    )
+    native_items = docling_pdf_parser._layout_items_from_document
+    interleaved = " ".join(surfaces)
+    injected_text: list[str] = []
+
+    def merged_release_cells(
+        document: DoclingDocument, geometry: tuple[docling_pdf_parser._PageGeometry, ...]
+    ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
+        items = native_items(document, geometry)
+        already_merged = [item for item in items if all(s in item.text for s in surfaces)]
+        if already_merged:
+            (native_merge,) = already_merged
+            combined_text = f"{native_merge.text} {surfaces[0]}" if ambiguous else native_merge.text
+            injected_text.append(combined_text)
+            return tuple(
+                replace(item, text=combined_text) if item is native_merge else item
+                for item in items
+            )
+        matching = {item.text: item for item in items if item.text in surfaces}
+        assert set(matching) == set(surfaces)
+        bounds = tuple(matching[surface].regions[0] for surface in surfaces)
+        combined = replace(
+            bounds[0],
+            left=min(region.left for region in bounds),
+            right=max(region.right for region in bounds),
+            top=min(region.top for region in bounds),
+            bottom=max(region.bottom for region in bounds),
+        )
+        # Hosted Docling merged the decoded rows into one ordinary paragraph.
+        combined_text = f"{interleaved} {surfaces[0]}" if ambiguous else interleaved
+        injected_text.append(combined_text)
+        merged = replace(
+            matching[surfaces[0]],
+            node_type="paragraph",
+            text=combined_text,
+            regions=(combined,),
+            heading_level=None,
+        )
+        return (*tuple(item for item in items if item.text not in surfaces), merged)
+
+    monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+    monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", merged_release_cells)
+    raw = FIXTURE_PDF.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == (
+        "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
+    )
+    document = Document(
+        id="doc_release_cells",
+        source_id="src_release_cells",
+        content_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(document, raw, "pdf_policy_v1", "ptf_release_cells", NOW)
+    )
+    bundle = result.representation_bundle
+    assert bundle is not None
+    logical = next(view for view in bundle.text_views if view.kind is TextViewKind.LOGICAL)
+    nodes = {
+        logical.text[node.start_char : node.end_char]: node
+        for node in bundle.nodes
+        if node.text_view_id == logical.id and node.node_type != "document"
+    }
+    (combined_text,) = injected_text
+    if ambiguous:
+        assert combined_text in nodes
+        assert not set(surfaces).intersection(nodes)
+        return
+    assert combined_text not in nodes
+    assert all(surface in nodes for surface in surfaces)
+    assert all(logical.text.splitlines().count(surface) == 1 for surface in surfaces)
+    assert all(nodes[surface].node_type == "paragraph" for surface in surfaces)
+    assert nodes[surfaces[2]].order_index == nodes[surfaces[0]].order_index + 1
+    assert nodes[surfaces[1]].order_index > nodes[surfaces[2]].order_index
+    regions = {region.id: region for region in bundle.source_regions}
+    left, contact, date = (regions[nodes[surface].source_region_ids[0]] for surface in surfaces[:3])
+    assert left.page_number == contact.page_number == date.page_number == 1
+    assert left.right < contact.left and date.right < contact.left
+    assert left.top < date.top
+    assert abs(left.top - contact.top) < 0.005

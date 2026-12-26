@@ -95,6 +95,29 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
                 yield TaggedRow(page, row.id, hm, vm)
 
 
+type TaggedCellEvidence = tuple[str, tuple[PdfMarkedContentTag, ...]]
+
+
+def _tagged_cell_ids(structure: PdfStructure) -> dict[int, list[tuple[str, tuple[int, ...]]]]:
+    cells: dict[int, list[tuple[str, tuple[int, ...]]]] = defaultdict(list)
+    if structure.marked:
+        for row in structure.iter_elements():
+            if _standard_role(structure, row) != "TR" or not row.id:
+                continue
+            for node in row.kids:
+                if not isinstance(node, PdfStructureElement) or _standard_role(
+                    structure, node
+                ) not in {"TH", "TD"}:
+                    continue
+                refs = tuple(_cell_refs(node))
+                pages = {ref.page_no for ref in refs}
+                if len(pages) == 1:
+                    (page,) = pages
+                    if page is not None and page > 0:
+                        cells[page].append((row.id, tuple(dict.fromkeys(ref.mcid for ref in refs))))
+    return cells
+
+
 class TaggedScopePdfBackend(ThreadedDoclingParseDocumentBackend):
     """Capture tag links before the existing threaded page decoder is released."""
 
@@ -105,16 +128,34 @@ class TaggedScopePdfBackend(ThreadedDoclingParseDocumentBackend):
         if structure is not None:
             for row in tagged_rows(structure):
                 rows_by_page[row.page].append(row)
+        cells_by_page = _tagged_cell_ids(structure) if structure is not None else {}
+        self.tagged_cell_pages: dict[int, tuple[TaggedCellEvidence, ...]] = {}
         self.tagged_scope_pages: list[
             tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]]
         ] = []
         for page in super().iter_pages():
             number = page._result.page_number
             rows = rows_by_page.get(number)
-            if rows:
-                wanted = {mcid for row in rows for mcid in (*row.header_mcids, *row.value_mcids)}
-                tags = tuple(tag for tag in page._result.get_marked_content() if tag.mcid in wanted)
-                self.tagged_scope_pages.append((number, tuple(rows), tags))
+            cells = cells_by_page.get(number, ())
+            if rows or cells:
+                marks = page._result.get_marked_content()
+                if rows:
+                    wanted = {
+                        mcid for row in rows for mcid in (*row.header_mcids, *row.value_mcids)
+                    }
+                    tags = tuple(tag for tag in marks if tag.mcid in wanted)
+                    self.tagged_scope_pages.append((number, tuple(rows), tags))
+                if cells:
+                    use_counts = Counter(mcid for _, cell in cells for mcid in cell)
+                    by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
+                    for tag in marks:
+                        if use_counts[tag.mcid] == 1 and tag.artifact_type is None:
+                            by_mark[tag.mcid].append(tag)
+                    self.tagged_cell_pages[number] = tuple(
+                        (row, tuple(tag for mcid in cell for tag in by_mark[mcid]))
+                        for row, cell in cells
+                        if all(by_mark[mcid] for mcid in cell)
+                    )
             yield page
 
 

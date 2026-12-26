@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
+from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -47,7 +48,11 @@ if TYPE_CHECKING:
     from docling_core.types.doc.page import TextCell
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
-    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedRow, TaggedTablePage
+    from kotekomi_adapters.docling_pdf_tagged_scope import (
+        TaggedCellEvidence,
+        TaggedRow,
+        TaggedTablePage,
+    )
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
     DocumentEdge,
@@ -442,6 +447,14 @@ class DoclingPdfParser(PdfDocumentParser):
                         ordinary_items=ordinary_items,
                     )
                 )
+                table_member_keys = frozenset(
+                    key for group in reference_table_groups for key in group.member_keys
+                )
+                ordinary_items = _partition_tagged_cells(
+                    ordinary_items,
+                    getattr(conversion.input._backend, "tagged_cell_pages", {}),
+                    table_member_keys,
+                )
                 ordinary_items = _restore_table_unit_lines(
                     ordinary_items,
                     table_fragments,
@@ -453,9 +466,7 @@ class DoclingPdfParser(PdfDocumentParser):
                         ).items()
                         if page not in selected_ocr_pages
                     },
-                    protected_item_keys=frozenset(
-                        key for group in reference_table_groups for key in group.member_keys
-                    ),
+                    protected_item_keys=table_member_keys,
                 )
                 embedded_items = _preserve_standalone_paragraph(
                     (*ordinary_items, *table_items), source_preflight.pages
@@ -1109,7 +1120,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v10",
+        "layout_contract_version": "canonical_pdf_layout_v11",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -3622,6 +3633,82 @@ def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
         and outer.right + t >= inner.right
         and outer.bottom + t >= inner.bottom
     )
+
+
+def _partition_tagged_cells(
+    items: tuple[_LayoutItem, ...],
+    cells_by_page: dict[int, tuple[TaggedCellEvidence, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
+    regions_by_page = {
+        item.regions[0].page_number: item.regions[0] for item in items if len(item.regions) == 1
+    }
+    source_cells: dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]] = defaultdict(list)
+    for number, cells in cells_by_page.items():
+        template = regions_by_page.get(number)
+        if template is None:
+            continue
+        for row, marks in cells:
+            ordered = sorted(marks, key=lambda mark: mark.index)
+            glyphs = [mark for mark in ordered if mark.text.strip()]
+            boxes = [
+                mark.rect.to_bounding_box().to_top_left_origin(template.page_height)
+                for mark in glyphs
+                if mark.rect is not None
+            ]
+            if not boxes or len(boxes) != len(glyphs):
+                continue
+            words = "".join(mark.text for mark in ordered).split()
+            pattern = re.compile(r"(?<!\S)" + r"\s+".join(map(re.escape, words)) + r"(?!\S)")
+            box = replace(
+                template,
+                left=min(b.l for b in boxes),
+                right=max(b.r for b in boxes),
+                top=min(b.t for b in boxes),
+                bottom=max(b.b for b in boxes),
+            )
+            source_cells[number].append((row, pattern, box))
+
+    result: list[_LayoutItem] = []
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            result.append(item)
+            continue
+        outer = item.regions[0]
+        pieces: list[tuple[str, int, int, _LayoutRegion]] = []
+        for row, pattern, region in source_cells.get(outer.page_number, ()):
+            if _region_contains(outer, region):
+                matches = tuple(pattern.finditer(item.text))
+                if len(matches) == 1:
+                    (match,) = matches
+                    pieces.append((row, match.start(), match.end(), region))
+        # Separate interleaved rows, while keeping adjacent content within a single row.
+        if len({row for row, *_ in pieces}) < 2 or not any(
+            a_row == b_row
+            and (a.right < b.left or b.right < a.left)
+            and max(a.top, b.top) < min(a.bottom, b.bottom)
+            for (a_row, _, _, a), (b_row, _, _, b) in combinations(pieces, 2)
+        ):
+            result.append(item)
+            continue
+        pieces.sort(key=lambda part: part[1])
+        cursor = 0
+        parts: list[_LayoutItem] = []
+        for _, start, end, region in pieces:
+            if start < cursor or item.text[cursor:start].strip():
+                break
+            parts.append(replace(item, text=item.text[start:end], regions=(region,)))
+            cursor = end
+        if len(parts) == len(pieces) and not item.text[cursor:].strip():
+            result.extend(parts)
+        else:
+            result.append(item)
+    return tuple(result)
 
 
 def _restore_table_unit_lines(
