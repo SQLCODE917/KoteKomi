@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Protocol
 
 from kotekomi_domain import (
@@ -13,6 +15,10 @@ from kotekomi_domain import (
     IngestionRun,
     IngestionRunStatus,
 )
+
+from kotekomi_application.operation_clock import OperationClock
+
+LOGGER = logging.getLogger(__name__)
 
 
 class IngestionRunClock(Protocol):
@@ -34,9 +40,18 @@ class IngestionRunTransitionConflict(ValueError):
     """A durable run has a terminal result incompatible with the requested one."""
 
 
-class UtcIngestionRunClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
+class UtcIngestionRunClock(OperationClock):
+    """Read ordered UTC timestamps for one in-process ingestion run."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            read_wall_time=lambda: datetime.now(UTC),
+            read_monotonic=lambda: monotonic(),
+            on_rollback=lambda: LOGGER.warning(
+                "IngestionRun wall clock moved backwards. "
+                "Completion time uses monotonic elapsed time."
+            ),
+        )
 
 
 class Uuid4IngestionRunIdFactory:

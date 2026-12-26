@@ -221,7 +221,7 @@ def continued_quotation_attribution(
         )
         if reported is None or reported.carrier.end > event_head.start:
             continue
-        continuation = _adjacent_quotation(
+        continuation = adjacent_quotation(
             source_text=source_text,
             after=reported.carrier.end,
             containing_start=event_head.start,
@@ -241,7 +241,7 @@ def continued_quotation_attribution(
     return candidates[0]
 
 
-def _adjacent_quotation(
+def adjacent_quotation(
     *, source_text: str, after: int, containing_start: int, containing_end: int
 ) -> SourceRange | None:
     cursor = after

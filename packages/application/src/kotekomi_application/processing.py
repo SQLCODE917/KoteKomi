@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -22,6 +24,10 @@ from kotekomi_domain import (
     ProcessingFailure,
     ProcessingTaskFingerprint,
 )
+
+from kotekomi_application.operation_clock import OperationClock
+
+LOGGER = logging.getLogger(__name__)
 
 
 class ProcessingTaskDisposition(StrEnum):
@@ -48,9 +54,17 @@ class ProcessingClock(Protocol):
     def now(self) -> datetime: ...
 
 
-class UtcProcessingClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
+class UtcProcessingClock(OperationClock):
+    """Read ordered UTC timestamps for one processing operation."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            read_wall_time=lambda: datetime.now(UTC),
+            read_monotonic=lambda: time.monotonic(),
+            on_rollback=lambda: LOGGER.warning(
+                "Processing wall clock moved backwards. Timestamp uses monotonic elapsed time."
+            ),
+        )
 
 
 class Uuid4ProcessingAttemptIdFactory:

@@ -30,6 +30,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import pairwise
 from typing import Annotated, Literal, Self
 
 from kotekomi_domain.models import ReviewedEventParticipant
@@ -54,13 +55,15 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     ParserConstituent,
 )
 from kotekomi_application.quoted_reporting import (
+    adjacent_quotation,
     continued_quotation_attribution,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import name_after_honorific
+from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
+    dependency_subtree,
     direct_dependents,
     source_exact_range,
     trigger_head_token,
@@ -187,7 +190,7 @@ class ObjectContentCompletion(BaseModel):
 
     The selected object range stays exactly as the selector produced it; the completed
     range starts at that range and adds one contiguous participial complement,
-    nominal appositive description or governed action.
+    nominal appositive description, nominal list or governed action.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -195,6 +198,7 @@ class ObjectContentCompletion(BaseModel):
     event_id: str
     selected_object_range: SourceRange
     completed_range: SourceRange
+    quoted_title: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_completion(self) -> Self:
@@ -741,6 +745,10 @@ def _modality(dependents: tuple[EventEntityLinguisticToken, ...]) -> EventModali
 _COMPLEMENT_CLAUSE_RELATIONS = frozenset(
     {"acl", "acl:relcl", "advcl", "ccomp", "xcomp", "parataxis", "conj", "cc"}
 )
+_NOMINAL_MODIFIER_RELATIONS = frozenset(
+    {"det", "amod", "compound", "flat", "nummod", "punct", "case", "fixed", "nmod", "nmod:poss"}
+)
+_NOMINAL_LIST_RELATIONS = _NOMINAL_MODIFIER_RELATIONS | {"obl", "appos", "cc", "conj"}
 
 
 def _nominal_appositive_range(
@@ -753,18 +761,6 @@ def _nominal_appositive_range(
     """Validate one nominal description without changing the core object selection."""
     if complement.part_of_speech not in {"NOUN", "PROPN"}:
         raise ObjectComplementUnsupported("The appositive description must have a nominal head.")
-    permitted = {
-        "det",
-        "amod",
-        "compound",
-        "flat",
-        "nummod",
-        "punct",
-        "case",
-        "fixed",
-        "nmod",
-        "nmod:poss",
-    }
     subtree_ids = {complement.token_id}
     pending = [complement.token_id]
     outer_complements: set[str] = set()
@@ -775,7 +771,7 @@ def _nominal_appositive_range(
                 continue
             if (
                 token.token_id in subtree_ids
-                or token.dependency_relation not in permitted
+                or token.dependency_relation not in _NOMINAL_MODIFIER_RELATIONS
                 or token.sentence_id != complement.sentence_id
                 or token.part_of_speech in {"VERB", "AUX"}
             ):
@@ -813,6 +809,101 @@ def _nominal_appositive_range(
     while end > start and source_text[end - 1] in ",;:":
         end -= 1
     return SourceRange(start=selected.start, end=end, text=source_text[selected.start : end])
+
+
+def derive_nominal_list_object_completion(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    selected: SourceRange,
+    object_head: EventEntityLinguisticToken,
+    trigger: EventEntityLinguisticToken,
+) -> ObjectContentCompletion | None:
+    """Bind one complete nominal-list modifier of the trigger's direct object."""
+    if (
+        object_head.head_token_id != trigger.token_id
+        or object_head.dependency_relation != "obj"
+        or object_head.part_of_speech != "NOUN"
+        or not trigger.end <= selected.start <= object_head.start < object_head.end <= selected.end
+    ):
+        return None
+    children = children_by_head(tokens)
+    modifiers = [
+        child
+        for child in direct_dependents(object_head, tokens)
+        if child.dependency_relation == "nmod" and child.end > selected.end
+    ]
+    lists = tuple(dependency_subtree(child, children) for child in modifiers)
+    if not any(token.dependency_relation in {"cc", "conj"} for branch in lists for token in branch):
+        return None
+    if (
+        len(modifiers) != 1
+        or modifiers[0].part_of_speech not in {"NOUN", "PROPN"}
+        or sum(
+            child.dependency_relation == "case" for child in children.get(modifiers[0].token_id, ())
+        )
+        != 1
+        or trigger.dependency_relation != "root"
+        or trigger.part_of_speech != "VERB"
+        or any(
+            child.dependency_relation in _COMPLEMENT_CLAUSE_RELATIONS
+            for child in direct_dependents(trigger, tokens)
+        )
+    ):
+        raise ObjectComplementUnsupported(
+            "The nominal list has competing scope or object modifiers."
+        )
+
+    (listing,) = lists
+    object_tokens = dependency_subtree(object_head, children)
+    span = source_exact_range(source_text, object_tokens, tokens)
+    if (
+        span is None
+        or span.start != selected.start
+        or span.end <= selected.end
+        or source_text[selected.start : selected.end] != selected.text
+        or tuple(token for token in object_tokens if token.end > selected.end) != listing
+        or listing[0].start < selected.end
+        or any(
+            left.end > right.start or source_text[left.end : right.start].strip()
+            for left, right in pairwise(object_tokens)
+        )
+    ):
+        raise ObjectComplementUnsupported("The nominal list is not a complete, contiguous object.")
+
+    listing_by_id = {token.token_id: token for token in listing}
+    nominal = {"NOUN", "PROPN"}
+    for token in listing:
+        if (
+            token.sentence_id != trigger.sentence_id
+            or token.dependency_relation not in _NOMINAL_LIST_RELATIONS
+            or (token.part_of_speech in {"VERB", "AUX"} and token.dependency_relation != "case")
+        ):
+            raise ObjectComplementUnsupported("The object list contains non-nominal content.")
+        if token.dependency_relation == "conj":
+            parent = listing_by_id.get(token.head_token_id or "")
+            if (
+                token.part_of_speech not in nominal
+                or parent is None
+                or parent.part_of_speech not in nominal
+                or sum(
+                    child.dependency_relation == "cc" for child in children.get(token.token_id, ())
+                )
+                != 1
+            ):
+                raise ObjectComplementUnsupported(
+                    "The object does not have a complete nominal list."
+                )
+        elif token.dependency_relation == "cc":
+            parent = listing_by_id.get(token.head_token_id or "")
+            if parent is None or parent.dependency_relation != "conj":
+                raise ObjectComplementUnsupported("A list connector has no nominal conjunct.")
+    return ObjectContentCompletion(
+        event_id=event_id,
+        selected_object_range=selected,
+        completed_range=span,
+    )
 
 
 def _recipient_action_range(
@@ -874,6 +965,100 @@ def _recipient_action_range(
     return SourceRange(start=selected.start, end=cursor, text=source_text[selected.start : cursor])
 
 
+def signing_title_trigger(
+    trigger_span: tuple[int, int], tokens: tuple[EventEntityLinguisticToken, ...]
+) -> EventEntityLinguisticToken | None:
+    """Locate the signing verb whose document title can be reviewed."""
+    head = trigger_head_token(*trigger_span, tokens)
+    if head is None or head.lemma.casefold() != "sign" or head.part_of_speech != "VERB":
+        return None
+    return head
+
+
+def derive_object_title_option(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    selected_object_range: SourceRange,
+    trigger_span: tuple[int, int],
+) -> ObjectContentCompletion | None:
+    """Offer one exact signing-object quote for review, without interpreting its attachment."""
+    head = signing_title_trigger(trigger_span, tokens)
+    if head is None:
+        return None
+    children = children_by_head(tokens)
+    dependents = children.get(head.token_id, ())
+    if _modality(dependents) is not EventModality.ACTUAL:
+        return None
+    objects = tuple(token for token in dependents if token.dependency_relation == "obj")
+    clauses = tuple(token for token in dependents if token.dependency_relation == "advcl")
+    if len(objects) != 1 or len(clauses) != 1:
+        return None
+    sentence = tuple(token for token in tokens if token.sentence_id == head.sentence_id)
+    if (
+        objects[0].part_of_speech != "NOUN"
+        or head.end > selected_object_range.start
+        or source_exact_range(source_text, dependency_subtree(objects[0], children), sentence)
+        != selected_object_range
+    ):
+        return None
+    (clause,) = clauses
+    subtree = dependency_subtree(clause, children)
+    words = tuple(token for token in subtree if token.dependency_relation != "punct")
+    if (
+        not words
+        or clause.part_of_speech != "VERB"
+        or not (clause.text[0].isupper() and clause.text.casefold().endswith("ing"))
+        or any(
+            token.token_id != clause.token_id
+            and (
+                token.part_of_speech in {"VERB", "AUX"}
+                or token.dependency_relation.startswith("nsubj")
+            )
+            for token in words
+        )
+    ):
+        return None
+    start, end = min(token.start for token in words), max(token.end for token in words)
+    quote = adjacent_quotation(
+        source_text=source_text,
+        after=selected_object_range.end,
+        containing_start=start,
+        containing_end=end,
+    )
+    if quote is None or (
+        source_text[quote.start + 1 : start].strip()
+        or source_text[end : quote.end - 1].strip()
+        or any(token.end > quote.end and token.text != "." for token in sentence)
+    ):
+        return None
+    included = tuple(token for token in sentence if quote.start <= token.start < quote.end)
+    if set(included) != set(subtree) or source_exact_range(source_text, subtree, sentence) != quote:
+        return None
+    first, last = (
+        min(included, key=lambda token: token.start),
+        max(included, key=lambda token: token.end),
+    )
+    if (first.start, first.end, last.start, last.end) != (
+        quote.start,
+        quote.start + 1,
+        quote.end - 1,
+        quote.end,
+    ):
+        return None
+    return ObjectContentCompletion(
+        event_id=event_id,
+        selected_object_range=selected_object_range,
+        completed_range=SourceRange(
+            start=selected_object_range.start,
+            end=quote.end,
+            text=source_text[selected_object_range.start : quote.end],
+        ),
+        quoted_title=quote,
+    )
+
+
 def derive_object_content_completion(
     *,
     event_id: str,
@@ -922,7 +1107,17 @@ def derive_object_content_completion(
             source_text, tokens, trigger_span, head, selected_object_range
         )
         if completed is None:
-            return None
+            trigger = trigger_head_token(*trigger_span, tokens)
+            if trigger is None:
+                return None
+            return derive_nominal_list_object_completion(
+                event_id=event_id,
+                source_text=source_text,
+                tokens=tokens,
+                selected=selected_object_range,
+                object_head=head,
+                trigger=trigger,
+            )
         return ObjectContentCompletion(
             event_id=event_id,
             selected_object_range=selected_object_range,
@@ -1222,7 +1417,7 @@ def build_decontextualized_proposition(
         subject_entity = _resolve_entity(
             subject_constituent.constituent_range,
             entities,
-            name=name_after_honorific(subject_constituent.constituent_range, tokens),
+            name=name_after_subject_title(subject_constituent.constituent_range, tokens),
         )
         if subject_entity is not None:
             subject_role = DecontextualizedRole(
@@ -1261,6 +1456,7 @@ def build_decontextualized_proposition(
                 source_text=source_text,
                 tokens=tokens,
                 trigger_span=(trigger_head_start, trigger_head_end),
+                relative_time_clause_head_id=arguments.relative_time_clause_head_id,
             )
         except ObjectComplementUnsupported:
             return _held(
@@ -1321,6 +1517,20 @@ def build_decontextualized_proposition(
                     source_text_sha256,
                     DecontextualizationHoldReason.OBJECT_COMPLEMENT_UNSUPPORTED,
                 )
+            if object_completion is not None and object_completion.quoted_title is not None:
+                if required_completion is not None:
+                    raise ValueError(
+                        "A reviewed title cannot replace an existing object complement."
+                    )
+                required_completion = derive_object_title_option(
+                    event_id=event_id,
+                    source_text=source_text,
+                    tokens=tokens,
+                    selected_object_range=fragment,
+                    trigger_span=(trigger_head_start, trigger_head_end),
+                )
+                if object_completion != required_completion:
+                    raise ValueError("The reviewed title no longer matches this Event.")
             if required_completion is not None and object_completion is None:
                 return _held(
                     event_id,
