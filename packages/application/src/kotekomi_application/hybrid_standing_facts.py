@@ -145,6 +145,7 @@ from kotekomi_application.staged_model_extraction import (
     render_bounded_extraction_input,
     run_bounded_extraction,
 )
+from kotekomi_application.standing_fact_appositive import appositive_relation_range
 from kotekomi_application.standing_fact_implicit_evidence import (
     IMPLICIT_PRODUCT_EVIDENCE_STAGE,
     ImplicitProductEvidence,
@@ -220,6 +221,9 @@ class StandingFactDraft(BaseModel):
     relation_label: Annotated[str, Field(min_length=1, max_length=160)]
     relation_start: Annotated[int, Field(ge=0)]
     relation_end: Annotated[int, Field(gt=0)]
+    rebound_relation_selector: (
+        Annotated[str, Field(pattern=r"^o[1-9][0-9]*-o[1-9][0-9]*$")] | None
+    ) = Field(default=None, exclude_if=lambda v: v is None)
     object_kind: StandingFactObjectKind
     object_selector: Annotated[str, Field(min_length=1)]
     object_mapping: StandingFactObjectMapping
@@ -297,6 +301,7 @@ class StandingFactDraft(BaseModel):
             self.object_candidate_id or "",
             self.extraction_task_id,
             self.model_run_id,
+            *((self.rebound_relation_selector,) if self.rebound_relation_selector else ()),
         )
         if self.id != expected:
             raise ValueError("StandingFactDraft ID does not match its contents.")
@@ -778,6 +783,9 @@ def run_hybrid_standing_fact_plan(
             )
         )
 
+    source_syntax = _source_linguistic_evidence(
+        context, {o.segment_id for o in observations if o.batch and o.batch.proposals}
+    )
     mapped_drafts: list[StandingFactDraft] = []
     mapping_diagnostics: list[str] = []
     mapping_rejections_by_run: dict[str, list[_MappingRejection]] = defaultdict(list)
@@ -786,7 +794,18 @@ def run_hybrid_standing_fact_plan(
             continue
         for proposal in observation.batch.proposals:
             try:
-                mapped_drafts.append(_draft(observation, proposal))
+                same_roles = sum(
+                    (item.subject_label, item.object_kind, item.object_selector)
+                    == (proposal.subject_label, proposal.object_kind, proposal.object_selector)
+                    for item in observation.batch.proposals
+                )
+                mapped_drafts.append(
+                    _draft(
+                        observation,
+                        proposal,
+                        source_syntax.get(observation.segment_id) if same_roles == 1 else None,
+                    )
+                )
             except ValueError as error:
                 mapping_rejections_by_run[observation.model_run_id].append(
                     _MappingRejection(proposal, str(error))
@@ -804,7 +823,7 @@ def run_hybrid_standing_fact_plan(
     candidate_kinds: dict[str, Literal["Actor", "Organization"]] = {
         key: item.record_type for key, item in candidates_by_id.items()
     }
-    linguistic_evidence = _draft_linguistic_evidence(context, drafts)
+    linguistic_evidence = source_syntax
     matching_triggers = {
         draft.id: _draft_trigger_ids(
             draft, context, linguistic_evidence.get(draft.source_segment_id)
@@ -979,6 +998,7 @@ def run_hybrid_standing_fact_plan(
         )
         proposal_ids: tuple[str, ...] = ()
         if not reasons:
+            assert semantic is not None
             evidence = evidence_by_segment.get(draft.source_segment_id)
             if evidence is None:
                 evidence = _prepare_segment_evidence(
@@ -990,6 +1010,7 @@ def run_hybrid_standing_fact_plan(
                 evidence_by_segment[draft.source_segment_id] = evidence
             new_changes = _standing_fact_changes(
                 draft=draft,
+                proposition=semantic.proposition,
                 candidates_by_id=candidates_by_id,
                 evidence=evidence,
                 context=context,
@@ -1162,6 +1183,7 @@ def load_standing_fact_plan(
     if implicit and implicit != _implicit_product_traces(context):
         raise ValueError("Standing Fact implicit product evidence is stale.")
     _validate_qualification_bindings(plan, context, ledger)
+    _validate_rebound_relations(plan, context)
     drafts_by_id = {draft.id: draft for draft in plan.drafts}
     for decision in plan.decisions:
         if decision.event_alternatives:
@@ -1596,7 +1618,11 @@ def _ranges_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
     return left[0] < right[1] and right[0] < left[1]
 
 
-def _draft(observation: _TaskObservation, proposal: StandingFactProposal) -> StandingFactDraft:
+def _draft(
+    observation: _TaskObservation,
+    proposal: StandingFactProposal,
+    linguistic_evidence: EventEntityLinguisticEvidence | None,
+) -> StandingFactDraft:
     return build_standing_fact_draft(
         source_segment_id=observation.segment_id,
         source_text=observation.segment.exact_text,
@@ -1605,6 +1631,7 @@ def _draft(observation: _TaskObservation, proposal: StandingFactProposal) -> Sta
         proposal=proposal,
         extraction_task_id=observation.extraction_task_id,
         model_run_id=observation.model_run_id,
+        linguistic_evidence=linguistic_evidence,
     )
 
 
@@ -1617,6 +1644,7 @@ def build_standing_fact_draft(
     proposal: StandingFactProposal,
     extraction_task_id: str,
     model_run_id: str,
+    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> StandingFactDraft:
     """Map one fallible local-label proposal to exact authoritative source spans."""
     subject = candidates_by_label.get(proposal.subject_label)
@@ -1639,6 +1667,35 @@ def build_standing_fact_draft(
         occurrences,
         proposal.relation_selector,
     )
+    original_selector = None
+    if (
+        linguistic_evidence is not None
+        and subject is not None
+        and object_candidate is not None
+        and subject.end
+        <= relation.start
+        < object_candidate.start
+        < relation.end
+        <= object_candidate.end
+    ):
+        if (
+            linguistic_evidence.source_segment_id != source_segment_id
+            or linguistic_evidence.source_text_sha256
+            != hashlib.sha256(source_text.encode()).hexdigest()
+        ):
+            raise ValueError("Standing Fact linguistic evidence differs from its Source segment.")
+        bound = appositive_relation_range(
+            source_text,
+            linguistic_evidence.tokens,
+            SourceRange(start=subject.start, end=subject.end, text=subject.text),
+            SourceRange(start=relation.start, end=relation.end, text=relation.text),
+            SourceRange(
+                start=object_candidate.start, end=object_candidate.end, text=object_candidate.text
+            ),
+        )
+        if bound is not None and "-" in proposal.relation_selector:
+            relation = StandingFactRelationSpan(start=bound.start, end=bound.end, text=bound.text)
+            original_selector = proposal.relation_selector
     object_span = None
     if proposal.object_kind is StandingFactObjectKind.LITERAL:
         selector = proposal.object_selector
@@ -1713,6 +1770,7 @@ def build_standing_fact_draft(
         object_candidate.id if object_candidate else "",
         extraction_task_id,
         model_run_id,
+        *((original_selector,) if original_selector else ()),
     )
     return StandingFactDraft(
         id=_id("sfd", *identity_parts),
@@ -1725,6 +1783,7 @@ def build_standing_fact_draft(
         relation_label=relation.text,
         relation_start=relation.start,
         relation_end=relation.end,
+        rebound_relation_selector=original_selector,
         object_kind=proposal.object_kind,
         object_selector=proposal.object_selector,
         object_mapping=object_mapping,
@@ -1823,7 +1882,11 @@ def build_standing_fact_proposition(
         )
     assert draft.subject_start is not None
     assert draft.object_end is not None
-    text = source_text[draft.subject_start : draft.object_end].strip()
+    text = (
+        f"The source describes {draft.subject_text} as {draft.relation_label} {draft.object_text}"
+        if draft.rebound_relation_selector is not None
+        else source_text[draft.subject_start : draft.object_end].strip()
+    )
     if text[-1] not in ".?!":
         text += "."
     return build_complete_proposition(
@@ -1887,7 +1950,9 @@ def _validate_qualification_bindings(
     # Retained v6 captures can omit execution rows. A new plan or available binding evidence
     # requires full closure, independently of any single trace's declared version.
     traces = tuple(trace for trace in plan.traces if trace.stage_id == _QUALIFICATION_TASK)
-    requires_bound = plan.schema_version == _BOUND_STANDING_FACT_PLAN_VERSION
+    requires_bound = plan.schema_version == _BOUND_STANDING_FACT_PLAN_VERSION or any(
+        draft.rebound_relation_selector is not None for draft in plan.drafts
+    )
     requires_rows = (
         requires_bound
         or any(trace.stage_version != "1" for trace in traces)
@@ -2103,6 +2168,101 @@ def _validate_qualification_bindings(
             )
 
 
+def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext) -> None:
+    drafts = tuple(d for d in plan.drafts if d.rebound_relation_selector is not None)
+    if not drafts:
+        return
+    eligible = _eligible_candidates(context)
+    syntax = _draft_linguistic_evidence(context, drafts)
+    decisions = {d.draft_id: d for d in plan.decisions}
+    propositions = {p.subject_record_id: p for p in plan.propositions}
+    semantic_decisions = {d.id: d for d in plan.proposition_decisions}
+    nli_observations = {n.id: n for n in plan.nli_observations}
+    changes = {c.id: c for c in plan.proposed_changes}
+    for draft in drafts:
+        selector = draft.rebound_relation_selector
+        assert selector is not None
+        text = _segment_by_id(context, draft.source_segment_id).exact_text
+        source_digest = hashlib.sha256(text.encode()).hexdigest()
+        owners = [
+            t
+            for t in plan.traces
+            if t.stage_id == "hybrid_standing_fact_proposal"
+            and t.source_segment_id == draft.source_segment_id
+            and t.source_text_sha256 == source_digest
+            and t.execution_record_ids == (draft.extraction_task_id, draft.model_run_id)
+        ]
+        if len(owners) != 1:
+            raise ValueError("Rebound Standing Fact lacks its exact source proposal.")
+        proposals = owners[0].output.get("parsed_proposals")
+        role_key = {
+            "subject_label": draft.subject_label,
+            "object_kind": draft.object_kind.value,
+            "object_selector": draft.object_selector,
+        }
+        matching = (
+            [
+                row
+                for row in proposals
+                if isinstance(row, dict) and all(row.get(k) == v for k, v in role_key.items())
+            ]
+            if isinstance(proposals, list)
+            else []
+        )
+        if matching != [dict(role_key, relation_selector=selector)]:
+            raise ValueError("Rebound Standing Fact proposal is missing or ambiguous.")
+        roles = {m.label: m for m in eligible[draft.source_segment_id]}
+        replayed = build_standing_fact_draft(
+            source_segment_id=draft.source_segment_id,
+            source_text=text,
+            occurrences=source_occurrences(derive_source_copy_view(text)),
+            candidates_by_label={label: m.candidate for label, m in roles.items()},
+            proposal=StandingFactProposal(
+                draft.subject_label, selector, draft.object_kind, draft.object_selector
+            ),
+            extraction_task_id=draft.extraction_task_id,
+            model_run_id=draft.model_run_id,
+            linguistic_evidence=syntax.get(draft.source_segment_id),
+        )
+        if replayed != draft:
+            raise ValueError("Rebound Standing Fact differs from its source roles.")
+        decision = decisions[draft.id]
+        proposition = propositions.get(draft.id)
+        semantic = semantic_decisions.get(decision.proposition_decision_id or "")
+        nli = nli_observations.get(semantic.nli_observation_id or "") if semantic else None
+        if nli is not None and (
+            proposition is None
+            or nli.proposition_id != proposition.id
+            or nli.premise_sha256 != source_digest
+            or nli.hypothesis_sha256 != hashlib.sha256(proposition.text.encode()).hexdigest()
+        ):
+            raise ValueError("Rebound Standing Fact NLI differs from the qualified proposition.")
+        if decision.disposition is StandingFactDisposition.HELD:
+            continue
+        if proposition is None or semantic is None or nli is None:
+            raise ValueError("Rebound Standing Fact pending Assertion lacks its judges.")
+        assertion = build_standing_fact_assertion(
+            draft=draft,
+            representation_id=plan.representation_id,
+            subject_entity_id=_entity_id(plan.representation_id, roles[draft.subject_label]),
+            object_entity_id=_entity_id(plan.representation_id, roles[draft.object_selector]),
+            source_id=context.source_id,
+            evidence_target_id=proposition.evidence_target_id,
+        )
+        pending = [
+            c.proposed_json
+            for i in decision.proposed_change_ids
+            if (c := changes[i]).proposed_json.get("record_type") == "Assertion"
+        ]
+        if (
+            semantic.disposition is not PropositionDisposition.SUPPORTED
+            or len(pending) != 1
+            or pending[0].get("record") != assertion.model_dump(mode="json", exclude_none=True)
+            or pending[0].get("hybrid_lineage") != _assertion_lineage(draft, context, proposition)
+        ):
+            raise ValueError("Rebound Standing Fact judges and pending Assertion disagree.")
+
+
 def _qualification_input(
     context: _SourceContext,
     manifest: ContextManifest,
@@ -2191,6 +2351,12 @@ def _semantic_hold_reasons(
 def _draft_linguistic_evidence(
     context: _SourceContext, drafts: tuple[StandingFactDraft, ...]
 ) -> dict[str, EventEntityLinguisticEvidence]:
+    return _source_linguistic_evidence(context, {draft.source_segment_id for draft in drafts})
+
+
+def _source_linguistic_evidence(
+    context: _SourceContext, segment_ids: set[str]
+) -> dict[str, EventEntityLinguisticEvidence]:
     traces_by_segment: dict[str, list[ExtractionStageTrace]] = defaultdict(list)
     for trace in context.source_linguistic_traces:
         if trace.status is ExtractionStageStatus.COMPLETED:
@@ -2199,7 +2365,7 @@ def _draft_linguistic_evidence(
         segment_id: event_entity_linguistic_evidence_from_trace(
             traces[0], source_text=_segment_by_id(context, segment_id).exact_text
         )
-        for segment_id in {draft.source_segment_id for draft in drafts}
+        for segment_id in segment_ids
         if len(traces := traces_by_segment[segment_id]) == 1
     }
 
@@ -2537,6 +2703,7 @@ def build_standing_fact_assertion(
 def _standing_fact_changes(
     *,
     draft: StandingFactDraft,
+    proposition: CompleteProposition,
     candidates_by_id: dict[str, _EligibleMention],
     evidence: tuple[EvidenceTarget, EvidenceValidationAttempt],
     context: _SourceContext,
@@ -2557,6 +2724,8 @@ def _standing_fact_changes(
         object_candidate = candidates_by_id[draft.object_candidate_id]
         object_id = _entity_id(context.bundle.representation.id, object_candidate)
     target, attempt = evidence
+    if proposition.subject_record_id != draft.id or proposition.evidence_target_id != target.id:
+        raise ValueError("Standing Fact Assertion differs from the qualified proposition.")
     assertion = build_standing_fact_assertion(
         draft=draft,
         representation_id=context.bundle.representation.id,
@@ -2582,7 +2751,7 @@ def _standing_fact_changes(
     assertion_json = cast(
         dict[str, JsonValue], assertion.model_dump(mode="json", exclude_none=True)
     )
-    lineage = _lineage_json(draft, context)
+    lineage = _assertion_lineage(draft, context, proposition)
     additions[assertion.id] = _planned_change(
         provenance_activity_id,
         context.source_id,
@@ -3027,6 +3196,15 @@ def _candidate_evidence_json(
             "node_ids": [node.id],
         },
     }
+
+
+def _assertion_lineage(
+    draft: StandingFactDraft, context: _SourceContext, proposition: CompleteProposition
+) -> dict[str, JsonValue]:
+    lineage = _lineage_json(draft, context)
+    if draft.rebound_relation_selector is not None:
+        lineage["standing_fact_complete_proposition_id"] = proposition.id
+    return lineage
 
 
 def _lineage_json(
