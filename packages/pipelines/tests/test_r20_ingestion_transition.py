@@ -50,7 +50,6 @@ from kotekomi_pipelines.ingestion_token_artifact import (
     load_ingestion_token_artifact,
 )
 from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
-from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 from pytest import MonkeyPatch
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -58,10 +57,10 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     SUBJECT,
     ChosenAnalyzer,
     install_ingestion_analysis_fixtures,
+    load_release_share_paragraph,
     write_fixture_ingestion_config,
 )
 
-TARGET_NODE_SUFFIX = "_0012"
 NOW = datetime(2026, 10, 30, tzinfo=UTC)
 ROUTE_MARKER = "HealthyJoCo"
 
@@ -188,9 +187,7 @@ def test_normal_worker_persists_the_hold_then_recomposition_composes(
     assert connection.finished_code() == 0
 
     # Paragraph coverage and the Event exist before any composition assertion.
-    paragraphs = load_paragraph_inputs(state / "kotekomi.db", state / "archive")
-    assert paragraphs
-    target = next(p for p in paragraphs if p.paragraph_node_id.endswith(TARGET_NODE_SUFFIX))
+    target = load_release_share_paragraph(state / "kotekomi.db", state / "archive")
     profile = build_profile(
         text=target.text,
         representation_id=target.representation_id,
