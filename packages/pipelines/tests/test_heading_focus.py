@@ -1,11 +1,21 @@
+import hashlib
 import json
 from pathlib import Path
 
 import kotekomi_pipelines.cli as cli
 import pytest
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
 from kotekomi_application.context_planning import load_context_manifest
+from kotekomi_application.hybrid_mention_interpretation import (
+    HybridHeadingExtractionPreview,
+    mention_extraction_receipt_from_bytes,
+)
 from kotekomi_pipelines.cli import main
+
+from packages.application.tests.test_hybrid_mention_preview import (
+    FixtureModelRuntime,
+    FixtureProposer,
+)
 
 
 def test_explicit_heading_focus_holds_one_exact_authoritative_occurrence(
@@ -84,13 +94,15 @@ def test_explicit_heading_focus_holds_one_exact_authoritative_occurrence(
         main(exact[:-1])
     assert missing_end.value.code == 2
     capsys.readouterr()
+    with pytest.raises(ValueError, match="requires --heading-span"):
+        main([*command, "--node-id", first.id, "--heading-receipt-id", "ctx_unbound"])
     assert ledger_path.read_bytes() == before
 
     assert main(exact) == 1
     raw = capsys.readouterr().out
     result = json.loads(raw)
     assert result["status"] == "blocked"
-    assert result["reason"] == "heading_mention_extraction_unsupported"
+    assert result["reason"] == "heading_mention_execution_requires_receipt"
     assert result["node_type"] == "heading"
     assert result["node_id"] == first.id
     assert result["exact_text"] == view.text[first.start_char : first.end_char]
@@ -131,3 +143,69 @@ def test_explicit_heading_focus_holds_one_exact_authoritative_occurrence(
         assert not repository.list_assertions()
     assert main(exact) == 1
     assert capsys.readouterr().out == raw
+
+    # The exact receipt is an execution opt-in. Scripted ports only, with the ordinary runner.
+    runtime = FixtureModelRuntime(proposal_abstains=True)
+    proposer = FixtureProposer(empty=True)
+
+    def scripted_runtime(_config: object) -> FixtureModelRuntime:
+        return runtime
+
+    def scripted_proposer(**_kwargs: object) -> FixtureProposer:
+        return proposer
+
+    monkeypatch.setattr(cli, "build_model_task_runtime", scripted_runtime)
+    monkeypatch.setattr(cli, "GlinerMentionProposer", scripted_proposer)
+    execute = ["--heading-receipt-id", receipt.id]
+    with pytest.raises(ValueError, match="exact heading evidence receipt"):
+        main(
+            [
+                *command,
+                "--node-id",
+                second.id,
+                "--heading-span",
+                str(second.start_char),
+                str(second.end_char),
+                *execute,
+            ]
+        )
+    assert not runtime.requests and not proposer.inputs
+
+    assert main([*exact, *execute]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["review_reason"] == "heading_nominal_review_unsupported"
+    archive = LocalArchiveStore(tmp_path / "archive")
+    preview_bytes = archive.read_hybrid_extraction_preview(output["preview_id"])
+    preview = mention_extraction_receipt_from_bytes(preview_bytes)
+    assert isinstance(preview, HybridHeadingExtractionPreview)
+    assert hashlib.sha256(preview_bytes).hexdigest() == output["sha256"]
+    assert preview.heading_source.evidence_manifest_id == receipt.id
+    assert preview.heading_source.evidence_manifest_digest == receipt.manifest_digest
+    assert preview.heading_source.node_id == first.id
+    assert preview.heading_source.source_region_ids == first.source_region_ids
+    assert preview.policy_id == "hybrid_heading_mention_preview_v1"
+    assert all(
+        result["exact_text"][candidate.start : candidate.end] == candidate.text
+        for candidate in preview.candidates
+    )
+    (request,) = (
+        request for request in runtime.requests if request.task_type == "hybrid_mention_proposal"
+    )
+    with sqlite_ledger_transaction(ledger_path, create=False) as repository:
+        execution = load_context_manifest(request.context_manifest_id, repository)
+        assert execution.id != receipt.id
+        assert b"[heading]" in execution.rendered_input
+        (proposal_run,) = (
+            run
+            for run_id in preview.model_run_ids
+            if (run := repository.get_model_run(run_id)) is not None
+            and run.extraction_task_id == request.extraction_task_id
+        )
+        assert proposal_run.status.value == "abstained"
+        assert archive.read_model_run_output(proposal_run.id) == (
+            b"abstain: no source expressions qualify\n"
+        )
+        assert not repository.list_proposed_changes()
+        assert not repository.list_assertions()
+    with pytest.raises(ValueError, match="Heading mentions cannot enter paragraph reference"):
+        main([*prefix, "extraction", "resolve-references", "--preview-id", preview.id])

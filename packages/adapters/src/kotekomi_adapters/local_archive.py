@@ -66,9 +66,9 @@ from kotekomi_application.hybrid_event_triggers import (
     hybrid_event_trigger_preview_from_bytes,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
-    HybridExtractionPreview,
+    MentionExtractionReceipt,
     canonical_hybrid_extraction_preview_bytes,
-    hybrid_extraction_preview_from_bytes,
+    mention_extraction_receipt_from_bytes,
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
@@ -291,11 +291,11 @@ class LocalArchiveStore:
 
     def put_hybrid_extraction_preview(
         self,
-        preview: HybridExtractionPreview,
+        preview: MentionExtractionReceipt,
         payload: bytes,
         expected_sha256: str,
     ) -> ArchivePutOutcome:
-        parsed = hybrid_extraction_preview_from_bytes(payload)
+        parsed = mention_extraction_receipt_from_bytes(payload)
         if parsed != preview or canonical_hybrid_extraction_preview_bytes(parsed) != payload:
             raise ValueError("HybridExtractionPreview payload is not its canonical DTO encoding.")
         return self._put_hybrid_evidence(
@@ -311,7 +311,7 @@ class LocalArchiveStore:
             f"{_validate_archive_id(preview_id)}.json"
         )
         payload = self._absolute_path(relative_path).read_bytes()
-        preview = hybrid_extraction_preview_from_bytes(payload)
+        preview = mention_extraction_receipt_from_bytes(payload)
         if (
             preview.id != preview_id
             or canonical_hybrid_extraction_preview_bytes(preview) != payload

@@ -33,7 +33,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     hybrid_pipeline_policy_manifest_from_bytes,
     load_hybrid_document_coverage_report,
 )
-from kotekomi_application.hybrid_mention_interpretation import hybrid_extraction_preview_from_bytes
+from kotekomi_application.hybrid_mention_interpretation import (
+    HybridExtractionPreview,
+    hybrid_extraction_preview_from_bytes,
+)
 from kotekomi_application.ingestion_change_sets import build_ingestion_change_set_record
 from kotekomi_application.ingestion_debug_summary import SnapshotOperation, build_debug_summary
 from kotekomi_application.ingestion_inspection import (
@@ -92,6 +95,7 @@ def test_projection_and_session_use_effective_adjudication_and_cache_source() ->
         FixtureModelRuntime(proposal_abstains=True, boundary_output=b"c1 | incomplete\n"),
     ).preview
     bundle = ledger.bundle
+    assert isinstance(preview, HybridExtractionPreview)
     node = next(n for n in bundle.nodes if n.id == preview.paragraph_node_id)
     text = next(v for v in bundle.text_views if v.id == node.text_view_id).text[
         node.start_char : node.end_char
@@ -215,6 +219,7 @@ def test_stored_replay_retains_both_occurrences_in_repeated_segments() -> None:
         FixtureModelRuntime(proposal_output=b"mention: s1 | o1 | o1\nmention: s2 | o1 | o1\n"),
     ).preview
     bundle = ledger.bundle
+    assert isinstance(preview, HybridExtractionPreview)
     node = next(node for node in bundle.nodes if node.id == preview.paragraph_node_id)
     profile = build_profile(
         text=text,
@@ -835,6 +840,7 @@ def test_explicit_artifact_lookup_before_run_closure(failure: str) -> None:
         def get_document_representation_bundle(self, record_id: str):
             return ledger.get_document_representation_bundle(record_id)
 
+    assert isinstance(preview, HybridExtractionPreview)
     raw = archive.previews[preview.id]
     record_id = preview.candidates[0].id
     arguments = InspectParagraphInput(

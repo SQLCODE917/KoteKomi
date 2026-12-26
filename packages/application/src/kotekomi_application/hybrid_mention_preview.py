@@ -29,6 +29,8 @@ from kotekomi_application.context_planning import (
     build_context_manifest,
     create_analysis_unit_from_retrieval_selection,
     heading_source_segment,
+    load_analysis_unit,
+    load_context_manifest,
     paragraph_source_segments,
     verify_context_manifest,
 )
@@ -57,16 +59,18 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     HYBRID_MENTION_PROPOSAL_SCHEMA_ID,
     PROPOSER_CONTEXTUAL_KINDS,
-    HybridExtractionPreview,
+    HeadingMentionPreviewSource,
     HybridModelOutputArchive,
     HybridPreviewStatus,
     MentionBoundaryDecision,
     MentionCandidate,
+    MentionExtractionReceipt,
     MentionInterpretation,
     MentionInterpretationDraft,
     MentionObservation,
     PreviewStore,
     build_hybrid_extraction_preview,
+    build_hybrid_heading_extraction_preview,
     build_mention_interpretation,
     canonical_hybrid_extraction_preview_bytes,
     canonical_mention_proposal_input_bytes,
@@ -137,8 +141,19 @@ class HybridMentionPreviewCommand:
 
 
 @dataclass(frozen=True)
+class HybridHeadingMentionPreviewCommand:
+    representation_id: str
+    heading_node_id: str
+    start_char: int
+    end_char: int
+    evidence_manifest_id: str
+    model_profile: ContextModelProfile
+    generation_parameters: tuple[ExecutionSetting, ...]
+
+
+@dataclass(frozen=True)
 class HybridMentionPreviewResult:
-    preview: HybridExtractionPreview
+    preview: MentionExtractionReceipt
     sha256: str
     archive_path: str
 
@@ -161,8 +176,8 @@ class HeadingMentionFocusHold:
     source_region_ids: tuple[str, ...]
     node_type: Literal["heading"] = "heading"
     status: Literal[HybridPreviewStatus.BLOCKED] = HybridPreviewStatus.BLOCKED
-    reason: Literal["heading_mention_extraction_unsupported"] = (
-        "heading_mention_extraction_unsupported"
+    reason: Literal["heading_mention_execution_requires_receipt"] = (
+        "heading_mention_execution_requires_receipt"
     )
 
 
@@ -306,7 +321,7 @@ class _BoundaryAdjudicationResult:
 
 def run_hybrid_mention_preview(
     *,
-    command: HybridMentionPreviewCommand,
+    command: HybridMentionPreviewCommand | HybridHeadingMentionPreviewCommand,
     ledger: HybridMentionLedger,
     archive: HybridMentionArchive,
     proposer: MentionProposer,
@@ -335,17 +350,24 @@ def run_hybrid_mention_preview(
     bundle = ledger.get_document_representation_bundle(command.representation_id)
     if bundle is None:
         raise ValueError("Hybrid mention preview references a missing DocumentRepresentation.")
-    node = next((item for item in bundle.nodes if item.id == command.paragraph_node_id), None)
+    heading = isinstance(command, HybridHeadingMentionPreviewCommand)
+    node_id = command.heading_node_id if heading else command.paragraph_node_id
+    node = next((item for item in bundle.nodes if item.id == node_id), None)
     if node is None:
         raise ValueError("Hybrid mention preview references a missing DocumentNode.")
     if node.representation_id != command.representation_id:
         raise ValueError("Hybrid mention preview DocumentNode belongs to another representation.")
-    if node.node_type != "paragraph":
+    if not heading and node.node_type != "paragraph":
         raise ValueError("Hybrid mention preview requires a paragraph DocumentNode.")
+    if heading and (
+        node.node_type != "heading"
+        or (node.start_char, node.end_char) != (command.start_char, command.end_char)
+    ):
+        raise ValueError("Heading mention preview requires the complete selected heading.")
     text_view = next((item for item in bundle.text_views if item.id == node.text_view_id), None)
     if text_view is None:
-        raise ValueError("Hybrid mention preview paragraph references a missing TextView.")
-    paragraph_text = text_view.text[node.start_char : node.end_char]
+        raise ValueError("Hybrid mention preview source references a missing TextView.")
+    focus_text = text_view.text[node.start_char : node.end_char]
     document = ledger.get_document(bundle.representation.document_id)
     if document is None:
         raise ValueError("Hybrid mention preview representation references a missing Document.")
@@ -363,15 +385,47 @@ def run_hybrid_mention_preview(
     proposal_schema = proposal_registry.resolve(HYBRID_MENTION_PROPOSAL_SCHEMA_ID)
     boundary_schema = boundary_registry.resolve(HYBRID_MENTION_BOUNDARY_ADJUDICATION_SCHEMA_ID)
     interpretation_schema = interpretation_registry.resolve(HYBRID_MENTION_INTERPRETATION_SCHEMA_ID)
-    unit = create_analysis_unit_from_retrieval_selection(
-        RetrievalSelectionAnalysisUnitInput(
-            representation_id=command.representation_id,
-            focus_node_ids=(command.paragraph_node_id,),
-            policy_id=HYBRID_MENTION_PREVIEW_POLICY_ID,
-            task_type="hybrid_mention_preview",
-        ),
-        ledger,
+    heading_source = None
+    if heading:
+        receipt = load_context_manifest(command.evidence_manifest_id, ledger)
+        if (
+            receipt.status is not ContextManifestStatus.READY
+            or receipt.representation_id != command.representation_id
+            or receipt.renderer_version != "hybrid_heading_mention_occurrence_context_v1"
+            or receipt.evidence_selection_policy_id != HEADING_MENTION_EVIDENCE_SELECTION_V1
+            or receipt.source_segment_policy_id != HEADING_SEGMENT_V1
+            or receipt.prompt_bytes != proposal_prompt_bytes
+            or receipt.schema_id != proposal_schema.schema_id
+            or receipt.schema_bytes != proposal_schema.canonical_schema_bytes
+            or tuple(evidence.node_id for evidence in receipt.evidence_candidates) != (node.id,)
+        ):
+            raise ValueError("Heading mention preview requires the exact heading evidence receipt.")
+        unit = load_analysis_unit(receipt.analysis_unit_id, ledger)
+        heading_source = HeadingMentionPreviewSource(
+            node_id=node.id,
+            text_view_id=text_view.id,
+            text_view_digest=text_view.content_digest,
+            start_char=node.start_char,
+            end_char=node.end_char,
+            source_region_ids=node.source_region_ids,
+            evidence_manifest_id=receipt.id,
+            evidence_manifest_digest=receipt.manifest_digest,
+        )
+    else:
+        unit = create_analysis_unit_from_retrieval_selection(
+            RetrievalSelectionAnalysisUnitInput(
+                representation_id=command.representation_id,
+                focus_node_ids=(node.id,),
+                policy_id=HYBRID_MENTION_PREVIEW_POLICY_ID,
+                task_type="hybrid_mention_preview",
+            ),
+            ledger,
+        )
+    evidence_policy = (
+        HEADING_MENTION_EVIDENCE_SELECTION_V1 if heading else HYBRID_MENTION_EVIDENCE_SELECTION_V1
     )
+    segment_policy = HEADING_SEGMENT_V1 if heading else PARAGRAPH_SEGMENT_V2
+    renderer_prefix = "heading_" if heading else ""
     proposal_planning = build_context_manifest(
         ContextManifestInput(
             analysis_unit=unit,
@@ -380,9 +434,9 @@ def run_hybrid_mention_preview(
             prompt_bytes=proposal_prompt_bytes,
             schema_id=proposal_schema.schema_id,
             schema_bytes=proposal_schema.canonical_schema_bytes,
-            renderer_version="hybrid_mention_occurrence_selection_context_v2",
-            evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-            source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
+            renderer_version=f"{renderer_prefix}hybrid_mention_occurrence_selection_context_v2",
+            evidence_selection_policy_id=evidence_policy,
+            source_segment_policy_id=segment_policy,
         ),
         ledger,
         tokenizer,
@@ -408,9 +462,9 @@ def run_hybrid_mention_preview(
             prompt_bytes=interpretation_prompt_bytes,
             schema_id=interpretation_schema.schema_id,
             schema_bytes=interpretation_schema.canonical_schema_bytes,
-            renderer_version="hybrid_mention_interpretation_context_v3",
-            evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-            source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
+            renderer_version=f"{renderer_prefix}hybrid_mention_interpretation_context_v3",
+            evidence_selection_policy_id=evidence_policy,
+            source_segment_policy_id=segment_policy,
         ),
         ledger,
         tokenizer,
@@ -428,9 +482,15 @@ def run_hybrid_mention_preview(
         interpretation_prompt_bytes,
         interpretation_schema.canonical_schema_bytes,
     )
-    segments = paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
+    segments = (
+        (heading_source_segment(focus_text),)
+        if heading
+        else paragraph_source_segments(focus_text, PARAGRAPH_SEGMENT_V2)
+    )
     segment_ids = {
-        segment.label: hybrid_source_segment_id(command.representation_id, node.id, segment)
+        segment.label: hybrid_source_segment_id(
+            command.representation_id, node.id, segment, heading=heading
+        )
         for segment in segments
     }
     source_text_by_id = {segment_ids[item.label]: item.exact_text for item in segments}
@@ -558,7 +618,8 @@ def run_hybrid_mention_preview(
         return _publish_preview(
             archive=archive,
             representation_id=command.representation_id,
-            paragraph_node_id=node.id,
+            node_id=node.id,
+            heading_source=heading_source,
             manifest=proposal_manifest,
             card_digest=card_digest,
             extraction_task_ids=extraction_task_ids,
@@ -785,9 +846,9 @@ def run_hybrid_mention_preview(
                 prompt_bytes=boundary_adjudication_prompt_bytes,
                 schema_id=boundary_schema.schema_id,
                 schema_bytes=boundary_schema.canonical_schema_bytes,
-                renderer_version=MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,
-                evidence_selection_policy_id=HYBRID_MENTION_EVIDENCE_SELECTION_V1,
-                source_segment_policy_id=PARAGRAPH_SEGMENT_V2,
+                renderer_version=f"{renderer_prefix}{MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION}",
+                evidence_selection_policy_id=evidence_policy,
+                source_segment_policy_id=segment_policy,
             ),
             ledger,
             tokenizer,
@@ -1027,7 +1088,8 @@ def run_hybrid_mention_preview(
     return _publish_preview(
         archive=archive,
         representation_id=command.representation_id,
-        paragraph_node_id=node.id,
+        node_id=node.id,
+        heading_source=heading_source,
         manifest=proposal_manifest,
         card_digest=card_digest,
         observations=ordered_observations,
@@ -1664,7 +1726,8 @@ def _publish_preview(
     *,
     archive: HybridMentionArchive,
     representation_id: str,
-    paragraph_node_id: str,
+    node_id: str,
+    heading_source: HeadingMentionPreviewSource | None,
     manifest: ContextManifest,
     card_digest: str,
     extraction_task_ids: list[str],
@@ -1678,9 +1741,8 @@ def _publish_preview(
     adjudications: tuple[MentionBoundaryAdjudication, ...] = (),
     interpretations: tuple[MentionInterpretation, ...] = (),
 ) -> HybridMentionPreviewResult:
-    preview = build_hybrid_extraction_preview(
+    evidence = dict(
         representation_id=representation_id,
-        paragraph_node_id=paragraph_node_id,
         context_manifest_id=manifest.id,
         ontology_card_sha256=card_digest,
         observations=observations,
@@ -1708,6 +1770,11 @@ def _publish_preview(
         ),
         terminal_status=terminal_status,
         diagnostics=tuple(sorted(set(diagnostics))),
+    )
+    preview = (
+        build_hybrid_extraction_preview(paragraph_node_id=node_id, **evidence)
+        if heading_source is None
+        else build_hybrid_heading_extraction_preview(heading_source=heading_source, **evidence)
     )
     payload = canonical_hybrid_extraction_preview_bytes(preview)
     digest = hybrid_extraction_preview_sha256(preview)

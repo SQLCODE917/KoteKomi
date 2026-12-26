@@ -13,7 +13,7 @@ from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import ExtractionTask, ModelRun, ModelRunStatus
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from kotekomi_application.context_planning import SourceSegment
 from kotekomi_application.extraction_stage_trace import (
@@ -265,17 +265,14 @@ class MentionInterpretation(BaseModel):
         return self
 
 
-class HybridExtractionPreview(BaseModel):
+class _MentionExtractionEvidence(BaseModel):
     """Immutable derived evidence for one terminal HP-1 run."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["hybrid_extraction_preview_v3"] = "hybrid_extraction_preview_v3"
     id: Annotated[str, Field(pattern=r"^hxp_[a-f0-9]{24}$")]
     representation_id: Annotated[str, Field(min_length=1)]
-    paragraph_node_id: Annotated[str, Field(min_length=1)]
     context_manifest_id: Annotated[str, Field(min_length=1)]
-    policy_id: Literal["hybrid_mention_preview_v3"] = HYBRID_MENTION_PREVIEW_POLICY_ID
     ontology_card_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     observations: tuple[MentionObservation, ...] = ()
     candidates: tuple[MentionCandidate, ...] = ()
@@ -500,12 +497,58 @@ class HybridExtractionPreview(BaseModel):
         return self
 
 
+class HybridExtractionPreview(_MentionExtractionEvidence):
+    """Ordinary paragraph HP-1 receipt, with its unchanged canonical schema."""
+
+    schema_version: Literal["hybrid_extraction_preview_v3"] = "hybrid_extraction_preview_v3"
+    paragraph_node_id: Annotated[str, Field(min_length=1)]
+    policy_id: Literal["hybrid_mention_preview_v3"] = HYBRID_MENTION_PREVIEW_POLICY_ID
+
+
+class HeadingMentionPreviewSource(BaseModel):
+    """Exact heading source and the inspection context that authorized this focus."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    node_id: Annotated[str, Field(min_length=1)]
+    node_type: Literal["heading"] = "heading"
+    text_view_id: Annotated[str, Field(min_length=1)]
+    text_view_digest: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    start_char: Annotated[int, Field(ge=0)]
+    end_char: Annotated[int, Field(gt=0)]
+    source_region_ids: tuple[str, ...]
+    evidence_manifest_id: Annotated[str, Field(min_length=1)]
+    evidence_manifest_digest: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+
+    @model_validator(mode="after")
+    def validate_span(self) -> Self:
+        if self.end_char <= self.start_char:
+            raise ValueError("Heading mention preview source range must not be empty.")
+        return self
+
+
+class HybridHeadingExtractionPreview(_MentionExtractionEvidence):
+    """An operator-selected heading receipt with explicit, non-paragraph source binding."""
+
+    schema_version: Literal["hybrid_heading_extraction_preview_v1"] = (
+        "hybrid_heading_extraction_preview_v1"
+    )
+    policy_id: Literal["hybrid_heading_mention_preview_v1"] = "hybrid_heading_mention_preview_v1"
+    heading_source: HeadingMentionPreviewSource
+
+
+type MentionExtractionReceipt = HybridExtractionPreview | HybridHeadingExtractionPreview
+_MENTION_EXTRACTION_RECEIPT: TypeAdapter[MentionExtractionReceipt] = TypeAdapter(
+    Annotated[MentionExtractionReceipt, Field(discriminator="schema_version")]
+)
+
+
 class PreviewStore(Protocol):
     """Publish and reload immutable HybridExtractionPreview evidence."""
 
     def put_hybrid_extraction_preview(
         self,
-        preview: HybridExtractionPreview,
+        preview: MentionExtractionReceipt,
         payload: bytes,
         expected_sha256: str,
     ) -> ArchivePutOutcome: ...
@@ -1066,9 +1109,23 @@ def build_mention_interpretation(
 
 
 def build_hybrid_extraction_preview(**values: object) -> HybridExtractionPreview:
+    payload = _mention_preview_payload(
+        values, "hybrid_extraction_preview_v3", HYBRID_MENTION_PREVIEW_POLICY_ID
+    )
+    return HybridExtractionPreview.model_validate_json(payload)
+
+
+def build_hybrid_heading_extraction_preview(**values: object) -> HybridHeadingExtractionPreview:
+    payload = _mention_preview_payload(
+        values, "hybrid_heading_extraction_preview_v1", "hybrid_heading_mention_preview_v1"
+    )
+    return HybridHeadingExtractionPreview.model_validate_json(payload)
+
+
+def _mention_preview_payload(values: dict[str, object], version: str, policy: str) -> str:
     payload = dict(values)
-    payload.setdefault("schema_version", "hybrid_extraction_preview_v3")
-    payload.setdefault("policy_id", HYBRID_MENTION_PREVIEW_POLICY_ID)
+    payload.setdefault("schema_version", version)
+    payload.setdefault("policy_id", policy)
     for field_name in (
         "observations",
         "candidates",
@@ -1083,14 +1140,14 @@ def build_hybrid_extraction_preview(**values: object) -> HybridExtractionPreview
         payload.setdefault(field_name, ())
     json_payload = cast(dict[str, JsonValue], _json_copy(payload))
     json_payload["id"] = _preview_id(json_payload)
-    return HybridExtractionPreview.model_validate_json(_canonical_json(json_payload))
+    return _canonical_json(json_payload)
 
 
-def canonical_hybrid_extraction_preview_bytes(preview: HybridExtractionPreview) -> bytes:
+def canonical_hybrid_extraction_preview_bytes(preview: MentionExtractionReceipt) -> bytes:
     return _canonical_json(preview.model_dump(mode="json")).encode("utf-8")
 
 
-def hybrid_extraction_preview_sha256(preview: HybridExtractionPreview) -> str:
+def hybrid_extraction_preview_sha256(preview: MentionExtractionReceipt) -> str:
     return hashlib.sha256(canonical_hybrid_extraction_preview_bytes(preview)).hexdigest()
 
 
@@ -1098,14 +1155,21 @@ def hybrid_extraction_preview_from_bytes(payload: bytes) -> HybridExtractionPrev
     return HybridExtractionPreview.model_validate_json(payload)
 
 
+def mention_extraction_receipt_from_bytes(payload: bytes) -> MentionExtractionReceipt:
+    return _MENTION_EXTRACTION_RECEIPT.validate_json(payload)
+
+
 def hybrid_source_segment_id(
     representation_id: str,
     node_id: str,
     segment: SourceSegment,
+    *,
+    heading: bool = False,
 ) -> str:
-    """Derive the stable HP-1 identity for one paragraph SourceSegment."""
+    """Derive the stable HP-1 identity for one exact source segment."""
     return _id(
         "seg",
+        *(("heading_segment_v1",) if heading else ()),
         representation_id,
         node_id,
         segment.label,
