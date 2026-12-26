@@ -77,11 +77,12 @@ from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPr
 from kotekomi_application.hybrid_event_semantics import (
     EVENT_SCOPE_UNRESOLVED,
     HybridEventSemanticsPreview,
+    SourceGroundedEventDraft,
 )
 from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
-from kotekomi_application.hybrid_mention_preview import HybridExtractionPreview
+from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -104,10 +105,7 @@ from kotekomi_application.quoted_subject_review import (
     replay_quoted_subject,
 )
 from kotekomi_application.recipient_roles import RecipientArguments
-from kotekomi_application.source_grounded_events import (
-    SourceGroundedEventDraft,
-    derive_event_scope_prerequisite,
-)
+from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
 from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
