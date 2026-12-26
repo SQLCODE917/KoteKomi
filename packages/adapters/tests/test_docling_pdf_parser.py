@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from docling.backend.docling_parse_backend import ThreadedDoclingParsePageBackend
     from docling_core.types.doc.document import DoclingDocument
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedBlockEvidence
 
 
 NOW = datetime(2026, 7, 11, tzinfo=UTC)
@@ -276,7 +277,10 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     ):
         return
 
+    from dataclasses import replace
+
     from kotekomi_adapters import docling_pdf_parser
+    from kotekomi_adapters.docling_pdf_tagged_scope import TaggedScopePdfBackend
 
     surfaces = (
         "For Immediate Release",
@@ -285,15 +289,28 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
         "Social Determinants of Health Coordinator",
         "Phone: 319-688-5865",
     )
+    byline = "Danielle Pettit-Majewski, Director"
+    native = docling_pdf_parser._layout_items_from_document
+    iterator = TaggedScopePdfBackend.iter_pages
     partition = docling_pdf_parser._partition_tagged_cells
+    tagged_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
+    tagged_paragraphs: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
     injected_text: list[str] = []
 
-    def merged_release_cells(
-        items: tuple[docling_pdf_parser._LayoutItem, ...],
-        source_cells: docling_pdf_parser._TaggedBlockPatterns,
-        protected: frozenset[str],
+    def capture_marks(
+        self: TaggedScopePdfBackend,
+    ) -> Iterator[ThreadedDoclingParsePageBackend]:
+        for page in iterator(self):
+            tagged_pages.update(self.tagged_cell_pages)
+            tagged_paragraphs.update(self.tagged_paragraph_pages)
+            yield page
+
+    def merged_native_cells(
+        document: DoclingDocument,
+        geometry: tuple[docling_pdf_parser._PageGeometry, ...],
     ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
-        patterns = source_cells[1]
+        items = native(document, geometry)
+        patterns = docling_pdf_parser._tagged_block_patterns(items, tagged_pages)[1]
         source = {
             text: (pattern, region)
             for text in surfaces
@@ -306,23 +323,64 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
             for text in surfaces
         )
         selected = source_covering_items(items, source)
-        if partial_input:
-            # Hosted layout put four cells in one paragraph and left the phone isolated.
-            partial = merge_source_lines(selected[0], lines[:-1])
-            items = (*tuple(item for item in items if item not in selected), partial, lines[-1])
-            selected = source_covering_items(items, source)
-            assert len(selected) == 2
-
-        merged = merge_source_lines(selected[0], lines + (lines[:1] if ambiguous else ()))
+        # Hosted native layout grouped four cells and left the phone isolated.
+        # Inject before role recovery rather than after it.
+        grouped = lines[:-1] if partial_input else lines
+        merged = merge_source_lines(selected[0], grouped + (lines[:1] if ambiguous else ()))
         injected_text.append(merged.text)
-        return partition(
-            (*tuple(item for item in items if item not in selected), merged),
-            source_cells,
-            protected,
+        others = tuple(item for item in items if item not in selected)
+        (owner,) = tuple(item for item in others if item.text == byline)
+        others = tuple(
+            replace(item, node_type="heading", heading_level=1) if item is owner else item
+            for item in others
         )
+        return (*others, merged, *(lines[-1:] if partial_input else ()))
+
+    def trace_partition(
+        items: tuple[docling_pdf_parser._LayoutItem, ...],
+        cells: docling_pdf_parser._TaggedBlockPatterns,
+        protected: frozenset[str],
+    ) -> tuple[docling_pdf_parser._LayoutItem, ...]:
+        paragraphs = docling_pdf_parser._tagged_block_patterns(items, tagged_paragraphs)
+        result = partition(items, cells, protected)
+        targets = (byline, "PRESS RELEASE", *surfaces)
+        for stage, observed in (
+            ("before tagged partition", items),
+            ("after tagged partition", result),
+        ):
+            receipt = tuple(
+                (
+                    text,
+                    tuple(
+                        (
+                            item.node_type,
+                            item.source_item_key,
+                            item.source_heading_parent_key,
+                            tuple((r.left, r.top, r.right, r.bottom) for r in item.regions),
+                            docling_pdf_parser._whole_tagged_block_ids(item, cells),
+                            docling_pdf_parser._whole_tagged_block_ids(item, paragraphs),
+                        )
+                        for item in observed
+                        if item.text == text
+                    ),
+                )
+                for text in targets
+            )
+            print(stage, receipt)
+        assert not any(item.text == surfaces[0] for item in items)
+        if not ambiguous:
+            label, peer = (
+                next(item for item in result if item.text == surface) for surface in surfaces[:2]
+            )
+            row = docling_pdf_parser._whole_tagged_block_ids(label, cells)
+            assert len(row) == 1
+            assert docling_pdf_parser._whole_tagged_block_ids(peer, cells) == row
+        return result
 
     monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
-    monkeypatch.setattr(docling_pdf_parser, "_partition_tagged_cells", merged_release_cells)
+    monkeypatch.setattr(TaggedScopePdfBackend, "iter_pages", capture_marks)
+    monkeypatch.setattr(docling_pdf_parser, "_partition_tagged_cells", trace_partition)
+    monkeypatch.setattr(docling_pdf_parser, "_layout_items_from_document", merged_native_cells)
     raw = FIXTURE_PDF.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == (
         "510e8700c0afde7206599f9d0ebd8374b1034204f02e36066aec57d8054b43b7"
@@ -346,12 +404,15 @@ def test_tagged_press_release_keeps_exact_regions_after_layout_merge(
     (combined_text,) = injected_text
     if ambiguous:
         assert combined_text in nodes
-        assert not set(surfaces).intersection(nodes)
+        assert set(surfaces).intersection(nodes) == ({surfaces[-1]} if partial_input else set())
+        assert nodes[byline].node_type == "heading"
         return
     assert combined_text not in nodes
     assert all(surface in nodes for surface in surfaces)
     assert all(logical.text.splitlines().count(surface) == 1 for surface in surfaces)
-    assert all(nodes[surface].node_type == "paragraph" for surface in surfaces)
+    assert nodes[byline].node_type == "paragraph"
+    assert nodes[surfaces[0]].node_type == "heading"
+    assert all(nodes[surface].node_type == "paragraph" for surface in surfaces[1:])
     assert nodes[surfaces[2]].order_index == nodes[surfaces[0]].order_index + 1
     assert nodes[surfaces[1]].order_index > nodes[surfaces[2]].order_index
     regions = {region.id: region for region in bundle.source_regions}

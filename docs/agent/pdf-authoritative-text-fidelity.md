@@ -91,7 +91,8 @@ disagrees about a standard press-release preamble's roles.
 The exact top-level banner and release marker must be unique, with the banner backed by
 an authored paragraph and the later marker backed by a tagged row with a
 separate, same-line cell to its right. The release marker is layout metadata;
-the date and peer remain independent.
+the date and peer remain independent. Bind these roles after the tagged-cell partition,
+when interleaved native cells have regained their whole source spans.
 A unique, exact, authored name-and-title paragraph before that banner and in
 the right-hand masthead remains prose rather than a section heading unless it
 owns structural descendants. No other heading or paragraph becomes eligible.

@@ -461,11 +461,13 @@ class DoclingPdfParser(PdfDocumentParser):
                     ordinary_items,
                     getattr(conversion.input._backend, "tagged_paragraph_pages", {}),
                 )
-                ordinary_items = _restore_tagged_release_preamble(
-                    ordinary_items, source_cells, source_paragraphs, table_member_keys
-                )
                 ordinary_items = _partition_tagged_cells(
                     ordinary_items, source_cells, table_member_keys
+                )
+                # The exact release label and its peer may exist as individual
+                # source-owned cells only after the tagged partition.
+                ordinary_items = _restore_tagged_release_preamble(
+                    ordinary_items, source_cells, source_paragraphs, table_member_keys
                 )
                 source_lines = _decoded_source_lines(
                     embedded_page_geometry,
@@ -1140,7 +1142,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v17",
+        "layout_contract_version": "canonical_pdf_layout_v18",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
