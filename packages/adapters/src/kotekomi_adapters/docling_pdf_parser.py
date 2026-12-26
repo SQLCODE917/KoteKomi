@@ -16,10 +16,12 @@ import sys
 import tempfile
 import threading
 import unicodedata
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
+from itertools import combinations, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,9 +39,20 @@ from kotekomi_application.pdf_ingest import (
     PdfProcessorIdentity,
     PdfTransformationPayload,
 )
+from pydantic import JsonValue
 
 if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
+    from docling_core.types.doc.items.table.table import TableItem
+    from docling_core.types.doc.items.table.table_data import RichTableCell
+    from docling_core.types.doc.page import TextCell
+    from docling_parse.pdf_parser import PdfMarkedContentTag
+
+    from kotekomi_adapters.docling_pdf_tagged_scope import (
+        TaggedBlockEvidence,
+        TaggedRow,
+        TaggedTablePage,
+    )
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
     DocumentEdge,
@@ -70,6 +83,9 @@ from kotekomi_domain import (
 HASH_ID_LENGTH = 24
 # pdfinfo -box rounds to hundredths of a point. Allow half one display unit.
 PAGE_GEOMETRY_TOLERANCE_POINTS = 0.005
+COLUMN_START_SEPARATION_FRACTION = 0.15
+LIST_INDENT_TOLERANCE_POINTS = 1.0
+_ORDERED_LIST_PREFIX = re.compile(r"([1-9][0-9]{0,2}|[a-z])\.[ \t]+(?=\S)")
 
 
 @dataclass(frozen=True)
@@ -119,6 +135,8 @@ class _LayoutItem:
     semantic_key: str | None = None
     source_item_key: str | None = None
     source_heading_parent_key: str | None = None
+    source_page_header: bool = False
+    reading_column_left: float | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +161,12 @@ class _TableFragmentSpec:
     row_count: int
     column_count: int
     cells: tuple[_TableCellSpec, ...]
+
+
+@dataclass(frozen=True)
+class _ReferenceTableGroup:
+    regions: tuple[_LayoutRegion, ...]
+    member_keys: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -320,6 +344,10 @@ class DoclingPdfParser(PdfDocumentParser):
         try:
             page_geometry = _page_geometry_from_preflight(source_preflight)
             table_fragments: tuple[_TableFragmentSpec, ...] = ()
+            reference_table_groups: tuple[_ReferenceTableGroup, ...] = ()
+            tagged_scope_pages: tuple[
+                tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+            ] = ()
             if len(selected_ocr_pages) == source_preflight.page_count:
                 embedded_items: tuple[_LayoutItem, ...] = ()
             else:
@@ -331,6 +359,7 @@ class DoclingPdfParser(PdfDocumentParser):
                     pdf_format_option_type,
                 ) = _load_docling_components()
                 from docling.datamodel.accelerator_options import AcceleratorDevice
+                from docling.datamodel.backend_options import PdfBackendOptions
 
                 if self._config.enable_table_structure:
                     _pin_docling_model_runtime()
@@ -342,11 +371,25 @@ class DoclingPdfParser(PdfDocumentParser):
                 pipeline_options.table_batch_size = 1
                 pipeline_options.do_ocr = False
                 pipeline_options.do_table_structure = self._config.enable_table_structure
+                format_option = pdf_format_option_type(
+                    pipeline_options=pipeline_options,
+                    backend_options=PdfBackendOptions.model_validate(
+                        {"do_char_normalization": _DOCLING_CHARACTER_NORMALIZATION}
+                    ),
+                )
+                from kotekomi_adapters.docling_pdf_tagged_scope import (
+                    TaggedScopePdfBackend,
+                    TaggedTablePdfBackend,
+                )
+
+                format_option.backend = (
+                    TaggedTablePdfBackend
+                    if self._config.enable_table_structure
+                    else TaggedScopePdfBackend
+                )
                 converter = document_converter_type(
                     allowed_formats=[input_format.PDF],
-                    format_options={
-                        input_format.PDF: pdf_format_option_type(pipeline_options=pipeline_options),
-                    },
+                    format_options={input_format.PDF: format_option},
                 )
                 conversion = converter.convert(
                     document_stream_type(
@@ -375,6 +418,14 @@ class DoclingPdfParser(PdfDocumentParser):
                     )
                 if _conversion_failed(conversion):
                     raise RuntimeError("Docling conversion returned a processor failure status.")
+                if not self._config.enable_table_structure:
+                    tagged_scope_pages = tuple(
+                        (page, rows, tags)
+                        for page, rows, tags in getattr(
+                            conversion.input._backend, "tagged_scope_pages", ()
+                        )
+                        if page not in selected_ocr_pages
+                    )
                 docling_page_geometry = tuple(
                     page
                     for page in _page_geometry_from_document(conversion.document)
@@ -389,10 +440,55 @@ class DoclingPdfParser(PdfDocumentParser):
                     for item in _layout_items_from_document(conversion.document, page_geometry)
                     if item.regions[0].page_number not in selected_ocr_pages
                 )
-                table_items, table_fragments = _table_layout_from_document(
-                    conversion.document,
-                    page_geometry,
-                    excluded_pages=frozenset(selected_ocr_pages),
+                table_items, table_fragments, reference_table_groups, ordinary_items = (
+                    _table_layout_with_source_tables(
+                        conversion.document,
+                        page_geometry,
+                        excluded_pages=frozenset(selected_ocr_pages),
+                        tagged_table_pages=getattr(
+                            conversion.input._backend, "tagged_table_pages", ()
+                        ),
+                        ordinary_items=ordinary_items,
+                    )
+                )
+                table_member_keys = frozenset(
+                    key for group in reference_table_groups for key in group.member_keys
+                )
+                source_cells = _tagged_block_patterns(
+                    ordinary_items, getattr(conversion.input._backend, "tagged_cell_pages", {})
+                )
+                source_paragraphs = _tagged_block_patterns(
+                    ordinary_items,
+                    getattr(conversion.input._backend, "tagged_paragraph_pages", {}),
+                )
+                ordinary_items = _partition_tagged_cells(
+                    ordinary_items, source_cells, table_member_keys
+                )
+                # The exact release label and its peer may exist as individual
+                # source-owned cells only after the tagged partition.
+                ordinary_items = _restore_tagged_release_preamble(
+                    ordinary_items, source_cells, source_paragraphs, table_member_keys
+                )
+                source_lines = _decoded_source_lines(
+                    embedded_page_geometry,
+                    getattr(conversion.input._backend, "source_line_pages", {}),
+                )
+                ordinary_items = _partition_source_columns(
+                    ordinary_items, source_lines, table_member_keys
+                )
+                ordinary_items = _partition_tagged_separator(
+                    ordinary_items,
+                    source_paragraphs,
+                    table_member_keys,
+                )
+                ordinary_items = _restore_source_list_items(
+                    ordinary_items, source_lines, table_member_keys
+                )
+                ordinary_items = _restore_table_unit_lines(
+                    ordinary_items,
+                    table_fragments,
+                    source_lines,
+                    protected_item_keys=table_member_keys,
                 )
                 embedded_items = _preserve_standalone_paragraph(
                     (*ordinary_items, *table_items), source_preflight.pages
@@ -454,6 +550,8 @@ class DoclingPdfParser(PdfDocumentParser):
             parser_version=parser_version,
             config=self._config,
             table_fragments=table_fragments,
+            reference_table_groups=reference_table_groups,
+            tagged_scope_pages=tagged_scope_pages,
         )
         if prepared.warning == "source_repaired_with_versioned_transformation":
             bundle = _mark_repaired_bundle_degraded(bundle)
@@ -1020,6 +1118,9 @@ def _docling_version() -> str:
         ) from exc
 
 
+_DOCLING_CHARACTER_NORMALIZATION = False
+
+
 def _parser_configuration(
     config: DoclingPdfParserConfig,
     policy_id: str,
@@ -1028,6 +1129,8 @@ def _parser_configuration(
     return {
         "enable_ocr": config.enable_ocr,
         "enable_table_structure": config.enable_table_structure,
+        "docling_parse_character_normalization": _DOCLING_CHARACTER_NORMALIZATION,
+        "docling_parse_version": version("docling-parse"),
         "ocr_language": config.ocr_language,
         "ocr_render_scale": config.ocr_render_scale,
         "ocr_text_score": config.ocr_text_score,
@@ -1039,7 +1142,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v5",
+        "layout_contract_version": "canonical_pdf_layout_v18",
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -1161,18 +1264,53 @@ def _table_layout_from_document(
     page_geometry: tuple[_PageGeometry, ...],
     *,
     excluded_pages: frozenset[int],
-) -> tuple[tuple[_LayoutItem, ...], tuple[_TableFragmentSpec, ...]]:
-    native_tables = _native_table_layouts(
+) -> tuple[
+    tuple[_LayoutItem, ...], tuple[_TableFragmentSpec, ...], tuple[_ReferenceTableGroup, ...]
+]:
+    items, fragments, groups, _ = _table_layout_with_source_tables(
         document,
         page_geometry,
         excluded_pages=excluded_pages,
+        tagged_table_pages=(),
+        ordinary_items=(),
     )
-    recovered_header_indexes = _recovered_column_header_indexes(native_tables)
+    return items, fragments, groups
+
+
+def _table_layout_with_source_tables(
+    document: DoclingDocument,
+    page_geometry: tuple[_PageGeometry, ...],
+    *,
+    excluded_pages: frozenset[int],
+    tagged_table_pages: tuple[TaggedTablePage, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+) -> tuple[
+    tuple[_LayoutItem, ...],
+    tuple[_TableFragmentSpec, ...],
+    tuple[_ReferenceTableGroup, ...],
+    tuple[_LayoutItem, ...],
+]:
+    native_tables, reference_groups = _native_table_layouts(
+        document, page_geometry, excluded_pages=excluded_pages
+    )
     geometry_by_page = {page.page_number: page for page in page_geometry}
+    if tagged_table_pages:
+        native_tables, ordinary_items = _fill_tagged_table_gaps(
+            native_tables,
+            tagged_table_pages,
+            ordinary_items,
+            geometry_by_page,
+            excluded_pages
+            | frozenset(
+                region.page_number for group in reference_groups for region in group.regions
+            ),
+        )
+    continuations = _source_table_continuations(native_tables, reference_groups, ordinary_items)
+    recovered_header_indexes = _recovered_column_header_indexes(native_tables, continuations)
     items: list[_LayoutItem] = []
     fragments: list[_TableFragmentSpec] = []
     prior_signature: tuple[tuple[int, str], ...] | None = None
-    prior_last_page: int | None = None
+    prior_table_index: int | None = None
     logical_table_index = 0
     fragment_index = 0
     for native_table in native_tables:
@@ -1186,20 +1324,18 @@ def _table_layout_from_document(
         header_signature = native_table.declared_header_signature or (
             native_table.leading_row_signature if promoted_header_indexes else ()
         )
-        signature = header_signature
-        first_page = page_numbers[0]
         if (
             header_signature
-            and prior_signature == signature
-            and prior_last_page is not None
-            and first_page == prior_last_page + 1
+            and prior_signature == header_signature
+            and prior_table_index is not None
+            and (prior_table_index, native_table_index) in continuations
         ):
             fragment_index += 1
         else:
             logical_table_index += 1
             fragment_index = 0
-        prior_signature = signature
-        prior_last_page = page_numbers[-1]
+        prior_signature = header_signature
+        prior_table_index = native_table_index
 
         normalized = _normalized_docling_table_cells(
             raw_cells,
@@ -1319,7 +1455,147 @@ def _table_layout_from_document(
                 cells=tuple(sorted(specs, key=lambda spec: (spec.row_index, spec.column_index))),
             )
         )
-    return tuple(items), tuple(fragments)
+    return tuple(items), tuple(fragments), reference_groups, ordinary_items
+
+
+def _text_marks(text: str) -> Counter[str]:
+    return Counter(character for character in text if not character.isspace())
+
+
+def _tagged_grid_cells(
+    grid: TaggedTablePage, page: _PageGeometry, ordinary_items: tuple[_LayoutItem, ...]
+) -> tuple[tuple[Any, ...], frozenset[int]] | None:
+    from docling_core.types.doc.items.table.table_data import TableCell
+
+    _, rows, tags = grid
+    by_mark: dict[int, list[PdfMarkedContentTag]] = defaultdict(list)
+    for tag in tags:
+        by_mark[tag.mcid].append(tag)
+    page_nodes = {
+        index: item
+        for index, item in enumerate(ordinary_items)
+        if all(region.page_number == page.page_number for region in item.regions)
+    }
+    owners: dict[int, Counter[str]] = defaultdict(Counter)
+    cells: list[TableCell] = []
+    for row, marks in enumerate(rows):
+        for column, mcid in enumerate(marks):
+            glyphs = sorted(by_mark[mcid], key=lambda tag: tag.index)
+            if not glyphs or any(tag.artifact_type is not None for tag in glyphs):
+                return None
+            boxes = []
+            for tag in glyphs:
+                if not tag.text.strip():
+                    continue
+                if tag.rect is None:
+                    return None
+                box = tag.rect.to_bounding_box().to_top_left_origin(page.height)
+                x, y = (box.l + box.r) / 2, (box.t + box.b) / 2
+                hits = [
+                    index
+                    for index, item in page_nodes.items()
+                    if any(
+                        region.left <= x <= region.right and region.top <= y <= region.bottom
+                        for region in item.regions
+                    )
+                ]
+                if len(hits) != 1 or page_nodes[hits[0]].node_type == "furniture":
+                    return None
+                owners[hits[0]].update(_text_marks(tag.text))
+                boxes.append(box)
+            bbox = (
+                boxes[0].model_copy(
+                    update={
+                        "l": min(box.l for box in boxes),
+                        "r": max(box.r for box in boxes),
+                        "t": min(box.t for box in boxes),
+                        "b": max(box.b for box in boxes),
+                    }
+                )
+                if boxes
+                else None
+            )
+            cells.append(
+                TableCell(
+                    bbox=bbox,
+                    text="".join(tag.text for tag in glyphs),
+                    start_row_offset_idx=row,
+                    end_row_offset_idx=row + 1,
+                    start_col_offset_idx=column,
+                    end_col_offset_idx=column + 1,
+                    column_header=row == 0,
+                )
+            )
+    if any(marks != _text_marks(page_nodes[index].text) for index, marks in owners.items()):
+        return None
+    return tuple(cells), frozenset(owners)
+
+
+def _fill_tagged_table_gaps(
+    native_tables: tuple[_NativeTableLayout, ...],
+    tagged_pages: tuple[TaggedTablePage, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+    geometry: dict[int, _PageGeometry],
+    excluded_pages: frozenset[int],
+) -> tuple[tuple[_NativeTableLayout, ...], tuple[_LayoutItem, ...]]:
+    grids: dict[int, list[TaggedTablePage]] = defaultdict(list)
+    for grid in tagged_pages:
+        grids[grid[0]].append(grid)
+    tables: list[_NativeTableLayout] = []
+    consumed: set[int] = set()
+    next_index = max((table.native_table_index for table in native_tables), default=0) + 1
+    for left, right in zip(native_tables, native_tables[1:], strict=False):
+        tables.append(left)
+        page = left.page_numbers[-1] + 1
+        signature = left.declared_header_signature
+        if (
+            right.page_numbers[0] != page + 1
+            or page in excluded_pages
+            or not signature
+            or signature != right.declared_header_signature
+            or len(grids[page]) != 1
+            or page not in geometry
+        ):
+            continue
+        (grid,) = grids[page]
+        recovered = _tagged_grid_cells(grid, geometry[page], ordinary_items)
+        if recovered is None:
+            continue
+        cells, indexes = recovered
+        rows = grid[1]
+        tagged_signature = _table_row_signature(cells, row_index=0, column_headers_only=True)
+        if tuple((col, "".join(text.split())) for col, text in tagged_signature) != tuple(
+            (col, "".join(text.split())) for col, text in signature
+        ):
+            continue
+        boxes = [cell.bbox for cell in cells if cell.bbox is not None]
+        region = boxes[0].model_copy(
+            update={
+                "l": min(box.l for box in boxes),
+                "r": max(box.r for box in boxes),
+                "t": min(box.t for box in boxes),
+                "b": max(box.b for box in boxes),
+            }
+        )
+        tables.append(
+            _NativeTableLayout(
+                native_table_index=next_index,
+                page_numbers=(page,),
+                regions=(_layout_region_from_bbox(region, geometry[page]),),
+                raw_cells=cells,
+                row_count=len(rows),
+                column_count=len(rows[0]),
+                declared_header_signature=signature,
+                leading_row_index=0,
+                leading_row_signature=tagged_signature,
+            )
+        )
+        next_index += 1
+        consumed.update(indexes)
+    tables.extend(native_tables[-1:])
+    return tuple(tables), tuple(
+        item for index, item in enumerate(ordinary_items) if index not in consumed
+    )
 
 
 def _native_table_layouts(
@@ -1327,11 +1603,14 @@ def _native_table_layouts(
     page_geometry: tuple[_PageGeometry, ...],
     *,
     excluded_pages: frozenset[int],
-) -> tuple[_NativeTableLayout, ...]:
+) -> tuple[tuple[_NativeTableLayout, ...], tuple[_ReferenceTableGroup, ...]]:
+    from docling_core.types.doc.items.table.table_data import RichTableCell
+
     geometry_by_page = {page.page_number: page for page in page_geometry}
     native_tables: list[_NativeTableLayout] = []
-    for native_table_index, table in enumerate(cast(Any, document).tables, start=1):
-        provenance = tuple(cast(Any, getattr(table, "prov", ())))
+    reference_groups: list[_ReferenceTableGroup] = []
+    for native_table_index, table in enumerate(document.tables, start=1):
+        provenance = tuple(table.prov)
         if not provenance:
             raise ValueError("Docling table has no PDF provenance.")
         regions = tuple(
@@ -1344,6 +1623,24 @@ def _native_table_layouts(
         raw_cells = tuple(data.table_cells)
         row_count = int(data.num_rows)
         column_count = int(data.num_cols)
+        # Docling wraps a zero-grid region with children in a geometry-free RichTableCell.
+        if row_count == column_count == len(raw_cells) == 1:
+            cell = raw_cells[0]
+            if (
+                isinstance(cell, RichTableCell)
+                and not cell.text
+                and cell.bbox is None
+                and not (cell.row_header or cell.column_header or cell.row_section)
+                and cell.row_span == cell.col_span == 1
+                and cell.start_row_offset_idx == cell.start_col_offset_idx == 0
+                and cell.end_row_offset_idx == cell.end_col_offset_idx == 1
+            ):
+                reference_groups.append(
+                    _ReferenceTableGroup(
+                        regions, _reference_table_member_keys(document, table, cell)
+                    )
+                )
+                continue
         if row_count <= 0 or column_count <= 0 or not raw_cells:
             raise ValueError("Docling table structure has no canonical rows or cells.")
         column_header_rows = tuple(
@@ -1371,7 +1668,26 @@ def _native_table_layouts(
                 ),
             )
         )
-    return tuple(native_tables)
+    return tuple(native_tables), tuple(reference_groups)
+
+
+def _reference_table_member_keys(
+    document: DoclingDocument, table: TableItem, cell: RichTableCell
+) -> tuple[str, ...]:
+    from docling_core.types.doc.items.group import GroupItem
+
+    try:
+        group = cell.ref.resolve(document)
+    except (AttributeError, IndexError, RuntimeError) as exc:
+        raise ValueError("Docling reference-backed table has an unresolved group.") from exc
+    if not isinstance(group, GroupItem) or group.parent != table.get_ref():
+        raise ValueError("Docling reference-backed table does not own its referenced group.")
+    member_keys = tuple(child.cref for child in group.children)
+    if not member_keys or len(set(member_keys)) != len(member_keys):
+        raise ValueError(
+            "Docling reference-backed table has missing or repeated member references."
+        )
+    return member_keys
 
 
 def _table_row_signature(
@@ -1395,8 +1711,63 @@ def _table_row_signature(
     )
 
 
+def _source_table_continuations(
+    native_tables: tuple[_NativeTableLayout, ...],
+    reference_groups: tuple[_ReferenceTableGroup, ...],
+    ordinary_items: tuple[_LayoutItem, ...],
+) -> frozenset[tuple[int, int]]:
+    """Find reciprocal exact captions around otherwise independent page fragments."""
+    table_counts = Counter(page for table in native_tables for page in table.page_numbers)
+    for group in reference_groups:
+        table_counts.update({region.page_number for region in group.regions})
+    caption = re.compile(
+        r"Table\s+([a-z0-9]+(?:[.-][a-z0-9]+)*)\s+Continued"
+        r"(?:\s+on\s+Page\s+([1-9][0-9]*))?\.?",
+        re.IGNORECASE,
+    )
+    notes: dict[int, list[tuple[_LayoutRegion, str, str | None]]] = defaultdict(list)
+    for item in ordinary_items:
+        if item.node_type != "table_caption" or len(item.regions) != 1:
+            continue
+        match = caption.fullmatch(item.text.strip())
+        if match is not None:
+            (region,) = item.regions
+            notes[region.page_number].append((region, match[1].casefold(), match[2]))
+
+    def scoped_note(
+        table: _NativeTableLayout, page: int, *, before: bool
+    ) -> tuple[str, str | None] | None:
+        page_regions = [region for region in table.regions if region.page_number == page]
+        if table_counts[page] != 1 or len(page_regions) != 1:
+            return None
+        (bounds,) = page_regions
+        adjacent = [
+            (label, destination)
+            for region, label, destination in notes[page]
+            if max(bounds.left, region.left) < min(bounds.right, region.right)
+            and (region.bottom <= bounds.top if before else bounds.bottom <= region.top)
+        ]
+        return adjacent[0] if len(adjacent) == 1 else None
+
+    pairs: set[tuple[int, int]] = set()
+    for left, right in zip(native_tables, native_tables[1:], strict=False):
+        left_page, right_page = left.page_numbers[-1], right.page_numbers[0]
+        if right_page != left_page + 1:
+            continue
+        departure = scoped_note(left, left_page, before=False)
+        arrival = scoped_note(right, right_page, before=True)
+        if (
+            arrival is not None
+            and arrival[1] is None
+            and departure == (arrival[0], str(right_page))
+        ):
+            pairs.add((left.native_table_index, right.native_table_index))
+    return frozenset(pairs)
+
+
 def _recovered_column_header_indexes(
     native_tables: tuple[_NativeTableLayout, ...],
+    continuations: frozenset[tuple[int, int]],
 ) -> dict[int, frozenset[int]]:
     recovered: dict[int, frozenset[int]] = {}
     for current, following in zip(native_tables, native_tables[1:], strict=False):
@@ -1404,7 +1775,7 @@ def _recovered_column_header_indexes(
             current.declared_header_signature
             or not current.leading_row_signature
             or current.leading_row_signature != following.declared_header_signature
-            or following.page_numbers[0] != current.page_numbers[-1] + 1
+            or (current.native_table_index, following.native_table_index) not in continuations
         ):
             continue
         recovered[current.native_table_index] = frozenset(
@@ -1525,8 +1896,11 @@ def _finalize_layout_items(
 ) -> tuple[_LayoutItem, ...]:
     if not layout_items:
         raise ValueError("PDF processing produced no usable text items.")
-    classified_items = _classify_repeated_furniture(layout_items)
-    leveled_items = _assign_heading_levels(classified_items)
+    recurring = _repeated_furniture_keys(layout_items)
+    classified_items = _classify_repeated_furniture(layout_items, recurring)
+    leveled_items = _assign_heading_levels(
+        _restore_corroborated_headings(classified_items, recurring)
+    )
     return _order_layout_items(leveled_items, page_geometry)
 
 
@@ -1568,7 +1942,7 @@ def _layout_item_from_docling_item(
         resolved_node_type = "paragraph"
     if re.match(r"^Table\s+\w+", normalized_text, re.IGNORECASE):
         resolved_node_type = "table_caption"
-    elif re.match(r"^Units?:", normalized_text, re.IGNORECASE):
+    elif _is_table_unit_line(normalized_text):
         resolved_node_type = "table_unit"
     elif re.match(r"^Footnote\s+\([A-Za-z0-9]+\):", normalized_text, re.IGNORECASE):
         resolved_node_type = "footnote"
@@ -1582,6 +1956,7 @@ def _layout_item_from_docling_item(
         regions=regions,
         heading_level=int(heading_level) if heading_level is not None else None,
         marker=str(marker) if marker else None,
+        source_page_header=label == "page_header",
     )
 
 
@@ -1759,9 +2134,11 @@ def _canonical_json_digest(value: object) -> str:
     ).hexdigest()
 
 
-def _classify_repeated_furniture(
-    layout_items: tuple[_LayoutItem, ...],
-) -> tuple[_LayoutItem, ...]:
+def _furniture_key(text: str) -> str:
+    return re.sub(r"\d+", "#", " ".join(text.casefold().split()))
+
+
+def _repeated_furniture_keys(layout_items: tuple[_LayoutItem, ...]) -> set[str]:
     occurrences: dict[str, set[int]] = {}
     for item in layout_items:
         if item.node_type.startswith("table_"):
@@ -1772,15 +2149,76 @@ def _classify_repeated_furniture(
         )
         if not near_page_edge:
             continue
-        key = re.sub(r"\d+", "#", " ".join(item.text.casefold().split()))
+        key = _furniture_key(item.text)
         occurrences.setdefault(key, set()).add(region.page_number)
-    repeated_keys = {key for key, pages in occurrences.items() if len(pages) >= 2}
+    return {key for key, pages in occurrences.items() if len(pages) >= 2}
+
+
+def _classify_repeated_furniture(
+    layout_items: tuple[_LayoutItem, ...], repeated_keys: set[str]
+) -> tuple[_LayoutItem, ...]:
     return tuple(
         replace(item, node_type="furniture")
-        if not item.node_type.startswith("table_")
-        and re.sub(r"\d+", "#", " ".join(item.text.casefold().split())) in repeated_keys
+        if not item.node_type.startswith("table_") and _furniture_key(item.text) in repeated_keys
         else item
         for item in layout_items
+    )
+
+
+def _heading_position(region: _LayoutRegion) -> tuple[float, float, int, float, float, float]:
+    return (
+        region.page_width,
+        region.page_height,
+        region.rotation_applied,
+        region.left,
+        region.top,
+        region.bottom,
+    )
+
+
+def _restore_corroborated_headings(
+    layout_items: tuple[_LayoutItem, ...], recurring: set[str]
+) -> tuple[_LayoutItem, ...]:
+    """Keep an exact header item when a leading heading corroborates its placement."""
+
+    first_body_top: dict[int, float] = {}
+    for item in layout_items:
+        if item.node_type != "furniture":
+            for region in item.regions:
+                first_body_top[region.page_number] = min(
+                    region.top, first_body_top.get(region.page_number, region.top)
+                )
+    leading_heading_positions = {
+        _heading_position(item.regions[0])
+        for item in layout_items
+        if item.node_type == "heading"
+        and len(item.regions) == 1
+        and item.regions[0].top == first_body_top[item.regions[0].page_number]
+    }
+    # Recurring marginal text must stay furniture even if another page uses that position
+    # for a heading. Use the same recurrence keys and bounds as the furniture classifier.
+    candidates: dict[int, list[int]] = {}
+    for index, item in enumerate(layout_items):
+        if (
+            item.node_type != "furniture"
+            or not item.source_page_header
+            or len(item.regions) != 1
+            or _furniture_key(item.text) in recurring
+            or not _has_semantic_heading_text(item.text)
+        ):
+            continue
+        region = item.regions[0]
+        body_top = first_body_top.get(region.page_number)
+        if (
+            body_top is not None
+            and region.bottom <= body_top
+            and _heading_position(region) in leading_heading_positions
+        ):
+            candidates.setdefault(region.page_number, []).append(index)
+    recovered = {indices[0] for indices in candidates.values() if len(indices) == 1}
+    return tuple(
+        replace(item, node_type="heading") if index in recovered else item
+        for index, item in enumerate(layout_items)
     )
 
 
@@ -1875,11 +2313,17 @@ def _order_column_segment(
 ) -> tuple[_LayoutItem, ...]:
     if len(items) < 2:
         return items
-    by_left = sorted(items, key=lambda item: item.regions[0].left)
+
+    def column_start(item: _LayoutItem) -> float:
+        return (
+            item.regions[0].left if item.reading_column_left is None else item.reading_column_left
+        )
+
+    by_left = sorted(items, key=column_start)
     columns: list[list[_LayoutItem]] = []
-    threshold = page_width * 0.15
+    threshold = page_width * COLUMN_START_SEPARATION_FRACTION
     for item in by_left:
-        if not columns or item.regions[0].left - columns[-1][-1].regions[0].left > threshold:
+        if not columns or column_start(item) - column_start(columns[-1][-1]) > threshold:
             columns.append([item])
         else:
             columns[-1].append(item)
@@ -2656,6 +3100,10 @@ def build_docling_representation_bundle(
     parser_version: str,
     config: DoclingPdfParserConfig,
     table_fragments: tuple[_TableFragmentSpec, ...] = (),
+    reference_table_groups: tuple[_ReferenceTableGroup, ...] = (),
+    tagged_scope_pages: tuple[
+        tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
+    ] = (),
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -2728,7 +3176,10 @@ def build_docling_representation_bundle(
         nodes=nodes,
         text_views=(logical_view, display_view),
     )
-    source_regions = (*source_regions, *table_source_regions)
+    reference_regions, unavailable_grids = _reference_table_records(
+        reference_table_groups, layout_items, nodes[1:], representation_id, representation_key
+    )
+    source_regions = (*source_regions, *table_source_regions, *reference_regions)
     contains_edges = tuple(
         DocumentEdge(
             id=f"deg_{representation_key}_contains_{node.order_index:04d}",
@@ -2758,6 +3209,13 @@ def build_docling_representation_bundle(
         )
     )
     edges = (*contains_edges, *reading_order_edges)
+    if tagged_scope_pages:
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_header_edges
+
+        edges = (
+            *edges,
+            *tagged_header_edges(tagged_scope_pages, layout_items, nodes[1:], representation_id),
+        )
     quality_report = _quality_report(
         quality_id=quality_id,
         representation_id=representation_id,
@@ -2769,6 +3227,7 @@ def build_docling_representation_bundle(
         tables=tables,
         table_cells=table_cells,
         table_fragments=canonical_fragments,
+        unavailable_table_grids=unavailable_grids,
     )
     template = DocumentRepresentation(
         id=representation_id,
@@ -2871,7 +3330,7 @@ def _canonical_layout_records(
             list_stack.clear()
         elif item.node_type == "list_item":
             item_left = min(region.left for region in item.regions)
-            while list_stack and item_left <= list_stack[-1][0] + 1.0:
+            while list_stack and item_left <= list_stack[-1][0] + LIST_INDENT_TOLERANCE_POINTS:
                 list_stack.pop()
             parent_id = (
                 list_stack[-1][1]
@@ -2906,21 +3365,7 @@ def _canonical_layout_records(
         for region_index, region in enumerate(item.regions, start=1):
             region_id = f"srg_{representation_key}_{order_index:04d}_{region_index:02d}"
             region_ids.append(region_id)
-            source_regions.append(
-                SourceRegion(
-                    id=region_id,
-                    representation_id=representation_id,
-                    coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
-                    page_number=region.page_number,
-                    page_width=region.page_width,
-                    page_height=region.page_height,
-                    left=region.left,
-                    top=region.top,
-                    right=region.right,
-                    bottom=region.bottom,
-                    rotation_applied=region.rotation_applied,
-                )
-            )
+            source_regions.append(_canonical_source_region(region_id, representation_id, region))
         structural_path = (
             *parent_paths[parent_id],
             f"{item.node_type}:{order_index:04d}",
@@ -2955,6 +3400,69 @@ def _canonical_layout_records(
         elif item.node_type == "list_item":
             list_stack.append((min(region.left for region in item.regions), node.id))
     return logical_text, display_text, tuple(nodes), tuple(source_regions), semantic_node_ids
+
+
+def _canonical_source_region(
+    region_id: str, representation_id: str, region: _LayoutRegion
+) -> SourceRegion:
+    return SourceRegion(
+        id=region_id,
+        representation_id=representation_id,
+        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
+        page_number=region.page_number,
+        page_width=region.page_width,
+        page_height=region.page_height,
+        left=region.left,
+        top=region.top,
+        right=region.right,
+        bottom=region.bottom,
+        rotation_applied=region.rotation_applied,
+    )
+
+
+def _reference_table_records(
+    groups: tuple[_ReferenceTableGroup, ...],
+    items: tuple[_LayoutItem, ...],
+    nodes: tuple[DocumentNode, ...],
+    representation_id: str,
+    representation_key: str,
+) -> tuple[tuple[SourceRegion, ...], list[JsonValue]]:
+    if not groups:
+        return (), []
+    wanted = {key for group in groups for key in group.member_keys}
+    members: dict[str, DocumentNode] = {}
+    for item, node in zip(items, nodes, strict=True):
+        key = item.source_item_key
+        if key is not None and key in wanted and node.node_type != "furniture":
+            if key in members:
+                raise ValueError("Docling reference-backed table member is repeated in layout.")
+            members[key] = node
+
+    regions: list[SourceRegion] = []
+    unavailable_grids: list[JsonValue] = []
+    for index, group in enumerate(groups, start=1):
+        pages = {region.page_number for region in group.regions}
+        group_nodes = [members[key] for key in group.member_keys if key in members]
+        if len(group_nodes) != len(group.member_keys) or any(
+            not pages.issuperset(node.source_page_numbers) for node in group_nodes
+        ):
+            raise ValueError("Docling reference-backed table member lacks matching source layout.")
+        region_ids = [
+            f"srg_{representation_key}_table_group_{index:02d}_{ordinal:02d}"
+            for ordinal in range(1, len(group.regions) + 1)
+        ]
+        regions.extend(
+            _canonical_source_region(region_id, representation_id, region)
+            for region_id, region in zip(region_ids, group.regions, strict=True)
+        )
+        group_record: dict[str, JsonValue] = {
+            "source_region_ids": list(region_ids),
+            "member_node_ids": [
+                node.id for node in sorted(group_nodes, key=lambda n: n.order_index)
+            ],
+        }
+        unavailable_grids.append(group_record)
+    return tuple(regions), unavailable_grids
 
 
 def _canonical_table_records(
@@ -3015,21 +3523,7 @@ def _canonical_table_records(
                     f"{fragment.fragment_index:02d}_{region_index:02d}"
                 )
                 fragment_region_ids.append(region_id)
-                table_regions.append(
-                    SourceRegion(
-                        id=region_id,
-                        representation_id=representation_id,
-                        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
-                        page_number=region.page_number,
-                        page_width=region.page_width,
-                        page_height=region.page_height,
-                        left=region.left,
-                        top=region.top,
-                        right=region.right,
-                        bottom=region.bottom,
-                        rotation_applied=region.rotation_applied,
-                    )
-                )
+                table_regions.append(_canonical_source_region(region_id, representation_id, region))
             cells_by_row: dict[int, list[_TableCellSpec]] = {}
             for cell in fragment.cells:
                 cells_by_row.setdefault(cell.row_index, []).append(cell)
@@ -3208,6 +3702,530 @@ def _canonical_table_records(
     )
 
 
+def _is_table_unit_line(text: str) -> bool:
+    return re.match(r"^Units?:", text.strip(), re.IGNORECASE) is not None
+
+
+def _region_contains(outer: _LayoutRegion, inner: _LayoutRegion) -> bool:
+    t = PAGE_GEOMETRY_TOLERANCE_POINTS
+    return (
+        outer.page_number == inner.page_number
+        and outer.left - t <= inner.left
+        and outer.top - t <= inner.top
+        and outer.right + t >= inner.right
+        and outer.bottom + t >= inner.bottom
+    )
+
+
+type _TaggedBlockPatterns = dict[int, list[tuple[str, re.Pattern[str], _LayoutRegion]]]
+
+
+def _tagged_block_patterns(
+    items: tuple[_LayoutItem, ...],
+    blocks_by_page: dict[int, tuple[TaggedBlockEvidence, ...]],
+) -> _TaggedBlockPatterns:
+    regions_by_page = {
+        item.regions[0].page_number: item.regions[0] for item in items if len(item.regions) == 1
+    }
+    source_blocks: _TaggedBlockPatterns = defaultdict(list)
+    for number, blocks in blocks_by_page.items():
+        template = regions_by_page.get(number)
+        if template is None:
+            continue
+        for block_id, marks in blocks:
+            ordered = sorted(marks, key=lambda mark: mark.index)
+            glyphs = [mark for mark in ordered if mark.text.strip()]
+            boxes = [
+                mark.rect.to_bounding_box().to_top_left_origin(template.page_height)
+                for mark in glyphs
+                if mark.rect is not None
+            ]
+            if not boxes or len(boxes) != len(glyphs):
+                continue
+            pattern = _source_line_pattern("".join(mark.text for mark in ordered))
+            box = replace(
+                template,
+                left=min(b.l for b in boxes),
+                right=max(b.r for b in boxes),
+                top=min(b.t for b in boxes),
+                bottom=max(b.b for b in boxes),
+            )
+            source_blocks[number].append((block_id, pattern, box))
+    return source_blocks
+
+
+def _whole_tagged_block_ids(item: _LayoutItem, patterns: _TaggedBlockPatterns) -> tuple[str, ...]:
+    return tuple(
+        block_id
+        for block_id, pattern, region in patterns.get(item.regions[0].page_number, ())
+        if pattern.fullmatch(item.text.strip()) is not None
+        and any(_region_contains(outer, region) for outer in item.regions)
+    )
+
+
+def _restore_tagged_release_preamble(
+    items: tuple[_LayoutItem, ...],
+    source_cells: _TaggedBlockPatterns,
+    source_paragraphs: _TaggedBlockPatterns,
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate conventional release metadata from prose using authored source bounds."""
+    if 1 not in source_cells or 1 not in source_paragraphs:
+        return items
+    page_items = tuple(
+        item
+        for item in items
+        if item.node_type in {"heading", "paragraph"}
+        and len(item.regions) == 1
+        and item.regions[0].page_number == 1
+        and item.source_item_key not in protected_item_keys
+        and item.source_heading_parent_key is None
+    )
+    banners = tuple(
+        item
+        for item in page_items
+        if item.node_type == "heading" and " ".join(item.text.casefold().split()) == "press release"
+    )
+    labels = tuple(
+        item
+        for item in page_items
+        if " ".join(item.text.casefold().split()) == "for immediate release"
+    )
+    if len(banners) != 1 or len(labels) != 1:
+        return items
+    (banner,), (label,) = banners, labels
+    banner_box, label_box = banner.regions[0], label.regions[0]
+    if (
+        not banner_box.bottom < label_box.top
+        or len(_whole_tagged_block_ids(banner, source_paragraphs)) != 1
+    ):
+        return items
+    row_ids = _whole_tagged_block_ids(label, source_cells)
+    if len(row_ids) != 1:
+        return items
+    peers = tuple(
+        item
+        for item in page_items
+        if label_box.right < item.regions[0].left
+        and max(label_box.top, item.regions[0].top) < min(label_box.bottom, item.regions[0].bottom)
+        and _whole_tagged_block_ids(item, source_cells) == row_ids
+    )
+    if len(peers) != 1:
+        return items
+
+    # A uniquely marked right-hand name/title line before the release banner
+    # belongs to the preamble, not the section hierarchy. Keep section parents.
+    parents = {item.source_heading_parent_key for item in items}
+    bylines = tuple(
+        item
+        for item in page_items
+        if item.regions[0].bottom < banner_box.top
+        and item.regions[0].left >= banner_box.page_width / 2
+        and _is_masthead_byline(item.text)
+        and len(_whole_tagged_block_ids(item, source_paragraphs)) == 1
+        and not _whole_tagged_block_ids(item, source_cells)
+    )
+    byline = bylines[0] if len(bylines) == 1 and bylines[0].source_item_key not in parents else None
+    return tuple(
+        replace(item, node_type="heading", heading_level=banner.heading_level or 1)
+        if item is label and item.node_type != "heading"
+        else replace(item, node_type="paragraph", heading_level=None)
+        if item is byline and item.node_type == "heading"
+        else item
+        for item in items
+    )
+
+
+def _is_masthead_byline(text: str) -> bool:
+    name, separator, title = text.partition(",")
+    return bool(
+        separator
+        and len(name.split()) >= 2
+        and all(character.isalpha() or character in " -'.’" for character in name.strip())
+        and title.strip()
+        and all(character.isalpha() or character in " -&" for character in title.strip())
+    )
+
+
+def _partition_tagged_cells(
+    items: tuple[_LayoutItem, ...],
+    source_cells: _TaggedBlockPatterns,
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate explicitly tagged rows that native layout interleaved into a paragraph."""
+
+    result: list[_LayoutItem] = []
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            result.append(item)
+            continue
+        outer = item.regions[0]
+        pieces: list[tuple[str, int, int, _LayoutRegion]] = []
+        for row, pattern, region in source_cells.get(outer.page_number, ()):
+            span = _unique_source_span(item, pattern, region)
+            if span is not None:
+                pieces.append((row, *span))
+        # Separate interleaved rows, while keeping adjacent content within a single row.
+        if len({row for row, *_ in pieces}) < 2 or not any(
+            a_row == b_row
+            and (a.right < b.left or b.right < a.left)
+            and max(a.top, b.top) < min(a.bottom, b.bottom)
+            for (a_row, _, _, a), (b_row, _, _, b) in combinations(pieces, 2)
+        ):
+            result.append(item)
+            continue
+        result.extend(_partition_exact_source_spans(item, [part[1:] for part in pieces]))
+    return tuple(result)
+
+
+def _partition_tagged_separator(
+    items: tuple[_LayoutItem, ...],
+    source_paragraphs: _TaggedBlockPatterns,
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Separate a tagged marker paragraph from its independently tagged prose."""
+    output: list[_LayoutItem] = []
+    owners: dict[tuple[int, str], list[int]] = defaultdict(list)
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (outer,) = item.regions
+        page = outer.page_number
+        matches = [
+            (block_id, span)
+            for block_id, pattern, region in source_paragraphs.get(page, ())
+            if (span := _unique_source_span(item, pattern, region)) is not None
+        ]
+        if len(matches) == 1:
+            block_id, (start, end, _) = matches[0]
+            if not (item.text[:start] + item.text[end:]).strip():
+                owners[page, block_id].append(len(output))
+        elif len(matches) == 2:
+            spans = [span for _, span in matches]
+            first, second = sorted(spans, key=lambda span: span[2].top)
+            if first[2].bottom < second[2].top and _has_semantic_heading_text(
+                item.text[first[0] : first[1]]
+            ) != _has_semantic_heading_text(item.text[second[0] : second[1]]):
+                parts = _partition_exact_source_spans(item, spans)
+                if len(parts) == 2:
+                    for offset, (block_id, _) in enumerate(
+                        sorted(matches, key=lambda match: match[1][0])
+                    ):
+                        owners[page, block_id].append(len(output) + offset)
+                    output.extend(parts)
+                    continue
+        output.append(item)
+
+    # Consecutive tagged paragraphs establish which prose owns a centered separator.
+    # Share its reading column while retaining both exact source boxes.
+    for page, tagged in source_paragraphs.items():
+        for (before, _, above), (after, _, below) in pairwise(tagged):
+            marker_indices = owners.get((page, before), ())
+            body_indices = owners.get((page, after), ())
+            if len(marker_indices) != 1 or len(body_indices) != 1:
+                continue
+            (marker_index,), (body_index,) = marker_indices, body_indices
+            marker, body = output[marker_index], output[body_index]
+            if (
+                below.left <= above.left < above.right <= below.right
+                and 0 < below.top - above.bottom <= above.bottom - above.top
+                and not _has_semantic_heading_text(marker.text)
+                and _has_semantic_heading_text(body.text)
+            ):
+                output[marker_index] = replace(marker, reading_column_left=body.regions[0].left)
+    return tuple(output)
+
+
+def _source_line_pattern(text: str) -> re.Pattern[str]:
+    return re.compile(r"(?<!\S)" + r"\s+".join(map(re.escape, text.split())) + r"(?!\S)")
+
+
+def _unique_source_span(
+    item: _LayoutItem, pattern: re.Pattern[str], region: _LayoutRegion
+) -> tuple[int, int, _LayoutRegion] | None:
+    if not any(_region_contains(outer, region) for outer in item.regions):
+        return None
+    matches = tuple(pattern.finditer(item.text))
+    if len(matches) != 1:
+        return None
+    (match,) = matches
+    return match.start(), match.end(), region
+
+
+def _partition_exact_source_spans(
+    item: _LayoutItem, pieces: list[tuple[int, int, _LayoutRegion]]
+) -> tuple[_LayoutItem, ...]:
+    cursor = 0
+    parts: list[_LayoutItem] = []
+    for start, end, region in sorted(pieces, key=lambda part: part[0]):
+        if start < cursor or item.text[cursor:start].strip():
+            return (item,)
+        parts.append(replace(item, text=item.text[start:end], regions=(region,)))
+        cursor = end
+    return tuple(parts) if parts and not item.text[cursor:].strip() else (item,)
+
+
+def _decoded_source_lines(
+    pages: tuple[_PageGeometry, ...], decoded: dict[int, tuple[TextCell, ...]]
+) -> dict[int, tuple[_LayoutItem, ...]]:
+    lines_by_page: dict[int, tuple[_LayoutItem, ...]] = {}
+    for page in pages:
+        try:
+            lines_by_page[page.page_number] = tuple(
+                _LayoutItem(
+                    text=line.text.strip(),
+                    node_type="paragraph",
+                    regions=(_layout_region_from_bbox(line.rect.to_bounding_box(), page),),
+                )
+                for line in decoded.get(page.page_number, ())
+                if line.text.strip()
+            )
+        except ValueError:
+            continue
+    return lines_by_page
+
+
+def _partition_source_columns(
+    items: tuple[_LayoutItem, ...],
+    lines_by_page: dict[int, tuple[_LayoutItem, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    """Split conflated columns only where spaced, aligned source rows prove separable lines."""
+    evidence: dict[int, list[tuple[re.Pattern[str], _LayoutRegion]]] = {}
+    for page, lines in lines_by_page.items():
+        rows: dict[float, list[_LayoutItem]] = defaultdict(list)
+        for line in lines:
+            rows[round(line.regions[0].top, 2)].append(line)
+        confirmed: set[_LayoutItem] = set()
+        for upper, lower in pairwise([rows[top] for top in sorted(rows)]):
+            upper_bounds, lower_bounds = (
+                sorted((line.regions[0] for line in row), key=lambda box: box.left)
+                for row in (upper, lower)
+            )
+            if (
+                len(upper_bounds) < 2
+                or len(upper_bounds) != len(lower_bounds)
+                or any(
+                    abs(a.left - b.left) > PAGE_GEOMETRY_TOLERANCE_POINTS
+                    for a, b in zip(upper_bounds, lower_bounds, strict=True)
+                )
+            ):
+                continue
+            threshold = upper_bounds[0].page_width * COLUMN_START_SEPARATION_FRACTION
+            if any(
+                a.right >= b.left or b.left - a.left <= threshold
+                for row in (upper_bounds, lower_bounds)
+                for a, b in pairwise(row)
+            ):
+                continue
+            # Consecutive lines of wrapped prose are not independent source rows.
+            if min(b.top for b in lower_bounds) - max(b.bottom for b in upper_bounds) <= max(
+                b.bottom - b.top for b in (*upper_bounds, *lower_bounds)
+            ):
+                continue
+            confirmed.update((*upper, *lower))
+        evidence[page] = [
+            (_source_line_pattern(line.text), line.regions[0])
+            for line in lines
+            if line in confirmed
+        ]
+
+    output: list[_LayoutItem] = []
+    for item in items:
+        if (
+            item.node_type != "paragraph"
+            or len(item.regions) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (outer,) = item.regions
+        pieces = [
+            span
+            for pattern, region in evidence.get(outer.page_number, ())
+            if (span := _unique_source_span(item, pattern, region)) is not None
+        ]
+        column_starts = [bounds.left for _, _, bounds in pieces]
+        if (
+            not column_starts
+            or max(column_starts) - min(column_starts)
+            <= outer.page_width * COLUMN_START_SEPARATION_FRACTION
+        ):
+            output.append(item)
+            continue
+        output.extend(_partition_exact_source_spans(item, pieces))
+    return tuple(output)
+
+
+def _corroborated_list_lines(lines: tuple[_LayoutItem, ...]) -> tuple[_LayoutItem, ...]:
+    """Find numbered siblings with a corroborated alphabetic level between them."""
+    ordered = sorted(lines, key=_layout_item_visual_key)
+    markers = [
+        match[1] if (match := _ORDERED_LIST_PREFIX.match(item.text)) else None for item in ordered
+    ]
+    confirmed: set[_LayoutItem] = set()
+    for start, (first, number) in enumerate(zip(ordered, markers, strict=True)):
+        if number is None or not number.isdecimal():
+            continue
+        (outer,) = first.regions
+        previous_bottom = outer.bottom
+        letters_by_indent: dict[float, str] = {}
+        nested_siblings = False
+        for end in range(start + 1, len(ordered)):
+            (region,) = ordered[end].regions
+            marker = markers[end]
+            indent = region.left - outer.left
+            if (
+                marker is None
+                or region.top < previous_bottom
+                or indent < -LIST_INDENT_TOLERANCE_POINTS
+                or indent > outer.page_width * COLUMN_START_SEPARATION_FRACTION
+            ):
+                break
+            if indent <= LIST_INDENT_TOLERANCE_POINTS:
+                if nested_siblings and marker == str(int(number) + 1):
+                    confirmed.update(ordered[start : end + 1])
+                break
+            previous_bottom = region.bottom
+            if marker.isalpha():
+                key = round(region.left, 2)
+                previous = letters_by_indent.get(key)
+                nested_siblings |= previous is not None and ord(marker) == ord(previous) + 1
+                letters_by_indent[key] = marker
+    return tuple(item for item in ordered if item in confirmed)
+
+
+def _restore_source_list_items(
+    items: tuple[_LayoutItem, ...],
+    source_lines: dict[int, tuple[_LayoutItem, ...]],
+    protected_item_keys: frozenset[str],
+) -> tuple[_LayoutItem, ...]:
+    evidence = {
+        page: tuple(
+            (_source_line_pattern(line.text), line.regions[0])
+            for line in _corroborated_list_lines(lines)
+        )
+        for page, lines in source_lines.items()
+    }
+    output: list[_LayoutItem] = []
+    for item in items:
+        pages = {region.page_number for region in item.regions}
+        if (
+            item.node_type not in {"paragraph", "list_item"}
+            or len(pages) != 1
+            or item.source_item_key in protected_item_keys
+        ):
+            output.append(item)
+            continue
+        (page,) = pages
+        if not (page_evidence := evidence.get(page)):
+            output.append(item)
+            continue
+        # A partial native list item may store its first marker outside the body.
+        rendered = replace(item, text=_rendered_layout_item_text(item), marker=None)
+        spans = [
+            span
+            for pattern, region in page_evidence
+            if (span := _unique_source_span(rendered, pattern, region)) is not None
+        ]
+        parts = _partition_exact_source_spans(rendered, spans)
+        if parts[0] is rendered or (len(parts) == 1 and item.node_type == "list_item"):
+            output.append(item)
+        else:
+            output.extend(replace(part, node_type="list_item") for part in parts)
+    return tuple(output)
+
+
+def _restore_table_unit_lines(
+    items: tuple[_LayoutItem, ...],
+    fragments: tuple[_TableFragmentSpec, ...],
+    source_pages: dict[int, tuple[_LayoutItem, ...]],
+    *,
+    protected_item_keys: frozenset[str] = frozenset(),
+) -> tuple[_LayoutItem, ...]:
+    """Recover explicit source Unit lines only between a caption and a real table."""
+
+    if not fragments or not source_pages:
+        return items
+    recovered = list(items)
+    captions = tuple(
+        item.regions[0]
+        for item in items
+        if item.node_type == "table_caption" and len(item.regions) == 1
+    )
+    for lines in source_pages.values():
+        for line in lines:
+            if not _is_table_unit_line(line.text) or not line.text.partition(":")[2].strip():
+                continue
+            (region,) = line.regions
+            between = [
+                (caption, table_region)
+                for fragment in fragments
+                for table_region in fragment.regions
+                for caption in captions
+                if caption.page_number == table_region.page_number == region.page_number
+                and caption.bottom <= region.top < region.bottom <= table_region.top
+                and abs(caption.left - region.left) <= PAGE_GEOMETRY_TOLERANCE_POINTS
+            ]
+            if len(between) != 1:
+                continue
+            overlaps = [
+                index
+                for index, item in enumerate(recovered)
+                if any(
+                    r.page_number == region.page_number
+                    and r.left < region.right
+                    and region.left < r.right
+                    and r.top < region.bottom
+                    and region.top < r.bottom
+                    for r in item.regions
+                )
+            ]
+            unit = replace(line, node_type="table_unit")
+            if not overlaps:
+                recovered.append(unit)
+                continue
+            if len(overlaps) != 1:
+                continue
+            (index,) = overlaps
+            original = recovered[index]
+            if (
+                original.node_type != "paragraph"
+                or len(original.regions) != 1
+                or original.source_item_key in protected_item_keys
+            ):
+                continue
+            (outer,) = original.regions
+            owned = [part for part in lines if _region_contains(outer, part.regions[0])]
+            if line not in owned or " ".join(
+                " ".join(part.text for part in owned).split()
+            ) != " ".join(original.text.split()):
+                continue
+            offset = owned.index(line)
+            replacement = []
+            for segment in (owned[:offset], owned[offset + 1 :]):
+                if segment:
+                    replacement.append(
+                        replace(
+                            original,
+                            text=" ".join(part.text for part in segment),
+                            regions=tuple(part.regions[0] for part in segment),
+                            source_item_key=original.source_item_key if not replacement else None,
+                        )
+                    )
+            recovered[index : index + 1] = [*replacement, unit]
+    return tuple(recovered)
+
+
 def _table_annotation_kind(
     node: DocumentNode,
     text_views: dict[str, TextView],
@@ -3215,7 +4233,7 @@ def _table_annotation_kind(
     text = text_views[node.text_view_id].text[node.start_char : node.end_char].strip()
     if re.match(r"^Table\s+\w+", text, re.IGNORECASE):
         return TableAnnotationKind.CAPTION
-    if re.match(r"^Units?:", text, re.IGNORECASE):
+    if _is_table_unit_line(text):
         return TableAnnotationKind.UNIT
     if node.node_type in {"footnote", "table_note"} or re.match(
         r"^(?:Note|Footnote|\([A-Za-z0-9]+\)):", text, re.IGNORECASE
@@ -3362,6 +4380,7 @@ def _quality_report(
     tables: tuple[DocumentTable, ...] = (),
     table_cells: tuple[DocumentTableCell, ...] = (),
     table_fragments: tuple[DocumentTableFragment, ...] = (),
+    unavailable_table_grids: list[JsonValue] | None = None,
 ) -> ParseQualityReport:
     expected_pages = {page.page_number for page in page_geometry}
     covered_pages = {region.page_number for region in source_regions}
@@ -3399,6 +4418,11 @@ def _quality_report(
             "table_count": len(tables),
             "table_cell_count": len(table_cells),
             "table_fragment_count": len(table_fragments),
+            **(
+                {"unavailable_table_grids": unavailable_table_grids}
+                if unavailable_table_grids
+                else {}
+            ),
         },
         issues=tuple(issues),
         analyzability=(

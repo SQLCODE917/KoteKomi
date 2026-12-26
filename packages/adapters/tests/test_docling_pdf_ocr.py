@@ -1,8 +1,10 @@
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from math import isclose
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,7 @@ from kotekomi_domain import (
 )
 
 from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_subprocess import run_pdf_test_in_subprocess
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
 MIXED_PATH = FIXTURE_ROOT / "mixed" / "mixed_born_digital_scan_v1.pdf"
@@ -80,22 +83,55 @@ def _word_set(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.casefold()))
 
 
+@pytest.mark.parametrize("page_header_label", [False, True], ids=["native", "relabeled-heading"])
 def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    page_header_label: bool,
 ) -> None:
+    if page_header_label and run_pdf_test_in_subprocess(
+        __file__,
+        test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart,
+        parameter="relabeled-heading",
+    ):
+        return
+
     assert hashlib.sha256(RAW_PDF).hexdigest() == RAW_DIGEST
     gold = json.loads(GOLD_PATH.read_text(encoding="utf-8"))
+    source_labels: list[str] = []
+    if page_header_label:
+        from docling.datamodel.base_models import Page
+        from docling.datamodel.document import ConversionResult
+        from docling.models.stages.page_assemble.page_assemble_model import PageAssembleModel
+        from docling_core.types.doc.labels import DocItemLabel
+
+        expected_heading = gold["page_processing"][2]["exact_text"][0]
+        assemble = PageAssembleModel.__call__
+
+        def with_page_header(
+            model: PageAssembleModel, result: ConversionResult, pages: Iterable[Page]
+        ) -> Iterable[Page]:
+            for page in pages:
+                if page.page_no == 3 and page.predictions.layout is not None:
+                    for cluster in page.predictions.layout.clusters:
+                        if " ".join(cell.text for cell in cluster.cells) == expected_heading:
+                            source_labels.append(cluster.label.value)
+                            cluster.label = DocItemLabel.PAGE_HEADER
+                yield from assemble(model, result, (page,))
+
+        monkeypatch.setenv("KOTEKOMI_DOCLING_WORKER", "1")
+        monkeypatch.setattr(PageAssembleModel, "__call__", with_page_header)
     ledger_path = tmp_path / "ledger.db"
     archive_path = tmp_path / "archive"
     archive = LocalArchiveStore(archive_path)
     archive.initialize()
     SQLiteLedgerInitializer(ledger_path).initialize()
-    request = _capture_request()
+    capture_request = _capture_request()
     identity_policy = StableSourceIdentityPolicy()
-    identity = capture_identity(request, identity_policy)
+    identity = capture_identity(capture_request, identity_policy)
     archive.put_if_absent_or_identical(identity.raw_blob_id, RAW_PDF, RAW_DIGEST)
     with sqlite_ledger_transaction(ledger_path) as repository:
-        capture = capture_source(request, repository, identity_policy)
+        capture = capture_source(capture_request, repository, identity_policy)
 
     ingest_input = PdfIngestInput(
         document_id=capture.document.id,
@@ -175,6 +211,10 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     assert sidecar["input_digest"] == render_blob.digest
     assert sidecar["engine"]["model_digest"] == artifacts[1].model_digest
 
+    if page_header_label:
+        assert len(source_labels) == 2
+        assert set(source_labels) <= {"section_header", "title", "page_header"}
+        print(f"Page 3 heading labels on the two conversions: {source_labels}")
     logical_view = next(
         view for view in first_bundle.text_views if view.kind is TextViewKind.LOGICAL
     )
@@ -182,6 +222,22 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
         assert expected in logical_view.text
     for expected in gold["page_processing"][2]["exact_text"]:
         assert expected in logical_view.text
+    expected_heading = gold["page_processing"][2]["exact_text"][0]
+    assert logical_view.text.splitlines().count(expected_heading) == 1
+    (heading,) = (
+        node
+        for node in first_bundle.nodes
+        if node.text_view_id == logical_view.id
+        and node.source_page_numbers == (3,)
+        and logical_view.text[node.start_char : node.end_char] == expected_heading
+    )
+    assert heading.node_type == "heading"
+    by_region_id = {region.id: region for region in first_bundle.source_regions}
+    (heading_region,) = (by_region_id[region_id] for region_id in heading.source_region_ids)
+    assert heading_region.page_number == 3
+    assert isclose(heading_region.left, 72.0, abs_tol=1e-6)
+    assert isclose(heading_region.top, 56.204, abs_tol=1e-6)
+    assert isclose(heading_region.bottom, 76.554, abs_tol=1e-6)
     nodes_by_page = {
         page: tuple(
             node

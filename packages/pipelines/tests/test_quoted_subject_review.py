@@ -94,14 +94,24 @@ class Quotation:
 class QuotationAnalyzer(ChosenAnalyzer):
     """Fixed dependencies for the same source used by the Application regression."""
 
-    def __init__(self, case: Quotation) -> None:
+    def __init__(self, case: Quotation, *, reviewed_surfaces: tuple[str, ...] = ()) -> None:
         super().__init__()
         self.case = case
+        assert all(len(source) == len(case.source) for source in reviewed_surfaces)
+        self.reviewed_surfaces = (case.source, *reviewed_surfaces)
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        offset = self.case.source.find(request.source_text)
-        if offset < 0:
+        # Each complete reviewed surface has the same token geometry. The
+        # captured request must select one exact occurrence at one offset.
+        offsets = {
+            offset
+            for surface in self.reviewed_surfaces
+            for offset in (surface.find(request.source_text), surface.rfind(request.source_text))
+            if offset >= 0
+        }
+        if len(offsets) != 1:
             return super().analyze(request)
+        (offset,) = offsets
         tokens = tuple(
             token
             for token in self.case.tokens
@@ -124,7 +134,7 @@ class QuotationAnalyzer(ChosenAnalyzer):
                 LinguisticToken(
                     token_id=ids[t.token_id],
                     sentence_id=sentences[t.sentence_id],
-                    text=t.text,
+                    text=request.source_text[t.start - offset : t.end - offset],
                     start=t.start - offset,
                     end=t.end - offset,
                     lemma=t.lemma,
@@ -857,9 +867,15 @@ def _assert_rejected_speaker_replays(
 
     with sqlite_ledger_transaction(copy.ledger) as repository:
         view = repository.get_text_view(speaker.text_view_id)
-        assert view is not None and view.text[96:106] == speaker.exact_text
+        assert view is not None and view.text.count(speaker.exact_text) == 2
+        header_start = view.text.index(speaker.exact_text)
+        assert header_start + len(speaker.exact_text) <= speaker.start_char
         header = speaker.model_copy(
-            update={"id": "etg_same_name_header", "start_char": 96, "end_char": 106}
+            update={
+                "id": "etg_same_name_header",
+                "start_char": header_start,
+                "end_char": header_start + len(speaker.exact_text),
+            }
         )
         repository.save_evidence_target(header)
         repository.save_actor(Actor(id="act_homonym", name=speaker.exact_text))
@@ -935,7 +951,14 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
         "build_upon",
         build.OBJECT,
     )
-    analyzer = QuotationAnalyzer(case)
+    # The two public PDF captures differ at these four reviewed delimiters.
+    # Other characters and punctuation must match the complete quotation fixture.
+    delimiters = {position for position, char in enumerate(case.source) if char == "'"}
+    assert len(delimiters) == 4
+    double_quoted = "".join(
+        '"' if position in delimiters else char for position, char in enumerate(case.source)
+    )
+    analyzer = QuotationAnalyzer(case, reviewed_surfaces=(double_quoted,))
     install_ingestion_fixtures(
         monkeypatch, analyzer=analyzer, subjects=("Jamie Gade",), event_verb=("said", "build")
     )
@@ -1016,7 +1039,12 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
         )
 
     said = packets["said"]
-    speaker_start = 1202 - said.node_start_char
+    speaker_name = "Jamie Gade"
+    speaker_start = said.trigger_end + 1
+    assert said.source_text[said.trigger_start : speaker_start + len(speaker_name)] == (
+        f"said {speaker_name}"
+    )
+    speaker_absolute = said.node_start_char + speaker_start
     decide(
         said.event_id,
         "Jamie Gade",
@@ -1034,7 +1062,11 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
         actor = repository.get_actor(occurrence.identity_id)
     assert actor is not None and actor.name == "Jamie Gade"
     assert speaker is not None
-    assert (speaker.start_char, speaker.end_char, speaker.exact_text) == (1202, 1212, "Jamie Gade")
+    assert (speaker.start_char, speaker.end_char, speaker.exact_text) == (
+        speaker_absolute,
+        speaker_absolute + len(speaker_name),
+        speaker_name,
+    )
 
     quote = packets["build"]
     journey.event_id = quote.event_id
@@ -1117,9 +1149,11 @@ def test_incremental_briefing_publishes_approved_quotation_with_bound_speaker(
     assert assertion.attributed_to_id == actor.id
     assert assertion.epistemic_scope.value == "source_report"
     assert statement is not None
+    assert quote.source_text.count(expected_statement) == 1
+    statement_start = quote.node_start_char + quote.source_text.index(expected_statement)
     assert (statement.start_char, statement.end_char, statement.exact_text) == (
-        1357,
-        1473,
+        statement_start,
+        statement_start + len(expected_statement),
         expected_statement,
     )
 

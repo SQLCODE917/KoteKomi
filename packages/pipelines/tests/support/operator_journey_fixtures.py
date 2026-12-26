@@ -34,6 +34,7 @@ from kotekomi_application.hybrid_entity_grounding import (
     ExternalEntityClass,
     MentionTypeEvidence,
 )
+from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.mention_proposer import (
     MentionProposal,
     MentionProposalBatch,
@@ -41,6 +42,9 @@ from kotekomi_application.mention_proposer import (
 )
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
+from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+
+from packages.adapters.tests.pdf_press_release_capture import press_release_capture
 
 VERB = "share"
 SUBJECT = "HealthyJoCo"
@@ -53,6 +57,21 @@ PDF_FIXTURE = (
     / "pdf"
     / "2025-community-health-improvement-plan-press-release.pdf"
 )
+
+
+def load_release_share_paragraph(ledger_path: Path, archive_path: Path) -> ParagraphInput:
+    paragraphs = load_paragraph_inputs(ledger_path, archive_path)
+    assert paragraphs
+    bundle = paragraphs[0].bundle
+    assert bundle is not None
+    expected = press_release_capture(bundle.representation.parser_version).iowa_paragraph_sha256
+    (target,) = (
+        paragraph
+        for paragraph in paragraphs
+        if hashlib.sha256(paragraph.text.encode()).hexdigest() == expected
+    )
+    assert target.representation_id == bundle.representation.id
+    return target
 
 
 def write_fixture_ingestion_config(root: Path) -> Path:

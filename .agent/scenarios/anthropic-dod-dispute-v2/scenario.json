@@ -1,0 +1,23 @@
+{
+  "schema_version": "retrieval-scenario-v1",
+  "scenario_id": "anthropic-dod-dispute-v2",
+  "description": "Canonical local intake regression for the user-deposited December 2026 PDF. The August fixture retains its separate v1 lock.",
+  "fixture": {
+    "repository_path": "raw/fixtures/anthropic-dod-dispute-v2.pdf",
+    "media_type": "application/pdf",
+    "fixture_lock": {
+      "state": "locked",
+      "sha256": "ee4bb0f3d93e1d30fd866b1dd9c3f56a2cd244b9cbc69e25e97b3dec9bcd2ba4",
+      "page_count": 8
+    }
+  },
+  "source": {
+    "normalized_url": "https://en.wikipedia.org/wiki/Anthropic%E2%80%93United_States_Department_of_Defense_dispute",
+    "capture_method": "user_deposited_file"
+  },
+  "paths": {
+    "ingest_expectations": ".agent/scenarios/anthropic-dod-dispute-v2/ingest-expectations.json",
+    "suite_directory": ".agent/scenarios/anthropic-dod-dispute-v2/suites"
+  },
+  "network_policy": "forbidden"
+}
