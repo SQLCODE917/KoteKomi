@@ -12,6 +12,9 @@ from kotekomi_domain import Document, ModelRunStatus, Source
 from kotekomi_domain.models import JsonValue, TextViewKind
 
 from kotekomi_application.context_planning import (
+    HEADING_MENTION_EVIDENCE_SELECTION_V1,
+    HEADING_MENTION_FOCUS_V1,
+    HEADING_SEGMENT_V1,
     HYBRID_MENTION_EVIDENCE_SELECTION_V1,
     PARAGRAPH_SEGMENT_V2,
     AnalysisUnit,
@@ -20,10 +23,12 @@ from kotekomi_application.context_planning import (
     ContextManifestStatus,
     ContextModelProfile,
     ContextTokenizer,
+    EvidenceCandidate,
     RetrievalSelectionAnalysisUnitInput,
     SourceSegment,
     build_context_manifest,
     create_analysis_unit_from_retrieval_selection,
+    heading_source_segment,
     paragraph_source_segments,
     verify_context_manifest,
 )
@@ -191,7 +196,7 @@ def plan_heading_mention_focus(
         RetrievalSelectionAnalysisUnitInput(
             representation_id=representation_id,
             focus_node_ids=(node.id,),
-            policy_id="hybrid_heading_mention_focus_v1",
+            policy_id=HEADING_MENTION_FOCUS_V1,
             task_type="hybrid_heading_mention_focus",
         ),
         ledger,
@@ -209,6 +214,72 @@ def plan_heading_mention_focus(
         end_char=end_char,
         exact_text=view.text[start_char:end_char],
         source_region_ids=node.source_region_ids,
+    )
+
+
+@dataclass(frozen=True)
+class HeadingMentionEvidencePlan:
+    """A cold-verifiable proposal context for an unexecuted heading focus."""
+
+    context_manifest_id: str
+    context_manifest_digest: str
+    rendered_input_digest: str
+    context_profile_id: str
+    tokenizer_id: str
+    context_status: ContextManifestStatus
+    context_blocked_reason: str | None
+    source_segment: SourceSegment | None
+    source_evidence: EvidenceCandidate | None
+
+
+def plan_heading_mention_evidence(
+    unit: AnalysisUnit,
+    *,
+    ledger: HybridMentionLedger,
+    tokenizer: ContextTokenizer,
+    model_profile: ContextModelProfile,
+    proposal_prompt_bytes: bytes,
+) -> HeadingMentionEvidencePlan:
+    """Pin the exact HP-1 source context for a heading without invoking extraction."""
+    schema = HybridMentionProposalTaskSchemaRegistry().resolve(HYBRID_MENTION_PROPOSAL_SCHEMA_ID)
+    outcome = build_context_manifest(
+        ContextManifestInput(
+            analysis_unit=unit,
+            model_profile=model_profile,
+            prompt_id="hybrid_mention_occurrence_selection_v2",
+            prompt_bytes=proposal_prompt_bytes,
+            schema_id=schema.schema_id,
+            schema_bytes=schema.canonical_schema_bytes,
+            renderer_version="hybrid_heading_mention_occurrence_context_v1",
+            evidence_selection_policy_id=HEADING_MENTION_EVIDENCE_SELECTION_V1,
+            source_segment_policy_id=HEADING_SEGMENT_V1,
+        ),
+        ledger,
+        tokenizer,
+    )
+    manifest = verify_context_manifest(
+        outcome.manifest.id, ledger, tokenizer, proposal_prompt_bytes, schema.canonical_schema_bytes
+    ).manifest
+    evidence = manifest.evidence_candidates[0] if manifest.evidence_candidates else None
+    segment = None
+    if evidence is not None:
+        bundle = ledger.get_document_representation_bundle(manifest.representation_id)
+        if bundle is None:
+            raise ValueError("Heading evidence representation is missing.")
+        view = next((item for item in bundle.text_views if item.id == evidence.text_view_id), None)
+        if view is None:
+            raise ValueError("Heading evidence TextView is missing.")
+        segment = heading_source_segment(view.text[evidence.start_char : evidence.end_char])
+    return HeadingMentionEvidencePlan(
+        context_manifest_id=manifest.id,
+        context_manifest_digest=manifest.manifest_digest,
+        rendered_input_digest=manifest.rendered_input_digest,
+        context_profile_id=manifest.model_profile_id,
+        tokenizer_id=manifest.tokenizer_id,
+        context_status=manifest.status,
+        context_blocked_reason=manifest.blocked_reason,
+        source_segment=segment,
+        source_evidence=evidence,
     )
 
 

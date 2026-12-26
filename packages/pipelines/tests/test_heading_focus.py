@@ -4,6 +4,7 @@ from pathlib import Path
 import kotekomi_pipelines.cli as cli
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_application.context_planning import load_context_manifest
 from kotekomi_pipelines.cli import main
 
 
@@ -104,6 +105,26 @@ def test_explicit_heading_focus_holds_one_exact_authoritative_occurrence(
     with sqlite_ledger_transaction(ledger_path, create=False) as repository:
         unit = repository.get_analysis_unit_artifact(unit_id)
         assert unit is not None and unit.payload["focus_node_ids"] == [first.id]
+        plan = result["evidence_plan"]
+        assert plan["context_status"] == "ready"
+        assert plan["context_profile_id"] == "heading-evidence-inspection-v1"
+        assert plan["source_segment"] == {
+            "label": "s1",
+            "start_char": 0,
+            "end_char": len(result["exact_text"]),
+            "exact_text": result["exact_text"],
+        }
+        receipt = load_context_manifest(plan["context_manifest_id"], repository)
+        assert receipt.manifest_digest == plan["context_manifest_digest"]
+        assert receipt.rendered_input_digest == plan["rendered_input_digest"]
+        assert receipt.analysis_unit_id == unit_id
+        (evidence,) = receipt.evidence_candidates
+        assert evidence.node_id == first.id
+        assert (
+            evidence.text_view_id == view.id
+            and evidence.source_region_ids == first.source_region_ids
+        )
+        assert (evidence.start_char, evidence.end_char) == (first.start_char, first.end_char)
         assert not repository.list_extraction_tasks()
         assert not repository.list_model_runs()
         assert not repository.list_proposed_changes()

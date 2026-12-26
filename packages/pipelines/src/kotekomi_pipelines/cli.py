@@ -203,7 +203,10 @@ from kotekomi_application.hybrid_event_semantics import source_grounded_event_re
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
 )
-from kotekomi_application.hybrid_mention_preview import plan_heading_mention_focus
+from kotekomi_application.hybrid_mention_preview import (
+    plan_heading_mention_evidence,
+    plan_heading_mention_focus,
+)
 from kotekomi_application.review_queue_packet import with_event_review_readiness
 from kotekomi_briefing import MarkdownBriefingRenderer
 from kotekomi_domain import (
@@ -615,7 +618,17 @@ def main(argv: list[str] | None = None) -> int:
                     end_char=end_char,
                     ledger=repository,
                 )
-            print(json.dumps(asdict(heading_focus), sort_keys=True))
+                evidence_plan = plan_heading_mention_evidence(
+                    heading_focus.analysis_unit,
+                    ledger=repository,
+                    tokenizer=_RetrievalValidationTokenizer(),
+                    model_profile=ContextModelProfile(
+                        "heading-evidence-inspection-v1", 16_384, 512, 128
+                    ),
+                    proposal_prompt_bytes=_mention_occurrence_prompt(),
+                )
+            payload = {**asdict(heading_focus), "evidence_plan": asdict(evidence_plan)}
+            print(json.dumps(payload, sort_keys=True))
             return 1
         config = _load_model_config(
             config_path=args.config,
@@ -2495,6 +2508,14 @@ def add_source_file(
     return 0
 
 
+def _mention_occurrence_prompt() -> bytes:
+    return (
+        Path(__file__).resolve().parents[4]
+        / "prompts"
+        / "hybrid_mention_occurrence_selection_v2.md"
+    ).read_bytes()
+
+
 def preview_hybrid_mentions(
     *,
     config: PipelineConfig,
@@ -2505,11 +2526,7 @@ def preview_hybrid_mentions(
     archive = LocalArchiveStore(config.archive_path)
     archive.initialize()
     runtime = build_model_task_runtime(config.model_execution)
-    proposal_prompt_bytes = (
-        Path(__file__).resolve().parents[4]
-        / "prompts"
-        / "hybrid_mention_occurrence_selection_v2.md"
-    ).read_bytes()
+    proposal_prompt_bytes = _mention_occurrence_prompt()
     boundary_adjudication_prompt_bytes = (
         Path(__file__).resolve().parents[4]
         / "prompts"
