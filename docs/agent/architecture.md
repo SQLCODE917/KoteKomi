@@ -141,6 +141,11 @@ Pipelines compose Application Layer use cases.
 
 Pipelines expose user-visible commands.
 
+Name public symbols and owning modules with stable domain terms so ordinary Git search reveals the path.
+Keep orchestration in the workflow and put each decision in its owning use case.
+Extend the existing owner and carry established facts through typed inputs and results.
+Let interfaces call the shared workflow and present its results.
+
 Pipelines write canonical state through the Application Layer.
 
 Pipelines write generated files into the Archive.

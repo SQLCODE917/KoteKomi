@@ -150,7 +150,7 @@ def test_both_stored_commands_share_output_selection(
 @pytest.fixture(scope="module")
 def multiple_ingestion_capture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Two distinct, current-schema coverage reports in a real Ledger and Archive."""
-    from kotekomi_pipelines.cli import ingest_user_file
+    from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         write_fixture_ingestion_config,
@@ -447,7 +447,7 @@ def test_ingestion_run_selection_requires_existing_state(
 def test_injected_ingestion_streams_keep_failure_output_off_global_stdout(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from kotekomi_pipelines.cli import ingest_user_file
+    from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 
     config = tmp_path / "kotekomi.toml"
     config.write_text(
@@ -546,7 +546,7 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
 
 @pytest.fixture(scope="module")
 def paragraph_cli_capture(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ParagraphInput]:
-    from kotekomi_pipelines.cli import ingest_user_file
+    from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         write_fixture_ingestion_config,

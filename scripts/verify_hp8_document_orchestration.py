@@ -42,7 +42,6 @@ from kotekomi_application.candidate_wiki import (
 )
 from kotekomi_domain import EvidenceTarget, IngestionChangeSetOrigin, ReviewStatus
 from kotekomi_exporters import MarkdownCandidateWikiRenderer
-from kotekomi_pipelines.cli import ingest_user_file
 from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.current_hybrid_evaluation import (
     CurrentHybridEvaluationReport,
@@ -56,6 +55,7 @@ from kotekomi_pipelines.front_half_stage_local import (
     evaluate_front_half_case,
     load_front_half_inputs,
 )
+from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 from kotekomi_pipelines.source_grounded_event_evaluation import (
     SourceGroundedEventEvaluationReport,
     evaluate_source_grounded_event_corpus,

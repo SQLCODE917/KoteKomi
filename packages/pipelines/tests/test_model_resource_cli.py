@@ -15,7 +15,7 @@ from kotekomi_application import (
     ModelResourceReadinessReport,
     ModelResourceStatus,
 )
-from kotekomi_pipelines import cli
+from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.cli import main
 from kotekomi_pipelines.config import (
     EntityLinkingConfig,
@@ -235,13 +235,13 @@ def test_ingestion_resource_preflight_precedes_storage_and_run_creation(
         return _report(config, ready=False)
 
     monkeypatch.setattr(
-        cli,
+        ingestion_workflow,
         "inspect_configured_model_resources",
         inspect,
     )
-    monkeypatch.setattr(cli, "SQLiteLedgerInitializer", ForbiddenInitializer)
+    monkeypatch.setattr(ingestion_workflow, "SQLiteLedgerInitializer", ForbiddenInitializer)
 
-    result = cli.ingest_user_file(
+    result = ingestion_workflow.ingest_user_file(
         config_path=config_path,
         source_file_path=tmp_path / "source.pdf",
         source_url="https://example.test/source",
@@ -275,11 +275,11 @@ def test_fixture_ingestion_does_not_require_specialized_resources(
         def initialize(self) -> None:
             raise OSError("stop after preflight")
 
-    monkeypatch.setattr(cli, "inspect_configured_model_resources", inspect)
-    monkeypatch.setattr(cli, "SQLiteLedgerInitializer", FailingInitializer)
+    monkeypatch.setattr(ingestion_workflow, "inspect_configured_model_resources", inspect)
+    monkeypatch.setattr(ingestion_workflow, "SQLiteLedgerInitializer", FailingInitializer)
 
     assert (
-        cli.ingest_user_file(
+        ingestion_workflow.ingest_user_file(
             config_path=config_path,
             source_file_path=tmp_path / "source.pdf",
             source_url="https://example.test/source",

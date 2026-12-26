@@ -78,10 +78,11 @@ from kotekomi_domain import (
     ModelRunStatus,
 )
 from kotekomi_domain.models import JsonValue
-from kotekomi_pipelines.cli import ingest_user_file, main
+from kotekomi_pipelines.cli import main
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureLinguisticAnalyzer,  # pyright: ignore[reportPrivateUsage]
 )
+from kotekomi_pipelines.ingestion_workflow import ingest_user_file
 from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 from kotekomi_pipelines.replay_reader.live import create_inspection_session
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
@@ -1796,7 +1797,7 @@ def test_user_ingest_records_unexpected_capture_failure_without_a_traceback(
         raise RuntimeError("internal source text must not be displayed")
 
     monkeypatch.setattr(
-        "kotekomi_pipelines.cli.commit_authoritative_capture", raise_capture_failure
+        "kotekomi_pipelines.ingestion_workflow.commit_authoritative_capture", raise_capture_failure
     )
 
     assert (

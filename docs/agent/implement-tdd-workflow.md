@@ -20,15 +20,35 @@ Older Harness commands and their historical evidence are not prerequisites for t
 Older TDD workflow requirements are superseded by this guide; their product behavior and regression tests remain useful.
 Do not run two orchestration listeners against the same agent conversation.
 
+## Follow the Command
+
+Start with the operator action and follow its actual callers through the visible result and finalization.
+Identify the typed inputs and results, who decides, and what the Ledger or Archive retains.
+Follow consumers that reopen the saved state and callers that finalize the operation.
+Check affected interfaces and a failure that could invalidate the change, such as a failed write or cancellation.
+Stop when the affected owners, contracts, and next safe step are clear.
+Record any consequential unknowns with the verification result.
+No separate codebase map or investigation report is required.
+
+When changing a feature, trace the affected command path and include the smallest behavior-preserving refactor that improves it,
+such as reusing the existing owner and typed handoff or removing redundant work and unnecessary test coupling.
+Leave already-aligned code alone, keep cleanup within the affected path, and record larger or riskier corrections as concrete follow-ups in the existing tracker.
+
+From the repository root, trace `kotekomi ingest` by searching for its dispatch, callers, and definitions.
+
+```sh
+git grep -n -F -e 'args.command == "ingest"' -e 'run_ingestion_workflow(' \
+  -e 'run_user_ingestion(' -e 'CompleteIngestionRunErrorInput(' \
+  -e 'complete_ingestion_run_as_error(' -e 'show_user_ingestion(' -e 'inspect_ingestion(' \
+  -- packages/pipelines/src packages/application/src
+```
+
+Follow the workflow into `run_user_ingestion` and the typed failure write.
+Then follow `kotekomi ingestions show` to see how `inspect_ingestion` reads the saved run.
+
 ## Understand and adapt
 
-Trace one representative operation from the operator action through the visible result and finalization.
-Distinguish runtime flow, decision ownership, and state lifecycle: what executes, who decides, and what persists or needs cleanup?
-Follow state read outside the returned value and the callers that finalize the operation.
-Challenge the proposed change with a variation that could invalidate it, such as existing output, a failed write, or cancellation.
-Expand the investigation only when it could change the implementation decision or required evidence.
-Stop when the affected owners, contracts, and next safe implementation step are clear; keep consequential unknowns explicit.
-No separate codebase map or investigation report is required.
+Expand the investigation when it could change the implementation decision or required evidence.
 
 When evidence contradicts a proposal, trace the affected boundary and make the smallest contract-preserving correction.
 Update the owning design section on the same branch, cite the source or test behind the correction, and continue.

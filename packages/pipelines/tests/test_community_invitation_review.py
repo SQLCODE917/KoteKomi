@@ -9,7 +9,7 @@ import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParserConfig
 from kotekomi_domain import AttributionBasis
-from kotekomi_pipelines import cli
+from kotekomi_pipelines import ingestion_workflow
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.application.tests import test_community_invitation as invitation
@@ -47,7 +47,7 @@ def test_reviewed_invitation_keeps_the_audience_and_participation_actions_togeth
     def parser(_config: DoclingPdfParserConfig) -> QuotationPdfParser:
         return QuotationPdfParser(case.source)
 
-    monkeypatch.setattr(cli, "DoclingPdfParser", parser)
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     stderr = StringIO()
     ingest = run_ingestion_workflow(
         config_path=journey.config,
