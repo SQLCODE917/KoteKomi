@@ -603,7 +603,7 @@ def record_event_construction_decision(
             raise EventConstructionReviewError("Select an exact subject for the complete action.")
         if packet.subject_name_start is not None and not candidate.subject_role:
             raise EventConstructionReviewError(
-                "Select the complete subject name with or without its honorific."
+                "Select the complete subject name with or without its title."
             )
         if packet.subject_members and not packet.subject_members[index].matches(
             candidate.start, candidate.end

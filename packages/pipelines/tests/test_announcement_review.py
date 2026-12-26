@@ -21,6 +21,7 @@ from kotekomi_application import (
     build_constituent_candidate_inventory,
 )
 from kotekomi_application.composition_inspection import composition_inspection_records
+from kotekomi_application.event_review_readiness import event_review_readiness
 from kotekomi_application.evidence_targets import validate_evidence_target_record
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_domain import AssertionType, AttributionBasis, IdentityOccurrenceKind, SourceAuthority
@@ -56,6 +57,8 @@ def test_complete_announcement_review_acceptance_and_saved_replay(tmp_path: Path
     assert packet.object_completion is not None
     assert packet.object_completion.selected_object_range.text == "GenAI.mil"
     candidate = next(c for c in packet.candidates if c.exact_text == "Pete  Hegseth")
+    assert candidate.subject_role
+    assert event_review_readiness(packet).status == "ready"
     decision = EventConstructionDecisionInput(
         candidate_start=candidate.start,
         candidate_end=candidate.end,
