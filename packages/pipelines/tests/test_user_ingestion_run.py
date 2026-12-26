@@ -353,6 +353,37 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
         assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+
+        from kotekomi_domain import ProposedChange
+        from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+
+        (planned_assertion,) = (
+            item
+            for item in plan.proposed_changes
+            if item.id in independent.proposed_change_ids
+            and item.proposed_json["record_type"] == "Assertion"
+        )
+        pending = ProposedChange.model_validate(planned_assertion.model_dump())
+        validate = validate_event_proposal_acceptance(
+            state / "kotekomi.db",
+            state / "archive",
+            ledger,
+        )
+        validate(pending)
+        lineage = pending.proposed_json["hybrid_lineage"]
+        assert isinstance(lineage, dict)
+        rebound = {
+            **pending.proposed_json,
+            "hybrid_lineage": {**lineage, "hp10_standing_fact_draft_id": held.draft_id},
+        }
+        with pytest.raises(ValueError, match="existing Event"):
+            validate(pending.model_copy(update={"proposed_json": rebound}))
+        record = pending.proposed_json["record"]
+        assert isinstance(record, dict)
+        modified = {**pending.proposed_json, "record": {**record, "object_value": "River"}}
+        with pytest.raises(ValueError, match="exact retained binding"):
+            validate(pending.model_copy(update={"proposed_json": modified}))
+
         (failed,) = tuple(
             decision
             for decision in plan.decisions

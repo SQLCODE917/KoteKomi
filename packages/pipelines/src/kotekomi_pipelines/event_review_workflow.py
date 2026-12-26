@@ -76,6 +76,7 @@ from kotekomi_application.hybrid_event_semantics import (
 from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_event_semantics_preview
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_standing_facts import validate_standing_fact_publication
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -1145,6 +1146,7 @@ def validate_event_proposal_acceptance(
             return
         if proposal.proposed_json.get("record_type") != "Assertion":
             return
+        validate_standing_fact_publication(proposal, repository, LocalArchiveStore(archive_path))
         links = proposal.proposed_json.get("evidence_links")
         if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
             return

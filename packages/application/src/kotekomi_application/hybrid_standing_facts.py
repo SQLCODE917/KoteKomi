@@ -28,6 +28,7 @@ from kotekomi_domain import (
     ModelRunStatus,
     Organization,
     ProposedAssertion,
+    ProposedChange,
     SourceAuthority,
     StandingFactQualificationOutcome,
     canonical_evidence_target_digest,
@@ -2406,6 +2407,118 @@ def _draft_trigger_ids(
         context.event_trigger_ranges.get(draft.source_segment_id, ()),
         linguistic_evidence,
     )
+
+
+class StandingFactPublicationArchive(HybridStandingFactArchive, Protocol):
+    def read_model_run_output(self, model_run_id: str) -> bytes: ...
+
+
+def validate_standing_fact_publication(
+    proposal: ProposedChange,
+    ledger: HybridStandingFactLedger,
+    archive: StandingFactPublicationArchive,
+) -> None:
+    """Apply current exact-source routing without updating the historical proposal."""
+    lineage = proposal.proposed_json.get("hybrid_lineage")
+    if not isinstance(lineage, dict) or "hp10_standing_fact_draft_id" not in lineage:
+        return
+
+    error = "The Standing Fact proposal no longer matches its exact retained binding."
+    parent_id = lineage.get("hp7_plan_id")
+    segment_id = lineage.get("source_segment_id")
+    task_ids = lineage.get("extraction_task_ids")
+    run_ids = lineage.get("model_run_ids")
+    if (
+        not isinstance(parent_id, str)
+        or not isinstance(segment_id, str)
+        or not isinstance(task_ids, list)
+        or len(task_ids) != 1
+        or not isinstance(task_ids[0], str)
+        or not isinstance(run_ids, list)
+        or len(run_ids) != 1
+        or not isinstance(run_ids[0], str)
+    ):
+        raise ValueError(error)
+
+    context = _load_context(replay_hybrid_proposal_plan(parent_id, ledger, archive), archive)
+    segment = _segment_by_id(context, segment_id)
+    eligible = _eligible_candidates(context).get(segment_id, ())
+    occurrences = source_occurrences(derive_source_copy_view(segment.exact_text))
+    task = ledger.get_extraction_task(task_ids[0])
+    run = ledger.get_model_run(run_ids[0])
+    if (
+        proposal.source_id != context.source_id
+        or proposal.document_id != context.document_id
+        or task is None
+        or task.task_type != "hybrid_standing_fact_proposal"
+        or task.input_candidate_ids != tuple(item.candidate.id for item in eligible)
+        or task.context_manifest_payload.get("task_local_input_digest")
+        != hashlib.sha256(_task_input(segment, eligible, occurrences)).hexdigest()
+        or run is None
+        or run.extraction_task_id != task.id
+        or run.task_fingerprint != task.task_fingerprint
+        or run.output_digest is None
+    ):
+        raise ValueError(error)
+
+    raw = archive.read_model_run_output(run.id)
+    if hashlib.sha256(raw).hexdigest() != run.output_digest:
+        raise ValueError(error)
+    batch = parse_standing_fact_output(raw)
+    if not isinstance(batch, StandingFactProposalBatch):
+        raise ValueError(error)
+    syntax = _source_linguistic_evidence(context, {segment_id}).get(segment_id)
+    observation = _TaskObservation(
+        segment,
+        segment_id,
+        eligible,
+        occurrences,
+        task.id,
+        run.id,
+        run.status,
+        run.output_digest,
+        run.abstention_reason,
+        batch,
+    )
+    matches: list[StandingFactDraft] = []
+    for supplied in batch.proposals:
+        try:
+            draft = _draft(
+                observation,
+                supplied,
+                syntax if "standing_fact_complete_proposition_id" in lineage else None,
+            )
+        except ValueError:
+            continue
+        if draft.id == lineage["hp10_standing_fact_draft_id"]:
+            matches.append(draft)
+    if len(matches) != 1:
+        raise ValueError(error)
+    (draft,) = matches
+
+    if _draft_trigger_ids(draft, context, syntax):
+        raise ValueError("This Standing Fact must be reviewed through its existing Event.")
+
+    target = _segment_evidence_target(context, segment_id, proposal.created_at)
+    proposition = build_standing_fact_proposition(draft, segment.exact_text, target.id)
+    roles = {
+        item.candidate.id: _entity_id(context.bundle.representation.id, item) for item in eligible
+    }
+    assertion = build_standing_fact_assertion(
+        draft=draft,
+        representation_id=context.bundle.representation.id,
+        subject_entity_id=roles.get(draft.subject_candidate_id or ""),
+        object_entity_id=roles.get(draft.object_candidate_id or ""),
+        source_id=context.source_id,
+        evidence_target_id=target.id,
+    )
+    if (
+        lineage != _assertion_lineage(draft, context, proposition)
+        or proposal.proposed_json.get("stable_label") != assertion.id
+        or proposal.proposed_json.get("record")
+        != assertion.model_dump(mode="json", exclude_none=True)
+    ):
+        raise ValueError(error)
 
 
 def _existing_events(
