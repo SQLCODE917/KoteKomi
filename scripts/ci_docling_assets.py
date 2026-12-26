@@ -56,6 +56,23 @@ def verify(home: Path, snapshots: list[Snapshot]) -> None:
                     raise SnapshotError(f"{repo}: SHA-256 mismatch for {relative}")
 
 
+def _download_failure_types(error: BaseException) -> str:
+    """Report explicit cause types and status codes without exception messages."""
+    from httpx import HTTPStatusError
+
+    details: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        detail = type(current).__name__
+        if isinstance(current, HTTPStatusError):
+            detail += f" [HTTP {current.response.status_code}]"
+        details.append(detail)
+        current = current.__cause__
+    return " <- ".join(details)
+
+
 def provision(home: Path, snapshots: list[Snapshot]) -> None:
     if home.exists():
         raise SnapshotError("provisioning requires a fresh job model directory")
@@ -82,7 +99,7 @@ def provision(home: Path, snapshots: list[Snapshot]) -> None:
                 )
             except (HTTPError, OSError, ValueError) as error:
                 raise SnapshotError(
-                    f"{repo}: snapshot download failed ({type(error).__name__})"
+                    f"{repo}: snapshot download failed ({_download_failure_types(error)})"
                 ) from None
             model = model_directory(staged_home, snapshot)
             if location != model / "snapshots" / revision:
