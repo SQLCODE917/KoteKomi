@@ -1129,17 +1129,21 @@ def load_standing_fact_plan(
     archive: HybridStandingFactArchive,
     *,
     source_bundle: DocumentRepresentationBundle | None = None,
+    replayed_parent: ReplayedHybridProposalPlan | None = None,
 ) -> StandingFactPlan:
-    """Replay a Plan, optionally using a source bundle from the same Ledger snapshot."""
+    """Replay a Plan, optionally using evidence verified in this Ledger snapshot."""
     payload = archive.read_standing_fact_plan(plan_id)
     plan = standing_fact_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("Standing Fact Plan identity does not match its path.")
-    parent = replay_hybrid_proposal_plan(
-        plan.parent_plan_id, ledger, archive, source_bundle=source_bundle
-    )
+    parent = replayed_parent
+    if parent is None:
+        parent = replay_hybrid_proposal_plan(
+            plan.parent_plan_id, ledger, archive, source_bundle=source_bundle
+        )
     if (
-        hashlib.sha256(canonical_hybrid_proposal_plan_bytes(parent.plan)).hexdigest()
+        parent.plan.id != plan.parent_plan_id
+        or hashlib.sha256(canonical_hybrid_proposal_plan_bytes(parent.plan)).hexdigest()
         != plan.parent_plan_sha256
     ):
         raise ValueError("Standing Fact Plan parent digest is stale.")

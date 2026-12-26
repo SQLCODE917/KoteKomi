@@ -14,6 +14,8 @@ from kotekomi_application import (
     ModelTaskRequest,
     ModelTaskResponse,
     hybrid_paragraph_receipt_from_bytes,
+    load_hybrid_pipeline_policy_manifest,
+    validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
 from kotekomi_application.hybrid_standing_facts import (
@@ -155,6 +157,24 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         assert not ledger.list_assertions() and not ledger.list_identity_occurrences()
         assert load_standing_fact_plan(plan.id, ledger, archive) == plan
+
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        (work,) = manifest.work_items
+        read_parent = archive.read_hybrid_proposal_plan
+        parent_reads: list[str] = []
+
+        def observe_parent(plan_id: str) -> bytes:
+            parent_reads.append(plan_id)
+            return read_parent(plan_id)
+
+        with monkeypatch.context() as observer:
+            observer.setattr(archive, "read_hybrid_proposal_plan", observe_parent)
+            assert (
+                validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive).receipt
+                == receipt
+            )
+        # Read the stage bytes and replay their lineage once for both HP-7 and HP-10.
+        assert parent_reads == [plan.parent_plan_id, plan.parent_plan_id]
     assert (
         cli.main(
             [

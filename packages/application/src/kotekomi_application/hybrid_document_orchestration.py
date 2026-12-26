@@ -672,13 +672,19 @@ def validate_hybrid_paragraph_receipt(
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
+    replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):
-        replayed = replay_hybrid_proposal_plan(hp7.id, ledger, archive, source_bundle=bundle)
-        if replayed.plan != hp7:
+        replayed_parent = replay_hybrid_proposal_plan(hp7.id, ledger, archive, source_bundle=bundle)
+        if replayed_parent.plan != hp7:
             raise ValueError("Paragraph Receipt HP-7 replay changed its Plan.")
     hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)
     if isinstance(hp10, StandingFactPlan):
-        if load_standing_fact_plan(hp10.id, ledger, archive, source_bundle=bundle) != hp10:
+        if (
+            load_standing_fact_plan(
+                hp10.id, ledger, archive, source_bundle=bundle, replayed_parent=replayed_parent
+            )
+            != hp10
+        ):
             raise ValueError("Paragraph Receipt HP-10 replay changed its Plan.")
         proposal_ids = tuple(sorted(item.id for item in hp10.proposed_changes))
         if receipt.proposed_change_ids != proposal_ids:
