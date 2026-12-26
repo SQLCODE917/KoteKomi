@@ -157,6 +157,7 @@ def test_governed_action_requires_resolved_scope_before_event_review(
     assert enclosed["required_decisions"] == []
     evidence = enclosed["governed_action_evidence"]
     assert evidence["scope_prerequisite_id"] == receipt["id"]
+    assert "controller_reference" not in evidence
     assert evidence["controller"] == {"start": 0, "end": 7, "text": "Leaders"}
     assert evidence["governing_clause"] == {
         "start": 0,

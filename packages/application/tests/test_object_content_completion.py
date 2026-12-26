@@ -27,7 +27,9 @@ from kotekomi_application import (
 from kotekomi_application.decontextualization_composition import (
     ObjectContentCompletion,
     derive_object_content_completion,
+    derive_object_title_option,
 )
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_domain import AssertionType, AttributionBasis, SourceAuthority
 
 EXPECTED_PHRASE = (
@@ -420,3 +422,136 @@ def test_unsupported_complement_holds_even_without_a_supplied_completion() -> No
     assert record.hold_reason == "unsupported_object_complement"
     assert record.assertion is None
     assert hashlib.sha256(str(case["source_text"]).encode()).hexdigest()
+
+
+def _signing_title(*, modal: bool = False):
+    verb = "sign" if modal else "signed"
+    predicate = f"might {verb}" if modal else verb
+    source = f'Mira {predicate} a resolution "Improving Bus Access".'
+    rows = (
+        ("Mira", "PROPN", "nsubj", "t2"),
+        (verb, "VERB", "root", None),
+        ("a", "DET", "det", "t4"),
+        ("resolution", "NOUN", "obj", "t2"),
+        ('"', "PUNCT", "punct", "t6"),
+        ("Improving", "VERB", "advcl", "t2"),
+        ("Bus", "NOUN", "compound", "t8"),
+        ("Access", "NOUN", "obj", "t6"),
+        ('"', "PUNCT", "punct", "t6"),
+        (".", "PUNCT", "punct", "t2"),
+    )
+    end = 0
+    tokens = []
+    for ordinal, (text, pos, relation, head) in enumerate(rows, 1):
+        start = source.index(text, end)
+        end = start + len(text)
+        tokens.append(
+            EventEntityLinguisticToken(
+                token_id=f"t{ordinal}",
+                sentence_id="s1",
+                text=text,
+                start=start,
+                end=end,
+                lemma="sign" if ordinal == 2 else text.casefold(),
+                part_of_speech=pos,
+                dependency_relation=relation,
+                head_token_id=head,
+            )
+        )
+    object_range = SourceRange(start=tokens[2].start, end=tokens[3].end, text="a resolution")
+    if modal:
+        tokens.insert(
+            1,
+            EventEntityLinguisticToken(
+                token_id="t11",
+                sentence_id="s1",
+                text="might",
+                start=5,
+                end=10,
+                lemma="might",
+                part_of_speech="AUX",
+                dependency_relation="aux",
+                head_token_id="t2",
+            ),
+        )
+    return source, tuple(tokens), object_range
+
+
+def test_signing_quote_is_an_explicit_option_not_ordinary_completion() -> None:
+    source, tokens, obj = _signing_title()
+    bounds = (tokens[1].start, tokens[1].end)
+    args = dict(event_id="sge_fixture", source_text=source, tokens=tokens)
+    assert (
+        derive_object_content_completion(**args, selected_object_range=obj, trigger_span=bounds)
+        is None
+    )
+    offer = derive_object_title_option(**args, selected_object_range=obj, trigger_span=bounds)
+    assert offer is not None and offer.quoted_title is not None
+    assert offer.selected_object_range == obj
+    assert offer.quoted_title.text == '"Improving Bus Access"'
+    assert offer.completed_range.text == 'a resolution "Improving Bus Access"'
+    assert (
+        source[offer.completed_range.start : offer.completed_range.end]
+        == offer.completed_range.text
+    )
+
+
+def test_modal_signing_does_not_offer_an_observed_object_title() -> None:
+    source, tokens, obj = _signing_title(modal=True)
+    head = next(token for token in tokens if token.token_id == "t2")
+    assert (
+        derive_object_title_option(
+            event_id="sge_fixture",
+            source_text=source,
+            tokens=tokens,
+            selected_object_range=obj,
+            trigger_span=(head.start, head.end),
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "foreign_governor",
+        "unrelated_speech",
+        "wrong_object",
+        "two_clauses",
+        "no_quote",
+        "different_closing_quote",
+    ],
+)
+def test_signing_title_offer_rejects_unbound_or_competing_ranges(case: str) -> None:
+    source, tokens, obj = _signing_title()
+    bounds = (tokens[1].start, tokens[1].end)
+    tokens = list(tokens)
+    if case == "foreign_governor":
+        tokens[5] = tokens[5].model_copy(update={"head_token_id": tokens[8].token_id})
+    elif case == "unrelated_speech":
+        tokens[6] = tokens[6].model_copy(
+            update={"dependency_relation": "nsubj", "head_token_id": "t6"}
+        )
+    elif case == "wrong_object":
+        obj = SourceRange(start=tokens[3].start, end=tokens[3].end, text=tokens[3].text)
+    elif case == "two_clauses":
+        tokens[7] = tokens[7].model_copy(
+            update={"dependency_relation": "advcl", "head_token_id": "t2"}
+        )
+    elif case == "different_closing_quote":
+        end = tokens[8].start
+        source = source[:end] + "'" + source[end + 1 :]
+        tokens[8] = tokens[8].model_copy(update={"text": "'"})
+    else:
+        source = source[: obj.end] + "."
+        tokens = tokens[:4]
+    assert (
+        derive_object_title_option(
+            event_id="sge_fixture",
+            source_text=source,
+            tokens=tuple(tokens),
+            selected_object_range=obj,
+            trigger_span=bounds,
+        )
+        is None
+    )
