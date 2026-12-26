@@ -198,6 +198,8 @@ class EventReviewPacket:
     existing_review_id: str | None
     evidence_target_id: str | None
     object_completion: ObjectContentCompletion | None = None
+    subject_reference: ControllerReferenceEvidence | None = None
+    reviewed_subject_reference_id: str | None = None
     time_qualifier_start: int | None = None
     time_qualifier_end: int | None = None
     time_qualifier_text: str | None = None
@@ -259,6 +261,28 @@ class EventReviewPacket:
         ]
 
 
+def subject_reference_choice_id(packet: EventReviewPacket) -> str | None:
+    """Bind the independent antecedent proof to this Event's own exact subject."""
+    option = packet.subject_reference
+    if option is None:
+        return None
+    payload = (
+        packet.event_id,
+        packet.ingestion_run_id,
+        packet.source_id,
+        packet.representation_id,
+        packet.text_view_id,
+        packet.text_view_digest,
+        packet.source_text_sha256,
+        packet.token_artifact_sha256,
+        packet.subject_start,
+        packet.subject_end,
+        packet.subject_text,
+        option.model_dump(mode="json"),
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def packet_source_digest(packet: EventReviewPacket) -> str:
     """Return the digest of the exact source text the packet displays."""
     return hashlib.sha256(packet.source_text.encode()).hexdigest()
@@ -269,6 +293,25 @@ def _check_span(packet: EventReviewPacket, start: int, end: int, text: str) -> N
         raise EventConstructionReviewError("A displayed span lies outside the source text.")
     if packet.source_text[start:end] != text:
         raise EventConstructionReviewError("A displayed span does not match the source text.")
+
+
+def _check_controller_antecedent(
+    packet: EventReviewPacket, reference: ControllerReferenceEvidence, controller_start: int
+) -> tuple[int, int]:
+    antecedent = reference.antecedent
+    start = antecedent.start_char - packet.node_start_char
+    end = antecedent.end_char - packet.node_start_char
+    if (
+        antecedent.representation_id != packet.representation_id
+        or antecedent.node_id != packet.paragraph_node_id
+        or antecedent.text_view_id != packet.text_view_id
+        or not 0 <= start < end <= controller_start
+    ):
+        raise EventConstructionReviewError(
+            "Controller reference differs from its Event source occurrence."
+        )
+    _check_span(packet, start, end, antecedent.text)
+    return start, end
 
 
 def validate_packet_bindings(packet: EventReviewPacket) -> None:
@@ -309,19 +352,29 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         for span in (controller, clause, support):
             _check_span(packet, span.start, span.end, span.text)
         if evidence.controller_reference is not None:
-            antecedent = evidence.controller_reference.antecedent
-            start = antecedent.start_char - packet.node_start_char
-            end = antecedent.end_char - packet.node_start_char
-            if (
-                antecedent.representation_id != packet.representation_id
-                or antecedent.node_id != packet.paragraph_node_id
-                or antecedent.text_view_id != packet.text_view_id
-                or not 0 <= start < end <= controller.start
-            ):
-                raise EventConstructionReviewError(
-                    "Controller reference differs from its Event source occurrence."
-                )
-            _check_span(packet, start, end, antecedent.text)
+            _check_controller_antecedent(packet, evidence.controller_reference, controller.start)
+    if packet.subject_reference is not None:
+        if (
+            packet.scope_prerequisite is not None
+            or packet.subject_start is None
+            or packet.subject_text is None
+        ):
+            raise EventConstructionReviewError(
+                "A subject reference requires an exact governing subject."
+            )
+        reference = packet.subject_reference
+        start, end = _check_controller_antecedent(packet, reference, packet.subject_start)
+        grounding = packet.select_candidate(reference.antecedent.text, start)
+        controller = packet.select_candidate(packet.subject_text, packet.subject_start)
+        if (
+            grounding.end != end
+            or controller.end != packet.subject_end
+            or not controller.subject_role
+            or controller.alternatives
+        ):
+            raise EventConstructionReviewError(
+                "A subject reference requires independently grounded evidence."
+            )
     if packet.subject_start is not None and packet.subject_end is not None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")
@@ -478,6 +531,7 @@ class EventConstructionDecisionInput(ParticipantDecision):
     reviewer: str
     additional_subjects: tuple[ParticipantDecision, ...] = ()
     recipient: ParticipantDecision | None = None
+    subject_reference_choice_id: str | None = None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -507,6 +561,11 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             **(
                 {"recipient": payload_for(decision.recipient), "object": packet.object_text}
                 if decision.recipient
+                else {}
+            ),
+            **(
+                {"reviewed_subject_reference_id": decision.subject_reference_choice_id}
+                if decision.subject_reference_choice_id is not None
                 else {}
             ),
             "predicate": decision.predicate,
@@ -717,6 +776,28 @@ def record_event_construction_decision(
             )
         choices = (*choices, recipient)
         candidates.append(candidate)
+    if packet.subject_reference is not None or decision.subject_reference_choice_id is not None:
+        choice_id = subject_reference_choice_id(packet)
+        if choice_id is None or decision.subject_reference_choice_id != choice_id:
+            raise EventConstructionReviewError(
+                "Select this Event's exact subject reference choice."
+            )
+        if (
+            len(choices) != 1
+            or (candidates[0].start, candidates[0].end, candidates[0].exact_text)
+            != (packet.subject_start, packet.subject_end, packet.subject_text)
+            or not candidates[0].subject_role
+            or decision.predicate
+            not in (
+                packet.relation_label,
+                packet.source_text[packet.trigger_start : packet.trigger_end],
+            )
+            or decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        ):
+            raise EventConstructionReviewError(
+                "Review the exact governed Event's subject and action."
+            )
     digest, existing = bind_review_decision(
         packet, decision_sha256(packet, decision), decision.reviewer, repository, now=now
     )
@@ -780,6 +861,7 @@ def record_event_construction_decision(
         document_id=packet.document_id,
         evidence_target_id=occurrence.evidence_target_id,
         statement_evidence_target_id=statement_target.id,
+        reviewed_subject_reference_id=decision.subject_reference_choice_id,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,
         subject_identity_kind=occurrence.identity_kind,

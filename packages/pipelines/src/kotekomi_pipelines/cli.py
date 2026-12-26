@@ -1468,6 +1468,10 @@ def build_parser() -> argparse.ArgumentParser:
             "actor or organization, and new:<name> or existing:<id>."
         ),
     )
+    decide_parser.add_argument(
+        "--subject-reference-choice",
+        help="Review this Event's exact subject using the source-bound choice ID from its packet.",
+    )
     decide_parser.add_argument("--predicate", required=True)
     decide_parser.add_argument(
         "--assertion-type",
@@ -4599,6 +4603,7 @@ def _review_event_packet(args: argparse.Namespace) -> int:
     """Print one ingested Event's review packet."""
     from kotekomi_adapters.wikidata_candidates import read_wikidata_snapshot
     from kotekomi_application import EventConstructionReviewError
+    from kotekomi_application.event_construction_review import subject_reference_choice_id
 
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
 
@@ -4694,6 +4699,21 @@ def _review_event_packet(args: argparse.Namespace) -> int:
             "end": packet.object_end,
             "text": packet.object_text,
         },
+        **(
+            {
+                "subject_reference_option": {
+                    "choice_id": subject_reference_choice_id(packet),
+                    **packet.subject_reference.model_dump(mode="json"),
+                }
+            }
+            if packet.subject_reference is not None
+            else {}
+        ),
+        **(
+            {"reviewed_subject_reference_id": packet.reviewed_subject_reference_id}
+            if packet.reviewed_subject_reference_id is not None
+            else {}
+        ),
         "time_qualifier": {
             "start": packet.time_qualifier_start,
             "end": packet.time_qualifier_end,
@@ -4767,6 +4787,7 @@ def _choose_event_review_decision(
             or args.identity_kind is not None
             or args.also_subject
             or args.recipient
+            or args.subject_reference_choice is not None
             or args.attribution_basis != "quoted_statement"
         ):
             raise EventConstructionReviewError(
@@ -4822,6 +4843,7 @@ def _choose_event_review_decision(
     return EventConstructionDecisionInput(
         **asdict(first),
         additional_subjects=tuple(additional),
+        subject_reference_choice_id=args.subject_reference_choice,
         recipient=participant(args.recipient[0]) if args.recipient else None,
         predicate=args.predicate,
         assertion_type=AssertionType(args.assertion_type),
@@ -4867,6 +4889,11 @@ def _review_decide(args: argparse.Namespace) -> int:
                 **(
                     {"recipient": review.recipient.model_dump(mode="json")}
                     if review.recipient
+                    else {}
+                ),
+                **(
+                    {"reviewed_subject_reference_id": review.reviewed_subject_reference_id}
+                    if args.subject_reference_choice is not None
                     else {}
                 ),
                 "predicate": review.predicate,

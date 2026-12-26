@@ -56,6 +56,7 @@ from kotekomi_application.event_construction_review import (
     GovernedActionEvidence,
     RenewalValidator,
     controller_reference_evidence,
+    subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -73,7 +74,10 @@ from kotekomi_application.evidence_targets import (
     verify_evidence_target,
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
-from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityStatus,
+    HybridEntityGroundingPreview,
+)
 from kotekomi_application.hybrid_event_semantics import (
     EVENT_SCOPE_UNRESOLVED,
     HybridEventSemanticsPreview,
@@ -112,6 +116,7 @@ from kotekomi_application.trigger_time_qualifier import derive_trigger_arguments
 from kotekomi_domain import (
     Assertion,
     EventConstructionReview,
+    EvidenceTarget,
     ProposedChange,
     ReviewStatus,
     TextView,
@@ -380,25 +385,15 @@ def _build_event_review_context(evidence: _EventReviewEvidence) -> _EventReviewC
     )
 
 
-def _governed_action_evidence(
+def _event_review_support(
     context: _EventReviewContext,
-    object_range: SourceRange | None,
     source_id: str,
     repository: SQLiteLedgerRepository,
-    candidates: tuple[ReviewCandidateIdentity, ...],
-) -> GovernedActionEvidence | None:
-    scope = context.event.scope_prerequisite
-    if scope is None or object_range is None:
-        return None
+) -> tuple[SourceGroundedEventDraft, EvidenceTarget, SourceRange] | None:
     paragraph = context.paragraph
     bundle = paragraph.bundle
-    if bundle is None:
-        return None
     semantics = paragraph.stage_outputs.get("hp6_event_semantics")
-    triggers = paragraph.stage_outputs.get("hp4_event_triggers")
-    if not isinstance(semantics, HybridEventSemanticsPreview) or not isinstance(
-        triggers, HybridEventTriggerPreview
-    ):
+    if bundle is None or not isinstance(semantics, HybridEventSemanticsPreview):
         return None
     draft = next(
         (item for item in semantics.source_grounded_events if item.id == context.event.event_id),
@@ -407,13 +402,7 @@ def _governed_action_evidence(
     if draft is None:
         return None
     target = repository.get_evidence_target(draft.mention.support_evidence_target_id)
-    trace = next((item for item in triggers.traces if item.id == scope.trace_id), None)
-    if (
-        target is None
-        or trace is None
-        or trace.stage_id != "linguistic_analysis"
-        or trace.source_segment_id != draft.source_segment_id
-    ):
+    if target is None:
         return None
     start = target.start_char - paragraph.node_start_char
     end = target.end_char - paragraph.node_start_char
@@ -425,8 +414,37 @@ def _governed_action_evidence(
         or target.text_view_id != context.view.id
         or target.text_view_digest != context.view.content_digest
         or target.node_ids != (paragraph.paragraph_node_id,)
-        or not 0 <= start <= object_range.start < object_range.end <= end <= len(paragraph.text)
+        or not 0 <= start < end <= len(paragraph.text)
         or paragraph.text[start:end] != text
+    ):
+        return None
+    return draft, target, SourceRange(start=start, end=end, text=text)
+
+
+def _governed_action_evidence(
+    context: _EventReviewContext,
+    object_range: SourceRange | None,
+    source_id: str,
+    repository: SQLiteLedgerRepository,
+    candidates: tuple[ReviewCandidateIdentity, ...],
+) -> GovernedActionEvidence | None:
+    scope = context.event.scope_prerequisite
+    if scope is None or object_range is None:
+        return None
+    triggers = context.paragraph.stage_outputs.get("hp4_event_triggers")
+    if not isinstance(triggers, HybridEventTriggerPreview):
+        return None
+    event_support = _event_review_support(context, source_id, repository)
+    if event_support is None:
+        return None
+    draft, target, support = event_support
+    start, end, text = support.start, support.end, support.text
+    trace = next((item for item in triggers.traces if item.id == scope.trace_id), None)
+    if (
+        trace is None
+        or trace.stage_id != "linguistic_analysis"
+        or trace.source_segment_id != draft.source_segment_id
+        or not start <= object_range.start < object_range.end <= end
         or hashlib.sha256(text.encode()).hexdigest() != scope.source_text_sha256
     ):
         return None
@@ -453,7 +471,6 @@ def _governed_action_evidence(
         <= clause.end
     ):
         return None
-    support = SourceRange(start=start, end=end, text=text)
     return GovernedActionEvidence(
         scope_prerequisite_id=scope.id,
         support_evidence_target_id=target.id,
@@ -471,7 +488,7 @@ def _controller_reference(
     controller: SourceRange,
     candidates: tuple[ReviewCandidateIdentity, ...],
 ) -> ControllerReferenceEvidence | None:
-    """Show the exact upstream denotation for the controller without offering identity review."""
+    """Replay the exact upstream denotation independently of identity authority."""
     paragraph = context.paragraph
     stages = paragraph.stage_outputs
     mentions = stages.get("hp1_mentions")
@@ -550,6 +567,7 @@ def _build_event_review_packet(
         time_hold = "unsupported_time_place"
     time_range = time_qualifier.exact_range if time_qualifier is not None else None
     object_completion = None
+    clause = None
     complement_hold: str | None = None
     try:
         clause = derive_clause_content(
@@ -676,6 +694,39 @@ def _build_event_review_packet(
         if document is None:
             raise EventConstructionReviewError("The selected Event has no archived Document.")
         source_id = document.source_id
+        subject_reference = None
+        if (
+            event.scope_prerequisite is None
+            and relative_time_clause_head_id is not None
+            and preview_hold is None
+            and clause is not None
+            and clause.action_verb is not None
+            and subject_range is not None
+            and name is None
+            and not members
+            and recipient is None
+            and continued_quote is None
+            and not any(candidate.subject_role for candidate in candidates)
+            and (review is None or review.reviewed_subject_reference_id is not None)
+        ):
+            event_support = _event_review_support(context, source_id, repository)
+            if event_support is not None:
+                draft, _, support = event_support
+                subject_reference = _controller_reference(
+                    context, draft, support, subject_range, candidates
+                )
+                if subject_reference is not None:
+                    candidates = (
+                        ReviewCandidateIdentity(
+                            start=subject_range.start,
+                            end=subject_range.end,
+                            exact_text=subject_range.text,
+                            eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+                            alternatives=(),
+                            subject_role=True,
+                        ),
+                        *candidates,
+                    )
         governed_action = (
             _governed_action_evidence(context, object_range, source_id, repository, candidates)
             if include_governed_action_evidence
@@ -709,6 +760,8 @@ def _build_event_review_packet(
         recipient_candidate=recipient,
         predicate_candidate=candidate_phrase,
         reviewed_predicate_phrase=review.predicate_phrase if review else None,
+        subject_reference=subject_reference,
+        reviewed_subject_reference_id=review.reviewed_subject_reference_id if review else None,
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         paragraph_node_id=paragraph.paragraph_node_id,
@@ -862,6 +915,18 @@ def record_review_decision(
         return record_event_construction_decision(packet, decision, repository, now=now)
 
 
+def _require_reviewed_subject_reference(
+    packet: EventReviewPacket, review: EventConstructionReview
+) -> None:
+    if (
+        review.reviewed_subject_reference_id is not None
+        and review.reviewed_subject_reference_id != subject_reference_choice_id(packet)
+    ):
+        raise EventConstructionReviewError(
+            "The reviewed subject reference no longer matches this Event."
+        )
+
+
 def _compose_review_packet(
     context: _EventReviewContext,
     packet: EventReviewPacket,
@@ -873,6 +938,7 @@ def _compose_review_packet(
     paragraph = context.paragraph
     artifact = context.artifact
     event_id = packet.event_id
+    _require_reviewed_subject_reference(packet, review)
     if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
         review.predicate
     ):
@@ -1235,6 +1301,14 @@ def validate_event_proposal_acceptance(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
+        if review.reviewed_subject_reference_id is not None:
+            packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            _require_reviewed_subject_reference(packet, review)
 
     return validate
 

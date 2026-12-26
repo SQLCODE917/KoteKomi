@@ -116,9 +116,8 @@ def test_review_keeps_relative_time_on_the_governor_and_requires_full_old_suppor
     assert packet.source_text[packet.statement_start : packet.statement_end] == STATEMENT
     assert packet.subject_start is not None
     assert json.loads(governor.stdout)["time_qualifier"]["text"] == TIME
-    result = _fresh_review_cli(
-        journey,
-        "decide",
+    assert "subject_reference_option" not in json.loads(governor.stdout)
+    decision = (
         "--candidate-text",
         "Mira",
         "--candidate-start",
@@ -138,6 +137,13 @@ def test_review_keeps_relative_time_on_the_governor_and_requires_full_old_suppor
         "--reviewer",
         "operator",
     )
+    before = journey.ledger.read_bytes()
+    foreign = _fresh_review_cli(
+        journey, "decide", *decision, "--subject-reference-choice", "0" * 64
+    )
+    assert foreign.returncode == 2 and "exact subject reference choice" in foreign.stderr
+    assert journey.ledger.read_bytes() == before
+    result = _fresh_review_cli(journey, "decide", *decision)
     assert result.returncode == 0, result.stderr
 
     # Recreate the legitimate narrower support of a prior approval for the same analysis.

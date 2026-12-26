@@ -458,6 +458,55 @@ def test_relative_time_does_not_discharge_an_unverified_clause(shape: str) -> No
         )
 
 
+def test_relative_time_keeps_modal_governor_outside_supported_action() -> None:
+    source = "After counsel responded, Mira might threaten to close the depot."
+    tokens = list(
+        _synthetic_time(
+            source,
+            (
+                ("After", "mark", "t3"),
+                ("counsel", "nsubj", "t3"),
+                ("responded", "advcl", "t7"),
+                (",", "punct", "t3"),
+                ("Mira", "nsubj", "t7"),
+                ("might", "aux", "t7"),
+                ("threaten", "root", None),
+                ("to", "mark", "t9"),
+                ("close", "xcomp", "t7"),
+                ("the", "det", "t11"),
+                ("depot", "obj", "t9"),
+                (".", "punct", "t7"),
+            ),
+        )
+    )
+    for index, part in (
+        (0, "SCONJ"),
+        (2, "VERB"),
+        (3, "PUNCT"),
+        (5, "AUX"),
+        (6, "VERB"),
+        (8, "VERB"),
+    ):
+        tokens[index] = tokens[index].model_copy(update={"part_of_speech": part})
+    head = tokens[6]
+    arguments = derive_trigger_arguments(
+        event_id="sge_modal",
+        source_text=source,
+        tokens=tuple(tokens),
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+    )
+    assert arguments.time is not None
+    assert arguments.relative_time_clause_head_id == tokens[2].token_id
+    with pytest.raises(ObjectComplementUnsupported, match="one independent governing action"):
+        derive_clause_content(
+            source_text=source,
+            tokens=tuple(tokens),
+            trigger_span=(head.start, head.end),
+            relative_time_clause_head_id=arguments.relative_time_clause_head_id,
+        )
+
+
 def test_relative_time_rejects_shifted_source_tokens() -> None:
     source, tokens = _relative_case("After")
     with pytest.raises(ValueError, match="token text disagrees"):

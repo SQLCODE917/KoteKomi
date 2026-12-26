@@ -340,6 +340,13 @@ def test_review_decide_classification_parser_offers_only_supported_choices() -> 
     assert AssertionType(parsed.assertion_type) is AssertionType.REPORTED_OBSERVATION
     assert SourceAuthority(parsed.source_authority) is SourceAuthority.SECONDARY
     assert AttributionBasis(parsed.attribution_basis) is AttributionBasis.DIRECT_DOCUMENT
+    assert parsed.subject_reference_choice is None
+    assert (
+        parser.parse_args(
+            [*_review_decide_arguments(), "--subject-reference-choice", "b" * 64]
+        ).subject_reference_choice
+        == "b" * 64
+    )
 
     for authority in ("primary", "secondary", "tertiary", "unknown"):
         parsed = parser.parse_args(_review_decide_arguments(**{"--source-authority": authority}))
