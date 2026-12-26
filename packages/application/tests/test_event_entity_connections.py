@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import replace
 
 import pytest
 from kotekomi_application import (
     ContextualKind,
     DiscourseRole,
+    EntityGroundingEligibilityStatus,
     EntityInvolvementAnswerValue,
     EntityLinkCandidate,
     EntityLinkCandidateKind,
@@ -42,6 +44,7 @@ from kotekomi_application import (
     parse_entity_involvement_answer_batch,
     select_event_entity_mentions,
 )
+from kotekomi_application.event_construction_review import controller_reference_evidence
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
@@ -55,7 +58,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretation,
     MentionObservation,
 )
+from kotekomi_application.identity_occurrence_acceptance import IngestedGroundingCandidate
+from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.semantic_references import CoreferenceObservation, CoreferenceSpan
+from kotekomi_application.source_ranges import SourceRange
 
 
 def test_entity_involvement_output_is_one_finite_ordered_vector() -> None:
@@ -1368,6 +1374,73 @@ def test_resolved_reference_inherits_known_antecedent_denotation_without_interpr
     assert reference.id in decision.source_evidence_ids
     assert antecedent.id in decision.source_evidence_ids
     assert selection.gaps == ()
+
+    paragraph = ParagraphInput(
+        ordinal=0,
+        text=source,
+        representation_id=antecedent.representation_id,
+        paragraph_node_id=antecedent.node_id,
+        node_start_char=0,
+        status="completed",
+        gap_reasons=(),
+        stage_outputs={},
+    )
+    support = SourceRange(start=0, end=len(source), text=source)
+    controller = SourceRange(start=pronoun.start, end=pronoun.end, text=pronoun.text)
+    eligible = IngestedGroundingCandidate(
+        start=0,
+        end=len(antecedent_text),
+        exact_text=antecedent_text,
+        eligibility=EntityGroundingEligibilityStatus.ELIGIBLE,
+        alternatives=(),
+    )
+    projected = controller_reference_evidence(
+        selection, paragraph, antecedent.text_view_id, support, controller, (eligible,)
+    )
+    assert projected is not None
+    assert projected.antecedent == antecedent
+    assert projected.reference_decision_id == reference.id
+    assert projected.denotation_decision_id == decision.id
+    assert projected.identity_status == "unverified"
+    for candidates in (
+        (),
+        (eligible, eligible),
+        (eligible.model_copy(update={"start": 1, "end": eligible.end + 1}),),
+    ):
+        assert (
+            controller_reference_evidence(
+                selection, paragraph, antecedent.text_view_id, support, controller, candidates
+            )
+            is None
+        )
+    assert (
+        controller_reference_evidence(
+            selection, paragraph, "tvw_foreign", support, controller, (eligible,)
+        )
+        is None
+    )
+    assert (
+        controller_reference_evidence(
+            selection,
+            replace(paragraph, text="Elsewhere" + source[len(antecedent_text) :]),
+            antecedent.text_view_id,
+            support,
+            controller,
+            (eligible,),
+        )
+        is None
+    )
+    assert (
+        controller_reference_evidence(
+            selection,
+            paragraph,
+            antecedent.text_view_id,
+            support,
+            SourceRange(start=1, end=len(antecedent_text), text=antecedent_text[1:]),
+            (eligible,),
+        )
+        is None
+    )
 
 
 def test_reference_gap_affects_only_an_immediately_adjacent_event_expression() -> None:

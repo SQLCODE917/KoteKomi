@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from kotekomi_domain import (
     AssertionType,
@@ -31,7 +31,7 @@ from kotekomi_domain.models import (
     ReviewedRecipient,
     complete_action_predicate,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.assertion_construction import AssertionConstructionInputs
 from kotekomi_application.coordinated_subjects import SubjectMember
@@ -39,7 +39,12 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     ObjectContentCompletion,
 )
+from kotekomi_application.event_entity_connections import (
+    EventEntityCandidateSelection,
+    EventEntityDenotationRule,
+)
 from kotekomi_application.evidence_targets import ensure_evidence_target
+from kotekomi_application.hybrid_document_references import ReferenceSpan
 from kotekomi_application.hybrid_event_semantics import EventScopePrerequisite
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceAcceptanceLedger,
@@ -52,6 +57,9 @@ from kotekomi_application.multiword_predicates import reviewed_action_span
 from kotekomi_application.quoted_reporting import ContinuedQuotationAttribution
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_ranges import SourceRange
+
+if TYPE_CHECKING:
+    from kotekomi_application.ingestion_inspection import ParagraphInput
 
 _REVIEW_RECORD_TYPE = "EventConstructionReview"
 
@@ -80,6 +88,67 @@ class ReviewCandidateIdentity(IngestedGroundingCandidate):
         return label or self.exact_text
 
 
+class ControllerReferenceEvidence(BaseModel):
+    """A resolved source reference, with no authority to accept an identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    reference_decision_id: Annotated[str, Field(pattern=r"^rfd_[a-f0-9]{24}$")]
+    denotation_decision_id: Annotated[str, Field(pattern=r"^edd_[a-f0-9]{24}$")]
+    antecedent: ReferenceSpan
+    identity_status: Literal["unverified"] = "unverified"
+
+
+def controller_reference_evidence(
+    selection: EventEntityCandidateSelection,
+    paragraph: ParagraphInput,
+    text_view_id: str,
+    support: SourceRange,
+    controller: SourceRange,
+    candidates: tuple[IngestedGroundingCandidate, ...],
+) -> ControllerReferenceEvidence | None:
+    """Keep a unique resolved controller's exact independently grounded antecedent."""
+    matches = tuple(
+        mention
+        for mention in selection.mentions
+        if (
+            support.start + mention.source_span.start,
+            support.start + mention.source_span.end,
+            mention.source_span.text,
+        )
+        == (controller.start, controller.end, controller.text)
+    )
+    if len(matches) != 1:
+        return None
+    (mention,) = matches
+    antecedent = mention.resolved_antecedent_span
+    reference_id = mention.source_span.reference_decision_id
+    if antecedent is None or reference_id is None:
+        return None
+    start = antecedent.start_char - paragraph.node_start_char
+    end = antecedent.end_char - paragraph.node_start_char
+    if (
+        antecedent.representation_id != paragraph.representation_id
+        or antecedent.node_id != paragraph.paragraph_node_id
+        or antecedent.text_view_id != text_view_id
+        or not 0 <= start < end <= controller.start
+        or paragraph.text[start:end] != antecedent.text
+        or sum((c.start, c.end, c.exact_text) == (start, end, antecedent.text) for c in candidates)
+        != 1
+    ):
+        return None
+    decision = next(
+        item for item in selection.denotation_decisions if item.id == mention.denotation_decision_id
+    )
+    if decision.rule_id is not EventEntityDenotationRule.RESOLVED_REFERENCE:
+        return None
+    return ControllerReferenceEvidence(
+        reference_decision_id=reference_id,
+        denotation_decision_id=decision.id,
+        antecedent=antecedent,
+    )
+
+
 class GovernedActionEvidence(BaseModel):
     """Source evidence for review of a governed action with unresolved scope."""
 
@@ -90,6 +159,9 @@ class GovernedActionEvidence(BaseModel):
     controller: SourceRange
     governing_clause: SourceRange
     support: SourceRange
+    controller_reference: ControllerReferenceEvidence | None = Field(
+        default=None, exclude_if=lambda reference: reference is None
+    )
 
 
 @dataclass(frozen=True)
@@ -236,6 +308,20 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
             )
         for span in (controller, clause, support):
             _check_span(packet, span.start, span.end, span.text)
+        if evidence.controller_reference is not None:
+            antecedent = evidence.controller_reference.antecedent
+            start = antecedent.start_char - packet.node_start_char
+            end = antecedent.end_char - packet.node_start_char
+            if (
+                antecedent.representation_id != packet.representation_id
+                or antecedent.node_id != packet.paragraph_node_id
+                or antecedent.text_view_id != packet.text_view_id
+                or not 0 <= start < end <= controller.start
+            ):
+                raise EventConstructionReviewError(
+                    "Controller reference differs from its Event source occurrence."
+                )
+            _check_span(packet, start, end, antecedent.text)
     if packet.subject_start is not None and packet.subject_end is not None:
         if packet.subject_text is None:
             raise EventConstructionReviewError("A subject span requires its subject text.")
