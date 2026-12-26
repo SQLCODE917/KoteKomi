@@ -19,7 +19,11 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.coordinated_subjects import explicit_subject_group
-from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
+from kotekomi_application.decontextualization_composition import (
+    DecontextualizationRoleKind,
+    ObjectComplementUnsupported,
+    derive_nominal_list_object_completion,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.exact_argument_interpretation import (
     validate_exact_argument_interpretation,
@@ -381,6 +385,34 @@ def _select_conjunct(
             for candidate in candidates
         ):
             raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNSUPPORTED_RELATION)
+    if head.dependency_relation == "obj":
+        try:
+            completion = derive_nominal_list_object_completion(
+                event_id=inventory.event_id,
+                source_text=source_text,
+                tokens=tuple(tokens_by_id.values()),
+                selected=boundary,
+                object_head=head,
+                trigger=trigger_head,
+            )
+        except ObjectComplementUnsupported:
+            raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNTERMINATED_TIE) from None
+        if completion is not None:
+            full = completion.completed_range
+            extended = [
+                item
+                for item in candidates
+                if _span_covers(item, boundary) and item.constituent_range.end > boundary.end
+            ]
+            if (
+                len(extended) != 1
+                or extended[0].constituent_range != full
+                or frozenset(extended[0].token_ids) != _boundary_token_ids(full, tokens_by_id)
+            ):
+                raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.UNTERMINATED_TIE)
+            return SourceGroundedConjunctSelection(
+                canonical_boundary=full, selected_label=_label_for(inventory, extended[0])
+            )
     equal = [item for item in candidates if _span_equals(item, boundary)]
     if len(equal) == 1:
         return SourceGroundedConjunctSelection(
@@ -389,11 +421,16 @@ def _select_conjunct(
     covering = [item for item in candidates if _span_covers(item, boundary)]
     if not covering:
         raise SourceGroundedSelectionError(SourceGroundedBoundaryGap.NO_COVERING_CANDIDATE)
-    if len(covering) == 1 and _completion_is_permitted(
-        candidate=covering[0],
-        boundary=boundary,
-        tokens_by_id=tokens_by_id,
-        allow_descriptive_title=head.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS,
+    if (
+        len(covering) == 1
+        and covering[0].constituent_range
+        == _source_range(source_text, frozenset(covering[0].token_ids), tokens_by_id)
+        and _completion_is_permitted(
+            candidate=covering[0],
+            boundary=boundary,
+            tokens_by_id=tokens_by_id,
+            allow_descriptive_title=head.dependency_relation in _SUBJECT_DEPENDENCY_RELATIONS,
+        )
     ):
         return SourceGroundedConjunctSelection(
             canonical_boundary=covering[0].constituent_range,
