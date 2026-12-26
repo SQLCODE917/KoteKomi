@@ -16,9 +16,11 @@ from kotekomi_application.clause_content import ObjectComplementUnsupported, der
 from kotekomi_application.event_construction_review import (
     EventConstructionReviewError,
     EventReviewPacket,
+    ReportingOriginEvidence,
     validate_packet_bindings,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -620,3 +622,74 @@ def test_unrelated_earlier_clause_stays_out_of_the_governing_statement() -> None
         relative_time_clause_head_id=arguments.relative_time_clause_head_id,
     )
     assert clause is not None and clause.phrase.text == "to close the depot"
+
+
+def test_origin_detail_does_not_unlock_review_and_rejects_mismatched_bindings(
+    packet_with_time_qualifier: EventReviewPacket,
+) -> None:
+    source = "According to Gazette, Nora may not object in 2012"
+    digest = hashlib.sha256(source.encode()).hexdigest()
+
+    def exact(value: str) -> SourceRange:
+        start = source.index(value)
+        return SourceRange(start=start, end=start + len(value), text=value)
+
+    carrier = exact("According to Gazette")
+    clause = exact("Nora may not object in 2012")
+    time = exact("in 2012")
+    trigger = exact("object")
+    evidence = ReportingOriginEvidence(
+        split_id="tss_fixture",
+        source_segment_id="seg_fixture",
+        source_text_sha256=digest,
+        linguistic_trace_id="xst_fixture",
+        support_evidence_target_id="etg_fixture",
+        mention_candidate_id="mnc_fixture",
+        mention_interpretation_id="mit_fixture",
+        origin=exact("Gazette"),
+        carrier=carrier,
+        governed_clause=clause,
+        support=exact(source),
+    )
+    packet = replace(
+        packet_with_time_qualifier,
+        source_text=source,
+        source_text_sha256=digest,
+        text_view_digest=digest,
+        trigger_start=trigger.start,
+        trigger_end=trigger.end,
+        statement_start=clause.start,
+        statement_end=clause.end,
+        relation_label="object",
+        time_qualifier_start=time.start,
+        time_qualifier_end=time.end,
+        time_qualifier_text=time.text,
+        reporting_carrier=carrier,
+        reporting_origin_evidence=evidence,
+        hold_reason="attribution_unresolved",
+    )
+    validate_packet_bindings(packet)
+    with pytest.raises(
+        EventConstructionReviewError, match="independently resolved reporting attribution"
+    ):
+        packet.require_resolved_scope()
+    for invalid in (
+        replace(packet, reporting_carrier=None),
+        replace(packet, hold_reason=None),
+        replace(packet, existing_review_id="review_fixture"),
+        replace(
+            packet,
+            reporting_origin_evidence=evidence.model_copy(update={"source_text_sha256": "0" * 64}),
+        ),
+        replace(
+            packet, reporting_origin_evidence=evidence.model_copy(update={"origin": exact("Nora")})
+        ),
+        replace(
+            packet,
+            reporting_origin_evidence=evidence.model_copy(
+                update={"governed_clause": exact("Nora may not")}
+            ),
+        ),
+    ):
+        with pytest.raises(EventConstructionReviewError, match="Reporting origin evidence"):
+            validate_packet_bindings(invalid)
