@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -53,11 +55,21 @@ class _SigningAnalyzer(ChosenAnalyzer):
         )
 
 
-@pytest.mark.parametrize("retained_proposal_id", [False, True], ids=["current", "retained-id"])
-def test_exact_title_refines_only_an_explicit_signing_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained_proposal_id: bool
-) -> None:
-    source = tmp_path / "signing.pdf"
+@dataclass(frozen=True)
+class _SigningReview:
+    journey: Journey
+    decision: tuple[str, ...]
+    title_choice: str
+    complete_object: str
+    initial_review_id: str
+    narrow_stdout: str
+
+
+@pytest.fixture(scope="module")
+def reviewed_signing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SigningReview]:
+    """Capture and review once, then give each renewal scenario its own persisted copy."""
+    root = tmp_path_factory.mktemp("reviewed-signing")
+    source = root / "signing.pdf"
     source.write_bytes(
         _serialize_pdf(
             (
@@ -73,22 +85,23 @@ def test_exact_title_refines_only_an_explicit_signing_review(
             )
         )
     )
-    install_ingestion_fixtures(
-        monkeypatch, analyzer=_SigningAnalyzer(), subjects=("Mira",), event_verb="signed"
-    )
-    original = _FixtureMentionProposer.propose
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        install_ingestion_fixtures(
+            monkeypatch, analyzer=_SigningAnalyzer(), subjects=("Mira",), event_verb="signed"
+        )
+        original = _FixtureMentionProposer.propose
 
-    def propose(
-        provider: _FixtureMentionProposer, request: MentionProposalInput
-    ) -> MentionProposalBatch:
-        if "Mira signed" in request.source_segments[0].exact_text:
-            return named_mentions(("Mira",), request)
-        return original(provider, request)
+        def propose(
+            provider: _FixtureMentionProposer, request: MentionProposalInput
+        ) -> MentionProposalBatch:
+            if "Mira signed" in request.source_segments[0].exact_text:
+                return named_mentions(("Mira",), request)
+            return original(provider, request)
 
-    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
-    journey = Journey(tmp_path)
-    journey.prepare()
-    ingestion = journey.ingest(source_file_path=source)
+        monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+        journey = Journey(root)
+        journey.prepare()
+        ingestion = journey.ingest(source_file_path=source)
     assert ingestion.ingestion_code == 0 and ingestion.ingestion_run_id is not None
     journey.run_id = ingestion.ingestion_run_id
     signing_events: list[str] = []
@@ -137,6 +150,25 @@ def test_exact_title_refines_only_an_explicit_signing_review(
     assert initial.returncode == 0, initial.stderr
     narrow = _fresh_review_cli(journey, "recompose")
     assert narrow.returncode == 0, narrow.stderr
+    pristine_ledger = journey.ledger.read_bytes()
+    yield _SigningReview(
+        journey=journey,
+        decision=decision,
+        title_choice=choice,
+        complete_object=offer["completed_range"]["text"],
+        initial_review_id=json.loads(initial.stdout)["review_id"],
+        narrow_stdout=narrow.stdout,
+    )
+    assert journey.ledger.read_bytes() == pristine_ledger
+
+
+@pytest.mark.parametrize("retained_proposal_id", [False, True], ids=["current", "retained-id"])
+def test_exact_title_refines_only_an_explicit_signing_review(
+    tmp_path: Path, reviewed_signing: _SigningReview, retained_proposal_id: bool
+) -> None:
+    journey = reviewed_signing.journey.copy_to(tmp_path)
+    decision = reviewed_signing.decision
+    choice = reviewed_signing.title_choice
     (old_proposal,) = journey.assertion_proposals()
     old_record = old_proposal.proposed_json["record"]
     assert isinstance(old_record, dict) and old_record["object_value"] == "a resolution"
@@ -146,7 +178,7 @@ def test_exact_title_refines_only_an_explicit_signing_review(
             validate(old_proposal)
             forged = {
                 **old_proposal.proposed_json,
-                "record": {**old_record, "object_value": offer["completed_range"]["text"]},
+                "record": {**old_record, "object_value": reviewed_signing.complete_object},
             }
             with pytest.raises(EventConstructionReviewError, match="object or support differs"):
                 validate(old_proposal.model_copy(update={"proposed_json": forged}))
@@ -158,7 +190,7 @@ def test_exact_title_refines_only_an_explicit_signing_review(
                 "UPDATE proposed_changes SET id=?, payload_json=? WHERE id=?",
                 (old_proposal.id, old_proposal.model_dump_json(), original_id),
             )
-        assert _fresh_review_cli(journey, "recompose").stdout == narrow.stdout
+        assert _fresh_review_cli(journey, "recompose").stdout == reviewed_signing.narrow_stdout
         assert [proposal.id for proposal in journey.assertion_proposals()] == [old_proposal.id]
     initial_ledger = journey.ledger.read_bytes()
     wrong = _fresh_review_cli(journey, "decide", *decision, "--object-title-choice", "0" * 64)
@@ -182,10 +214,7 @@ def test_exact_title_refines_only_an_explicit_signing_review(
     with sqlite_ledger_transaction(journey.ledger) as ledger:
         review = ledger.get_event_construction_review_for_event(journey.event_id)
         assert review is not None and review.reviewed_object_title_id == choice
-        assert (
-            ledger.get_event_construction_review(json.loads(initial.stdout)["review_id"])
-            is not None
-        )
+        assert ledger.get_event_construction_review(reviewed_signing.initial_review_id) is not None
         assert len(ledger.list_identity_occurrences()) == 1
         assert ledger.list_assertions() == ()
         prior = ledger.get_proposed_change(old_proposal.id)
