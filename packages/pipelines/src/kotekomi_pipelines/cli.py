@@ -203,6 +203,7 @@ from kotekomi_application.hybrid_event_semantics import source_grounded_event_re
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
 )
+from kotekomi_application.hybrid_mention_preview import plan_heading_mention_focus
 from kotekomi_application.review_queue_packet import with_event_review_readiness
 from kotekomi_briefing import MarkdownBriefingRenderer
 from kotekomi_domain import (
@@ -597,6 +598,25 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "extraction" and args.extraction_command == "preview-mentions":
+        if args.heading_span is not None:
+            from dataclasses import asdict
+
+            config = load_config(
+                config_path=args.config,
+                ledger_path_override=args.ledger_path,
+                archive_path_override=args.archive_path,
+            )
+            start_char, end_char = args.heading_span
+            with sqlite_ledger_transaction(config.ledger_path, create=False) as repository:
+                heading_focus = plan_heading_mention_focus(
+                    representation_id=args.representation_id,
+                    node_id=args.node_id,
+                    start_char=start_char,
+                    end_char=end_char,
+                    ledger=repository,
+                )
+            print(json.dumps(asdict(heading_focus), sort_keys=True))
+            return 1
         config = _load_model_config(
             config_path=args.config,
             ledger_path_override=args.ledger_path,
@@ -1358,6 +1378,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview_mentions_parser.add_argument("--representation-id", required=True)
     preview_mentions_parser.add_argument("--node-id", required=True)
+    preview_mentions_parser.add_argument(
+        "--heading-span",
+        nargs=2,
+        type=int,
+        metavar=("START", "END"),
+        help="Plan the heading at absolute, end-exclusive offsets and show its extraction hold.",
+    )
     preview_mentions_parser.add_argument("--ledger-path", type=Path, default=None)
     preview_mentions_parser.add_argument("--archive-path", type=Path, default=None)
     _add_model_runtime_arguments(preview_mentions_parser, include_fixture=True)

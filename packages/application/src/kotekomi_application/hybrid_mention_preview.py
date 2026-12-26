@@ -6,14 +6,15 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 from kotekomi_domain import Document, ModelRunStatus, Source
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import JsonValue, TextViewKind
 
 from kotekomi_application.context_planning import (
     HYBRID_MENTION_EVIDENCE_SELECTION_V1,
     PARAGRAPH_SEGMENT_V2,
+    AnalysisUnit,
     ContextManifest,
     ContextManifestInput,
     ContextManifestStatus,
@@ -135,6 +136,80 @@ class HybridMentionPreviewResult:
     preview: HybridExtractionPreview
     sha256: str
     archive_path: str
+
+
+@dataclass(frozen=True)
+class HeadingMentionFocusHold:
+    """One exact planned heading with a separate mention extraction hold."""
+
+    analysis_unit: AnalysisUnit
+    node_id: str
+    document_id: str
+    source_id: str
+    processing_task_fingerprint_id: str
+    input_blob_digest: str
+    text_view_id: str
+    text_view_digest: str
+    start_char: int
+    end_char: int
+    exact_text: str
+    source_region_ids: tuple[str, ...]
+    node_type: Literal["heading"] = "heading"
+    status: Literal[HybridPreviewStatus.BLOCKED] = HybridPreviewStatus.BLOCKED
+    reason: Literal["heading_mention_extraction_unsupported"] = (
+        "heading_mention_extraction_unsupported"
+    )
+
+
+def plan_heading_mention_focus(
+    *,
+    representation_id: str,
+    node_id: str,
+    start_char: int,
+    end_char: int,
+    ledger: HybridMentionLedger,
+) -> HeadingMentionFocusHold:
+    """Plan an explicitly selected complete heading without executing HP-1."""
+    bundle = ledger.get_document_representation_bundle(representation_id)
+    if bundle is None:
+        raise ValueError("Heading focus references a missing DocumentRepresentation.")
+    node = next((item for item in bundle.nodes if item.id == node_id), None)
+    if node is None:
+        raise ValueError("Heading focus node is absent from the requested DocumentRepresentation.")
+    if node.node_type != "heading":
+        raise ValueError("Heading focus requires a heading DocumentNode.")
+    if (start_char, end_char) != (node.start_char, node.end_char):
+        raise ValueError("Heading focus span must match the complete heading occurrence.")
+    view = next((item for item in bundle.text_views if item.id == node.text_view_id), None)
+    if view is None or view.kind is not TextViewKind.LOGICAL:
+        raise ValueError("Heading focus requires an authoritative logical TextView.")
+    representation = bundle.representation
+    document = ledger.get_document(representation.document_id)
+    if document is None or ledger.get_source(document.source_id) is None:
+        raise ValueError("Heading focus requires an authoritative Document and Source.")
+    unit = create_analysis_unit_from_retrieval_selection(
+        RetrievalSelectionAnalysisUnitInput(
+            representation_id=representation_id,
+            focus_node_ids=(node.id,),
+            policy_id="hybrid_heading_mention_focus_v1",
+            task_type="hybrid_heading_mention_focus",
+        ),
+        ledger,
+    )
+    return HeadingMentionFocusHold(
+        analysis_unit=unit,
+        node_id=node.id,
+        document_id=document.id,
+        source_id=document.source_id,
+        processing_task_fingerprint_id=representation.processing_task_fingerprint_id,
+        input_blob_digest=representation.input_blob_digest,
+        text_view_id=view.id,
+        text_view_digest=view.content_digest,
+        start_char=start_char,
+        end_char=end_char,
+        exact_text=view.text[start_char:end_char],
+        source_region_ids=node.source_region_ids,
+    )
 
 
 @dataclass(frozen=True)
