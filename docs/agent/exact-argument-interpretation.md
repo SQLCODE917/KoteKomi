@@ -40,6 +40,14 @@ into a pending Assertion, never into an accepted or completed inner action.
 Missing, ambiguous, foreign, uncorroborated or differently attached evidence
 keeps this path unavailable without changing the ordinary review route.
 
+HP-2 can retain a specialist's exact prior nominal span without inventing a
+MentionCandidate or entity identity: the selected multiword target must be the
+exact suffix of its unique definite-article cluster member, and the prior
+determiner-bound phrase must share its lexical head. The existing bounded
+semantic validation decides that reference. Ambiguous or declined evidence
+holds rather than substituting an unrelated catalog item; HP-3 still does not
+ground an anaphoric source span as an independent entity.
+
 The HP-10 source-owned standing relation path also binds exact Actor title
 descriptions. Its specialized owner `standing_fact_actor_role.py` distinguishes
 a definite, comma-bounded nominal apposition after the proper name and an

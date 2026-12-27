@@ -51,7 +51,7 @@ from kotekomi_application.semantic_references import (
     resolve_semantic_reference,
 )
 
-HYBRID_REFERENCE_POLICY_ID = "hybrid_document_reference_v5"
+HYBRID_REFERENCE_POLICY_ID = "hybrid_document_reference_v6"
 ALIAS_DECLARATION_RULE_ID = "exact_parenthetical_initialism_v1"
 
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
@@ -247,7 +247,9 @@ class HybridReferencePreview(BaseModel):
     parent_preview_id: Annotated[str, Field(pattern=r"^hxp_[a-f0-9]{24}$")]
     parent_preview_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     representation_id: Annotated[str, Field(min_length=1)]
-    policy_id: Literal["hybrid_document_reference_v5"] = HYBRID_REFERENCE_POLICY_ID
+    policy_id: Literal["hybrid_document_reference_v5", "hybrid_document_reference_v6"] = (
+        HYBRID_REFERENCE_POLICY_ID
+    )
     alias_declarations: tuple[AliasDeclaration, ...] = ()
     reference_decisions: tuple[ReferenceDecision, ...] = ()
     semantic_antecedent_spans: tuple[ReferenceSpan, ...] = ()
@@ -835,7 +837,7 @@ def build_hybrid_reference_preview_record(**values: object) -> HybridReferencePr
     """Construct one strictly validated HybridReferencePreview DTO."""
     payload = dict(values)
     payload.setdefault("schema_version", "hybrid_reference_preview_v4")
-    payload.setdefault("policy_id", HYBRID_REFERENCE_POLICY_ID)
+    payload.setdefault("policy_id", "hybrid_document_reference_v5")
     payload.setdefault("terminal_status", "complete")
     payload.setdefault("diagnostics", ())
     payload.setdefault("semantic_antecedent_spans", ())
