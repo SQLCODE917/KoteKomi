@@ -12,7 +12,11 @@ from typing import Annotated, Literal, Protocol, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.hybrid_document_references import ReferenceSpan
-from kotekomi_application.source_ranges import SourceRange, whitespace_separated_ranges
+from kotekomi_application.source_ranges import (
+    SourceRange,
+    map_source_range_fields,
+    whitespace_separated_ranges,
+)
 
 
 class PropositionKind(StrEnum):
@@ -223,6 +227,7 @@ class DirectSourceEvent(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     causal_effect: CausalEffectScope | None = Field(default=None, exclude_if=lambda v: v is None)
+    source_sentence: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -231,6 +236,16 @@ class DirectSourceEvent(BaseModel):
                 outer.start <= inner.start < inner.end <= outer.end
                 and outer.text[inner.start - outer.start : inner.end - outer.start] == inner.text
             )
+
+        sentence = self.source_sentence
+        if sentence is not None:
+
+            def require_sentence_range(span: SourceRange) -> SourceRange:
+                if not contains(sentence, span):
+                    raise ValueError("Direct Event range is outside its exact Source sentence.")
+                return span
+
+            map_source_range_fields(self, require_sentence_range)
 
         public = self.public_perfect_predicate
         classification = self.governing_classification

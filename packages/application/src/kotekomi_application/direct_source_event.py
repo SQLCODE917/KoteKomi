@@ -20,6 +20,7 @@ from kotekomi_application.decontextualization_composition import (
     ObjectComplementUnsupported,
     derive_object_content_completion,
 )
+from kotekomi_application.direct_source_window import source_sentence_view
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.exact_argument_interpretation import (
     ExactArgumentRule,
@@ -42,7 +43,11 @@ from kotekomi_application.source_grounded_selection import (
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
-from kotekomi_application.source_ranges import SourceRange, whitespace_separated_ranges
+from kotekomi_application.source_ranges import (
+    SourceRange,
+    map_source_range_fields,
+    whitespace_separated_ranges,
+)
 from kotekomi_application.subject_names import name_after_subject_title, source_named_subject
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -68,12 +73,35 @@ def derive_direct_source_event(
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
 ) -> DirectSourceEvent | None:
-    """Admit a single exact regular past main-clause verb with complete nominal arguments.
+    """Bind one proven linguistic sentence inside the original Source segment."""
+    if len({token.sentence_id for token in tokens}) <= 1:
+        return _derive_sentence_arguments(
+            event_id=event_id, source_text=source_text, tokens=tokens, trigger_span=trigger_span
+        )
+    view = source_sentence_view(source_text, tokens, trigger_span)
+    if view is None:
+        return None
+    bound = _derive_sentence_arguments(
+        event_id=event_id,
+        source_text=view.source.text,
+        tokens=view.tokens,
+        trigger_span=view.trigger_span,
+    )
+    if bound is None:
+        return None
+    fields = map_source_range_fields(bound, view.absolute_range)
+    fields["source_sentence"] = view.source
+    return DirectSourceEvent.model_validate(fields)
 
-    Every substantive token must be accounted for by an owned argument, predicate,
-    or exact time. Doubt about subject, scope, complements, or adjuncts is a hold.
-    The ordinary role and qualifier selectors supply the ranges.
-    """
+
+def _derive_sentence_arguments(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    trigger_span: tuple[int, int],
+) -> DirectSourceEvent | None:
+    """Account for every substantive local token by an owned exact role or scope."""
     if not tokens or len({token.sentence_id for token in tokens}) != 1 or "?" in source_text:
         return None
     head = trigger_head_token(*trigger_span, tokens)

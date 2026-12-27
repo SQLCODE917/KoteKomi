@@ -125,6 +125,29 @@ def quotation_confined_to(
     )
 
 
+def quotations_are_sentence_local(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    sentences: tuple[SourceRange, ...],
+) -> bool:
+    """Only independently closed local pairs may be separated from sibling context."""
+    positions = _quotation_positions(source_text, tokens, allow_owned_possessives=True)
+    delimiters = tuple(
+        t for t in tokens if t.text in _QUOTATION_DELIMITERS and t.start in positions
+    )
+    if positions != tuple(t.start for t in delimiters):
+        return False
+    covered = 0
+    for sentence in sentences:
+        marks = tuple(t for t in delimiters if sentence.start <= t.start < t.end <= sentence.end)
+        if not marks:
+            continue
+        if len(marks) != 2 or not _paired_quotation(marks[0], marks[1], tokens):
+            return False
+        covered += len(marks)
+    return covered == len(delimiters)
+
+
 class QuotedReportingArguments(BaseModel):
     """One reporting predicate's exact speaker and quoted content."""
 

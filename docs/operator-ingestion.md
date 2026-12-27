@@ -91,6 +91,9 @@ nominal lists as literal content, without asserting the title or the reported fu
 A realized unquoted `caused … to …` clause can bind its exact named controlled actor and full
 nominal effect, retaining the literal cause and governor without minting a cause entity or repeating
 an appositive description. Modal, negated, alternate and unclosed appositive effects remain held.
+If a retained Source segment contains multiple parser sentences, direct admission binds only the
+owned exact sentence; the complete original segment remains evidence. Unclosed or cross-sentence
+quotation scope stays held rather than borrowing another sentence's authority.
 The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent

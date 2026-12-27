@@ -588,6 +588,9 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         (True, False, "causal_effect"),
         (False, False, "causal_effect"),
         (True, True, "causal_effect"),
+        (True, False, "sentence_window"),
+        (False, False, "sentence_window"),
+        (True, True, "sentence_window"),
     ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
@@ -604,6 +607,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         "root_report",
         "stated_report",
         "causal_effect",
+        "sentence_window",
     ],
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
@@ -611,7 +615,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     public_perfect = mode == "public_perfect"
     governing_move = mode == "governing_move"
     root_report = mode == "root_report"
-    stated_report = mode == "stated_report"
+    sentence_window = mode == "sentence_window"
+    stated_report = mode == "stated_report" or sentence_window
     causal_effect = mode == "causal_effect"
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
     rows = [
@@ -693,13 +698,16 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         time_value = "The following month"
         analyzer = CapturedParserAnalyzer("root-reported-clause.json")
     if stated_report:
+        fixture = "sentence-local-events.json" if sentence_window else "report-title-nominal.json"
+        selected_case = "citation_quoted_sibling" if sentence_window else "participial_nominal"
         selected = next(
             row
-            for row in json.loads((_CAPTURED_FIXTURES / "report-title-nominal.json").read_text())
-            if row["case"] == "participial_nominal"
+            for row in json.loads((_CAPTURED_FIXTURES / fixture).read_text())
+            if row["case"] == selected_case
         )
         source = selected["source"]
-        name, subject = "Ramos", "Ramos, the program director for research and outreach,"
+        name = "Harper Diaz" if sentence_window else "Ramos"
+        subject = f"{name}, the program director for research and outreach,"
         verb, lemma, object_value = (
             "stated",
             "state",
@@ -707,7 +715,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             "including Bellhaven's library, to regulated and unregulated offices",
         )
         time_value = "In May 2025"
-        analyzer = CapturedParserAnalyzer("report-title-nominal.json")
+        analyzer = CapturedParserAnalyzer(fixture)
     if causal_effect:
         selected = next(
             row
@@ -837,6 +845,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert assessment.bound.governed_action is None
         assert assessment.bound.subject_name.text == name
         assert assessment.bound.statement.text == source.removesuffix(".")
+    if sentence_window:
+        window = assessment.bound.source_sentence
+        assert window is not None and window.start == source.index("[2]")
+        assert window.text == source[window.start :]
+        assert assessment.bound.subject_name.start == source.index(name)
+        assert "Ramos described" not in assessment.proposition.text
     if stated_report:
         assert assessment.bound.subject_name.text == name
         assert assessment.bound.subject.text == subject
@@ -891,13 +905,16 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             4
             if coordinated or governing_move
             else 3
-            if root_report
+            if root_report or sentence_window
             else 2
             if stated_report or causal_effect
             else 1
         )
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
+        if sentence_window:
+            target = ledger.get_evidence_target(assessment.proposition.evidence_target_id)
+            assert target is not None and target.exact_text == source
         if stated_report:
             assert not any(
                 p.proposed_json.get("record_type") == "Assertion"

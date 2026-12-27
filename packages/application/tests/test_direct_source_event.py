@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 import pytest
 from kotekomi_application import LinguisticAnalysis
@@ -32,7 +33,7 @@ from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.standing_fact_actor_role import actor_role_title
 from kotekomi_application.subject_names import source_named_subject
 from kotekomi_application.trigger_dependencies import children_by_head
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 
 def _sentence(
@@ -556,3 +557,113 @@ def test_realized_causal_effect_uses_exact_object_controller_without_inventing_c
         )
         is None
     )
+
+
+class SentenceWindowTarget(BaseModel):
+    trigger: str
+    start: int
+    end: int
+    admitted: bool
+    sentence_start: int
+    sentence_end: int
+    local_bound: DirectSourceEvent | None
+
+
+class SentenceWindowCase(BaseModel):
+    case: str
+    source: str
+    analysis: LinguisticAnalysis
+    targets: tuple[SentenceWindowTarget, ...]
+
+
+_SENTENCE_CASES = TypeAdapter(tuple[SentenceWindowCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/sentence-local-events.json").read_bytes()
+)
+
+
+def _expected_absolute_ranges(value: JsonValue, origin: int) -> JsonValue:
+    # A test oracle only: project exact ranges from already-supported single-sentence
+    # packets. No new role or scope judgement is involved.
+    if isinstance(value, dict):
+        if set(value) == {"start", "end", "text"}:
+            start, end = value["start"], value["end"]
+            assert isinstance(start, int) and isinstance(end, int)
+            return {**value, "start": start + origin, "end": end + origin}
+        return {k: _expected_absolute_ranges(v, origin) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expected_absolute_ranges(v, origin) for v in value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("case", "target"),
+    [
+        pytest.param(case, target, id=f"{case.case}-{target.trigger}")
+        for case in _SENTENCE_CASES
+        for target in case.targets
+    ],
+)
+def test_sentence_local_owner_preserves_every_exact_bound_range_and_sibling_context(
+    case: SentenceWindowCase, target: SentenceWindowTarget
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    bound = derive_direct_source_event(
+        event_id="sge_sentence_window_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(target.start, target.end),
+    )
+    if not target.admitted:
+        assert bound is None
+        return
+    assert bound is not None
+    assert target.local_bound is not None
+    actual = bound.model_dump(mode="json")
+    assert actual.pop("source_sentence") == {
+        "start": target.sentence_start,
+        "end": target.sentence_end,
+        "text": case.source[target.sentence_start : target.sentence_end],
+    }
+    assert actual == _expected_absolute_ranges(
+        cast(JsonValue, target.local_bound.model_dump(mode="json")), target.sentence_start
+    )
+    assert render_bound_event_proposition(bound) == render_bound_event_proposition(
+        target.local_bound
+    )
+
+
+def test_sentence_window_rejects_a_cross_sentence_dependency_and_forged_source_witness() -> None:
+    case = next(case for case in _SENTENCE_CASES if case.case == "plain_two")
+    second = case.targets[1]
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.start == second.start)
+    foreign = tuple(
+        t.model_copy(update={"head_token_id": tokens[0].token_id}) if t == head else t
+        for t in tokens
+    )
+    with pytest.raises(ValueError, match="Source or dependencies"):
+        derive_direct_source_event(
+            event_id="sge_foreign_sentence_head",
+            source_text=case.source,
+            tokens=foreign,
+            trigger_span=(second.start, second.end),
+        )
+    bound = derive_direct_source_event(
+        event_id="sge_sentence_witness",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(second.start, second.end),
+    )
+    assert bound is not None
+    forged = bound.model_dump(mode="json")
+    forged["source_sentence"] = {
+        "start": bound.predicate.start,
+        "end": bound.statement.end,
+        "text": case.source[bound.predicate.start : bound.statement.end],
+    }
+    with pytest.raises(ValueError, match="outside its exact Source sentence"):
+        DirectSourceEvent.model_validate(forged)
