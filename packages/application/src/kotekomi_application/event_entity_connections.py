@@ -303,25 +303,23 @@ class EventEntityLinguisticEvidence(BaseModel):
 
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:
-        token_ids = tuple(item.token_id for item in self.tokens)
-        if token_ids != tuple(f"t{ordinal}" for ordinal in range(1, len(token_ids) + 1)):
-            raise ValueError("Event entity linguistic tokens must be complete and ordered.")
-        token_id_set = set(token_ids)
-        if any(
-            item.head_token_id is not None and item.head_token_id not in token_id_set
-            for item in self.tokens
-        ):
-            raise ValueError("Event entity linguistic token references an unavailable head.")
-        if any(
-            item.head_token_id is not None
-            and next(
-                token for token in self.tokens if token.token_id == item.head_token_id
-            ).sentence_id
-            != item.sentence_id
-            for item in self.tokens
-        ):
-            raise ValueError("Event entity linguistic dependency crosses a sentence boundary.")
+        validate_event_entity_linguistic_tokens(self.tokens)
         return self
+
+
+def validate_event_entity_linguistic_tokens(tokens: tuple[EventEntityLinguisticToken, ...]) -> None:
+    """Own the retained token IDs and same-sentence dependency contract."""
+    token_ids = tuple(item.token_id for item in tokens)
+    if token_ids != tuple(f"t{ordinal}" for ordinal in range(1, len(token_ids) + 1)):
+        raise ValueError("Event entity linguistic tokens must be complete and ordered.")
+    by_id = {item.token_id: item for item in tokens}
+    if any(item.head_token_id is not None and item.head_token_id not in by_id for item in tokens):
+        raise ValueError("Event entity linguistic token references an unavailable head.")
+    if any(
+        item.head_token_id is not None and by_id[item.head_token_id].sentence_id != item.sentence_id
+        for item in tokens
+    ):
+        raise ValueError("Event entity linguistic dependency crosses a sentence boundary.")
 
 
 class EventEntityMentionInput(BaseModel):

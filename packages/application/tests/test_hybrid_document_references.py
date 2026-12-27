@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from kotekomi_application import (
     ExtractionStageTrace,
     HybridExtractionPreview,
     HybridPreviewStatus,
+    HybridReferencePreview,
     MentionInterpretation,
     MentionProposal,
     ReferenceKind,
@@ -64,10 +66,17 @@ from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateValidation,
     SemanticReferenceCandidateVerdict,
 )
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_token_windows import (
+    ProjectedSourceRole,
+    RoleReferenceBinding,
+    bind_role_references,
+)
 from kotekomi_domain import (
     DocumentNode,
     DocumentRepresentation,
     DocumentRepresentationBundle,
+    EvidenceTarget,
     ModelRunStatus,
     ParseQualityReport,
     RepresentationAnalyzability,
@@ -430,6 +439,69 @@ def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
         and item.reason is EventEntityCandidateGapReason.REFERENCE_ANTECEDENT_MISSING
         for item in selection.gaps
     )
+
+    # Role label and original source occurrence carry the exact same HP2 decision,
+    # even when the source-only binding cannot provide a named identity.
+    node = _paragraphs(bundle)[0]
+    view = bundle.text_views[0]
+    support = EvidenceTarget(
+        id="etg_" + "6" * 24,
+        source_id="src_fixture",
+        document_id=bundle.representation.document_id,
+        representation_id=bundle.representation.id,
+        text_view_id=view.id,
+        text_view_digest=view.content_digest,
+        start_char=node.start_char + segment.start_char,
+        end_char=node.start_char + segment.end_char,
+        exact_text=segment.exact_text,
+        normalization_policy=view.normalization_policy,
+        node_ids=(node.id,),
+        created_at=NOW,
+    )
+    role = ProjectedSourceRole(
+        label="ARG1",
+        source_range=SourceRange(start=candidate.start, end=candidate.end, text=candidate.text),
+        token_ids=("t1", "t2"),
+        sentence_id="s1",
+        source_text_sha256=candidate.source_text_sha256,
+    )
+
+    def bind(
+        role: ProjectedSourceRole,
+        target: EvidenceTarget = support,
+        parent_preview: HybridReferencePreview = preview,
+    ) -> RoleReferenceBinding:
+        return bind_role_references(
+            role,
+            target,
+            parent_preview,
+            support_target_id=support.id,
+            reference_preview_id=preview.id,
+        )
+
+    bound = bind(role)
+    assert bound.role is role and bound.support_target_id == support.id
+    assert bound.decisions == (decision,)
+    assert bound.decisions[0] is decision
+    assert decision.candidate_id in preview.source_only_reference_candidate_ids()
+    unrelated = replace(role, source_range=SourceRange(start=0, end=3, text=segment.exact_text[:3]))
+    assert not bind(unrelated).decisions
+    partial = replace(
+        role,
+        source_range=SourceRange(
+            start=candidate.start, end=candidate.end - 1, text=candidate.text[:-1]
+        ),
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        bind(partial)
+    with pytest.raises(ValueError, match="retained support"):
+        bind(replace(role, source_text_sha256="0" * 64))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, support.model_copy(update={"representation_id": "rep_foreign"}))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, support.model_copy(update={"id": "etg_" + "7" * 24}))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, parent_preview=preview.model_copy(update={"id": "hrp_" + "7" * 24}))
 
 
 def test_contrastively_confirmed_specialist_becomes_a_resolved_hp2_decision() -> None:
