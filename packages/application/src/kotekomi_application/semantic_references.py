@@ -27,7 +27,7 @@ from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateVerdict,
 )
 
-SEMANTIC_REFERENCE_POLICY_ID = "bounded_semantic_reference_v11"
+SEMANTIC_REFERENCE_POLICY_ID = "bounded_semantic_reference_v12"
 SEMANTIC_REFERENCE_MAX_INPUT_TOKENS = 1024
 SEMANTIC_REFERENCE_MAX_ANTECEDENT_CANDIDATES = 8
 _ANTECEDENT_LABEL_PATTERN = re.compile(r"a[1-9][0-9]*")
@@ -325,20 +325,28 @@ class CoreferenceSpan(BaseModel):
 
 
 class CoreferenceAntecedentCandidate(BaseModel):
-    """One source-valid upstream candidate reconciled against model clusters."""
+    """An upstream mention or an exact specialist-owned nominal source span."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     id: Annotated[str, Field(pattern=r"^cfa_[a-f0-9]{24}$")]
-    source_candidate_id: Annotated[str, Field(min_length=1)]
+    source_candidate_id: Annotated[str, Field(min_length=1)] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     span: CoreferenceSpan
     literal_key: Annotated[str, Field(min_length=1)]
+    specialist_target_span_id: Annotated[str, Field(pattern=r"^cfs_[a-f0-9]{24}$")] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
+        if (self.source_candidate_id is None) == (self.specialist_target_span_id is None):
+            raise ValueError("A reference antecedent must have exactly one source owner.")
+        owner = self.source_candidate_id or f"specialist_span:{self.specialist_target_span_id}"
         expected = _id(
             "cfa",
-            self.source_candidate_id,
+            owner,
             self.span.id,
             self.literal_key,
         )
@@ -388,10 +396,23 @@ class CoreferenceObservation(BaseModel):
             raise ValueError("Coreference antecedent candidates must use source order.")
         if len({item.id for item in self.antecedent_candidates}) != len(self.antecedent_candidates):
             raise ValueError("CoreferenceObservation repeats an antecedent candidate.")
-        if len({item.source_candidate_id for item in self.antecedent_candidates}) != len(
-            self.antecedent_candidates
-        ):
+        upstream = tuple(
+            item for item in self.antecedent_candidates if item.source_candidate_id is not None
+        )
+        if len({item.source_candidate_id for item in upstream}) != len(upstream):
             raise ValueError("CoreferenceObservation repeats a source candidate.")
+        source_spans = tuple(
+            item for item in self.antecedent_candidates if item.source_candidate_id is None
+        )
+        if source_spans and (
+            _specialist_nominal_span(self.target_span, self.clusters, upstream) != source_spans
+            or self.specialist_proposed_antecedent_candidate_ids
+            != tuple(x.id for x in source_spans)
+            or self.challenge_antecedent_candidate_ids != tuple(x.id for x in source_spans)
+        ):
+            raise ValueError(
+                "CoreferenceObservation specialist source span lacks exact cluster proof."
+            )
         candidate_ids = {item.id for item in self.antecedent_candidates}
         for label, values in (
             (
@@ -562,17 +583,27 @@ def resolve_semantic_reference(
         tuple(_span(request, item.start, item.end) for item in cluster)
         for cluster in execution.clusters
     )
-    target_clusters = tuple(
-        cluster for cluster in clusters if any(item.id == target.id for item in cluster)
-    )
-    if len(target_clusters) > 1:
-        raise ValueError("Coreference output repeats the target across clusters.")
-    specialist_proposed, specialist_reason = _specialist_candidates(
-        target_clusters,
-        candidates,
-        target,
-    )
-    challenge_candidates = _monotonic_candidate_union(specialist_proposed, candidates)
+    nominal_spans = _specialist_nominal_span(target, clusters, candidates)
+    if nominal_spans is not None:
+        # Preserve every upstream observation, but only the exact artifact span
+        # is eligible for this source-owned nominal-reference judgment.
+        candidates = tuple(
+            sorted((*candidates, *nominal_spans), key=lambda x: (x.span.start, x.span.end, x.id))
+        )
+        specialist_proposed = challenge_candidates = nominal_spans
+        specialist_reason = SemanticReferenceReason.SPECIALIST_NO_ANTECEDENT
+    else:
+        target_clusters = tuple(
+            cluster for cluster in clusters if any(item.id == target.id for item in cluster)
+        )
+        if len(target_clusters) > 1:
+            raise ValueError("Coreference output repeats the target across clusters.")
+        specialist_proposed, specialist_reason = _specialist_candidates(
+            target_clusters,
+            candidates,
+            target,
+        )
+        challenge_candidates = _monotonic_candidate_union(specialist_proposed, candidates)
     raw_digest = hashlib.sha256(execution.raw_output).hexdigest()
     observation_payload: dict[str, JsonValue] = {
         "source_segment_id": request.source_segment_id,
@@ -719,7 +750,11 @@ def resolve_semantic_reference(
             "antecedent_candidates": [item.model_dump(mode="json") for item in candidates],
             "specialist_proposed_candidate_ids": [item.id for item in specialist_proposed],
             "challenge_candidate_ids": [item.id for item in challenge_candidates],
-            "challenge_candidate_source": "monotonic_specialist_deterministic_union",
+            "challenge_candidate_source": (
+                "exact_specialist_nominal_span"
+                if nominal_spans is not None
+                else "monotonic_specialist_deterministic_union"
+            ),
             "model_attempts": [_model_attempt_input_payload(item) for item in model_executions],
         },
         output_payload={
@@ -766,6 +801,106 @@ def _antecedent_candidate(
         source_candidate_id=candidate.source_candidate_id,
         span=span,
         literal_key=literal_key,
+    )
+
+
+_NOMINAL_WORD = re.compile(r"[^\W\d_]+(?:[-'][^\W\d_]+)*")
+_ARTICLES = frozenset({"a", "an", "the"})
+_DEFINITE_ARTICLE = frozenset({"the"})
+
+
+def _determiner_nominal_head(text: str, determiners: frozenset[str]) -> str | None:
+    """A conservative literal noun-phrase shape, not an inferred identity or type."""
+    words = text.split()
+    if (
+        text.strip() != text
+        or len(words) < 2
+        or words[0].casefold() not in determiners
+        or any(_NOMINAL_WORD.fullmatch(word) is None for word in words)
+    ):
+        return None
+    return words[-1].casefold()
+
+
+def _target_suffix_of(target: CoreferenceSpan, member: CoreferenceSpan) -> bool:
+    return (
+        member.source_segment_id == target.source_segment_id
+        and len(member.text) == member.end - member.start
+        and len(target.text) == target.end - target.start
+        and member.start < target.start
+        and member.end == target.end
+        and member.text[target.start - member.start :] == target.text
+    )
+
+
+def _has_source_overlap(
+    span: CoreferenceSpan,
+    upstream: tuple[CoreferenceAntecedentCandidate, ...],
+) -> bool:
+    return any(
+        candidate.span.source_segment_id == span.source_segment_id
+        and candidate.span.start < span.end
+        and span.start < candidate.span.end
+        for candidate in upstream
+    )
+
+
+def _specialist_nominal_span(
+    target: CoreferenceSpan,
+    clusters: tuple[tuple[CoreferenceSpan, ...], ...],
+    upstream: tuple[CoreferenceAntecedentCandidate, ...],
+) -> tuple[CoreferenceAntecedentCandidate, ...] | None:
+    """Admit one exact determiner-bounded prior cluster span, or hold its scope.
+
+    None delegates to ordinary mention-based reconciliation. The empty tuple
+    holds an applicable but unproven nominal span instead of guessing another
+    entity/date. A singleton preserves the specialist's exact source occurrence
+    without inventing a MentionCandidate or an identity.
+    """
+    # This path addresses a specific missed nominal target boundary, not a
+    # parallel resolver for ordinary pronouns or already determined references.
+    target_words = target.text.split()
+    if len(target_words) < 2 or target_words[0].casefold() in _ARTICLES:
+        return None
+    relevant: list[tuple[CoreferenceSpan, tuple[CoreferenceSpan, ...]]] = []
+    for cluster in clusters:
+        for member in cluster:
+            if not _target_suffix_of(target, member):
+                continue
+            prior = tuple(
+                span
+                for span in cluster
+                if span.end <= member.start
+                and span.source_segment_id == target.source_segment_id
+                and len(span.text) == span.end - span.start
+                and _determiner_nominal_head(span.text, _ARTICLES) is not None
+            )
+            if prior and any(not _has_source_overlap(span, upstream) for span in prior):
+                relevant.append((member, prior))
+    if not relevant:
+        return None
+    if len(relevant) != 1:
+        return ()
+    member, prior = relevant[0]
+    # The specialist target may add only the definite article to the narrower
+    # upstream mention. Arbitrary overlaps do not grant scope.
+    prefix = member.text[: target.start - member.start]
+    head = _determiner_nominal_head(member.text, _DEFINITE_ARTICLE)
+    if head is None or prefix.casefold().split() != ["the"] or len(prior) != 1:
+        return ()
+    (antecedent,) = prior
+    if _determiner_nominal_head(
+        antecedent.text, frozenset({"a", "an", "the"})
+    ) != head or _reconcile_candidates((antecedent,), upstream):
+        return ()
+    literal_key = " ".join(antecedent.text.casefold().split())
+    return (
+        CoreferenceAntecedentCandidate(
+            id=_id("cfa", f"specialist_span:{member.id}", antecedent.id, literal_key),
+            specialist_target_span_id=member.id,
+            span=antecedent,
+            literal_key=literal_key,
+        ),
     )
 
 

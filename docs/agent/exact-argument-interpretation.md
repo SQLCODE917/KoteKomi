@@ -28,6 +28,12 @@ Add a rule only from captured, approved Source evidence. Require the narrow
 dependency shape, source-exact contiguous ranges, and explicit negative or
 near-miss coverage. Keep unsupported shapes on the general held route.
 
+HP-2 retains an exact specialist-owned prior Source span separately from an
+upstream MentionCandidate. A unique determiner-bounded cluster span must align
+with the exact target suffix and lexical head before bounded semantic reference
+validation. Ambiguous, unsupported or declined evidence holds. A resolved
+source-only antecedent is not named-entity authority for HP-3 or Event identity.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in

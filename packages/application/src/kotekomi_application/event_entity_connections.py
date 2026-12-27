@@ -1284,6 +1284,7 @@ def select_event_entity_mentions(
     ambiguous.difference_update(monotonic_specialist_candidates)
     link_evidence = {item.candidate_id: item for item in grounding_preview.link_evidence}
     antecedents = _reference_spans(reference_preview)
+    source_only_references = reference_preview.source_only_reference_candidate_ids()
     known_denotations = _known_entity_denotations(mention_preview, grounding_preview)
     mentions: list[EventEntityMentionInput] = []
     denotation_decisions: list[EventEntityDenotationDecision] = []
@@ -1325,6 +1326,17 @@ def select_event_entity_mentions(
                 dependencies=gap_dependencies,
                 candidate=candidate,
                 reason=EventEntityCandidateGapReason.REFERENCE_UNRESOLVED,
+                reference=reference,
+                event=event,
+                source_text=source_text,
+            )
+            continue
+        if candidate.id in source_only_references:
+            _record_dependent_gap(
+                gaps=gaps,
+                dependencies=gap_dependencies,
+                candidate=candidate,
+                reason=EventEntityCandidateGapReason.REFERENCE_ANTECEDENT_MISSING,
                 reference=reference,
                 event=event,
                 source_text=source_text,
