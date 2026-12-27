@@ -180,6 +180,10 @@ from kotekomi_application.source_grounded_events import (
     replay_event_scope_prerequisite,
     validate_source_grounded_event,
 )
+from kotekomi_application.source_name_admission import (
+    evaluate_source_name_admission,
+    interpreted_source_mentions,
+)
 from kotekomi_application.source_occurrences import SourceOccurrence
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
@@ -1342,6 +1346,15 @@ def load_hybrid_event_semantics_with_trigger(
             raise ValueError(
                 "Direct Event assessment differs from retained source argument evidence."
             )
+        target = evidence_by_id[assessment.proposition.evidence_target_id]
+        attempt_id = hybrid_event_evidence_attempt_id(target.id)
+        attempt = ledger.get_evidence_validation_attempt(attempt_id)
+        if (
+            attempt_id not in preview.evidence_validation_attempt_ids
+            or attempt is None
+            or not verify_evidence_target(target, attempt, ledger).valid
+        ):
+            raise ValueError("Direct Event requires its exact HP-6 evidence validation attempt.")
         _verify_direct_support_execution(assessment, text, preview, ledger, archive)
     return preview, parent
 
@@ -2063,6 +2076,11 @@ def _build_exact_span_evidence(
     )
 
 
+def hybrid_event_evidence_attempt_id(target_id: str) -> str:
+    """The exact HP-6 Source EvidenceTarget validation identity."""
+    return _id("eva", target_id, HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR)
+
+
 def _validate_evidence_records(
     target: EvidenceTarget,
     ledger: HybridEventSemanticsLedger,
@@ -2080,7 +2098,7 @@ def _validate_evidence_records(
         target = existing
     validate_evidence_target_record(target, ledger)
     attempt = EvidenceValidationAttempt(
-        id=_id("eva", target.id, HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR),
+        id=hybrid_event_evidence_attempt_id(target.id),
         evidence_target_id=target.id,
         target_digest=canonical_evidence_target_digest(target),
         validator_version=HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR,
@@ -2741,7 +2759,27 @@ def _direct_source_candidate(
     )
     if len(matches) != 1:
         return None
-    return bound, matches[0].id, trace_id
+    candidate = matches[0]
+    kind = interpretations[candidate.id].contextual_kind
+    named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
+    if set(candidate.type_hints) & named_kinds != {kind}:
+        return None
+    names = tuple(
+        item
+        for item in interpreted_source_mentions(
+            context.mentions.candidates, context.mentions.interpretations
+        )
+        if item.source_segment_id == trigger.source_segment_id
+    )
+    named = next((item for item in names if item.candidate_id == candidate.id), None)
+    if (
+        named is None
+        or not evaluate_source_name_admission(
+            source_text=text, candidate=named, mentions=names
+        ).admitted
+    ):
+        return None
+    return bound, candidate.id, trace_id
 
 
 def _replay_direct_arguments(

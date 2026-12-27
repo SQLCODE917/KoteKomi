@@ -60,6 +60,7 @@ from kotekomi_application.hybrid_event_semantics import (
 )
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
+    hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
 )
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
@@ -71,7 +72,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     DiscourseRole,
     HybridExtractionPreview,
     MentionCandidate,
-    MentionInterpretation,
     Referentiality,
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
@@ -87,6 +87,7 @@ from kotekomi_application.source_grounded_events import (
 from kotekomi_application.source_name_admission import (
     InterpretedSourceMention,
     evaluate_source_name_admission,
+    interpreted_source_mentions,
 )
 
 HYBRID_PROPOSAL_POLICY_ID = "hybrid_proposed_change_v2"
@@ -284,7 +285,7 @@ class _Lineage:
     source_id: str
     document_id: str
     evidence_by_id: dict[str, EvidenceTarget]
-    attempts_by_target_id: dict[str, EvidenceValidationAttempt]
+    attempts_by_id: dict[str, EvidenceValidationAttempt]
 
 
 @dataclass(frozen=True)
@@ -819,13 +820,13 @@ def _load_lineage(
         if target is None:
             raise ValueError("HP-7 evidence target is missing.")
         evidence_by_id[target.id] = target
-    attempts_by_target_id: dict[str, EvidenceValidationAttempt] = {}
+    attempts_by_id: dict[str, EvidenceValidationAttempt] = {}
     for attempt_id in preview.evidence_validation_attempt_ids:
         attempt = ledger.get_evidence_validation_attempt(attempt_id)
         if attempt is None:
             raise ValueError("HP-7 evidence validation attempt is missing.")
-        attempts_by_target_id[attempt.evidence_target_id] = attempt
-    if not set(attempts_by_target_id).issuperset(evidence_by_id):
+        attempts_by_id[attempt.id] = attempt
+    if not {item.evidence_target_id for item in attempts_by_id.values()}.issuperset(evidence_by_id):
         raise ValueError("HP-7 evidence validation coverage is incomplete.")
     return _Lineage(
         preview=preview,
@@ -836,7 +837,7 @@ def _load_lineage(
         source_id=source.id,
         document_id=document.id,
         evidence_by_id=evidence_by_id,
-        attempts_by_target_id=attempts_by_target_id,
+        attempts_by_id=attempts_by_id,
     )
 
 
@@ -935,7 +936,7 @@ def _direct_event_assertion_change(
     ):
         return None
     target = lineage.evidence_by_id[assessment.proposition.evidence_target_id]
-    attempt = lineage.attempts_by_target_id[target.id]
+    attempt = lineage.attempts_by_id[hybrid_event_evidence_attempt_id(target.id)]
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if bound.time is not None:
         qualifiers["time"] = bound.time.text
@@ -1177,30 +1178,13 @@ def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
         for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
     }
     candidates_by_id = {item.id: item for item in lineage.mentions.candidates}
-    interpretations_by_candidate_id: dict[str, list[MentionInterpretation]] = {}
-    for interpretation in lineage.mentions.interpretations:
-        interpretations_by_candidate_id.setdefault(interpretation.candidate_id, []).append(
-            interpretation
-        )
     mentions_by_candidate_id: dict[str, InterpretedSourceMention] = {}
     mentions_by_segment_id: dict[str, list[InterpretedSourceMention]] = {}
-    for candidate in lineage.mentions.candidates:
-        interpretations = interpretations_by_candidate_id.get(candidate.id, [])
-        if len(interpretations) != 1:
-            continue
-        interpretation = interpretations[0]
-        interpreted = InterpretedSourceMention(
-            candidate_id=candidate.id,
-            source_segment_id=candidate.source_segment_id,
-            start=candidate.start,
-            end=candidate.end,
-            text=candidate.text,
-            referentiality=interpretation.referentiality,
-            contextual_kind=interpretation.contextual_kind,
-            discourse_role=interpretation.discourse_role,
-        )
-        mentions_by_candidate_id[candidate.id] = interpreted
-        mentions_by_segment_id.setdefault(candidate.source_segment_id, []).append(interpreted)
+    for interpreted in interpreted_source_mentions(
+        lineage.mentions.candidates, lineage.mentions.interpretations
+    ):
+        mentions_by_candidate_id[interpreted.candidate_id] = interpreted
+        mentions_by_segment_id.setdefault(interpreted.source_segment_id, []).append(interpreted)
     support_by_segment_id: dict[str, EvidenceTarget] = {}
     for source_event in lineage.preview.source_grounded_events:
         support = lineage.evidence_by_id[source_event.mention.support_evidence_target_id]

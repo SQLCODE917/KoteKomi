@@ -465,12 +465,13 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         assert not ledger.list_assertions()
 
 
-@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize(("supported", "wrong_kind"), [(True, False), (False, False), (True, True)])
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     supported: bool,
+    wrong_kind: bool,
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
@@ -501,6 +502,18 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
+        if (
+            wrong_kind
+            and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: Mira" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: specific_entity\ncontextual_kind: person\n"
+                    b"discourse_role: actor\nsupport: s1\n"
+                ),
+            )
         if task.task_type == "hybrid_semantic_source_support":
             judgments.append(task.rendered_input.decode())
             value = b"directly_supported" if supported else b"ambiguous"
@@ -519,8 +532,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         stderr=err,
     )
     assert outcome.ingestion_code == 0, err.getvalue()
-    assert outcome.ingestion_run_id is not None and len(judgments) == 1
-    assert "Mira announced Beacon, an AI service for local clinics" in judgments[0]
+    assert outcome.ingestion_run_id is not None and len(judgments) == (0 if wrong_kind else 1)
+    if not wrong_kind:
+        assert "Mira announced Beacon, an AI service for local clinics" in judgments[0]
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
@@ -528,6 +542,15 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     stage = next(item for item in receipt.stages if item.stage_id.value == "hp6_event_semantics")
     assert stage.output_id is not None
     _, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+    if wrong_kind:
+        assert not preview.direct_assessments
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            assert not any(
+                item.proposed_json.get("record_type") == "Assertion"
+                for item in ledger.list_proposed_changes()
+            )
+            assert not ledger.list_assertions()
+        return
     (assessment,) = preview.direct_assessments
     assert not preview.governed_enrichment_requested and not preview.event_type_assignments
     assert assessment.bound.object.text == "Beacon, an AI service for local clinics"

@@ -61,7 +61,12 @@ def derive_direct_source_event(
         return None
     dependents = direct_dependents(head, tokens)
     if (
-        sum(token.dependency_relation == "nsubj" for token in dependents) != 1
+        sum(
+            token.dependency_relation == "nsubj" and token.part_of_speech == "PROPN"
+            for token in dependents
+        )
+        != 1
+        or sum(token.dependency_relation == "nsubj" for token in dependents) != 1
         or sum(token.dependency_relation == "obj" for token in dependents) != 1
         or any(
             token.dependency_relation not in {"nsubj", "obj", "obl", "punct"}

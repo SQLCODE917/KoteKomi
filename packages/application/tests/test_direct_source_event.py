@@ -143,3 +143,20 @@ def test_embedded_action_is_not_a_realized_main_clause() -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize(("name", "pos"), [("judge", "NOUN"), ("CEO", "NOUN"), ("She", "PRON")])
+def test_common_role_or_pronoun_is_not_named_subject_authority(name: str, pos: str) -> None:
+    assert (
+        _derive(
+            (
+                (name, name.casefold(), pos, "nsubj", 2),
+                ("opened", "open", "VERB", "root", None),
+                ("the", "the", "DET", "det", 4),
+                ("depot", "depot", "NOUN", "obj", 2),
+                (".", ".", "PUNCT", "punct", 2),
+            ),
+            "opened",
+        )
+        is None
+    )

@@ -9,6 +9,8 @@ from enum import StrEnum
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
     DiscourseRole,
+    MentionCandidate,
+    MentionInterpretation,
     Referentiality,
 )
 
@@ -38,6 +40,30 @@ class InterpretedSourceMention:
     referentiality: Referentiality
     contextual_kind: ContextualKind
     discourse_role: DiscourseRole
+
+
+def interpreted_source_mentions(
+    candidates: tuple[MentionCandidate, ...],
+    interpretations: tuple[MentionInterpretation, ...],
+) -> tuple[InterpretedSourceMention, ...]:
+    """One source-name interpretation per exact candidate; ambiguity remains unavailable."""
+    by_candidate: dict[str, list[MentionInterpretation]] = {}
+    for interpretation in interpretations:
+        by_candidate.setdefault(interpretation.candidate_id, []).append(interpretation)
+    return tuple(
+        InterpretedSourceMention(
+            candidate_id=candidate.id,
+            source_segment_id=candidate.source_segment_id,
+            start=candidate.start,
+            end=candidate.end,
+            text=candidate.text,
+            referentiality=records[0].referentiality,
+            contextual_kind=records[0].contextual_kind,
+            discourse_role=records[0].discourse_role,
+        )
+        for candidate in candidates
+        if len(records := by_candidate.get(candidate.id, [])) == 1
+    )
 
 
 @dataclass(frozen=True)
