@@ -41,6 +41,14 @@ role's existing reference decisions. A parser sentence window is geometry,
 not complete semantic scope: keep the entire Source and trace, and leave
 current admission, attribution, qualification and publication gates unchanged.
 
+A provider-neutral PredicateArgumentReceipt retains the exact HP-4 parent and
+linguistic trace, model fingerprint, raw adapter result digest, token intervals,
+and projected ranges in HP-6's existing ExtractionStageTrace. Cold inspection
+reprojects the retained candidate evidence and refuses changed lineage or
+geometry. Complete candidate geometry is not a supported Proposition; missing
+predicates or arguments remain held. Scope and identity are still qualified
+through the existing owners before any pending Assertion can be composed.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in
