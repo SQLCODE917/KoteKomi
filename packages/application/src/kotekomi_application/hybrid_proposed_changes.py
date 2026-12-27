@@ -59,6 +59,7 @@ from kotekomi_application.hybrid_event_semantics import (
     canonical_hybrid_event_semantics_preview_bytes,
 )
 from kotekomi_application.hybrid_event_semantics_preview import (
+    DirectSupportReplayLedger,
     HybridEventSemanticsArchive,
     hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
@@ -78,6 +79,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
@@ -288,6 +290,7 @@ class _Lineage:
     document_id: str
     evidence_by_id: dict[str, EvidenceTarget]
     attempts_by_id: dict[str, EvidenceValidationAttempt]
+    specialist_proof_by_event: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -427,8 +430,30 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
             if assertion_change is not None:
                 additional = (assertion_change,)
                 planned_by_id[assertion_change.id] = assertion_change
-                source_trace_ids = tuple(sorted({trigger.trace_id, direct.linguistic_trace_id}))
-                model_run_ids = tuple(sorted({trigger.model_run_id, direct.model_run_id}))
+                source_trace_ids = tuple(
+                    sorted(
+                        {
+                            trigger.trace_id,
+                            direct.linguistic_trace_id,
+                            *(
+                                x
+                                for x in (
+                                    direct.predicate_argument_trace_id,
+                                    direct.presentation_trace_id,
+                                )
+                                if x is not None
+                            ),
+                        }
+                    )
+                )
+                presentation_runs = {
+                    t.execution_record_ids[1]
+                    for t in preview.traces
+                    if t.id == direct.presentation_trace_id
+                }
+                model_run_ids = tuple(
+                    sorted({trigger.model_run_id, direct.model_run_id, *presentation_runs})
+                )
         proposal_ids = tuple(
             sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
         )
@@ -845,7 +870,77 @@ def _load_lineage(
         document_id=document.id,
         evidence_by_id=evidence_by_id,
         attempts_by_id=attempts_by_id,
+        specialist_proof_by_event={
+            assessment.source_grounded_event_id: specialist_semantic_proof_sha256(
+                assessment, preview, ledger
+            )
+            for assessment in preview.direct_assessments
+            if assessment.predicate_argument_trace_id is not None
+            and assessment.decision.disposition is PropositionDisposition.SUPPORTED
+        },
     )
+
+
+def specialist_semantic_proof_sha256(
+    assessment: DirectEventAssessment,
+    preview: HybridEventSemanticsPreview,
+    ledger: HybridProposalLedger,
+) -> str:
+    """Digest semantic evidence from the already cold-verified specialist assessment.
+
+    Only execution wrappers are omitted. Geometry, source, the exact model input/output,
+    pinned resources, reference decisions and semantic support remain significant.
+    The immutable source/model/trace records remain the evidence owner.
+    """
+    if not isinstance(ledger, DirectSupportReplayLedger):
+        raise ValueError("Specialist proof requires its verified execution ledger.")
+    traces = {trace.id: trace for trace in preview.traces}
+    receipt_trace = traces.get(assessment.predicate_argument_trace_id or "")
+    presentation = traces.get(assessment.presentation_trace_id or "")
+    if receipt_trace is None or presentation is None or len(presentation.execution_record_ids) != 2:
+        raise ValueError("Specialist proof requires its role and presentation traces.")
+    receipt = PredicateArgumentReceipt.model_validate_json(
+        _canonical_json(receipt_trace.output["receipt"])
+    )
+
+    def execution(task_id: str, run_id: str) -> dict[str, JsonValue]:
+        task, run = ledger.get_extraction_task(task_id), ledger.get_model_run(run_id)
+        if task is None or run is None or run.extraction_task_id != task.id:
+            raise ValueError("Specialist proof execution records are missing.")
+        return {
+            "local_input": task.context_manifest_payload.get("task_local_input_digest"),
+            "rendered_input": task.context_manifest_payload.get("rendered_input_digest"),
+            "formatted_input": run.input_admission.formatted_input_digest
+            if run.input_admission
+            else None,
+            "model_identity": run.model_identity,
+            "runtime_identity": run.runtime_identity,
+            "tokenizer_id": run.tokenizer_id,
+            "prompt_digest": run.prompt_digest,
+            "schema_digest": run.schema_digest,
+            "execution_spec_digest": run.execution_spec_digest,
+            "generation_parameters": run.generation_parameters,
+            "output_digest": run.output_digest,
+        }
+
+    nli = assessment.nli_observation
+    if nli is None:
+        raise ValueError("Specialist proof requires its independent NLI observation.")
+    value: dict[str, JsonValue] = {
+        "schema_version": "specialist_direct_semantic_proof_v1",
+        "receipt": receipt.model_dump(
+            mode="json",
+            exclude={"parent_preview_id", "parent_preview_sha256", "linguistic_trace_id"},
+        ),
+        "bound": assessment.bound.model_dump(mode="json"),
+        "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+        "presentation": execution(*presentation.execution_record_ids),
+        "support": execution(assessment.extraction_task_id, assessment.model_run_id),
+        "nli": nli.model_dump(
+            mode="json", exclude={"id", "proposition_id", "elapsed_milliseconds"}
+        ),
+    }
+    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
 
 
 def _build_source_grounded_event_change(
@@ -968,6 +1063,11 @@ def _direct_event_assertion_change(
         source_ids=(lineage.source_id,),
         evidence_target_ids=(target.id,),
     )
+    presentation_execution = tuple(
+        trace.execution_record_ids
+        for trace in lineage.preview.traces
+        if trace.id == assessment.presentation_trace_id
+    )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
         source_id=lineage.source_id,
@@ -994,8 +1094,26 @@ def _direct_event_assertion_change(
                 "linguistic_trace_id": assessment.linguistic_trace_id,
                 "source_segment_id": event.source_segment_id,
                 "subject_candidate_id": candidate_id,
-                "model_run_ids": [assessment.model_run_id],
-                "extraction_task_ids": [assessment.extraction_task_id],
+                "model_run_ids": [
+                    assessment.model_run_id,
+                    *(ids[1] for ids in presentation_execution),
+                ],
+                "extraction_task_ids": [
+                    assessment.extraction_task_id,
+                    *(ids[0] for ids in presentation_execution),
+                ],
+                **(
+                    {
+                        "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
+                        "presentation_trace_id": assessment.presentation_trace_id,
+                        "specialist_semantic_proof_sha256": lineage.specialist_proof_by_event[
+                            assessment.source_grounded_event_id
+                        ],
+                        "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+                    }
+                    if assessment.predicate_argument_trace_id is not None
+                    else {}
+                ),
             },
         },
     )

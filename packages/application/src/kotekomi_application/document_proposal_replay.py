@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from datetime import datetime
 from typing import Protocol
@@ -62,11 +63,28 @@ def _canonical(value: JsonValue) -> str:
 
 
 def _source_lineage(value: JsonValue) -> JsonValue:
-    return (
-        {k: v for k, v in value.items() if k not in _LINEAGE_WRAPPERS}
-        if isinstance(value, dict)
-        else value
-    )
+    if not isinstance(value, dict):
+        return value
+    wrappers = _LINEAGE_WRAPPERS
+    # Only the two known specialist execution wrappers become non-semantic
+    # when HP7 retained its cold-verified proof digest. All other lineage and
+    # reference decisions, including previously unrecognized evidence, stay.
+    proof = value.get("specialist_semantic_proof_sha256")
+    role_trace = value.get("predicate_argument_trace_id")
+    presentation_trace = value.get("presentation_trace_id")
+    references = value.get("role_reference_decision_ids")
+    if (
+        isinstance(proof, str)
+        and re.fullmatch(r"[a-f0-9]{64}", proof)
+        and isinstance(role_trace, str)
+        and re.fullmatch(r"xst_[a-f0-9]{24}", role_trace)
+        and isinstance(presentation_trace, str)
+        and re.fullmatch(r"xst_[a-f0-9]{24}", presentation_trace)
+        and isinstance(references, list)
+        and all(isinstance(reference, str) for reference in references)
+    ):
+        wrappers = wrappers | {"predicate_argument_trace_id", "presentation_trace_id"}
+    return {k: v for k, v in value.items() if k not in wrappers}
 
 
 def exact_document_proposal_key(change: ProposedChange) -> str | None:
