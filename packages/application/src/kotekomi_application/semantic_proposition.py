@@ -11,6 +11,8 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.source_ranges import SourceRange
+
 
 class PropositionKind(StrEnum):
     EVENT = "event"
@@ -82,6 +84,46 @@ class NaturalLanguageInferencePort(Protocol):
     def classify(
         self, request: NaturalLanguageInferenceInput
     ) -> NaturalLanguageInferenceExecution: ...
+
+
+class DirectSourceEvent(BaseModel):
+    """One exact Source argument packet; no identity or review decisions."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    subject: SourceRange
+    subject_name: SourceRange
+    predicate: SourceRange
+    predicate_label: Annotated[str, Field(min_length=1)]
+    object: SourceRange
+    time: SourceRange | None = None
+    statement: SourceRange
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> Self:
+        def contains(outer: SourceRange, inner: SourceRange) -> bool:
+            return (
+                outer.start <= inner.start < inner.end <= outer.end
+                and outer.text[inner.start - outer.start : inner.end - outer.start] == inner.text
+            )
+
+        parts = sorted(
+            (self.subject, self.predicate, self.object, *((self.time,) if self.time else ())),
+            key=lambda r: r.start,
+        )
+        if (
+            not contains(self.subject, self.subject_name)
+            or not all(contains(self.statement, part) for part in parts)
+            or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
+            or self.statement.start != parts[0].start
+            or self.statement.end != parts[-1].end
+            or not self.subject.end
+            <= self.predicate.start
+            < self.predicate.end
+            <= self.object.start
+        ):
+            raise ValueError("Direct Source Event ranges disagree.")
+        return self
 
 
 class CompleteProposition(BaseModel):

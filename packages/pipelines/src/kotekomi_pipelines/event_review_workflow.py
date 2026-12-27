@@ -27,7 +27,6 @@ from kotekomi_application import (
     EventReviewPacket,
     ObjectComplementUnsupported,
     ReviewCandidateIdentity,
-    SourceGroundedSelectionResult,
     SourceRange,
     TriggerTimeUnsupported,
     assertion_inputs_from_review,
@@ -52,6 +51,9 @@ from kotekomi_application.decontextualization_composition import (
     derive_object_title_option,
     derive_unrepresented_governed_actions,
     signing_title_trigger,
+)
+from kotekomi_application.document_entity_reconciliation import (
+    validate_reconciled_direct_event_assertion,
 )
 from kotekomi_application.event_construction_review import (
     RECORD_EVENT_CONSTRUCTION_REVIEW,
@@ -121,6 +123,7 @@ from kotekomi_application.quoted_subject_review import (
 )
 from kotekomi_application.recipient_roles import RecipientArguments
 from kotekomi_application.source_grounded_events import derive_event_scope_prerequisite
+from kotekomi_application.source_grounded_selection import role_boundary_ranges
 from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import TriggerArguments, derive_trigger_arguments
@@ -177,19 +180,6 @@ class _EventReviewContext:
     def argument_span(self) -> tuple[int, int]:
         head = self.nominal_action.verb if self.nominal_action else self.event.trigger_span
         return head.start, head.end
-
-
-def role_boundary_ranges(
-    selection: SourceGroundedSelectionResult, source_text: str
-) -> dict[DecontextualizationRoleKind, SourceRange]:
-    """Bind each realized role's complete selected boundary to Source."""
-    ranges: dict[DecontextualizationRoleKind, SourceRange] = {}
-    for role in selection.realized_roles:
-        if role.conjuncts:
-            start = min(conjunct.canonical_boundary.start for conjunct in role.conjuncts)
-            end = max(conjunct.canonical_boundary.end for conjunct in role.conjuncts)
-            ranges[role.role] = SourceRange(start=start, end=end, text=source_text[start:end])
-    return ranges
 
 
 def _paragraph_event(
@@ -1502,7 +1492,9 @@ def validate_event_proposal_acceptance(
             return
         if proposal.proposed_json.get("record_type") != "Assertion":
             return
-        validate_standing_fact_publication(proposal, repository, LocalArchiveStore(archive_path))
+        archive = LocalArchiveStore(archive_path)
+        validate_reconciled_direct_event_assertion(proposal, repository, archive)
+        validate_standing_fact_publication(proposal, repository, archive)
         links = proposal.proposed_json.get("evidence_links")
         if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
             return

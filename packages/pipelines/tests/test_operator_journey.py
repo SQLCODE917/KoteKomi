@@ -908,7 +908,7 @@ def test_role_boundaries_use_the_complete_selected_span() -> None:
         SourceGroundedSelectionStatus,
         SourceRange,
     )
-    from kotekomi_pipelines.event_review_workflow import role_boundary_ranges
+    from kotekomi_application.source_grounded_selection import role_boundary_ranges
 
     selection = SourceGroundedSelectionResult.model_construct(
         event_id="sge_multitoken",

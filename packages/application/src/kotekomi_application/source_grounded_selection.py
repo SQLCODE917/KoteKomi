@@ -700,3 +700,16 @@ def select_source_grounded_constituents(
         ),
         realized_roles=tuple(realized_roles),
     )
+
+
+def role_boundary_ranges(
+    selection: SourceGroundedSelectionResult, source_text: str
+) -> dict[DecontextualizationRoleKind, SourceRange]:
+    """Bind each realized role's complete selected boundary to Source."""
+    ranges: dict[DecontextualizationRoleKind, SourceRange] = {}
+    for role in selection.realized_roles:
+        if role.conjuncts:
+            start = min(conjunct.canonical_boundary.start for conjunct in role.conjuncts)
+            end = max(conjunct.canonical_boundary.end for conjunct in role.conjuncts)
+            ranges[role.role] = SourceRange(start=start, end=end, text=source_text[start:end])
+    return ranges

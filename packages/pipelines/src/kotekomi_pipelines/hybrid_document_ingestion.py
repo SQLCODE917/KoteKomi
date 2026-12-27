@@ -889,6 +889,7 @@ def _run_paragraph(
                 profile,
                 generation,
                 governed_enrichment_requested=False,
+                direct_source_assertions_requested=True,
             ),
             ledger=ledger,
             archive=archive,

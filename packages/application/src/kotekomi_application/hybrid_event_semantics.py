@@ -23,12 +23,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
+    DirectSourceEvent,
     NliObservation,
     PropositionDecision,
+    PropositionKind,
+    build_proposition_decision,
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v6"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v7"
+HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
 HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID = "hybrid_event_frame_selection_text_v1"
@@ -477,7 +481,7 @@ class SemanticSupportJudgment(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     id: Annotated[str, Field(pattern=r"^spj_[a-f0-9]{24}$")]
-    statement_id: Annotated[str, Field(pattern=r"^sst_[a-f0-9]{24}$")]
+    statement_id: Annotated[str, Field(pattern=r"^(?:sst|cpr)_[a-f0-9]{24}$")]
     evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
     outcome: SupportOutcome
     reason: Annotated[str, Field(min_length=1)]
@@ -498,6 +502,66 @@ class SemanticSupportJudgment(BaseModel):
         )
         if self.id != expected:
             raise ValueError("SemanticSupportJudgment ID does not match its contents.")
+        return self
+
+
+class DirectEventAssessment(BaseModel):
+    """One direct source proposition and the exact fallible support observations."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    source_grounded_event_id: Annotated[str, Field(pattern=r"^sge_[a-f0-9]{24}$")]
+    subject_candidate_id: Annotated[str, Field(pattern=r"^mnc_[a-f0-9]{24}$")]
+    linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
+    source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
+    bound: DirectSourceEvent
+    proposition: CompleteProposition
+    extraction_task_id: Annotated[str, Field(min_length=1)]
+    model_run_id: Annotated[str, Field(min_length=1)]
+    support_judgment: SemanticSupportJudgment | None = None
+    nli_observation: NliObservation | None = None
+    decision: PropositionDecision
+
+    @model_validator(mode="after")
+    def validate_assessment(self) -> Self:
+        p = self.proposition
+        j = self.support_judgment
+        n = self.nli_observation
+        if (
+            p.kind is not PropositionKind.EVENT
+            or p.subject_record_id != self.source_grounded_event_id
+            or p.text != self.bound.statement.text
+            or (
+                j is not None
+                and (
+                    j.statement_id != p.id
+                    or j.evidence_target_id != p.evidence_target_id
+                    or j.extraction_task_id != self.extraction_task_id
+                    or j.model_run_id != self.model_run_id
+                )
+            )
+            or (
+                n is not None
+                and (
+                    n.proposition_id != p.id
+                    or n.premise_sha256 != self.source_text_sha256
+                    or n.hypothesis_sha256 != hashlib.sha256(p.text.encode()).hexdigest()
+                )
+            )
+            or self.decision
+            != build_proposition_decision(
+                proposition_id=p.id,
+                qwen_judgment_id=j.id if j else None,
+                nli_observation=n,
+                qwen_directly_supported=(
+                    j.outcome is SupportOutcome.DIRECTLY_SUPPORTED if j else None
+                ),
+                entailment_threshold=HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD,
+            )
+        ):
+            raise ValueError(
+                "Direct Event assessment does not describe the same complete Source proposition."
+            )
         return self
 
 
@@ -528,6 +592,9 @@ class HybridEventSemanticsPreview(BaseModel):
     support_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     source_grounded_events: tuple[SourceGroundedEventDraft, ...] = ()
     governed_enrichment_requested: bool = True
+    direct_assessments: tuple[DirectEventAssessment, ...] = Field(
+        default=(), exclude_if=lambda values: not values
+    )
     event_type_assignments: tuple[EventTypeAssignment, ...] = ()
     semantic_events: tuple[EventSemanticDraft, ...] = ()
     targets: tuple[EventArgumentTargetDraft, ...] = ()
@@ -589,6 +656,23 @@ class HybridEventSemanticsPreview(BaseModel):
         if any(item.event_subject_id not in source_subject_ids for item in self.semantic_events):
             raise ValueError("Governed Event enrichment lacks one source-grounded Event.")
         source_event_ids = {item.id for item in self.source_grounded_events}
+        direct_ids = tuple(item.source_grounded_event_id for item in self.direct_assessments)
+        if len(set(direct_ids)) != len(direct_ids):
+            raise ValueError("HP-6 repeats one direct Event assessment.")
+        source_events = {item.id: item for item in self.source_grounded_events}
+        for item in self.direct_assessments:
+            event = source_events.get(item.source_grounded_event_id)
+            if (
+                event is None
+                or event.scope_prerequisite is not None
+                or item.source_text_sha256 != event.source_text_sha256
+                or item.proposition.evidence_target_id != event.mention.support_evidence_target_id
+                or item.extraction_task_id not in self.extraction_task_ids
+                or item.model_run_id not in self.model_run_ids
+            ):
+                raise ValueError(
+                    "Direct Event assessment is not bound to the retained Event and execution."
+                )
         assigned_source_event_ids = {
             item.source_grounded_event_id for item in self.event_type_assignments
         }
@@ -632,6 +716,7 @@ class HybridEventSemanticsPreview(BaseModel):
         if self.terminal_status is HybridEventSemanticsStatus.BLOCKED:
             if (
                 self.semantic_events
+                or self.direct_assessments
                 or self.source_grounded_events
                 or self.event_type_assignments
                 or self.targets
@@ -1408,6 +1493,12 @@ def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanti
         payload[name] = [
             item.model_dump(mode="json") for item in cast(tuple[BaseModel, ...], payload[name])
         ]
+    if direct := payload.get("direct_assessments"):
+        payload["direct_assessments"] = [
+            item.model_dump(mode="json") for item in cast(tuple[DirectEventAssessment, ...], direct)
+        ]
+    else:
+        payload.pop("direct_assessments", None)
     normalized = cast(dict[str, JsonValue], _json_copy(payload))
     normalized["id"] = _preview_id(normalized)
     return HybridEventSemanticsPreview.model_validate_json(_canonical_json(normalized))

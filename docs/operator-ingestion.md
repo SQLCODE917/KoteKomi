@@ -73,6 +73,20 @@ uv run kotekomi-live-replay --config <kotekomi.toml> --source <source-file> \
 Add `--plain` for ANSI-free output. Without a terminal, the command selects plain output.
 `--paragraph <n>` selects the displayed paragraph by its one-based ordinal.
 Fresh ingestion processes the whole Source.
+
+Ordinary ingestion also attempts a narrow direct Source Event admission.
+One exact realized regular-past main-clause Event with a complete source-bound subject,
+predicate, object and any explicit time can propose an Assertion after the existing
+complete-proposition support and NLI checks. The subject must resolve to an eligible exact
+named candidate. The pending Assertion uses the existing document reconciliation.
+Ambiguous identities, missing content, modal, quoted, subordinate and unsupported qualifier
+constructions remain reviewable holds; no Event or Assertion is accepted automatically.
+This does not enable the optional governed frame classification.
+
+For a bounded replay of one retained HP-4 Preview, the existing semantic command offers
+`extraction build-event-semantics --preview-id <htp_...> --direct-source-assertions`.
+It uses the same direct admission and may request local model inference. A standalone
+preview or HP-7 submission is not a new whole-Document ingestion.
 `--delay <seconds>` sets the pause between stored phase results.
 
 All three interfaces persist the same semantic outcome: extraction, the coverage report,

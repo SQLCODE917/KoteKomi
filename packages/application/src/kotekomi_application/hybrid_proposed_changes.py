@@ -11,10 +11,15 @@ from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
+    AssertionType,
+    AttributionBasis,
     Document,
     DocumentNode,
     DocumentRepresentationBundle,
+    EpistemicScope,
     Event,
+    EvidenceNecessity,
+    EvidencePolarity,
     EvidenceTarget,
     EvidenceValidationAttempt,
     Organization,
@@ -23,6 +28,7 @@ from kotekomi_domain import (
     ProvenanceActivity,
     ReviewStatus,
     Source,
+    SourceAuthority,
     TextView,
 )
 from kotekomi_domain.models import JsonValue
@@ -47,12 +53,14 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
+    DirectEventAssessment,
     HybridEventSemanticsPreview,
     SourceGroundedEventDraft,
     canonical_hybrid_event_semantics_preview_bytes,
 )
 from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
+    hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
 )
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
@@ -64,13 +72,13 @@ from kotekomi_application.hybrid_mention_interpretation import (
     DiscourseRole,
     HybridExtractionPreview,
     MentionCandidate,
-    MentionInterpretation,
     Referentiality,
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
     load_event_mention_evidence,
@@ -79,6 +87,7 @@ from kotekomi_application.source_grounded_events import (
 from kotekomi_application.source_name_admission import (
     InterpretedSourceMention,
     evaluate_source_name_admission,
+    interpreted_source_mentions,
 )
 
 HYBRID_PROPOSAL_POLICY_ID = "hybrid_proposed_change_v2"
@@ -276,6 +285,7 @@ class _Lineage:
     source_id: str
     document_id: str
     evidence_by_id: dict[str, EvidenceTarget]
+    attempts_by_id: dict[str, EvidenceValidationAttempt]
 
 
 @dataclass(frozen=True)
@@ -353,6 +363,7 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
     decisions: list[ProposalAdmissionDecision] = []
     traces: list[ExtractionStageTrace] = []
     trigger_by_id = {item.id: item for item in lineage.triggers.triggers}
+    direct_by_event = {item.source_grounded_event_id: item for item in preview.direct_assessments}
     source_names = _source_name_context(lineage)
     selected_candidate_ids = set(
         effective_mention_candidate_ids(
@@ -397,9 +408,28 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                 if item.event_subject_id == source_event.event_subject_id
             )
         )
-        proposal_ids = tuple(sorted((event_change.id, *(item.id for item in entity_changes))))
+        additional: tuple[PlannedProposedChange, ...] = ()
+        direct = direct_by_event.get(source_event.id)
         source_trace_ids = (trigger.trace_id,)
         model_run_ids = (trigger.model_run_id,)
+        if direct is not None:
+            assertion_change = _direct_event_assertion_change(
+                lineage=lineage,
+                assessment=direct,
+                source_names=source_names,
+                selected_candidate_ids=selected_candidate_ids,
+                typed_candidates=typed_candidates,
+                entity_changes=entity_changes,
+                provenance_activity_id=provenance_id,
+            )
+            if assertion_change is not None:
+                additional = (assertion_change,)
+                planned_by_id[assertion_change.id] = assertion_change
+                source_trace_ids = tuple(sorted({trigger.trace_id, direct.linguistic_trace_id}))
+                model_run_ids = tuple(sorted({trigger.model_run_id, direct.model_run_id}))
+        proposal_ids = tuple(
+            sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
+        )
         decision = ProposalAdmissionDecision(
             id=_decision_id(
                 source_event=source_event,
@@ -439,7 +469,7 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                     "decision": cast(JsonValue, decision.model_dump(mode="json")),
                     "proposed_changes": [
                         cast(JsonValue, item.model_dump(mode="json"))
-                        for item in (event_change, *entity_changes)
+                        for item in (event_change, *entity_changes, *additional)
                     ],
                 },
                 status=ExtractionStageStatus.COMPLETED,
@@ -790,13 +820,13 @@ def _load_lineage(
         if target is None:
             raise ValueError("HP-7 evidence target is missing.")
         evidence_by_id[target.id] = target
-    attempted_target_ids: set[str] = set()
+    attempts_by_id: dict[str, EvidenceValidationAttempt] = {}
     for attempt_id in preview.evidence_validation_attempt_ids:
         attempt = ledger.get_evidence_validation_attempt(attempt_id)
         if attempt is None:
             raise ValueError("HP-7 evidence validation attempt is missing.")
-        attempted_target_ids.add(attempt.evidence_target_id)
-    if not attempted_target_ids.issuperset(evidence_by_id):
+        attempts_by_id[attempt.id] = attempt
+    if not {item.evidence_target_id for item in attempts_by_id.values()}.issuperset(evidence_by_id):
         raise ValueError("HP-7 evidence validation coverage is incomplete.")
     return _Lineage(
         preview=preview,
@@ -807,6 +837,7 @@ def _load_lineage(
         source_id=source.id,
         document_id=document.id,
         evidence_by_id=evidence_by_id,
+        attempts_by_id=attempts_by_id,
     )
 
 
@@ -862,6 +893,102 @@ def _build_source_grounded_event_change(
                 ),
                 "model_run_ids": [trigger.model_run_id],
                 "source_trace_ids": [trigger.trace_id],
+            },
+        },
+    )
+
+
+def _direct_event_assertion_change(
+    *,
+    lineage: _Lineage,
+    assessment: DirectEventAssessment,
+    source_names: _SourceNameContext,
+    selected_candidate_ids: set[str],
+    typed_candidates: dict[str, _TypedTarget | None],
+    entity_changes: tuple[PlannedProposedChange, ...],
+    provenance_activity_id: str,
+) -> PlannedProposedChange | None:
+    """Admit a supported direct proposition against the same planned named identity."""
+    if assessment.decision.disposition is not PropositionDisposition.SUPPORTED:
+        return None
+    candidate_id = assessment.subject_candidate_id
+    candidate = source_names.candidates_by_id.get(candidate_id)
+    bound = assessment.bound
+    event = next(
+        item
+        for item in lineage.preview.source_grounded_events
+        if item.id == assessment.source_grounded_event_id
+    )
+    if (
+        candidate is None
+        or candidate_id not in selected_candidate_ids
+        or candidate.source_segment_id != event.source_segment_id
+        or candidate.source_text_sha256 != assessment.source_text_sha256
+        or (candidate.start, candidate.end, candidate.text)
+        != (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
+    ):
+        raise ValueError("Direct Event subject does not match its retained named occurrence.")
+    subject = typed_candidates[candidate_id]
+    if subject is None or not subject.matches_canonical_spelling:
+        return None
+    if not any(
+        change.proposed_json.get("stable_label") == subject.record_id for change in entity_changes
+    ):
+        return None
+    target = lineage.evidence_by_id[assessment.proposition.evidence_target_id]
+    attempt = lineage.attempts_by_id[hybrid_event_evidence_attempt_id(target.id)]
+    qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
+    if bound.time is not None:
+        qualifiers["time"] = bound.time.text
+    assertion = ProposedAssertion(
+        id=_id(
+            "ast",
+            lineage.preview.representation_id,
+            subject.record_id,
+            bound.predicate_label,
+            bound.object.text,
+            _canonical_json(qualifiers),
+            target.id,
+        ),
+        assertion_type=AssertionType.SOURCE_CLAIM,
+        epistemic_scope=EpistemicScope.SOURCE_REPORT,
+        subject_entity_id=subject.record_id,
+        relation_label=bound.predicate_label,
+        object_value=bound.object.text,
+        source_authority=SourceAuthority.UNKNOWN,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+        qualifiers=qualifiers,
+        source_ids=(lineage.source_id,),
+        evidence_target_ids=(target.id,),
+    )
+    return _planned_change(
+        provenance_activity_id=provenance_activity_id,
+        source_id=lineage.source_id,
+        document_id=lineage.document_id,
+        proposed_json={
+            "record_type": "Assertion",
+            "stable_label": assertion.id,
+            "record": cast(
+                dict[str, JsonValue], assertion.model_dump(mode="json", exclude_none=True)
+            ),
+            "evidence_links": [
+                {
+                    "evidence_target_id": target.id,
+                    "validation_attempt_id": attempt.id,
+                    "role": "direct_support",
+                    "polarity": EvidencePolarity.SUPPORTS.value,
+                    "necessity": EvidenceNecessity.REQUIRED.value,
+                }
+            ],
+            "hybrid_lineage": {
+                "hp6_preview_id": lineage.preview.id,
+                "source_grounded_event_id": event.id,
+                "direct_event_complete_proposition_id": assessment.proposition.id,
+                "linguistic_trace_id": assessment.linguistic_trace_id,
+                "source_segment_id": event.source_segment_id,
+                "subject_candidate_id": candidate_id,
+                "model_run_ids": [assessment.model_run_id],
+                "extraction_task_ids": [assessment.extraction_task_id],
             },
         },
     )
@@ -1051,30 +1178,13 @@ def _source_name_context(lineage: _Lineage) -> _SourceNameContext:
         for item in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
     }
     candidates_by_id = {item.id: item for item in lineage.mentions.candidates}
-    interpretations_by_candidate_id: dict[str, list[MentionInterpretation]] = {}
-    for interpretation in lineage.mentions.interpretations:
-        interpretations_by_candidate_id.setdefault(interpretation.candidate_id, []).append(
-            interpretation
-        )
     mentions_by_candidate_id: dict[str, InterpretedSourceMention] = {}
     mentions_by_segment_id: dict[str, list[InterpretedSourceMention]] = {}
-    for candidate in lineage.mentions.candidates:
-        interpretations = interpretations_by_candidate_id.get(candidate.id, [])
-        if len(interpretations) != 1:
-            continue
-        interpretation = interpretations[0]
-        interpreted = InterpretedSourceMention(
-            candidate_id=candidate.id,
-            source_segment_id=candidate.source_segment_id,
-            start=candidate.start,
-            end=candidate.end,
-            text=candidate.text,
-            referentiality=interpretation.referentiality,
-            contextual_kind=interpretation.contextual_kind,
-            discourse_role=interpretation.discourse_role,
-        )
-        mentions_by_candidate_id[candidate.id] = interpreted
-        mentions_by_segment_id.setdefault(candidate.source_segment_id, []).append(interpreted)
+    for interpreted in interpreted_source_mentions(
+        lineage.mentions.candidates, lineage.mentions.interpretations
+    ):
+        mentions_by_candidate_id[interpreted.candidate_id] = interpreted
+        mentions_by_segment_id.setdefault(interpreted.source_segment_id, []).append(interpreted)
     support_by_segment_id: dict[str, EvidenceTarget] = {}
     for source_event in lineage.preview.source_grounded_events:
         support = lineage.evidence_by_id[source_event.mention.support_evidence_target_id]
