@@ -177,6 +177,7 @@ from kotekomi_application.semantic_proposition import (
     render_bound_event_proposition,
 )
 from kotekomi_application.semantic_references import (
+    CoreferenceAntecedentCandidate,
     SemanticReferenceReason,
     SemanticReferenceStatus,
 )
@@ -2856,6 +2857,14 @@ def _direct_source_candidate(
     return _DirectCandidate(bound, named.id, trace_id) if named is not None else None
 
 
+def _reference_source_mention(
+    antecedent: CoreferenceAntecedentCandidate, candidates: dict[str, MentionCandidate]
+) -> MentionCandidate | None:
+    """A source-only antecedent is not a named entity occurrence."""
+    source_candidate_id = antecedent.source_candidate_id
+    return candidates.get(source_candidate_id) if source_candidate_id is not None else None
+
+
 def _reference_bound_event(
     context: _SourceContext,
     segment: _SegmentContext,
@@ -2948,7 +2957,7 @@ def _reference_bound_event(
             != (origin.representation_id, context.parent.paragraph_node_id, origin.text_view_id)
         ):
             return None
-        name = context.candidates.get(antecedent_option.source_candidate_id)
+        name = _reference_source_mention(antecedent_option, context.candidates)
         if name is None:
             return None
         source = context.segments[name.source_segment_id]

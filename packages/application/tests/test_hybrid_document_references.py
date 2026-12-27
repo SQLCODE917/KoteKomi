@@ -44,6 +44,9 @@ from kotekomi_application.hybrid_entity_grounding import (
     EntityGroundingEligibilityStatus,
     evaluate_entity_grounding_eligibility,
 )
+from kotekomi_application.hybrid_event_semantics_preview import (
+    _reference_source_mention,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
     build_mention_interpretation,
@@ -360,6 +363,14 @@ def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity() -> 
     assert source_span.span.text == antecedent
     assert source_span.specialist_target_span_id is not None
     assert not any(x.text == antecedent for x in parent.candidates)
+    # HP6 may follow only a genuine HP1 mention into its named-identity
+    # checks; a resolved source-only reference cannot donate an Actor ID.
+    mentions = {x.id: x for x in parent.candidates}
+    assert _reference_source_mention(source_span, mentions) is None
+    upstream = next(
+        x for x in observation.antecedent_candidates if x.source_candidate_id is not None
+    )
+    assert _reference_source_mention(upstream, mentions) in parent.candidates
     encoded = canonical_hybrid_reference_preview_bytes(preview)
     assert hybrid_reference_preview_from_bytes(encoded) == preview
     eligibility = evaluate_entity_grounding_eligibility(parent, preview)
