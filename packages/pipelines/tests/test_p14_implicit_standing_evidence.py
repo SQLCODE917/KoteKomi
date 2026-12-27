@@ -36,7 +36,7 @@ from kotekomi_application.semantic_references import (
     CoreferenceSpanProposal,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import ProposedAssertion, ReviewStatus
+from kotekomi_domain import ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
@@ -53,7 +53,6 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     ChosenAnalyzer,
     dependency_analysis,
     install_ingestion_analysis_fixtures,
-    named_mentions,
     write_fixture_ingestion_config,
 )
 from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
@@ -90,13 +89,37 @@ class AppositionAnalyzer(ChosenAnalyzer):
 
 
 def _install_apposition_source(
-    monkeypatch: pytest.MonkeyPatch, source: str, names: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    names: tuple[str, ...],
+    *,
+    kinds: dict[str, str] | None = None,
 ) -> None:
     def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
         return QuotationPdfParser(source)
 
-    def propose(_: _FixtureMentionProposer, proposal: MentionProposalInput) -> MentionProposalBatch:
-        return named_mentions(names, proposal)
+    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
+        return MentionProposalBatch(
+            "fixture:1",
+            "names",
+            "1",
+            (),
+            0,
+            0,
+            tuple(
+                MentionProposal(
+                    segment.label,
+                    name,
+                    segment.exact_text.index(name),
+                    segment.exact_text.index(name) + len(name),
+                    ((kinds or {}).get(name, "organization"),),
+                    0.98,
+                )
+                for segment in request.source_segments
+                for name in names
+                if name in segment.exact_text
+            ),
+        )
 
     monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
@@ -302,7 +325,11 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=("encouraged", "open"), subjects=("Beacon",)
     )
-    _install_apposition_source(monkeypatch, source, ("Beacon", "Riley"))
+    # Earlier occurrences force the ordinary document reconciliation to carry
+    # canonical identities into both separately qualified Standing Facts.
+    _install_apposition_source(
+        monkeypatch, "Beacon met Riley. " + source, ("Beacon", "Riley"), kinds={"Riley": "person"}
+    )
     previous = FixtureModelTaskRuntime.run_model_task
     hypotheses: set[str] = set()
 
@@ -324,7 +351,10 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             and b'Marked verb as a JSON string:\n"associated"' in task.rendered_input
         ):
             return replace(reply, raw_output=b"S")
-        if task.task_type == "hybrid_standing_fact_proposal":
+        if (
+            task.task_type == "hybrid_standing_fact_proposal"
+            and b"associated" in task.rendered_input
+        ):
             # Deliberately overrun the relation into the independently bound object.
             return replace(reply, raw_output=b"fact: c1 | o7-o9 | entity | c2")
         if task.task_type == "hybrid_standing_fact_qualification":
@@ -406,6 +436,60 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             state / "kotekomi.db", state / "archive", ledger
         )
         validate(cls)
+        assoc, association_record = claims["associated with"]
+        rebind = assoc.proposed_json["identity_reconciliation"]
+        assert isinstance(rebind, dict) and rebind["rewritten_record_ids"]
+        parent = next(
+            change
+            for change in plan.proposed_changes
+            if change.id == rebind["parent_proposed_change_id"]
+        )
+        assert parent.proposed_json["stable_label"] != association_record.id
+        validate(assoc)
+        # Reopen the exact pre-HP9 body for the existing standalone lexical
+        # contract; it is a test-only candidate, never saved or accepted.
+        standalone = ProposedChange.model_validate(
+            {
+                **parent.model_dump(mode="python"),
+                "created_at": assoc.created_at,
+                "updated_at": assoc.updated_at,
+            }
+        )
+        validate(standalone)
+        for field in (
+            "source",
+            "parent",
+            "preview",
+            "rebind",
+            "record",
+            "relation",
+            "missing_reconciliation",
+        ):
+            data = json.loads(json.dumps(assoc.proposed_json))
+            altered = assoc
+            if field == "source":
+                altered = assoc.model_copy(update={"source_id": "src_foreign"})
+            elif field == "parent":
+                data["identity_reconciliation"]["parent_proposed_change_id"] = "pcg_" + "0" * 24
+            elif field == "preview":
+                data["identity_reconciliation"]["preview_id"] = "erp_" + "0" * 24
+            elif field == "rebind":
+                data["identity_reconciliation"]["rewritten_record_ids"] = {}
+            elif field == "record":
+                data["record"] = parent.proposed_json["record"]
+            elif field == "relation":
+                data["record"]["relation_label"] = "encouraged"
+            else:
+                del data["identity_reconciliation"]
+            if field != "source":
+                altered = assoc.model_copy(update={"proposed_json": data})
+            with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
+                validate(altered)
+        data = json.loads(json.dumps(standalone.proposed_json))
+        data["record"]["relation_label"] = "encouraged"
+        with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
+            validate(standalone.model_copy(update={"proposed_json": data}))
+        assert not ledger.list_assertions()
         for field in ("source", "proof", "claim", "preview"):
             data = json.loads(json.dumps(cls.proposed_json))
             altered = cls
@@ -528,21 +612,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=verb, subjects=(name,)
     )
-    _install_apposition_source(monkeypatch, source, (name,) if coordinated else (name, "Beacon"))
-    if coordinated:
-
-        def propose(
-            _: _FixtureMentionProposer, request: MentionProposalInput
-        ) -> MentionProposalBatch:
-            batch = named_mentions((name,), request)
-            return replace(
-                batch,
-                proposals=tuple(
-                    replace(proposal, type_hints=("person",)) for proposal in batch.proposals
-                ),
-            )
-
-        monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    _install_apposition_source(
+        monkeypatch,
+        source,
+        (name,) if coordinated else (name, "Beacon"),
+        kinds={name: "person"} if coordinated else None,
+    )
     previous = FixtureModelTaskRuntime.run_model_task
     judgments: list[str] = []
 
@@ -765,29 +840,11 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=("threatened", "terminate")
     )
-    _install_apposition_source(monkeypatch, source, ())
-
-    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
-        proposals = tuple(
-            MentionProposal(
-                seg.label,
-                name,
-                seg.exact_text.index(name),
-                seg.exact_text.index(name) + len(name),
-                ("organization",),
-                0.98,
-            )
-            for seg in request.source_segments
-            for name in (
-                "Riverton Foundation",
-                "Northlake Council",
-                "the council",
-                "its",
-                "the foundation",
-            )
-            if name in seg.exact_text
-        )
-        return MentionProposalBatch("fixture:1", "names", "1", (), 0, 0, proposals)
+    _install_apposition_source(
+        monkeypatch,
+        source,
+        ("Riverton Foundation", "Northlake Council", "the council", "its", "the foundation"),
+    )
 
     def coreference(_: _FixtureCoreference, request: CoreferenceInput) -> CoreferenceExecution:
         names = {
@@ -814,7 +871,6 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
             repr(clusters).encode(),
         )
 
-    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
     monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
     previous = FixtureModelTaskRuntime.run_model_task
     support_inputs: list[str] = []
@@ -956,38 +1012,12 @@ def test_exact_actor_title_roles_survive_normal_ingestion_and_cold_replay(
     analyzer = CapturedParserAnalyzer("actor-role-titles.json")
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb="criticized")
 
-    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
-        return QuotationPdfParser(source)
-
-    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
-        return MentionProposalBatch(
-            "fixture:1",
-            "names",
-            "1",
-            (),
-            0,
-            0,
-            tuple(
-                MentionProposal(
-                    seg.label,
-                    name,
-                    seg.exact_text.index(name),
-                    seg.exact_text.index(name) + len(name),
-                    (kind,),
-                    0.98,
-                )
-                for seg in request.source_segments
-                for name, kind in (
-                    ("Morgan", "person"),
-                    ("Avery Chen", "person"),
-                    ("Lakeside Foundation", "organization"),
-                )
-                if name in seg.exact_text
-            ),
-        )
-
-    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
-    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    _install_apposition_source(
+        monkeypatch,
+        source,
+        ("Morgan", "Avery Chen", "Lakeside Foundation"),
+        kinds={"Morgan": "person", "Avery Chen": "person"},
+    )
     previous = FixtureModelTaskRuntime.run_model_task
     hypotheses: set[str] = set()
 

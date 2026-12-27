@@ -83,8 +83,11 @@ resolve to an eligible exact named candidate. A coordinated clause retains the l
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent
 that-clause as the content of the reporting act, never an independent assertion of the embedded
-action. The pending Assertion uses the existing document reconciliation. Ambiguous identities, missing content, modal or alternative coordination,
-quoted speech, subordinate and unsupported qualifier constructions remain reviewable holds;
+action. Pending document-reconciled Assertions retain their qualified source binding and
+the exact HP9 canonical identity mapping; approval validates both, rather than comparing
+the final identities to the pre-reconciliation IDs. Ambiguous identities, missing content,
+modal or alternative coordination, quoted speech, subordinate and unsupported qualifier
+constructions remain reviewable holds;
 no Event or Assertion is accepted automatically.
 This does not enable the optional governed frame classification.
 

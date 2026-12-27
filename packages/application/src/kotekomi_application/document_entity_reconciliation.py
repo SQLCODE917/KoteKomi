@@ -667,16 +667,19 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
-def validate_reconciled_standing_fact_implicit_relation(
+def validate_reconciled_standing_fact_parent(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
-) -> None:
-    """Reopen the actual published HP9 batch and its source-qualified implicit claim."""
+    *,
+    implicit: bool,
+    error: str,
+) -> PlannedProposedChange:
+    """Reopen the actual HP9 batch and return its exact qualified HP10 parent claim."""
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            draft.implicit_relation is not None
+            (draft.implicit_relation is not None) == implicit
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED
@@ -686,21 +689,7 @@ def validate_reconciled_standing_fact_implicit_relation(
             for draft in plan.drafts
         )
 
-    _validate_reconciled_assertion_parent(
-        proposal,
-        ledger,
-        archive,
-        eligible,
-        error=(
-            "The implicit Actor role differs from its published exact Standing Fact binding."
-            if "implicit_actor_role"
-            in cast(dict[str, JsonValue], proposal.proposed_json.get("hybrid_lineage", {}))
-            else (
-                "The implicit classification differs from its published exact "
-                "Standing Fact binding."
-            )
-        ),
-    )
+    return _validate_reconciled_assertion_parent(proposal, ledger, archive, eligible, error=error)
 
 
 def validate_reconciled_direct_event_assertion(
@@ -765,7 +754,7 @@ def _validate_reconciled_assertion_parent(
     eligible: Callable[[ParagraphProposalPlan, PlannedProposedChange], bool],
     *,
     error: str,
-) -> None:
+) -> PlannedProposedChange:
     reconciliation = proposal.proposed_json.get("identity_reconciliation")
     if not isinstance(reconciliation, dict):
         raise ValueError(error)
@@ -815,6 +804,7 @@ def _validate_reconciled_assertion_parent(
         or matches[0].document_id != proposal.document_id
     ):
         raise ValueError(error)
+    return parents[0]
 
 
 def load_document_entity_reconciliation_preview(

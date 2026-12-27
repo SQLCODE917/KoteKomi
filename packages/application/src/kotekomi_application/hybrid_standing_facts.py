@@ -2657,18 +2657,46 @@ def validate_standing_fact_publication(
     if not isinstance(lineage, dict) or "hp10_standing_fact_draft_id" not in lineage:
         return
 
-    if "implicit_classification" in lineage or "implicit_actor_role" in lineage:
-        # The new source-only route has no proposal ModelRun. Reopen its actual
-        # document reconciliation authority, which validates the parent HP10 plan
-        # (including its source proof and both judges) and the exact pending payload.
-        from kotekomi_application.document_entity_reconciliation import (
-            validate_reconciled_standing_fact_implicit_relation,
-        )
+    from kotekomi_application.document_entity_reconciliation import (
+        DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
+        validate_reconciled_standing_fact_parent,
+    )
 
-        validate_reconciled_standing_fact_implicit_relation(proposal, ledger, archive)
+    if "implicit_classification" in lineage or "implicit_actor_role" in lineage:
+        # This source-only route has no proposal ModelRun. HP9 validates its
+        # source-qualified parent and exact published pending payload.
+        validate_reconciled_standing_fact_parent(
+            proposal,
+            ledger,
+            archive,
+            implicit=True,
+            error=(
+                "The implicit Actor role differs from its published exact Standing Fact binding."
+                if "implicit_actor_role" in lineage
+                else (
+                    "The implicit classification differs from its published exact "
+                    "Standing Fact binding."
+                )
+            ),
+        )
         return
 
     error = "The Standing Fact proposal no longer matches its exact retained binding."
+    binding = proposal.proposed_json
+    if "identity_reconciliation" in binding:
+        # HP9 owns the canonical subject/object IDs. Validate its exact final
+        # output and use the original qualified parent for literal source replay.
+        binding = validate_reconciled_standing_fact_parent(
+            proposal, ledger, archive, implicit=False, error=error
+        ).proposed_json
+    else:
+        activity = (
+            ledger.get_provenance_activity(proposal.provenance_activity_id)
+            if proposal.provenance_activity_id
+            else None
+        )
+        if activity is not None and activity.activity_type == DOCUMENT_PROPOSAL_ACTIVITY_TYPE:
+            raise ValueError(error)
     parent_id = lineage.get("hp7_plan_id")
     segment_id = lineage.get("source_segment_id")
     task_ids = lineage.get("extraction_task_ids")
@@ -2759,9 +2787,8 @@ def validate_standing_fact_publication(
     )
     if (
         lineage != _assertion_lineage(draft, context, proposition)
-        or proposal.proposed_json.get("stable_label") != assertion.id
-        or proposal.proposed_json.get("record")
-        != assertion.model_dump(mode="json", exclude_none=True)
+        or binding.get("stable_label") != assertion.id
+        or binding.get("record") != assertion.model_dump(mode="json", exclude_none=True)
     ):
         raise ValueError(error)
 
