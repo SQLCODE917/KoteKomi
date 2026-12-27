@@ -733,14 +733,19 @@ def validate_reconciled_direct_event_assertion(
         ):
             raise ValueError(error)
         return
+
+    def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
+        parent_lineage = change.proposed_json.get("hybrid_lineage")
+        return (
+            isinstance(parent_lineage, dict)
+            and "direct_event_complete_proposition_id" in parent_lineage
+        )
+
     _validate_reconciled_assertion_parent(
         proposal,
         ledger,
         archive,
-        lambda plan, change: (
-            isinstance(change.proposed_json.get("hybrid_lineage"), dict)
-            and "direct_event_complete_proposition_id" in change.proposed_json["hybrid_lineage"]
-        ),
+        eligible,
         error="The direct Event Assertion differs from its exact published source proposition.",
     )
 

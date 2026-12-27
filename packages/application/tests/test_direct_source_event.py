@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from kotekomi_application.direct_source_event import DirectSourceEvent, derive_direct_source_event
+from kotekomi_application.direct_source_event import derive_direct_source_event
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.semantic_proposition import DirectSourceEvent
 
 
 def _sentence(

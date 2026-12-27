@@ -542,8 +542,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         direct = [
             item
             for item in ledger.list_proposed_changes()
-            if isinstance(item.proposed_json.get("hybrid_lineage"), dict)
-            and "direct_event_complete_proposition_id" in item.proposed_json["hybrid_lineage"]
+            if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in lineage
         ]
         assert len(events) == 1 and events[0].review_status is ReviewStatus.PENDING
         assert not ledger.list_assertions()
