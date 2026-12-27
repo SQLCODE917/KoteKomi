@@ -100,6 +100,7 @@ from kotekomi_application.hybrid_reference_preview import (
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
@@ -2608,6 +2609,8 @@ def _run_source_grounding(
     archive: _Archive,
     hp4: HybridEventTriggerResult,
     runtime: _Runtime,
+    *,
+    receipts: tuple[PredicateArgumentReceipt, ...] = (),
 ):
     result = run_hybrid_event_semantics_preview(
         command=HybridEventSemanticsCommand(
@@ -2615,6 +2618,7 @@ def _run_source_grounding(
             ContextModelProfile("fixture-model", 4096, 256, 16),
             _generation(),
             governed_enrichment_requested=False,
+            predicate_argument_receipts=receipts,
         ),
         ledger=cast(HybridEventSemanticsLedger, ledger),
         archive=cast(HybridEventSemanticsArchive, archive),
@@ -2717,3 +2721,130 @@ def _bundle(document_id: str, text: str) -> DocumentRepresentationBundle:
         nodes=(root, heading, paragraph),
         quality_report=quality,
     )
+
+
+def test_predicate_argument_receipt_replays_through_source_grounding_without_admission() -> None:
+    from kotekomi_application.event_entity_connections import (
+        event_entity_linguistic_evidence_from_trace,
+    )
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+        build_predicate_argument_receipt,
+    )
+    from kotekomi_application.source_token_windows import source_token_windows
+
+    source = "Alice praised the plan"
+    mentions = (("Alice", "person"),)
+    runtime = _Runtime(
+        mentions=mentions, trigger_output=b"event: o2 | praised\n", semantic_output=b""
+    )
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"praised": UniversalPartOfSpeech.VERB}),
+    )
+    linguistic_trace = next(t for t in hp4.preview.traces if t.stage_id == "linguistic_analysis")
+    tokens = event_entity_linguistic_evidence_from_trace(
+        linguistic_trace, source_text=source
+    ).tokens
+    (window,) = source_token_windows(source, tokens)
+
+    def role(label: str, start: int, end: int) -> PredicateRoleInterval:
+        return PredicateRoleInterval(label=label, start=start, end=end)
+
+    raw = PredicateArgumentOutput(
+        token_echo=window.token_texts,
+        frames=(
+            (role("ARG0", 0, 1), role("PRED", 1, 2), role("ARG1", 2, 4)),
+            (role("ARG1", 2, 4),),
+        ),
+    )
+    receipt = build_predicate_argument_receipt(
+        parent=hp4.preview,
+        source_text=source,
+        source_segment_id=linguistic_trace.source_segment_id,
+        sentence_id=tokens[0].sentence_id,
+        model_fingerprint="a" * 64,
+        output=raw,
+    )
+    assert receipt.frames[0].status == "complete"
+    assert receipt.frames[0].roles[-1].source_range.text == "the plan"
+    assert receipt.frames[0].roles[-1].token_ids == ("t3", "t4")
+    assert receipt.frames[1].status == "held"
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, receipts=(receipt,))
+    assert len(runtime.requests) == before
+    assert not result.preview.direct_assessments
+    assert not ledger.accepted_state_called
+    (retained,) = tuple(
+        t for t in result.preview.traces if t.stage_id == "predicate_argument_candidates"
+    )
+    assert retained.output["receipt"] == receipt.model_dump(mode="json")
+    loaded = load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+    assert loaded == result.preview
+
+    # Earlier candidates cannot become authoritative under a different parent, raw digest,
+    # source geometry or version, even when submitted as immutable model_copy objects.
+    for change in (
+        {"parent_preview_sha256": "b" * 64},
+        {"raw_result_sha256": "c" * 64},
+        {"source_text_sha256": "d" * 64},
+        {"schema_version": "predicate_argument_receipt_v0"},
+        {"linguistic_trace_id": "xst_" + "a" * 24},
+    ):
+        with pytest.raises(ValueError):
+            _run_source_grounding(
+                ledger, archive, hp4, runtime, receipts=(receipt.model_copy(update=change),)
+            )
+    assert len(runtime.requests) == before
+
+    with pytest.raises(ValueError, match="repeat"):
+        _run_source_grounding(ledger, archive, hp4, runtime, receipts=(receipt, receipt))
+    with pytest.raises(ValueError, match="echo"):
+        build_predicate_argument_receipt(
+            parent=hp4.preview,
+            source_text=source,
+            source_segment_id=linguistic_trace.source_segment_id,
+            sentence_id=tokens[0].sentence_id,
+            model_fingerprint="a" * 64,
+            output=raw.model_copy(update={"token_echo": ("foreign", *raw.token_echo[1:])}),
+        )
+
+    # Rehash a forged outer trace and Preview with stale projected roles: the
+    # retained raw output remains unchanged, so cold replay must still reject.
+    from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+
+    changed = receipt.model_copy(update={"frames": receipt.frames[1:]})
+    forged_trace = build_extraction_stage_trace(
+        trace_run_id=retained.trace_run_id,
+        ordinal=retained.ordinal,
+        stage_id=retained.stage_id,
+        stage_version=retained.stage_version,
+        producer_id=retained.producer_id,
+        source_segment_id=retained.source_segment_id,
+        source_text_sha256=retained.source_text_sha256,
+        parent_trace_ids=retained.parent_trace_ids,
+        input_record_ids=retained.input_record_ids,
+        configuration=retained.configuration,
+        input_payload=retained.input,
+        output_payload={"receipt": cast(JsonValue, changed.model_dump(mode="json"))},
+        status=retained.status,
+    )
+    # The fake archive's normal read path still verifies canonical content IDs.
+    values = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+    forged = build_hybrid_event_semantics_preview(
+        **{
+            **values,
+            "traces": (forged_trace,),
+        }
+    )
+    payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+    archive.put_hybrid_event_semantics_preview(forged, payload, hashlib.sha256(payload).hexdigest())
+    with pytest.raises(ValueError, match="differs from retained"):
+        load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+    assert len(runtime.requests) == before

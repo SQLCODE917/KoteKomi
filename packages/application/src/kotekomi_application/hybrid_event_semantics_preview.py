@@ -161,6 +161,12 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentReceipt,
+    predicate_argument_trace,
+    replay_predicate_argument_trace,
+)
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     DirectSourceEvent,
@@ -243,6 +249,7 @@ class HybridEventSemanticsCommand:
     generation_parameters: tuple[ExecutionSetting, ...]
     governed_enrichment_requested: bool = True
     direct_source_assertions_requested: bool = False
+    predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -374,6 +381,11 @@ def run_hybrid_event_semantics_preview(
         support_prompt_bytes,
         support_schema,
     )
+    if (
+        command.predicate_argument_receipts
+        and context.parent.terminal_status is HybridEventTriggerStatus.BLOCKED
+    ):
+        raise ValueError("Predicate argument receipts require retained HP-4 Source evidence.")
     if context.parent.terminal_status is HybridEventTriggerStatus.BLOCKED:
         preview = build_hybrid_event_semantics_preview(
             **common,
@@ -397,7 +409,7 @@ def run_hybrid_event_semantics_preview(
     evidence_attempts: dict[str, EvidenceValidationAttempt] = {}
     task_ids: list[str] = []
     run_ids: list[str] = []
-    traces: list[ExtractionStageTrace] = []
+    traces = list(_predicate_argument_traces(command.predicate_argument_receipts, context))
     diagnostics: list[str] = []
     event_type_assignments: list[EventTypeAssignment] = []
     manifest_cache: dict[
@@ -1313,6 +1325,17 @@ def load_hybrid_event_semantics_with_trigger(
         if not replay.valid:
             raise ValueError(f"HP-6 EvidenceTarget replay failed: {replay.error_message}")
         evidence_by_id[target.id] = target
+    if receipt_traces := tuple(t for t in preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE):
+        context = _load_context(parent.id, ledger, archive)
+        receipts: list[PredicateArgumentReceipt] = []
+        for trace in receipt_traces:
+            segment = context.segments.get(trace.source_segment_id)
+            if segment is None:
+                raise ValueError("Predicate argument trace references a foreign Source segment.")
+            receipts.append(
+                replay_predicate_argument_trace(trace, parent, segment.support_target.exact_text)
+            )
+        _require_distinct_predicate_windows(tuple(receipts))
     trigger_by_id = {item.id: item for item in parent.triggers}
     for source_event in preview.source_grounded_events:
         trigger = trigger_by_id.get(source_event.trigger_id)
@@ -1424,9 +1447,31 @@ def _verify_direct_support_execution(
         raise ValueError(error)
 
 
+def _require_distinct_predicate_windows(receipts: tuple[PredicateArgumentReceipt, ...]) -> None:
+    keys = tuple((receipt.source_segment_id, receipt.sentence_id) for receipt in receipts)
+    if len(keys) != len(set(keys)):
+        raise ValueError("Predicate argument receipts repeat a Source sentence window.")
+
+
+def _predicate_argument_traces(
+    receipts: tuple[PredicateArgumentReceipt, ...],
+    context: _SourceContext,
+) -> tuple[ExtractionStageTrace, ...]:
+    _require_distinct_predicate_windows(receipts)
+    traces: list[ExtractionStageTrace] = []
+    for receipt in receipts:
+        segment = context.segments.get(receipt.source_segment_id)
+        if segment is None:
+            raise ValueError("Predicate argument receipt references a foreign Source segment.")
+        traces.append(
+            predicate_argument_trace(receipt, context.parent, segment.support_target.exact_text)
+        )
+    return tuple(traces)
+
+
 def _load_context(
     parent_id: str,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
 ) -> _SourceContext:
     parent = load_hybrid_event_trigger_preview(parent_id, archive)
@@ -1655,7 +1700,7 @@ def _build_segment_evidence(
     segment: SourceSegment,
     segment_id: str,
     source_id: str,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
 ) -> tuple[EvidenceTarget, EvidenceValidationAttempt]:
     text_view = next(item for item in bundle.text_views if item.id == node.text_view_id)
     start = node.start_char + segment.start_char
@@ -2083,7 +2128,7 @@ def hybrid_event_evidence_attempt_id(target_id: str) -> str:
 
 def _validate_evidence_records(
     target: EvidenceTarget,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
     *,
     target_conflict: str,
     attempt_conflict: str,
