@@ -25,6 +25,7 @@ from kotekomi_application.source_grounded_selection import (
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.standing_fact_actor_role import actor_role_title
 from kotekomi_application.subject_names import source_named_subject
 from kotekomi_application.trigger_dependencies import children_by_head
@@ -421,6 +422,51 @@ def test_realized_root_report_keeps_projected_content_and_unasserted_quoted_tail
 _REPORT_TITLE_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
     (Path(__file__).parent / "fixtures/report-title-nominal.json").read_bytes()
 )
+
+
+@pytest.mark.parametrize(
+    "case", _REPORT_TITLE_CASES, ids=[case.case for case in _REPORT_TITLE_CASES]
+)
+def test_named_report_with_title_and_nominal_additive_content_keeps_full_prospective_claim(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma == "state")
+    bound = derive_direct_source_event(
+        event_id="sge_title_report_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None and bound.predicate_label == "state"
+    name = "Harper Diaz" if case.case == "postnominal_report" else "Ramos"
+    start = case.source.index(name)
+    assert bound.subject_name == SourceRange(start=start, end=start + len(name), text=name)
+    assert bound.subject.text == case.source[start : head.start].rstrip()
+    assert bound.statement.text == case.source.removesuffix(".")
+    assert bound.object.text == case.source.split("stated ", 1)[1].removesuffix(".")
+    assert bound.time is not None and bound.time.text == case.source.split(",", 1)[0]
+    assert bound.governed_action is None and bound.reported_unasserted_context is None
+    assert "would expand" in bound.object.text and " and " in bound.object.text
+    # Title geometry can support naming this reported actor, not independently assert the title.
+    assert actor_role_title(case.source, tokens, bound.subject_name) is None
+    child = next(
+        t for t in tokens if t.head_token_id == head.token_id and t.dependency_relation == "ccomp"
+    )
+    assert (
+        derive_direct_source_event(
+            event_id="sge_title_report_child",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(child.start, child.end),
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

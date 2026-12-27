@@ -80,8 +80,8 @@ def derive_direct_source_event(
         raise ValueError("Direct Event tokens do not match exact Source.")
     if head.dependency_relation not in {"root", "conj"}:
         return None
-    if head.dependency_relation == "root" and head.lemma.casefold() == "announce":
-        projected = _root_projected_report(event_id, source_text, tokens, head)
+    if head.dependency_relation == "root" and head.lemma.casefold() in {"announce", "state"}:
+        projected = _root_source_report(event_id, source_text, tokens, head)
         if projected is not None:
             return projected
     if head.dependency_relation == "root" and head.lemma.casefold() == "threaten":
@@ -224,7 +224,7 @@ def derive_direct_source_event(
     return _bound_event(source_text, tokens, head, subject, name, object_range, time)
 
 
-def _root_projected_report(
+def _root_source_report(
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -247,10 +247,23 @@ def _root_projected_report(
         )
     except (ObjectComplementUnsupported, TriggerTimeUnsupported):
         return None
-    if content is None or content.projected_report is None or time is None:
+    if content is None or time is None:
         return None
-    projection = content.projected_report
     citations = citation_token_ids(source_text, tokens)
+    if head.lemma.casefold() == "state":
+        return _bound_event(
+            source_text,
+            tokens,
+            head,
+            subject,
+            name,
+            content.phrase,
+            time.exact_range,
+            excluded_token_ids=citations,
+        )
+    projection = content.projected_report
+    if projection is None:
+        return None
     return _bound_event(
         source_text,
         tokens,

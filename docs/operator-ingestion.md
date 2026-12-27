@@ -86,6 +86,8 @@ A realized `moved to label` construction can retain its exact quoted classificat
 modifier; the label remains prospective and a separate conditional consequence is not asserted.
 An exact named announcement with an explicit leading time can preserve its prospective that-clause
 while retaining a separated quoted appraisal as unasserted context, without assigning its speaker.
+A named `stated that … would …` report can preserve an exact attached title and closed additive
+nominal lists as literal content, without asserting the title or the reported future action.
 The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent

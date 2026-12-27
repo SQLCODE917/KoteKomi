@@ -5,11 +5,16 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
+from kotekomi_application.quoted_reporting import (
+    has_quotation_delimiter,
+    has_unowned_quotation_delimiter,
+    quotation_confined_to,
+)
 from kotekomi_application.semantic_proposition import GoverningClassification
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import source_named_subject
 from kotekomi_application.trigger_dependencies import (
+    additive_nominal_conjunct,
     announcement_clauses,
     children_by_head,
     citation_token_ids,
@@ -306,6 +311,7 @@ def derive_reported_that_clause(
     head: EventEntityLinguisticToken,
     clause: EventEntityLinguisticToken,
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+    allow_nominal_additive: bool = False,
 ) -> ClauseContent:
     """Bind an already-owned reporting carrier's exact adjacent that-clause.
 
@@ -323,13 +329,28 @@ def derive_reported_that_clause(
     )
     arguments = children.get(clause.token_id, ())
     markers = [t for t in arguments if t.dependency_relation == "mark"]
+    additive: set[str] = set()
+    if allow_nominal_additive:
+        word_ids = {t.token_id for t in words}
+        for t in words:
+            if t != clause and t.dependency_relation == "conj":
+                pair = additive_nominal_conjunct(t, tokens)
+                if pair is None or any(q.token_id not in word_ids for q in pair):
+                    raise ObjectComplementUnsupported(
+                        "Reported coordination is not a closed nominal list."
+                    )
+                additive.update(q.token_id for q in pair)
+        if any(t.dependency_relation == "cc" and t.token_id not in additive for t in words):
+            raise ObjectComplementUnsupported("Reported coordination has no owned additive branch.")
     if (
         clause.part_of_speech != "VERB"
         or markers != [words[0]]
         or words[0].text.casefold() != "that"
         or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
         or any(
-            t.dependency_relation in {"conj", "parataxis", "ccomp"} for t in words if t != clause
+            t.dependency_relation in {"conj", "parataxis", "ccomp"} and t.token_id not in additive
+            for t in words
+            if t != clause
         )
     ):
         raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
@@ -354,6 +375,9 @@ def derive_clause_content(
         return None
     dependents = direct_dependents(head, tokens)
     reported = announcement_clauses(head, dependents)
+    state_report = head.lemma.casefold() == "state" and is_regular_past_verb(head)
+    if state_report:
+        reported = tuple(t for t in dependents if t.dependency_relation == "ccomp")
     if reported:
         clauses = reported
     elif head.lemma.casefold() in _INFINITIVE | _GERUND and not any(
@@ -390,8 +414,25 @@ def derive_clause_content(
     clause = clauses[0]
     children = children_by_head(tokens)
     if reported:
+        if state_report:
+            auxiliary = tuple(
+                t for t in direct_dependents(clause, tokens) if t.dependency_relation == "aux"
+            )
+            if (
+                len(auxiliary) != 1
+                or auxiliary[0].text.casefold() != "would"
+                or has_unowned_quotation_delimiter(source_text, tokens)
+            ):
+                raise ObjectComplementUnsupported(
+                    "Expected exact unquoted prospective stated content."
+                )
         return derive_reported_that_clause(
-            source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
+            source_text=source_text,
+            tokens=tokens,
+            head=head,
+            clause=clause,
+            children=children,
+            allow_nominal_additive=state_report,
         )
     words, fragment = _adjacent_clause_fragment(
         source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
