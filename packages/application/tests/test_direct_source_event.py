@@ -25,6 +25,9 @@ from kotekomi_application.source_grounded_selection import (
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
+from kotekomi_application.standing_fact_actor_role import actor_role_title
+from kotekomi_application.subject_names import source_named_subject
+from kotekomi_application.trigger_dependencies import children_by_head
 from pydantic import BaseModel, TypeAdapter
 
 
@@ -413,3 +416,38 @@ def test_realized_root_report_keeps_projected_content_and_unasserted_quoted_tail
         )
         is None
     )
+
+
+_REPORT_TITLE_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/report-title-nominal.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        case
+        for case in _REPORT_TITLE_CASES
+        if case.case in {"postnominal_report", "participial_nominal", "title_not_actor"}
+    ],
+    ids=lambda case: case.case,
+)
+def test_report_actor_uses_exact_title_geometry_without_standalone_role_publication(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma == "state")
+    subject_head = next(
+        t for t in tokens if t.head_token_id == head.token_id and t.dependency_relation == "nsubj"
+    )
+    result = source_named_subject(case.source, subject_head, tokens, children_by_head(tokens))
+    if case.case == "title_not_actor":
+        assert result is None
+        return
+    assert result is not None
+    subject, name = result
+    assert name.text == ("Harper Diaz" if case.case == "postnominal_report" else "Ramos")
+    assert subject.text == case.source[name.start : head.start].rstrip()
+    assert actor_role_title(case.source, tokens, name) is None

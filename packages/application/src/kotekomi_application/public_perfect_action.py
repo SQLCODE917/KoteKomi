@@ -8,7 +8,7 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.quoted_reporting import has_unowned_quotation_delimiter
 from kotekomi_application.semantic_proposition import PUBLIC_PERFECT_MANNER, PublicPerfectPredicate
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.standing_fact_actor_role import actor_role_title
+from kotekomi_application.subject_names import source_postnominal_subject_name
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     citation_only_prefix,
@@ -74,30 +74,14 @@ def bind_public_perfect_action(
     subject_head, object_head, auxiliary, adverb = subjects[0], objects[0], aux[0], manner[0]
     graph = children_by_head(tokens)
     subject_tokens = dependency_subtree(subject_head, graph)
-    name_tokens = tuple(
-        t
-        for t in subject_tokens
-        if t == subject_head
-        or (
-            t.head_token_id == subject_head.token_id
-            and t.part_of_speech == "PROPN"
-            and t.dependency_relation in {"flat", "compound"}
-        )
-    )
     subject = source_exact_range(source, subject_tokens, tokens)
-    name = source_exact_range(source, name_tokens, tokens)
-    if subject is None or name is None:
+    if subject is None:
         return None
-    if subject != name:
-        title = actor_role_title(source, tokens, name)
-        if (
-            title is None
-            or title.form != "postnominal_apposition"
-            or subject.start != name.start
-            or source[name.end : title.title.start].strip() != ","
-            or source[title.title.end : subject.end].strip() != ","
-        ):
-            return None
+    name = source_postnominal_subject_name(
+        source, subject, subject_head, tokens, graph, allow_additive_title=False
+    )
+    if name is None:
+        return None
     object_tokens = dependency_subtree(object_head, graph)
     if any(
         t.part_of_speech in {"PRON", "VERB", "AUX", "PUNCT"}

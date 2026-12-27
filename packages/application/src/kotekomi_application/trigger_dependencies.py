@@ -51,6 +51,51 @@ def unique_direct_dependent(
     return matches[0] if len(matches) == 1 else None
 
 
+def additive_nominal_conjunct(
+    conjunct: EventEntityLinguisticToken, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[EventEntityLinguisticToken, EventEntityLinguisticToken] | None:
+    """Prove one closed additive nominal/nominal-modifier branch, never another predicate."""
+    if conjunct.dependency_relation != "conj":
+        return None
+    by_id = {t.token_id: t for t in tokens}
+    parent = by_id.get(conjunct.head_token_id or "")
+    governor = by_id.get(parent.head_token_id or "") if parent is not None else None
+    coordinator = unique_direct_dependent(conjunct, tokens, "cc")
+    if (
+        parent is None
+        or governor is None
+        or coordinator is None
+        or governor.part_of_speech not in {"NOUN", "PROPN"}
+        or coordinator.part_of_speech != "CCONJ"
+        or coordinator.lemma.casefold() != "and"
+        or direct_dependents(conjunct, tokens) != (coordinator,)
+        or any(
+            t != conjunct and t.dependency_relation not in {"case", "det", "amod", "compound"}
+            for t in direct_dependents(parent, tokens)
+        )
+    ):
+        return None
+    nominal = {"NOUN", "PROPN"}
+    modifiers = {"ADJ", "VERB"}
+    if (
+        parent.dependency_relation == "nmod"
+        and parent.part_of_speech in nominal
+        and conjunct.part_of_speech in nominal
+    ):
+        return conjunct, coordinator
+    if (
+        parent.dependency_relation == "amod"
+        and parent.part_of_speech in modifiers
+        and conjunct.part_of_speech in modifiers
+        and all(
+            t.part_of_speech != "VERB" or t.text.casefold().endswith(("ed", "ing"))
+            for t in (parent, conjunct)
+        )
+    ):
+        return conjunct, coordinator
+    return None
+
+
 def selects_subject_possessor(
     tokens: tuple[EventEntityLinguisticToken, ...],
     *,
