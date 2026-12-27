@@ -566,8 +566,16 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
 
 
 @pytest.mark.parametrize(
-    ("supported", "wrong_kind", "coordinated"),
-    [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
+    ("supported", "wrong_kind", "coordinated", "public_perfect"),
+    [
+        (True, False, False, False),
+        (False, False, False, False),
+        (True, True, False, False),
+        (True, False, True, False),
+        (True, False, False, True),
+        (False, False, False, True),
+        (True, True, False, True),
+    ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     tmp_path: Path,
@@ -576,6 +584,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     supported: bool,
     wrong_kind: bool,
     coordinated: bool,
+    public_perfect: bool,
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
@@ -599,7 +608,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     analyzer: ChosenAnalyzer = AppositionAnalyzer(source, rows, "announce")
     name, verb, lemma = "Mira", "announced", "announce"
     object_value = "Beacon, an AI service for local clinics"
-    time_value = "In June 2024"
+    time_value: str | None = "In June 2024"
     subject = name
     report_object = ""
     if coordinated:
@@ -614,14 +623,33 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         subject, name, report_object, time_value = case["expected"]
         verb, lemma, object_value = "opposed", "oppose", "Cedar Foundation's revised budget"
         analyzer = CapturedParserAnalyzer("coordinated-event-clauses.json")
+    if public_perfect:
+        selected = next(
+            row
+            for row in json.loads((_CAPTURED_FIXTURES / "public-perfect-action.json").read_text())
+            if row["case"] == "titled_open"
+        )
+        source = selected["source"]
+        name, subject = "Harper Diaz", "Harper Diaz, the city treasurer,"
+        verb, lemma, object_value = (
+            "criticized",
+            "criticize",
+            "Jordan Lee's proposal for a new library",
+        )
+        time_value = None
+        analyzer = CapturedParserAnalyzer("public-perfect-action.json")
+    phrase = "has openly criticized" if public_perfect else verb
+    statement = f"{subject} {phrase} {object_value}"
+    if time_value is not None:
+        statement = f"{time_value}, {statement}"
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=verb, subjects=(name,)
     )
     _install_apposition_source(
         monkeypatch,
         source,
-        (name,) if coordinated else (name, "Beacon"),
-        kinds={name: "person"} if coordinated else None,
+        (name,) if coordinated or public_perfect else (name, "Beacon"),
+        kinds={name: "person"} if coordinated or public_perfect else None,
     )
     previous = FixtureModelTaskRuntime.run_model_task
     judgments: list[str] = []
@@ -629,7 +657,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
         if (
-            (wrong_kind or coordinated)
+            (wrong_kind or coordinated or public_perfect)
             and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
             and f"candidate_text: {name}".encode() in task.rendered_input
         ):
@@ -638,10 +666,11 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 for line in task.rendered_input.decode().splitlines()
                 if line.startswith("candidate_source: ")
             )
+            kind = "organization" if public_perfect and wrong_kind else "person"
             return replace(
                 reply,
                 raw_output=(
-                    "referentiality: specific_entity\ncontextual_kind: person\n"
+                    f"referentiality: specific_entity\ncontextual_kind: {kind}\n"
                     f"discourse_role: actor\nsupport: {label}\n"
                 ).encode(),
             )
@@ -666,7 +695,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert outcome.ingestion_run_id is not None
     assert len(judgments) == (0 if wrong_kind else 3 if coordinated else 1)
     if not wrong_kind:
-        assert any(f"{subject} {verb} {object_value}" in judgment for judgment in judgments)
+        assert any(f"{subject} {phrase} {object_value}" in judgment for judgment in judgments)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
@@ -688,8 +717,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assessment = assessments[lemma]
     assert not preview.governed_enrichment_requested and not preview.event_type_assignments
     assert assessment.bound.object.text == object_value
-    assert assessment.bound.time is not None and assessment.bound.time.text == time_value
-    assert assessment.proposition.text == f"{time_value}, {subject} {verb} {object_value}"
+    assert (assessment.bound.time.text if assessment.bound.time is not None else None) == time_value
+    assert assessment.proposition.text == statement
+    if public_perfect:
+        assert assessment.bound.public_perfect_predicate is not None
+        assert assessment.bound.public_perfect_predicate.auxiliary.text == "has"
+        assert assessment.bound.public_perfect_predicate.manner.text == "openly"
     if coordinated:
         assert assessment.bound.coordinated_clause is not None
         assert assessment.bound.coordinated_clause.clause.text == f"{verb} {object_value}"
@@ -745,7 +778,15 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert proposal.review_status is ReviewStatus.PENDING
         assert claim.relation_label == lemma
         assert claim.object_value == object_value
-        assert claim.qualifiers["time"] == time_value
+        if public_perfect:
+            assert claim.qualifiers == {
+                "polarity": "affirmed",
+                "modality": "actual",
+                "aspect": "present_perfect",
+                "manner": "openly",
+            }
+        else:
+            assert claim.qualifiers["time"] == time_value
         assert claim.subject_entity_id is not None
         validator = validate_event_proposal_acceptance(
             state / "kotekomi.db", state / "archive", ledger
@@ -767,7 +808,14 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["object_value"] = incomplete
                 with pytest.raises(ValueError, match="direct Event Assertion differs"):
                     validator(additional.model_copy(update={"proposed_json": body}))
-        for field in ("source", "predicate", "object", "time", "trace", "preview"):
+        for field in (
+            "source",
+            "predicate",
+            "object",
+            "trace",
+            "preview",
+            *(("aspect", "manner") if public_perfect else ("time",)),
+        ):
             body = json.loads(json.dumps(proposal.proposed_json))
             changed = proposal
             if field == "source":
@@ -778,6 +826,10 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["object_value"] = "Beacon"
             elif field == "time":
                 body["record"]["qualifiers"]["time"] = "In July 2024"
+            elif field == "aspect":
+                body["record"]["qualifiers"]["aspect"] = "simple_past"
+            elif field == "manner":
+                body["record"]["qualifiers"]["manner"] = "quietly"
             elif field == "trace":
                 body["hybrid_lineage"]["linguistic_trace_id"] = "xst_" + "0" * 24
             else:

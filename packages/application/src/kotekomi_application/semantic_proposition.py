@@ -109,6 +109,27 @@ class CoordinatedSourceClause(BaseModel):
         return self
 
 
+PUBLIC_PERFECT_MANNER = frozenset({"publicly", "openly"})
+
+
+class PublicPerfectPredicate(BaseModel):
+    """The exact auxiliary and public manner that qualify a realized action."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    auxiliary: SourceRange
+    manner: SourceRange
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        if (
+            self.auxiliary.text.casefold() not in {"has", "have"}
+            or self.manner.text.casefold() not in PUBLIC_PERFECT_MANNER
+            or self.auxiliary.end > self.manner.start
+        ):
+            raise ValueError("Public perfect predicate requires ordered exact scope.")
+        return self
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -126,6 +147,9 @@ class DirectSourceEvent(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     required_references: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
+    public_perfect_predicate: PublicPerfectPredicate | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -135,14 +159,37 @@ class DirectSourceEvent(BaseModel):
                 and outer.text[inner.start - outer.start : inner.end - outer.start] == inner.text
             )
 
+        public = self.public_perfect_predicate
+        scope_parts = (public.auxiliary, public.manner) if public is not None else ()
         parts = sorted(
-            (self.subject, self.predicate, self.object, *((self.time,) if self.time else ())),
+            (
+                self.subject,
+                self.predicate,
+                self.object,
+                *scope_parts,
+                *((self.time,) if self.time else ()),
+            ),
             key=lambda r: r.start,
         )
         if (
             not contains(self.subject, self.subject_name)
             or not all(contains(self.statement, part) for part in parts)
             or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
+            or (
+                public is not None
+                and (
+                    self.governed_action is not None
+                    or self.coordinated_clause is not None
+                    or self.required_references
+                    or self.time is not None
+                    or not self.subject.end
+                    <= public.auxiliary.start
+                    < public.auxiliary.end
+                    <= public.manner.start
+                    < public.manner.end
+                    <= self.predicate.start
+                )
+            )
             or (self.governed_action is None and self.required_references)
             or (
                 self.governed_action is not None

@@ -34,7 +34,7 @@ from kotekomi_application.semantic_proposition import (
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v11"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v12"
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"

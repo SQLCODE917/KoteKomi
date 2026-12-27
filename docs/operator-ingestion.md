@@ -78,8 +78,11 @@ Ordinary ingestion also attempts a narrow direct Source Event admission.
 An exact realized regular-past main-clause Event (including its exact closed as-characterization),
 or an independently owned additive clause sharing its root subject and explicit leading time, can
 propose an
-Assertion after the existing complete-proposition support and NLI checks. The subject must
-resolve to an eligible exact named candidate. A coordinated clause retains the literal
+Assertion after the existing complete-proposition support and NLI checks. A named,
+unquoted public present-perfect action with exact `has`/`have` and `publicly`/`openly`
+retains those source tokens, its full nominal object, and literal aspect/manner qualifiers.
+It reuses the exact argument owner and accepts no other auxiliary or manner by default.
+The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent
 that-clause as the content of the reporting act, never an independent assertion of the embedded

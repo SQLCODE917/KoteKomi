@@ -2,10 +2,29 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+from pathlib import Path
+
 import pytest
+from kotekomi_application import LinguisticAnalysis
+from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
 from kotekomi_application.direct_source_event import derive_direct_source_event
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.exact_argument_interpretation import (
+    ExactArgumentRule,
+    interpret_exact_arguments,
+    validate_exact_argument_interpretation,
+)
+from kotekomi_application.parser_constituent_candidate_generation import (
+    build_constituent_candidate_inventory,
+)
 from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.source_grounded_selection import (
+    SourceGroundedSelectionStatus,
+    role_boundary_ranges,
+    select_source_grounded_constituents,
+)
+from pydantic import BaseModel, TypeAdapter
 
 
 def _sentence(
@@ -215,3 +234,67 @@ def test_governed_threat_preserves_content_and_preceding_time_without_promoting_
         "the foundation",
     )
     assert _derive(specification, "withdraw") is None
+
+
+class PublicPerfectCase(BaseModel):
+    case: str
+    source: str
+    admitted: bool
+    analysis: LinguisticAnalysis
+
+
+_PUBLIC_CASES = TypeAdapter(tuple[PublicPerfectCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/public-perfect-action.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize("case", _PUBLIC_CASES, ids=[case.case for case in _PUBLIC_CASES])
+def test_public_present_perfect_uses_one_exact_source_role_owner(case: PublicPerfectCase) -> None:
+    source = case.source
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.text == "criticized")
+    event_id = "sge_public_perfect_fixture"
+    exact = interpret_exact_arguments(source_text=source, predicate_head=head, tokens=tokens)
+    bound = derive_direct_source_event(
+        event_id=event_id, source_text=source, tokens=tokens, trigger_span=(head.start, head.end)
+    )
+    if not case.admitted:
+        assert exact is None or exact.rule is not ExactArgumentRule.PUBLIC_PERFECT_TRANSITIVE
+        assert bound is None
+        return
+    assert exact is not None and exact.rule is ExactArgumentRule.PUBLIC_PERFECT_TRANSITIVE
+    assert bound is not None and bound.public_perfect_predicate == exact.public_perfect_predicate
+    assert (
+        bound.public_perfect_predicate is not None
+        and bound.public_perfect_predicate.auxiliary.text == "has"
+    )
+    assert bound.public_perfect_predicate.manner.text == (
+        "openly" if case.case == "titled_open" else "publicly"
+    )
+    assert bound.subject_name.text == "Harper Diaz"
+    assert bound.object.text == "Jordan Lee's proposal for a new library"
+    assert bound.statement.text == source.removesuffix(".")
+    validate_exact_argument_interpretation(interpretation=exact, source_text=source, tokens=tokens)
+    inventory = build_constituent_candidate_inventory(
+        source_text=source,
+        event_id=event_id,
+        tokens=tokens,
+        event_expression_start=head.start,
+        event_expression_end=head.end,
+    )
+    assert inventory.exact_arguments == exact
+    selected = select_source_grounded_constituents(
+        event_id=event_id,
+        source_text=source,
+        inventory=inventory,
+        trigger_head_start=head.start,
+        trigger_head_end=head.end,
+        tokens=tokens,
+    )
+    assert selected.status is SourceGroundedSelectionStatus.SELECTED
+    assert role_boundary_ranges(selected, source) == {
+        DecontextualizationRoleKind.SUBJECT: bound.subject,
+        DecontextualizationRoleKind.OBJECT: bound.object,
+    }

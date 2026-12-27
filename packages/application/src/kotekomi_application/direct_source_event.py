@@ -17,11 +17,19 @@ from kotekomi_application.decontextualization_composition import (
     derive_object_content_completion,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.exact_argument_interpretation import (
+    ExactArgumentRule,
+    interpret_exact_arguments,
+)
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
 from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
-from kotekomi_application.semantic_proposition import CoordinatedSourceClause, DirectSourceEvent
+from kotekomi_application.semantic_proposition import (
+    CoordinatedSourceClause,
+    DirectSourceEvent,
+    PublicPerfectPredicate,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
@@ -68,6 +76,27 @@ def derive_direct_source_event(
         return None
     if head.dependency_relation == "root" and head.lemma.casefold() == "threaten":
         return _governed_threat(event_id, source_text, tokens, head)
+    if head.dependency_relation == "root" and any(
+        t.dependency_relation == "aux" for t in direct_dependents(head, tokens)
+    ):
+        exact = interpret_exact_arguments(
+            source_text=source_text, predicate_head=head, tokens=tokens
+        )
+        if exact is not None and exact.rule is ExactArgumentRule.PUBLIC_PERFECT_TRANSITIVE:
+            assert (
+                exact.source_named_subject is not None
+                and exact.public_perfect_predicate is not None
+            )
+            return _bound_event(
+                source_text,
+                tokens,
+                head,
+                exact.subject,
+                exact.source_named_subject,
+                exact.object,
+                None,
+                public_perfect_predicate=exact.public_perfect_predicate,
+            )
     if head.dependency_relation == "conj" or has_quotation_delimiter(source_text):
         derive_shared = (
             derive_coordinated_source_arguments
@@ -285,15 +314,27 @@ def _bound_event(
     *,
     governed_action: SourceRange | None = None,
     coordinated_clause: CoordinatedSourceClause | None = None,
+    public_perfect_predicate: PublicPerfectPredicate | None = None,
     required_references: tuple[SourceRange, ...] = (),
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     if not (subject.end <= predicate.start < predicate.end <= object_range.start):
         return None
+    scope_parts = (
+        (public_perfect_predicate.auxiliary, public_perfect_predicate.manner)
+        if public_perfect_predicate
+        else ()
+    )
     parts = tuple(
         sorted(
-            (subject, predicate, object_range, *((time,) if time is not None else ())),
+            (
+                subject,
+                predicate,
+                object_range,
+                *scope_parts,
+                *((time,) if time is not None else ()),
+            ),
             key=lambda r: r.start,
         )
     )
@@ -321,5 +362,6 @@ def _bound_event(
         statement=statement,
         governed_action=governed_action,
         coordinated_clause=coordinated_clause,
+        public_perfect_predicate=public_perfect_predicate,
         required_references=required_references,
     )

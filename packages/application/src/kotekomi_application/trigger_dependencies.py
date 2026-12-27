@@ -163,6 +163,19 @@ def citation_token_ids(
     )
 
 
+def citation_only_prefix(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    end: int,
+    cited: frozenset[str],
+) -> bool:
+    """Prove prefix characters from the caller's already-resolved citation tokens."""
+    return all(
+        char.isspace() or any(t.token_id in cited and t.start <= offset < t.end for t in tokens)
+        for offset, char in enumerate(source_text[:end])
+    )
+
+
 def is_regular_past_verb(token: EventEntityLinguisticToken) -> bool:
     """A conservative finite action form, not a claim of realized scope."""
     return (

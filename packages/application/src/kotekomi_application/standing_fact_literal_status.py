@@ -8,6 +8,7 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
+    citation_only_prefix,
     citation_token_ids,
     dependency_subtree,
     source_exact_range,
@@ -78,11 +79,7 @@ def bind_negated_literal_status(
     ):
         return None
     cited = citation_token_ids(source, tokens)
-    if any(
-        not char.isspace()
-        and not any(t.token_id in cited and t.start <= offset < t.end for t in tokens)
-        for offset, char in enumerate(source[: subject.start])
-    ):
+    if not citation_only_prefix(source, tokens, subject.start, cited):
         return None
     owned = {t.token_id for t in (*subject_tokens, copulas[0], negations[0], root)}
     if any(
