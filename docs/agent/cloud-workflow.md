@@ -37,9 +37,15 @@ Keep a short plan with the work:
 3. Inspect any unexpected commit and recover the original operation's result before repeating it.
    While waiting, continue disjoint safe work such as reading fixtures or testing an isolated copy.
    Keep competing writes blocked.
-4. Check the branch and remote base again after local verification.
-   Make one atomic local commit per verified slice.
-   When the task and repository policies allow grouping, push locally verified commits together.
+4. Before launching multi-shard local verification, choose the coherent batch's final revision
+   and check selection. Make one atomic local commit per independently verified slice.
+   Use fast, affected and applicable actual-boundary proof for intermediate slices; run full local
+   shards only when the task's independent or offline verification requires them.
+   When grouping is permitted, push locally verified commits together; the final exact head must
+   pass the [full PR merge gate](implement-tdd-workflow.md#implement-and-verify).
+   If the final candidate fails, preserve earlier independently verified slices and identify their
+   outstanding checks. Do not interrupt meaningful checks or bypass a cancellation refusal.
+   Check the branch and remote base again after local verification.
    Use normal pushes to the assigned branch only.
    Before releasing custody, confirm the remote checkpoint SHA and record its checks and next action.
    Identify intermediate SHAs that did not run hosted CI.
