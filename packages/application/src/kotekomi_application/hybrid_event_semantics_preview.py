@@ -2956,7 +2956,11 @@ def _verify_literal_presentation(
         error=error,
     )
     if (
-        trace.parent_trace_ids != (receipt_trace.id,)
+        task_id not in preview.extraction_task_ids
+        or run_id not in preview.model_run_ids
+        or run.prompt_digest != preview.presentation_prompt_sha256
+        or run.schema_digest != preview.presentation_schema_sha256
+        or trace.parent_trace_ids != (receipt_trace.id,)
         or trace.status is not ExtractionStageStatus.COMPLETED
         or trace.input.get("model_visible_task") != expected.decode()
         or trace.input.get("selected_frame") is not None

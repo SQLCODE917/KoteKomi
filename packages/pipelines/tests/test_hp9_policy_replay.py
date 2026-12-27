@@ -1,5 +1,6 @@
 """Ordinary changed-policy document replay must not duplicate active pending evidence."""
 
+import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -204,3 +205,105 @@ def test_same_source_changed_policy_keeps_one_active_pending_per_exact_record_an
             )
             == before_activities
         )
+
+
+@pytest.mark.parametrize("prior_rejected", [False, True])
+def test_specialist_replay_only_ignores_execution_wrappers_with_same_verified_proof(
+    tmp_path: Path, prior_rejected: bool
+) -> None:
+    from kotekomi_adapters import SQLiteLedgerInitializer
+    from kotekomi_application.document_proposal_replay import (
+        exact_document_proposal_key,
+        plan_document_replay_supersessions,
+    )
+    from kotekomi_domain import ProvenanceActivity
+
+    path = tmp_path / "replay.db"
+    SQLiteLedgerInitializer(path).initialize()
+    now = datetime.now(UTC)
+    activity_type, agent = "reconciled_document_proposal_batch_submitted", "kotekomi_application"
+
+    def proposal(label: str) -> ProposedChange:
+        return ProposedChange(
+            id=f"pcg_{label}",
+            review_status=ReviewStatus.PENDING,
+            proposed_json={
+                "record_type": "Assertion",
+                "stable_label": "ast_fixture",
+                "record": {
+                    "id": "ast_fixture",
+                    "relation_label": "see",
+                    "object_value": "regulation",
+                },
+                "identity_reconciliation": {"preview_id": f"erp_{label}"},
+                "hybrid_lineage": {
+                    "predicate_argument_trace_id": "xst_"
+                    + hashlib.sha256(f"role:{label}".encode()).hexdigest()[:24],
+                    "presentation_trace_id": "xst_"
+                    + hashlib.sha256(f"presentation:{label}".encode()).hexdigest()[:24],
+                    "specialist_semantic_proof_sha256": "a" * 64,
+                    "role_reference_decision_ids": ["rfd_fixture"],
+                },
+            },
+            source_id="src_fixture",
+            document_id="doc_fixture",
+            provenance_activity_id=f"prv_{label}",
+            created_at=now,
+            updated_at=now,
+        )
+
+    def activity(change: ProposedChange, label: str) -> ProvenanceActivity:
+        return ProvenanceActivity(
+            id=f"prv_{label}",
+            activity_type=activity_type,
+            agent=agent,
+            input_ids=(f"erp_{label}",),
+            output_ids=(change.id,),
+            occurred_at=now,
+        )
+
+    old, current = proposal("old"), proposal("current")
+    with sqlite_ledger_transaction(path) as ledger:
+        ledger.commit_hybrid_proposal_batch(
+            provenance_activity=activity(old, "old"), proposed_changes=(old,)
+        )
+        if prior_rejected:
+            reject_proposed_change(ReviewProposedChangeInput(old.id, "test-only", now), ledger)
+        prior = ledger.get_proposed_change(old.id)
+        assert prior is not None
+        supersessions = plan_document_replay_supersessions(
+            (current,),
+            ledger,
+            now=now,
+            activity_type=activity_type,
+            activity_agent=agent,
+        )
+        assert len(supersessions) == 1
+        assert supersessions[0].pending.id == (current.id if prior_rejected else old.id)
+        assert supersessions[0].replacement.id == (old.id if prior_rejected else current.id)
+        ledger.commit_hybrid_proposal_batch(
+            provenance_activity=activity(current, "current"),
+            proposed_changes=(current,),
+            supersessions=supersessions,
+        )
+        active = [
+            x for x in ledger.list_proposed_changes() if x.review_status is ReviewStatus.PENDING
+        ]
+        assert len(active) == (0 if prior_rejected else 1)
+        stored_prior = ledger.get_proposed_change(old.id)
+        assert stored_prior is not None and stored_prior.proposed_json == prior.proposed_json
+        if prior_rejected:
+            assert stored_prior == prior
+        base = current.proposed_json
+        lineage = base["hybrid_lineage"]
+        assert isinstance(lineage, dict)
+        for delta in (
+            {"specialist_semantic_proof_sha256": "b" * 64},
+            {"role_reference_decision_ids": ["rfd_other"]},
+            {"unknown_role_evidence": "changed"},
+            {"specialist_semantic_proof_sha256": "not-a-digest"},
+        ):
+            other = current.model_copy(
+                update={"proposed_json": {**base, "hybrid_lineage": {**lineage, **delta}}}
+            )
+            assert exact_document_proposal_key(other) != exact_document_proposal_key(current)

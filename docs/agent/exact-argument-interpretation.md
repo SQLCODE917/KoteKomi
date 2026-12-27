@@ -57,8 +57,11 @@ remain held.
 The ordinary paragraph composition operation consumes receipts only against
 their exact retained HP-4 parent and builds one HP-7/HP-10 plan, keeping sibling
 meanings. HP-9 reconciles the complete plans and owns pending publication and
-review replay. Do not append a second standalone paragraph plan to an existing
-document. No specialist provider is installed or enabled by this contract.
+review replay. Its specialist proof digest retains exact geometry, reference
+decisions, model pins and semantic evidence; only the two known trace wrappers
+may vary without creating new review work. Changed evidence remains reviewable.
+Do not append a second standalone paragraph plan to an existing document.
+No specialist provider is installed or enabled by this contract.
 
 ## Change and verification path
 

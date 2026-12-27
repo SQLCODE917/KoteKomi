@@ -2621,6 +2621,7 @@ def _run_source_grounding(
     *,
     receipts: tuple[PredicateArgumentReceipt, ...] = (),
     direct: bool = False,
+    run_id_prefix: str = "source-grounded",
 ):
     result = run_hybrid_event_semantics_preview(
         command=HybridEventSemanticsCommand(
@@ -2634,7 +2635,7 @@ def _run_source_grounding(
         ledger=cast(HybridEventSemanticsLedger, ledger),
         archive=cast(HybridEventSemanticsArchive, archive),
         model_runtime=runtime,
-        model_run_id_factory=_RunIds("source-grounded"),
+        model_run_id_factory=_RunIds(run_id_prefix),
         tokenizer=_Tokenizer(),
         frame_selection_prompt_bytes=b"Optional frame selection.",
         frame_fit_prompt_bytes=b"Optional frame fit.",
@@ -2931,8 +2932,64 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
     assert not ledger.accepted_state_called
     if publish:
         (assessment,) = result.preview.direct_assessments
+
+        def lineage(plan: HybridProposalPlan) -> dict[str, JsonValue]:
+            (claim,) = [
+                p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
+            ]
+            value = claim.proposed_json["hybrid_lineage"]
+            assert isinstance(value, dict)
+            return value
+
+        # Same real Application task inputs and proof, fresh execution IDs.
+        repeated = _run_source_grounding(
+            ledger,
+            archive,
+            hp4,
+            runtime,
+            receipts=(receipt,),
+            direct=True,
+            run_id_prefix="source-grounded-repeat",
+        )
+        repeated_plan = build_hybrid_proposal_plan(repeated.preview.id, ledger, archive)
+        before, after = lineage(plan), lineage(repeated_plan)
+        assert before["presentation_trace_id"] != after["presentation_trace_id"]
+        assert (
+            before["specialist_semantic_proof_sha256"] == after["specialist_semantic_proof_sha256"]
+        )
+        changed_receipt = receipt.model_copy(update={"model_fingerprint": "b" * 64})
+        changed = _run_source_grounding(
+            ledger,
+            archive,
+            hp4,
+            runtime,
+            receipts=(changed_receipt,),
+            direct=True,
+            run_id_prefix="source-grounded-changed-provider-evidence",
+        )
+        changed_plan = build_hybrid_proposal_plan(changed.preview.id, ledger, archive)
+        assert (
+            lineage(changed_plan)["specialist_semantic_proof_sha256"]
+            != before["specialist_semantic_proof_sha256"]
+        )
         trace = next(t for t in result.preview.traces if t.id == assessment.presentation_trace_id)
-        raw_id = trace.execution_record_ids[1]
+        task_id, raw_id = trace.execution_record_ids
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{
+                **fields,
+                "extraction_task_ids": tuple(
+                    x for x in result.preview.extraction_task_ids if x != task_id
+                ),
+                "model_run_ids": tuple(x for x in result.preview.model_run_ids if x != raw_id),
+            }
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="retained exact execution"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
         archive.model_outputs[raw_id] = (
             b"polarity: negated\nmodality: actual\nattribution: source_narrator\nreason: altered.\n"
         )
