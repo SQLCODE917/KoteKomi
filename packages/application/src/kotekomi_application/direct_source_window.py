@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from itertools import groupby
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.quoted_reporting import quotations_are_sentence_local
+from kotekomi_application.quoted_reporting import (
+    has_quotation_delimiter,
+    quotations_are_sentence_local,
+)
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import trigger_head_token
+from kotekomi_application.trigger_dependencies import citation_token_ids, trigger_head_token
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,25 @@ class SourceSentenceView:
             end=self.source.start + span.end,
             text=span.text,
         )
+
+
+def _has_source_sentence_boundary(
+    group: tuple[EventEntityLinguisticToken, ...], cited: frozenset[str]
+) -> bool:
+    """Do not turn a parser-only split inside a name into source authority."""
+    words = tuple(t for t in group if t.part_of_speech != "PUNCT" and t.token_id not in cited)
+    if not words or all(t.part_of_speech in {"PROPN", "NUM"} for t in words):
+        return False
+    tail = next(
+        (
+            t
+            for t in reversed(group)
+            if t.token_id not in cited
+            and not (len(t.text) == 1 and has_quotation_delimiter(t.text))
+        ),
+        None,
+    )
+    return tail is not None and tail.text.endswith((".", "?", "!"))
 
 
 def source_sentence_view(
@@ -68,6 +90,9 @@ def source_sentence_view(
         for group in groups
     )
     if not quotations_are_sentence_local(source_text, tokens, windows):
+        return None
+    cited = citation_token_ids(source_text, tokens)
+    if any(not _has_source_sentence_boundary(group, cited) for group in groups[:-1]):
         return None
     head = trigger_head_token(*trigger_span, tokens)
     if head is None:
