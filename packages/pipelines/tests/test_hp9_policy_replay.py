@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
@@ -51,11 +52,11 @@ def _claim_key(change: ProposedChange) -> str:
     )
 
 
-@pytest.mark.parametrize("closed_history", [False, True])
+@pytest.mark.parametrize("reviewed_organization", ["none", "edited", "approved"])
 def test_same_source_changed_policy_keeps_one_active_pending_per_exact_record_and_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    closed_history: bool,
+    reviewed_organization: Literal["none", "edited", "approved"],
 ) -> None:
     analyzer = AppositionAnalyzer(SOURCE, ROWS, "announce")
     install_ingestion_analysis_fixtures(
@@ -101,20 +102,25 @@ def test_same_source_changed_policy_keeps_one_active_pending_per_exact_record_an
         first_creation = ledger.get_provenance_activity(initial[0].provenance_activity_id or "")
         assert first_creation is not None
         reviewed_name_id: str | None = None
-        if closed_history:
+        if reviewed_organization != "none":
             (org,) = [p for p in initial if p.proposed_json.get("record_type") == "Organization"]
             (assertion,) = [p for p in initial if p.proposed_json.get("record_type") == "Assertion"]
             body = org.proposed_json["record"]
             assert isinstance(body, dict)
-            edit_proposed_change(
-                ReviewProposedChangeInput(
-                    org.id,
-                    "test-review",
-                    datetime.now(UTC),
-                    accepted_record_json={**body, "name": "Mira (reviewed)"},
-                ),
-                ledger,
-            )
+            if reviewed_organization == "edited":
+                edit_proposed_change(
+                    ReviewProposedChangeInput(
+                        org.id,
+                        "test-review",
+                        datetime.now(UTC),
+                        accepted_record_json={**body, "name": "Mira (reviewed)"},
+                    ),
+                    ledger,
+                )
+            else:
+                approve_proposed_change(
+                    ReviewProposedChangeInput(org.id, "test-review", datetime.now(UTC)), ledger
+                )
             reject_proposed_change(
                 ReviewProposedChangeInput(assertion.id, "test-review", datetime.now(UTC)), ledger
             )
@@ -169,7 +175,8 @@ def test_same_source_changed_policy_keeps_one_active_pending_per_exact_record_an
                 )
         if reviewed_name_id is not None:
             accepted_org = ledger.get_organization(reviewed_name_id)
-            assert accepted_org is not None and accepted_org.name == "Mira (reviewed)"
+            expected_name = "Mira (reviewed)" if reviewed_organization == "edited" else "Mira"
+            assert accepted_org is not None and accepted_org.name == expected_name
         before_exact_replay = ledger.list_proposed_changes()
         before_activities = tuple(
             a
