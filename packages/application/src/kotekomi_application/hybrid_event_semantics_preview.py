@@ -164,6 +164,7 @@ from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     DirectSourceEvent,
+    EventReferenceRole,
     NaturalLanguageInferenceInput,
     NaturalLanguageInferencePort,
     NliObservation,
@@ -1378,6 +1379,7 @@ def load_hybrid_event_semantics_with_trigger(
             parent.traces,
         )
     source_events_by_id = {item.id: item for item in preview.source_grounded_events}
+    reference_context: _SourceContext | None = None
     for assessment in preview.direct_assessments:
         source_event = source_events_by_id[assessment.source_grounded_event_id]
         trigger = trigger_by_id[source_event.trigger_id]
@@ -1389,9 +1391,13 @@ def load_hybrid_event_semantics_with_trigger(
             )
         target = evidence_by_id[assessment.proposition.evidence_target_id]
         if assessment.resolved_references:
-            context = _load_context(parent.id, ledger, archive)
+            if reference_context is None:
+                reference_context = _load_context(parent.id, ledger, archive)
             direct = _direct_source_candidate(
-                context, source_event, trigger, context.segments[trigger.source_segment_id]
+                reference_context,
+                source_event,
+                trigger,
+                reference_context.segments[trigger.source_segment_id],
             )
             if (
                 direct is None
@@ -1400,7 +1406,7 @@ def load_hybrid_event_semantics_with_trigger(
                 or direct.reference_support is None
             ):
                 raise ValueError("Direct Event reference differs from retained semantic evidence.")
-            exact_target, _ = _direct_reference_evidence(direct, context, ledger)
+            exact_target, _ = _direct_reference_evidence(direct, reference_context, ledger)
             if (
                 exact_target != target
                 or hashlib.sha256(target.exact_text.encode()).hexdigest()
@@ -2851,7 +2857,7 @@ def _direct_source_candidate(
     bound, trace_id = result
     if "\n" in bound.statement.text or "\r" in bound.statement.text:
         return None
-    if bound.required_references:
+    if bound.reference_requirements:
         return _reference_bound_event(context, segment, bound, trace_id)
     named = _named_source_candidate(context, segment, bound.subject_name)
     return _DirectCandidate(bound, named.id, trace_id) if named is not None else None
@@ -2886,7 +2892,8 @@ def _reference_bound_event(
     view = next(v for v in context.bundle.text_views if v.id == origin.text_view_id)
     bindings: list[ResolvedEventReference] = []
     support_start = segment.segment.start_char
-    for index, occurrence in enumerate(bound.required_references):
+    for requirement in bound.reference_requirements:
+        occurrence = requirement.occurrence
         decisions = tuple(
             d
             for d in refs.reference_decisions
@@ -2923,9 +2930,10 @@ def _reference_bound_event(
             }
         ):
             return None
-        observation = observations[judgment.observation_id]
+        observation = observations.get(judgment.observation_id)
         if (
-            judgment.target_span_id != observation.target_span.id
+            observation is None
+            or judgment.target_span_id != observation.target_span.id
             or observation.source_segment_id != segment.segment_id
             or observation.target_span.source_segment_id != segment.segment_id
         ):
@@ -2938,10 +2946,11 @@ def _reference_bound_event(
         if len(chosen) != 1:
             return None
         (antecedent_option,) = chosen
-        antecedent = spans[decision.antecedent_span_ids[0]]
+        antecedent = spans.get(decision.antecedent_span_ids[0])
         offset = decision.reference_span.start_char - observation.target_span.start
         if (
-            not node.start_char <= offset <= origin.start_char
+            antecedent is None
+            or not node.start_char <= offset <= origin.start_char
             or hashlib.sha256(view.text[offset : origin.end_char].encode()).hexdigest()
             != observation.source_text_sha256
             or observation.target_span.text != occurrence.text
@@ -2960,15 +2969,16 @@ def _reference_bound_event(
         name = _reference_source_mention(antecedent_option, context.candidates)
         if name is None:
             return None
-        source = context.segments[name.source_segment_id]
+        source = context.segments.get(name.source_segment_id)
         if (
-            (
+            source is None
+            or (
                 source.support_target.start_char + name.start,
                 source.support_target.start_char + name.end,
                 name.text,
             )
             != (antecedent.start_char, antecedent.end_char, antecedent.text)
-            or (index == 0 and source.segment_id != segment.segment_id)
+            or (requirement.requires_local_name and source.segment_id != segment.segment_id)
             or _named_source_candidate(
                 context, source, SourceRange(start=name.start, end=name.end, text=name.text)
             )
@@ -2998,10 +3008,19 @@ def _reference_bound_event(
                 decision_id=decision.id,
                 antecedent=antecedent,
                 antecedent_candidate_id=name.id,
-                possessive=index == 1,
+                possessive=requirement.possessive,
             )
         )
-    if len(bindings) != 3 or bindings[0].antecedent != bindings[1].antecedent:
+    resolved = tuple(bindings)
+    outer_reference = bound.reference_for_role(resolved, EventReferenceRole.SUBJECT)
+    if outer_reference is not None:
+        subject_candidate_id = outer_reference.antecedent_candidate_id
+    else:
+        named = _named_source_candidate(context, segment, bound.subject_name)
+        if named is None:
+            return None
+        subject_candidate_id = named.id
+    if not bound.reference_bindings_match(resolved, subject_candidate_id):
         return None
     support_end = segment.segment.end_char
     evidence = SourceSegment(
@@ -3010,9 +3029,7 @@ def _reference_bound_event(
         end_char=support_end,
         exact_text=view.text[node.start_char + support_start : node.start_char + support_end],
     )
-    return _DirectCandidate(
-        bound, bindings[0].antecedent_candidate_id, trace_id, tuple(bindings), evidence
-    )
+    return _DirectCandidate(bound, subject_candidate_id, trace_id, resolved, evidence)
 
 
 def _direct_reference_evidence(

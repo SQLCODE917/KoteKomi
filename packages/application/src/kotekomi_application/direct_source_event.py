@@ -308,7 +308,19 @@ def _root_source_report(
         )
     projection = content.projected_report
     if projection is None:
-        return None
+        if content.reported_subject_reference is None:
+            return None
+        return _bound_event(
+            source_text,
+            tokens,
+            head,
+            subject,
+            name,
+            content.phrase,
+            time.exact_range,
+            reported_subject_reference=content.reported_subject_reference,
+            excluded_token_ids=citations,
+        )
     return _bound_event(
         source_text,
         tokens,
@@ -444,6 +456,7 @@ def _bound_event(
     reported_unasserted_context: SourceRange | None = None,
     causal_effect: CausalEffectScope | None = None,
     required_references: tuple[SourceRange, ...] = (),
+    reported_subject_reference: SourceRange | None = None,
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
@@ -495,4 +508,5 @@ def _bound_event(
         reported_unasserted_context=reported_unasserted_context,
         causal_effect=causal_effect,
         required_references=required_references,
+        reported_subject_reference=reported_subject_reference,
     )

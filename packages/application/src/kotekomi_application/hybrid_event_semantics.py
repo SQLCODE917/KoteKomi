@@ -24,6 +24,7 @@ from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     DirectSourceEvent,
+    EventReferenceRole,
     NliObservation,
     PropositionDecision,
     PropositionKind,
@@ -34,7 +35,7 @@ from kotekomi_application.semantic_proposition import (
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v18"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v19"
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
@@ -535,6 +536,10 @@ class DirectEventAssessment(BaseModel):
     def object_value(self) -> str:
         return render_event_reference_ranges(self.bound.object, self.resolved_references)
 
+    @property
+    def outer_subject_reference(self) -> ResolvedEventReference | None:
+        return self.bound.reference_for_role(self.resolved_references, EventReferenceRole.SUBJECT)
+
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
         p = self.proposition
@@ -544,18 +549,10 @@ class DirectEventAssessment(BaseModel):
             p.kind is not PropositionKind.EVENT
             or p.subject_record_id != self.source_grounded_event_id
             or p.text != render_bound_event_proposition(self.bound, self.resolved_references)
-            or tuple(r.occurrence for r in self.resolved_references)
-            != self.bound.required_references
-            or bool(self.resolved_references) != (self.reference_premise_sha256 is not None)
-            or (
-                self.resolved_references
-                and (
-                    self.resolved_references[0].antecedent_candidate_id != self.subject_candidate_id
-                    or tuple(r.possessive for r in self.resolved_references) != (False, True, False)
-                    or self.resolved_references[0].antecedent
-                    != self.resolved_references[1].antecedent
-                )
+            or not self.bound.reference_bindings_match(
+                self.resolved_references, self.subject_candidate_id
             )
+            or bool(self.resolved_references) != (self.reference_premise_sha256 is not None)
             or (
                 j is not None
                 and (

@@ -24,6 +24,10 @@ from kotekomi_application.hybrid_document_references import (
     SourceOnlyNominalReference,
     hybrid_reference_preview_from_bytes,
 )
+from kotekomi_application.hybrid_event_semantics_preview import (
+    _direct_source_candidate,  # pyright: ignore[reportPrivateUsage]
+    _load_context,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
     _content_id,  # pyright: ignore[reportPrivateUsage]
@@ -1094,43 +1098,68 @@ _THREAT_CURRENT = (
 class CapturedParserAnalyzer(ChosenAnalyzer):
     """Replay exact pinned CPU Stanza records at the external analysis Port."""
 
-    def __init__(self, fixture_name: str) -> None:
+    def __init__(self, *fixture_names: str) -> None:
         super().__init__()
         self.captured: dict[str, LinguisticAnalysis] = {}
-        for row in json.loads((_CAPTURED_FIXTURES / fixture_name).read_text()):
-            self.captured[row["source"]] = TypeAdapter(LinguisticAnalysis).validate_python(
-                row["analysis"]
-            )
+        for fixture_name in fixture_names:
+            for row in json.loads((_CAPTURED_FIXTURES / fixture_name).read_text()):
+                self.captured[row["source"]] = TypeAdapter(LinguisticAnalysis).validate_python(
+                    row["analysis"]
+                )
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         result = self.captured.get(request.source_text)
         return result if result is not None else super().analyze(request)
 
 
-@pytest.mark.parametrize("missing_reference", [False, True])
-def test_governing_threat_carries_three_owned_reference_decisions_through_normal_ingestion(
+@pytest.mark.parametrize(
+    ("report", "reference_state"),
+    (
+        (False, "supported"),
+        (False, "missing"),
+        (True, "supported"),
+        (True, "missing"),
+        (True, "wrong"),
+    ),
+    ids=("threat", "threat-missing", "report", "report-missing", "report-wrong"),
+)
+def test_direct_event_consumes_owned_reference_roles_through_normal_ingestion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    missing_reference: bool,
+    report: bool,
+    reference_state: str,
 ) -> None:
-    source = _THREAT_PREVIOUS + _THREAT_CURRENT
-    analyzer = CapturedParserAnalyzer("governed-threat-parser.json")
+    current = (
+        "The following month, Rivera announced that she would permit members to use the archive."
+        if report
+        else _THREAT_CURRENT
+    )
+    source = _THREAT_PREVIOUS + current
+    analyzer = CapturedParserAnalyzer("governed-threat-parser.json", "referenced-report.json")
     install_ingestion_analysis_fixtures(
-        monkeypatch, analyzer=analyzer, event_verb=("threatened", "terminate")
-    )
-    _install_apposition_source(
         monkeypatch,
-        source,
-        ("Riverton Foundation", "Northlake Council", "the council", "its", "the foundation"),
+        analyzer=analyzer,
+        event_verb=("announced", "permit") if report else ("threatened", "terminate"),
     )
-
-    def coreference(_: _FixtureCoreference, request: CoreferenceInput) -> CoreferenceExecution:
-        names = {
+    named_kinds = {
+        "Riverton Foundation": "organization",
+        **({"Rivera": "person"} if report else {"Northlake Council": "organization"}),
+    }
+    names = (
+        {"she": "Riverton Foundation" if reference_state == "wrong" else "Rivera"}
+        if report
+        else {
             "the council": "Northlake Council",
             "its": "Northlake Council",
             "the foundation": "Riverton Foundation",
         }
+    )
+    _install_apposition_source(
+        monkeypatch, source, tuple(named_kinds) + tuple(names), kinds=named_kinds
+    )
+
+    def coreference(_: _FixtureCoreference, request: CoreferenceInput) -> CoreferenceExecution:
         antecedent = names.get(request.target_text)
         clusters = ()
         if antecedent:
@@ -1157,9 +1186,13 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
         rendered = task.rendered_input.decode()
-        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3" and any(
-            f"candidate_text: {name}" in rendered
-            for name in ("Riverton Foundation", "Northlake Council")
+        kind = next(
+            (kind for name, kind in named_kinds.items() if f"candidate_text: {name}\n" in rendered),
+            None,
+        )
+        if (
+            task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and kind is not None
         ):
             label = next(
                 line.removeprefix("candidate_source: ")
@@ -1169,14 +1202,16 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
             return replace(
                 reply,
                 raw_output=(
-                    "referentiality: specific_entity\ncontextual_kind: organization\n"
+                    f"referentiality: specific_entity\ncontextual_kind: {kind}\n"
                     "discourse_role: participant\nsupport: " + label + "\n"
                 ).encode(),
             )
         if task.execution_spec.schema_id == "semantic_reference_candidate_validation_text_v1":
             verdict = (
                 "unclear"
-                if missing_reference and "target_reference: the foundation" in rendered
+                if reference_state == "missing"
+                and ("target_reference: she" if report else "target_reference: the foundation")
+                in rendered
                 else "supported"
             )
             return replace(
@@ -1196,7 +1231,7 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
         config_path=config,
         source_file_path=PDF_FIXTURE,
         analyzer=analyzer,
-        source_url="https://example.test/governing-threat",
+        source_url="https://example.test/referenced-event",
         stdout=StringIO(),
         stderr=err,
     )
@@ -1217,33 +1252,150 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
             and "direct_event_complete_proposition_id" in lineage
         ]
         assert not ledger.list_assertions()
-        if missing_reference:
+        if report:
+            reference_stage = next(
+                x for x in receipt.stages if x.stage_id.value == "hp2_references"
+            )
+            assert reference_stage.output_id is not None
+            references = hybrid_reference_preview_from_bytes(
+                archive.read_hybrid_reference_preview(reference_stage.output_id)
+            )
+            (reference,) = (
+                r for r in references.reference_decisions if r.reference_span.text == "she"
+            )
+            if reference_state == "missing":
+                assert reference.status.value != "resolved"
+            else:
+                assert reference.status.value == "resolved"
+                (antecedent_id,) = reference.antecedent_span_ids
+                assert references.antecedent_spans_by_id()[antecedent_id].text == names["she"]
+        if reference_state != "supported":
             assert not support_inputs and not preview.direct_assessments and not direct
             return
         assert len(support_inputs) == 1
         (assessment,) = preview.direct_assessments
-        assert len(assessment.resolved_references) == 3
-        assert assessment.bound.governed_action is not None
-        assert assessment.bound.governed_action.text == "terminate"
-        assert (
-            assessment.object_value
-            == "to terminate Northlake Council's agreement with Riverton Foundation"
-        )
-        assert _THREAT_PREVIOUS.rstrip() in support_inputs[0]
-        assert assessment.proposition.text == (
-            "After Northlake Council rejected a proposal, Northlake Council threatened "
-            "to terminate Northlake Council's agreement with Riverton Foundation"
-        )
+        if report:
+            (resolved,) = assessment.resolved_references
+            assert assessment.outer_subject_reference is None
+            assert (
+                assessment.bound.governed_action is None
+                and not assessment.bound.required_references
+            )
+            assert assessment.bound.reported_subject_reference == resolved.occurrence
+            assert resolved.antecedent.text == "Rivera" and not resolved.possessive
+            assert assessment.subject_candidate_id == resolved.antecedent_candidate_id
+            assert assessment.object_value == "that Rivera would permit members to use the archive"
+            assert (
+                assessment.proposition.text
+                == "The following month, Rivera announced that Rivera would permit "
+                "members to use the archive"
+            )
+            assert current in support_inputs[0]
+            assert not assessment.bound.reference_bindings_match(
+                (resolved.model_copy(update={"possessive": True}),), assessment.subject_candidate_id
+            )
+            assert not assessment.bound.reference_bindings_match(
+                assessment.resolved_references, "mnc_" + "0" * 24
+            )
+            # Reuse the ordinary captured HP2 context, rather than mock a forged proof.
+            context = _load_context(preview.parent_preview_id, ledger, archive)
+            event = next(
+                x
+                for x in preview.source_grounded_events
+                if x.id == assessment.source_grounded_event_id
+            )
+            trigger = context.triggers[event.trigger_id]
+            seg = context.segments[trigger.source_segment_id]
+            reference_decision = next(
+                r for r in context.references.reference_decisions if r.id == resolved.decision_id
+            )
+            semantic = next(
+                r
+                for r in context.references.semantic_reference_decisions
+                if r.id == reference_decision.semantic_reference_decision_id
+            )
+            observations = context.references.coreference_observations
+            assert _direct_source_candidate(context, event, trigger, seg) is not None
+            for damaged in (
+                context.references.model_copy(
+                    update={
+                        "coreference_observations": tuple(
+                            o.model_copy(update={"source_text_sha256": "0" * 64})
+                            if o.id == semantic.observation_id
+                            else o
+                            for o in observations
+                        )
+                    }
+                ),
+                context.references.model_copy(
+                    update={
+                        "reference_decisions": tuple(
+                            r.model_copy(
+                                update={"semantic_reference_decision_id": "srd_" + "0" * 24}
+                            )
+                            if r.id == resolved.decision_id
+                            else r
+                            for r in context.references.reference_decisions
+                        )
+                    }
+                ),
+                context.references.model_copy(
+                    update={
+                        "reference_decisions": tuple(
+                            r.model_copy(
+                                update={
+                                    "reference_span": r.reference_span.model_copy(
+                                        update={"node_id": "nod_foreign"}
+                                    )
+                                }
+                            )
+                            if r.id == resolved.decision_id
+                            else r
+                            for r in context.references.reference_decisions
+                        )
+                    }
+                ),
+            ):
+                assert (
+                    _direct_source_candidate(
+                        replace(context, references=damaged), event, trigger, seg
+                    )
+                    is None
+                )
+            expected_qualifiers = {
+                "polarity": "affirmed",
+                "modality": "actual",
+                "time": "The following month",
+            }
+        else:
+            assert len(assessment.resolved_references) == 3
+            assert assessment.outer_subject_reference == assessment.resolved_references[0]
+            assert assessment.bound.governed_action is not None
+            assert assessment.bound.governed_action.text == "terminate"
+            assert "reported_subject_reference" not in assessment.bound.model_dump(mode="json")
+            assert (
+                assessment.object_value
+                == "to terminate Northlake Council's agreement with Riverton Foundation"
+            )
+            assert _THREAT_PREVIOUS.rstrip() in support_inputs[0]
+            assert assessment.proposition.text == (
+                "After Northlake Council rejected a proposal, Northlake Council threatened "
+                "to terminate Northlake Council's agreement with Riverton Foundation"
+            )
+            expected_qualifiers = {
+                "polarity": "affirmed",
+                "modality": "actual",
+                "governed_action_modality": "prospective",
+                "time": "After Northlake Council rejected a proposal",
+            }
         (proposal,) = direct
         claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
         assert proposal.review_status is ReviewStatus.PENDING
-        assert claim.relation_label == "threaten" and claim.object_value == assessment.object_value
-        assert claim.qualifiers == {
-            "polarity": "affirmed",
-            "modality": "actual",
-            "governed_action_modality": "prospective",
-            "time": "After Northlake Council rejected a proposal",
-        }
+        assert claim.relation_label == ("announce" if report else "threaten")
+        assert (
+            claim.object_value == assessment.object_value
+            and claim.qualifiers == expected_qualifiers
+        )
         assert set(claim.evidence_target_ids) == {assessment.proposition.evidence_target_id}
         validator = validate_event_proposal_acceptance(
             state / "kotekomi.db", state / "archive", ledger

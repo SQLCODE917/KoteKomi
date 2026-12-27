@@ -766,3 +766,57 @@ def test_stated_closed_progressive_quote_is_content_of_only_the_outer_report(
         )
         is None
     )
+
+
+_REFERENCED_REPORT_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/referenced-report.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize(
+    "case", _REFERENCED_REPORT_CASES, ids=[case.case for case in _REFERENCED_REPORT_CASES]
+)
+def test_prospective_report_preserves_one_exact_inner_reference_without_outer_substitution(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma == "announce")
+    bound = derive_direct_source_event(
+        event_id="sge_referenced_report_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None
+    assert bound.predicate_label == "announce" and bound.predicate.text == "announced"
+    assert bound.subject_name.text in {"Rivera", "Riverton Foundation", "Mora"}
+    assert bound.time is not None and bound.time.text in {
+        "The following month",
+        "In June 2024",
+        "In July 2025",
+    }
+    assert bound.governed_action is None and not bound.required_references
+    assert bound.reported_unasserted_context is None
+    reference = bound.reported_subject_reference
+    assert reference is not None and reference.text in {"she", "it"}
+    assert case.source[reference.start : reference.end] == reference.text
+    assert bound.object.text.startswith("that " + reference.text + " would ")
+    assert bound.statement.text == case.source[bound.statement.start : bound.statement.end]
+    assert "Singh" not in bound.object.text
+    child = next(
+        t for t in tokens if t.head_token_id == head.token_id and t.dependency_relation == "ccomp"
+    )
+    assert (
+        derive_direct_source_event(
+            event_id="sge_referenced_report_child",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(child.start, child.end),
+        )
+        is None
+    )

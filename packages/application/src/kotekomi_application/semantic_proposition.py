@@ -200,6 +200,27 @@ def direct_event_scope_parts(
     )
 
 
+class EventReferenceRole(StrEnum):
+    SUBJECT = "subject"
+    POSSESSIVE = "possessive"
+    OBJECT = "object"
+    REPORTED_SUBJECT = "reported_subject"
+
+
+@dataclass(frozen=True)
+class EventReferenceRequirement:
+    occurrence: SourceRange
+    role: EventReferenceRole
+
+    @property
+    def possessive(self) -> bool:
+        return self.role is EventReferenceRole.POSSESSIVE
+
+    @property
+    def requires_local_name(self) -> bool:
+        return self.role in {EventReferenceRole.SUBJECT, EventReferenceRole.REPORTED_SUBJECT}
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -228,6 +249,66 @@ class DirectSourceEvent(BaseModel):
     )
     causal_effect: CausalEffectScope | None = Field(default=None, exclude_if=lambda v: v is None)
     source_sentence: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    reported_subject_reference: SourceRange | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
+    @property
+    def reference_requirements(self) -> tuple[EventReferenceRequirement, ...]:
+        # Preserve the existing serialized threat ranges; this is their one role interpretation.
+        if self.reported_subject_reference is not None:
+            return (
+                EventReferenceRequirement(
+                    self.reported_subject_reference, EventReferenceRole.REPORTED_SUBJECT
+                ),
+            )
+        if not self.required_references:
+            return ()
+        return tuple(
+            EventReferenceRequirement(occurrence, role)
+            for occurrence, role in zip(
+                self.required_references,
+                (
+                    EventReferenceRole.SUBJECT,
+                    EventReferenceRole.POSSESSIVE,
+                    EventReferenceRole.OBJECT,
+                ),
+                strict=True,
+            )
+        )
+
+    def reference_for_role(
+        self, references: tuple[ResolvedEventReference, ...], role: EventReferenceRole
+    ) -> ResolvedEventReference | None:
+        return next(
+            (
+                reference
+                for requirement, reference in zip(
+                    self.reference_requirements, references, strict=True
+                )
+                if requirement.role is role
+            ),
+            None,
+        )
+
+    def reference_bindings_match(
+        self, references: tuple[ResolvedEventReference, ...], subject_candidate_id: str
+    ) -> bool:
+        if tuple((r.occurrence, r.possessive) for r in references) != tuple(
+            (r.occurrence, r.possessive) for r in self.reference_requirements
+        ):
+            return False
+        subject = self.reference_for_role(references, EventReferenceRole.SUBJECT)
+        possession = self.reference_for_role(references, EventReferenceRole.POSSESSIVE)
+        reported = self.reference_for_role(references, EventReferenceRole.REPORTED_SUBJECT)
+        return (
+            subject is None
+            or (
+                possession is not None
+                and subject.antecedent_candidate_id == subject_candidate_id
+                and subject.antecedent == possession.antecedent
+            )
+        ) and (reported is None or reported.antecedent_candidate_id == subject_candidate_id)
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -306,6 +387,29 @@ class DirectSourceEvent(BaseModel):
                     or not whitespace_separated_ranges(
                         self.statement.text, parts, origin=self.statement.start
                     )
+                )
+            )
+            or (
+                self.reported_subject_reference is not None
+                and (
+                    self.predicate_label != "announce"
+                    or self.time is None
+                    or self.governed_action is not None
+                    or self.coordinated_clause is not None
+                    or self.required_references
+                    or public is not None
+                    or classification is not None
+                    or causal is not None
+                    or self.reported_unasserted_context is not None
+                    or not contains(self.object, self.reported_subject_reference)
+                    or self.object.text[: self.reported_subject_reference.start - self.object.start]
+                    .casefold()
+                    .split()
+                    != ["that"]
+                    or self.object.text[self.reported_subject_reference.end - self.object.start :]
+                    .casefold()
+                    .split()[:1]
+                    != ["would"]
                 )
             )
             or (self.governed_action is None and self.required_references)

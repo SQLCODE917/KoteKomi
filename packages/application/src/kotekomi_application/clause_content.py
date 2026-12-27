@@ -48,6 +48,7 @@ class ClauseContent:
     phrase: SourceRange
     action_verb: SourceRange | None = None
     projected_report: ProjectedReportContent | None = None
+    reported_subject_reference: SourceRange | None = None
 
 
 # An xcomp can also express raising ("seems to") or take a different subject
@@ -305,6 +306,55 @@ def _detached_report_projection(
     return ProjectedReportContent(core, tail, frozenset(t.token_id for t in tail_words))
 
 
+def _prospective_report_subject_reference(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    clause: EventEntityLinguisticToken,
+    words: tuple[EventEntityLinguisticToken, ...],
+) -> SourceRange | None:
+    """One exact third-person subject of an owned prospective content clause."""
+    arguments = direct_dependents(clause, tokens)
+    subject = unique_direct_dependent(clause, tokens, "nsubj")
+    auxiliary = unique_direct_dependent(clause, tokens, "aux")
+    action = unique_direct_dependent(clause, tokens, "xcomp")
+    if (
+        subject is None
+        or subject.part_of_speech != "PRON"
+        or subject.text.casefold() not in {"he", "she", "it", "they"}
+        or auxiliary is None
+        or auxiliary.text.casefold() != "would"
+        or words[1:4] != (subject, auxiliary, clause)
+        or action is None
+        or action.part_of_speech != "VERB"
+        or len([t for t in arguments if t.dependency_relation in {"obj", "iobj"}]) != 1
+        or any(
+            t.dependency_relation not in {"mark", "nsubj", "aux", "obj", "iobj", "xcomp", "punct"}
+            for t in arguments
+        )
+        or any(
+            t not in (subject, auxiliary, clause, action)
+            and (
+                t.part_of_speech in {"PRON", "AUX"}
+                or t.dependency_relation
+                in {"neg", "advcl", "ccomp", "xcomp", "conj", "cc", "acl", "acl:relcl", "parataxis"}
+            )
+            for t in words
+        )
+        or has_unowned_quotation_delimiter(source_text, tokens)
+    ):
+        return None
+    action_arguments = direct_dependents(action, tokens)
+    marker = unique_direct_dependent(action, tokens, "mark")
+    if (
+        marker is None
+        or marker.text.casefold() != "to"
+        or sum(t.dependency_relation == "obj" for t in action_arguments) != 1
+        or any(t.dependency_relation not in {"mark", "obj", "punct"} for t in action_arguments)
+    ):
+        return None
+    return SourceRange(start=subject.start, end=subject.end, text=subject.text)
+
+
 def derive_reported_that_clause(
     *,
     source_text: str,
@@ -357,9 +407,15 @@ def derive_reported_that_clause(
         raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
     # Citation markers can attach to the last name in a reported clause.
     text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
+    projection = _detached_report_projection(source_text, tokens, clause, words, children)
     return ClauseContent(
         SourceRange(start=fragment.start, end=fragment.start + len(text), text=text),
-        projected_report=_detached_report_projection(source_text, tokens, clause, words, children),
+        projected_report=projection,
+        reported_subject_reference=(
+            _prospective_report_subject_reference(source_text, tokens, clause, words)
+            if head.lemma.casefold() == "announce" and projection is None
+            else None
+        ),
     )
 
 

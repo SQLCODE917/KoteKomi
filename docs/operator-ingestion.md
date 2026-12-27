@@ -86,6 +86,8 @@ A realized `moved to label` construction can retain its exact quoted classificat
 modifier; the label remains prospective and a separate conditional consequence is not asserted.
 An exact named announcement with an explicit leading time can preserve its prospective that-clause
 while retaining a separated quoted appraisal as unasserted context, without assigning its speaker.
+An exact prospective announced that-clause may carry its single already-resolved inner subject
+from HP2; only the qualified meaning is rendered, never the original Source or the outer actor.
 A named `stated that … would …` report can preserve an exact attached title and closed additive
 nominal lists as literal content, without asserting the title or the reported future action.
 A named past-progressive stated report may also keep its exact closed predicate quotation as

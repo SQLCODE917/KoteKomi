@@ -927,13 +927,14 @@ def _direct_event_assertion_change(
         if item.id == assessment.source_grounded_event_id
     )
     event_support = lineage.evidence_by_id[event.mention.support_evidence_target_id]
+    outer_reference = assessment.outer_subject_reference
     expected = (
         (
-            assessment.resolved_references[0].antecedent.start_char - event_support.start_char,
-            assessment.resolved_references[0].antecedent.end_char - event_support.start_char,
-            assessment.resolved_references[0].antecedent.text,
+            outer_reference.antecedent.start_char - event_support.start_char,
+            outer_reference.antecedent.end_char - event_support.start_char,
+            outer_reference.antecedent.text,
         )
-        if assessment.resolved_references
+        if outer_reference is not None
         else (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
     )
     if (
