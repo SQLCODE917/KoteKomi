@@ -161,3 +161,12 @@ def citation_token_ids(
         for token in tokens
         if any(start <= token.start and token.end <= end for start, end in ranges)
     )
+
+
+def is_regular_past_verb(token: EventEntityLinguisticToken) -> bool:
+    """A conservative finite action form, not a claim of realized scope."""
+    return (
+        token.part_of_speech == "VERB"
+        and token.text.casefold().endswith("ed")
+        and token.text.casefold() != token.lemma.casefold()
+    )

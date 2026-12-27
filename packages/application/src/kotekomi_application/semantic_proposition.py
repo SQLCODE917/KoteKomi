@@ -87,6 +87,28 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
+class CoordinatedSourceClause(BaseModel):
+    """An exact conjunct and the source attachment that owns its shared context."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    governor: SourceRange
+    coordinator: SourceRange
+    clause: SourceRange
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        if (
+            self.coordinator.text.casefold() not in {"and", "but"}
+            or not self.governor.end
+            <= self.coordinator.start
+            < self.coordinator.end
+            <= self.clause.start
+        ):
+            raise ValueError("Coordinated Source clause has no ordered additive attachment.")
+        return self
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -100,6 +122,9 @@ class DirectSourceEvent(BaseModel):
     time: SourceRange | None = None
     statement: SourceRange
     governed_action: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    coordinated_clause: CoordinatedSourceClause | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     required_references: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
@@ -132,6 +157,25 @@ class DirectSourceEvent(BaseModel):
                             self.required_references, self.required_references[1:], strict=False
                         )
                     )
+                )
+            )
+            or (
+                self.coordinated_clause is not None
+                and (
+                    self.governed_action is not None
+                    or self.required_references
+                    or self.coordinated_clause.clause.start != self.predicate.start
+                    or self.coordinated_clause.clause.end != self.object.end
+                    or not all(
+                        contains(self.statement, part)
+                        for part in (
+                            self.coordinated_clause.governor,
+                            self.coordinated_clause.coordinator,
+                            self.coordinated_clause.clause,
+                        )
+                    )
+                    or self.subject.end > self.coordinated_clause.governor.start
+                    or (self.time is not None and self.time.end > self.subject.start)
                 )
             )
             or self.statement.start != parts[0].start
@@ -171,6 +215,19 @@ def render_event_reference_ranges(
             replacement = reference.antecedent.text + ("'s" if reference.possessive else "")
             result = result[:start] + replacement + result[end:]
     return result
+
+
+def render_bound_event_proposition(
+    bound: DirectSourceEvent,
+    references: tuple[ResolvedEventReference, ...] = (),
+) -> str:
+    """Render the qualified meaning, not a misleading contiguous evidence envelope."""
+    if bound.coordinated_clause is None:
+        return render_event_reference_ranges(bound.statement, references)
+    if references:
+        raise ValueError("Unresolved coordinated reference rendering is not admitted.")
+    prefix = bound.time.text + ", " if bound.time is not None else ""
+    return prefix + " ".join((bound.subject.text, bound.predicate.text, bound.object.text))
 
 
 class CompleteProposition(BaseModel):

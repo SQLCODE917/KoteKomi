@@ -75,12 +75,15 @@ Add `--plain` for ANSI-free output. Without a terminal, the command selects plai
 Fresh ingestion processes the whole Source.
 
 Ordinary ingestion also attempts a narrow direct Source Event admission.
-One exact realized regular-past main-clause Event with a complete source-bound subject,
-predicate, object and any explicit time can propose an Assertion after the existing
-complete-proposition support and NLI checks. The subject must resolve to an eligible exact
-named candidate. The pending Assertion uses the existing document reconciliation.
-Ambiguous identities, missing content, modal, quoted, subordinate and unsupported qualifier
-constructions remain reviewable holds; no Event or Assertion is accepted automatically.
+An exact realized regular-past main-clause Event, or an independently owned additive
+transitive clause sharing its root subject and explicit leading time, can propose an
+Assertion after the existing complete-proposition support and NLI checks. The subject must
+resolve to an eligible exact named candidate. A coordinated clause retains the literal
+evidence envelope and its separate source ranges; its proposition does not repeat the
+governor's action or characterization. The pending Assertion uses the existing document
+reconciliation. Ambiguous identities, missing content, modal or alternative coordination,
+quoted speech, subordinate and unsupported qualifier constructions remain reviewable holds;
+no Event or Assertion is accepted automatically.
 This does not enable the optional governed frame classification.
 
 For a bounded replay of one retained HP-4 Preview, the existing semantic command offers

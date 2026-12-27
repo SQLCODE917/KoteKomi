@@ -174,7 +174,7 @@ from kotekomi_application.semantic_proposition import (
     build_complete_proposition,
     build_nli_observation,
     build_proposition_decision,
-    render_event_reference_ranges,
+    render_bound_event_proposition,
 )
 from kotekomi_application.semantic_references import (
     SemanticReferenceReason,
@@ -474,7 +474,7 @@ def run_hybrid_event_semantics_preview(
                 proposition = build_complete_proposition(
                     kind=PropositionKind.EVENT,
                     subject_record_id=source_event.id,
-                    text=render_event_reference_ranges(bound.statement, direct.resolved_references),
+                    text=render_bound_event_proposition(bound, direct.resolved_references),
                     evidence_target_id=support_segment.support_target.id,
                 )
                 unit = create_analysis_unit_from_source_segment(

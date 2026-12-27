@@ -29,11 +29,12 @@ from kotekomi_application.semantic_proposition import (
     PropositionKind,
     ResolvedEventReference,
     build_proposition_decision,
+    render_bound_event_proposition,
     render_event_reference_ranges,
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v8"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v9"
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
@@ -542,8 +543,7 @@ class DirectEventAssessment(BaseModel):
         if (
             p.kind is not PropositionKind.EVENT
             or p.subject_record_id != self.source_grounded_event_id
-            or p.text
-            != render_event_reference_ranges(self.bound.statement, self.resolved_references)
+            or p.text != render_bound_event_proposition(self.bound, self.resolved_references)
             or tuple(r.occurrence for r in self.resolved_references)
             != self.bound.required_references
             or bool(self.resolved_references) != (self.reference_premise_sha256 is not None)

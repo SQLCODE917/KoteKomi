@@ -7,6 +7,7 @@ meaning of an unresolved subordinate or reported action.
 from __future__ import annotations
 
 from kotekomi_application.clause_content import derive_clause_content
+from kotekomi_application.coordinated_source_event import derive_coordinated_source_arguments
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationRoleKind,
     ObjectComplementUnsupported,
@@ -17,7 +18,7 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
 from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
-from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.semantic_proposition import CoordinatedSourceClause, DirectSourceEvent
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
@@ -30,6 +31,7 @@ from kotekomi_application.trigger_dependencies import (
     citation_token_ids,
     dependency_subtree,
     direct_dependents,
+    is_regular_past_verb,
     source_exact_range,
     trigger_head_token,
 )
@@ -55,15 +57,28 @@ def derive_direct_source_event(
     if not tokens or len({token.sentence_id for token in tokens}) != 1 or "?" in source_text:
         return None
     head = trigger_head_token(*trigger_span, tokens)
-    if (
-        head is None
-        or (head.part_of_speech, head.dependency_relation) != ("VERB", "root")
-        or not head.text.casefold().endswith("ed")
-        or head.text.casefold() == head.lemma.casefold()
-    ):
+    if head is None or not is_regular_past_verb(head):
         return None
     if any(source_text[token.start : token.end] != token.text for token in tokens):
         raise ValueError("Direct Event tokens do not match exact Source.")
+    if head.dependency_relation == "conj":
+        shared = derive_coordinated_source_arguments(
+            event_id=event_id, source_text=source_text, tokens=tokens, head=head
+        )
+        if shared is None:
+            return None
+        return _bound_event(
+            source_text,
+            shared.owned_tokens,
+            head,
+            shared.subject,
+            shared.subject_name,
+            shared.object,
+            shared.time,
+            coordinated_clause=shared.scope,
+        )
+    if head.dependency_relation != "root":
+        return None
     if head.lemma.casefold() == "threaten":
         return _governed_threat(event_id, source_text, tokens, head)
     if has_quotation_delimiter(source_text):
@@ -265,6 +280,7 @@ def _bound_event(
     time: SourceRange | None,
     *,
     governed_action: SourceRange | None = None,
+    coordinated_clause: CoordinatedSourceClause | None = None,
     required_references: tuple[SourceRange, ...] = (),
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
@@ -300,5 +316,6 @@ def _bound_event(
         time=time,
         statement=statement,
         governed_action=governed_action,
+        coordinated_clause=coordinated_clause,
         required_references=required_references,
     )

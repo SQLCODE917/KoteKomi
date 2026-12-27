@@ -476,13 +476,17 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         assert not ledger.list_assertions()
 
 
-@pytest.mark.parametrize(("supported", "wrong_kind"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize(
+    ("supported", "wrong_kind", "coordinated"),
+    [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
+)
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     supported: bool,
     wrong_kind: bool,
+    coordinated: bool,
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
@@ -503,27 +507,62 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         ("clinics", "NOUN", "nmod", 11),
         (".", "PUNCT", "punct", 6),
     ]
-    analyzer = AppositionAnalyzer(source, rows, "announce")
+    analyzer: ChosenAnalyzer = AppositionAnalyzer(source, rows, "announce")
+    name, verb, lemma = "Mira", "announced", "announce"
+    object_value = "Beacon, an AI service for local clinics"
+    time_value = "In June 2024"
+    subject = name
+    if coordinated:
+        case = next(
+            item
+            for item in json.loads(
+                (_CAPTURED_FIXTURES / "coordinated-event-clauses.json").read_text()
+            )
+            if item["case"] == "root_characterization"
+        )
+        source, verb = case["source"], case["trigger"]
+        subject, name, object_value, time_value = case["expected"]
+        lemma = "oppose"
+        analyzer = CapturedParserAnalyzer("coordinated-event-clauses.json")
     install_ingestion_analysis_fixtures(
-        monkeypatch, analyzer=analyzer, event_verb="announced", subjects=("Mira",)
+        monkeypatch, analyzer=analyzer, event_verb=verb, subjects=(name,)
     )
-    _install_apposition_source(monkeypatch, source, ("Mira", "Beacon"))
+    _install_apposition_source(monkeypatch, source, (name,) if coordinated else (name, "Beacon"))
+    if coordinated:
+
+        def propose(
+            _: _FixtureMentionProposer, request: MentionProposalInput
+        ) -> MentionProposalBatch:
+            batch = named_mentions((name,), request)
+            return replace(
+                batch,
+                proposals=tuple(
+                    replace(proposal, type_hints=("person",)) for proposal in batch.proposals
+                ),
+            )
+
+        monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
     previous = FixtureModelTaskRuntime.run_model_task
     judgments: list[str] = []
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
         if (
-            wrong_kind
+            (wrong_kind or coordinated)
             and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
-            and b"candidate_text: Mira" in task.rendered_input
+            and f"candidate_text: {name}".encode() in task.rendered_input
         ):
+            label = next(
+                line.removeprefix("candidate_source: ")
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("candidate_source: ")
+            )
             return replace(
                 reply,
                 raw_output=(
-                    b"referentiality: specific_entity\ncontextual_kind: person\n"
-                    b"discourse_role: actor\nsupport: s1\n"
-                ),
+                    "referentiality: specific_entity\ncontextual_kind: person\n"
+                    f"discourse_role: actor\nsupport: {label}\n"
+                ).encode(),
             )
         if task.task_type == "hybrid_semantic_source_support":
             judgments.append(task.rendered_input.decode())
@@ -545,7 +584,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert outcome.ingestion_code == 0, err.getvalue()
     assert outcome.ingestion_run_id is not None and len(judgments) == (0 if wrong_kind else 1)
     if not wrong_kind:
-        assert "Mira announced Beacon, an AI service for local clinics" in judgments[0]
+        assert f"{subject} {verb} {object_value}" in judgments[0]
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
@@ -564,8 +603,16 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         return
     (assessment,) = preview.direct_assessments
     assert not preview.governed_enrichment_requested and not preview.event_type_assignments
-    assert assessment.bound.object.text == "Beacon, an AI service for local clinics"
-    assert assessment.bound.time is not None and assessment.bound.time.text == "In June 2024"
+    assert assessment.bound.object.text == object_value
+    assert assessment.bound.time is not None and assessment.bound.time.text == time_value
+    assert assessment.proposition.text == f"{time_value}, {subject} {verb} {object_value}"
+    if coordinated:
+        assert assessment.bound.coordinated_clause is not None
+        assert assessment.bound.coordinated_clause.clause.text == f"{verb} {object_value}"
+        assert 'dismissed the proposal as "risky"' in assessment.bound.statement.text
+        assert "dismissed" not in assessment.proposition.text
+    else:
+        assert assessment.bound.coordinated_clause is None
     assert assessment.decision.disposition.value == ("supported" if supported else "held")
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         events = [
@@ -579,7 +626,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
             and "direct_event_complete_proposition_id" in lineage
         ]
-        assert len(events) == 1 and events[0].review_status is ReviewStatus.PENDING
+        assert len(events) == (2 if coordinated else 1)
+        assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
         if not supported:
             assert not direct
@@ -587,9 +635,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         (proposal,) = direct
         claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
         assert proposal.review_status is ReviewStatus.PENDING
-        assert claim.relation_label == "announce"
-        assert claim.object_value == "Beacon, an AI service for local clinics"
-        assert claim.qualifiers["time"] == "In June 2024"
+        assert claim.relation_label == lemma
+        assert claim.object_value == object_value
+        assert claim.qualifiers["time"] == time_value
         assert claim.subject_entity_id is not None
         validator = validate_event_proposal_acceptance(
             state / "kotekomi.db", state / "archive", ledger

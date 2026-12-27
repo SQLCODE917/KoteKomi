@@ -78,21 +78,41 @@ def has_unowned_quotation_delimiter(
     source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]
 ) -> bool:
     """Keep all quotation holds except the exact grammatical possessive marker."""
-    owned = {
-        t.start
-        for t in tokens
-        if source_text[t.start : t.end] == t.text and source_owned_possessive_marker(t, tokens)
-    }
-    return any(c in _QUOTATION_DELIMITERS and i not in owned for i, c in enumerate(source_text))
+    return bool(_quotation_positions(source_text, tokens, allow_owned_possessives=True))
+
+
+def _quotation_positions(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    allow_owned_possessives: bool,
+) -> tuple[int, ...]:
+    owned: set[int] = (
+        {
+            t.start
+            for t in tokens
+            if source_text[t.start : t.end] == t.text and source_owned_possessive_marker(t, tokens)
+        }
+        if allow_owned_possessives
+        else set()
+    )
+    return tuple(
+        i for i, c in enumerate(source_text) if c in _QUOTATION_DELIMITERS and i not in owned
+    )
 
 
 def quotation_confined_to(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     context: SourceRange | None,
+    *,
+    allow_owned_possessives: bool = False,
 ) -> bool:
     """A single closed quotation may be content inside an already-owned context."""
-    if not has_quotation_delimiter(source_text):
+    positions = _quotation_positions(
+        source_text, tokens, allow_owned_possessives=allow_owned_possessives
+    )
+    if not positions:
         return True
     if context is None:
         return False
@@ -101,7 +121,7 @@ def quotation_confined_to(
         len(delimiters) == 2
         and all(context.start <= t.start < t.end <= context.end for t in delimiters)
         and _paired_quotation(delimiters[0], delimiters[1], tokens)
-        and sum(c in _QUOTATION_DELIMITERS for c in source_text) == 2
+        and positions == tuple(t.start for t in delimiters)
     )
 
 
