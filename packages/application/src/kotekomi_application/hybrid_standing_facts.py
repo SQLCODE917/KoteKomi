@@ -1750,13 +1750,16 @@ def _source_owned_drafts(
         target = reference.reference_span
         if (
             mention.source_text_sha256 != evidence.source_text_sha256
-            or target.text_view_id != context.text_view_id
-            or target.representation_id != context.bundle.representation.id
             or target.node_id != context.parent_plan.paragraph_node_id
+            or nominal.observation.source_segment_id != segment_id
             or (target.start_char, target.end_char, target.text)
             != (absolute + mention.start, absolute + mention.end, mention.text)
-            or view.text[prior.start_char : prior.end_char] != prior.text
-            or view.text[target.start_char : target.end_char] != target.text
+            or not nominal.matches_source_context(
+                view,
+                paragraph_start=context.paragraph_start_char,
+                segment_start=absolute,
+                segment_end=absolute + len(source),
+            )
         ):
             continue
         binding = bind_negated_literal_status(

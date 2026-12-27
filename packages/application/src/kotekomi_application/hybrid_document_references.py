@@ -246,6 +246,25 @@ class SourceOnlyNominalReference:
     decision: ReferenceDecision
     antecedent: ReferenceSpan
     selected_candidate: CoreferenceAntecedentCandidate
+    observation: CoreferenceObservation
+
+    def matches_source_context(
+        self, view: TextView, *, paragraph_start: int, segment_start: int, segment_end: int
+    ) -> bool:
+        """Replay the original bounded specialist input against the authoritative TextView."""
+        target = self.decision.reference_span
+        offset = target.start_char - self.observation.target_span.start
+        prior = self.antecedent
+        return (
+            view.id == target.text_view_id
+            and view.representation_id == target.representation_id
+            and paragraph_start <= offset <= segment_start
+            and segment_start <= target.start_char < target.end_char <= segment_end
+            and hashlib.sha256(view.text[offset:segment_end].encode()).hexdigest()
+            == self.observation.source_text_sha256
+            and view.text[prior.start_char : prior.end_char] == prior.text
+            and view.text[target.start_char : target.end_char] == target.text
+        )
 
 
 class HybridReferencePreview(BaseModel):
@@ -321,7 +340,7 @@ class HybridReferencePreview(BaseModel):
                 != (target.representation_id, target.text_view_id, target.node_id)
             ):
                 continue
-            result.append(SourceOnlyNominalReference(reference, prior, choice))
+            result.append(SourceOnlyNominalReference(reference, prior, choice, observation))
         return tuple(result)
 
     @model_validator(mode="after")

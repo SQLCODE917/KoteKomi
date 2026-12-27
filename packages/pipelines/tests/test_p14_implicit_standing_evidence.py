@@ -18,7 +18,11 @@ from kotekomi_application import (
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
-from kotekomi_application.hybrid_document_references import hybrid_reference_preview_from_bytes
+from kotekomi_application.hybrid_document_references import (
+    HybridReferencePreview,
+    SourceOnlyNominalReference,
+    hybrid_reference_preview_from_bytes,
+)
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
     _content_id,  # pyright: ignore[reportPrivateUsage]
@@ -1129,7 +1133,7 @@ def test_exact_actor_title_roles_survive_normal_ingestion_and_cold_replay(
         assert not ledger.list_assertions()
 
 
-@pytest.mark.parametrize("control", ("supported", "unresolved", "modal"))
+@pytest.mark.parametrize("control", ("supported", "unresolved", "modal", "foreign_context"))
 def test_source_only_literal_status_survives_normal_ingestion_and_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1165,6 +1169,25 @@ def test_source_only_literal_status_survives_normal_ingestion_and_replay(
         )
 
     monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
+    if control == "foreign_context":
+        original = HybridReferencePreview.source_only_nominal_references
+
+        def corrupt_context(
+            preview: HybridReferencePreview,
+        ) -> tuple[SourceOnlyNominalReference, ...]:
+            return tuple(
+                replace(
+                    item,
+                    observation=item.observation.model_copy(
+                        update={"source_text_sha256": "0" * 64}
+                    ),
+                )
+                for item in original(preview)
+            )
+
+        monkeypatch.setattr(
+            HybridReferencePreview, "source_only_nominal_references", corrupt_context
+        )
     previous = FixtureModelTaskRuntime.run_model_task
     hypotheses: list[str] = []
     status_proposal_tasks: list[str] = []
