@@ -28,13 +28,22 @@ from kotekomi_application.trigger_time_qualifier import (
 
 
 @dataclass(frozen=True)
-class CoordinatedSourceArguments:
+class SourceClauseArguments:
     subject: SourceRange
     subject_name: SourceRange
     object: SourceRange
     time: SourceRange | None
-    scope: CoordinatedSourceClause
+    scope: CoordinatedSourceClause | None
     owned_tokens: tuple[EventEntityLinguisticToken, ...]
+
+
+@dataclass(frozen=True)
+class _RootContext:
+    subject: SourceRange
+    subject_name: SourceRange
+    time: SourceRange | None
+    characterization: SourceRange | None
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]]
 
 
 def _one_child(
@@ -50,55 +59,42 @@ def _range(token: EventEntityLinguisticToken) -> SourceRange:
     return SourceRange(start=token.start, end=token.end, text=token.text)
 
 
-def _shared_context_is_closed(
+def _quoted_characterization(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
-    governor: EventEntityLinguisticToken,
-    subject: SourceRange,
-) -> bool:
-    """A later additive clause cannot inherit a prior characterization or report."""
-    later_obliques = tuple(
-        t
-        for t in direct_dependents(governor, tokens)
-        if t.dependency_relation == "obl" and t.start >= subject.end
-    )
-    if not has_unowned_quotation_delimiter(source_text, tokens):
-        return not later_obliques
-    if len(later_obliques) != 1:
-        return False
-    (characterization,) = later_obliques
+    characterization: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> SourceRange | None:
+    """Return only an exact root-owned as-ADJ characterization, not quoted speech."""
     case = _one_child(characterization, tokens, "case")
     if characterization.part_of_speech != "ADJ" or case is None or case.lemma.casefold() != "as":
-        return False
-    context = source_exact_range(
-        source_text, dependency_subtree(characterization, children_by_head(tokens)), tokens
-    )
-    return context is not None and quotation_confined_to(
+        return None
+    branch = dependency_subtree(characterization, children)
+    if any(
+        t != characterization and t.dependency_relation not in {"case", "punct", "advmod"}
+        for t in branch
+    ):
+        return None
+    context = source_exact_range(source_text, branch, tokens)
+    if context is None or not quotation_confined_to(
         source_text, tokens, context, allow_owned_possessives=True
-    )
+    ):
+        return None
+    return context
 
 
-def derive_coordinated_source_arguments(
+def _root_context(
     *,
     event_id: str,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
-    head: EventEntityLinguisticToken,
-) -> CoordinatedSourceArguments | None:
-    """Own an independent additive transitive clause and its exact root subject/time.
-
-    The clause's evidence is not contiguous with its inherited arguments.
-    Preserve the original attachment and use only the actual clause-owned ranges.
-    """
-    if head.dependency_relation != "conj" or not is_regular_past_verb(head):
-        return None
-    governor = next((t for t in tokens if t.token_id == head.head_token_id), None)
+    governor: EventEntityLinguisticToken,
+) -> _RootContext | None:
+    """One owner for exact subject, temporal context and a closed root characterization."""
     if (
-        governor is None
-        or governor.dependency_relation != "root"
+        governor.dependency_relation != "root"
         or not is_regular_past_verb(governor)
         or governor.lemma.casefold() in REPORTING_PREDICATE_LEMMAS
-        or head.lemma.casefold() in REPORTING_PREDICATE_LEMMAS
     ):
         return None
     root_dependents = direct_dependents(governor, tokens)
@@ -110,54 +106,68 @@ def derive_coordinated_source_arguments(
     subject_head = _one_child(governor, tokens, "nsubj")
     if subject_head is None or subject_head.part_of_speech != "PROPN":
         return None
-    graph = children_by_head(tokens)
-    subject_tokens = dependency_subtree(subject_head, graph)
+    children = children_by_head(tokens)
+    subject_tokens = dependency_subtree(subject_head, children)
     subject = source_exact_range(source_text, subject_tokens, tokens)
-    if subject is None:
+    if subject is None or subject.end > governor.start:
         return None
     name = name_after_subject_title(subject, tokens)
     if name is None:
         if any(t.part_of_speech != "PROPN" for t in subject_tokens):
             return None
         name = subject
-    if not _shared_context_is_closed(source_text, tokens, governor, subject):
+    later_obliques = tuple(
+        t for t in root_dependents if t.dependency_relation == "obl" and t.start >= subject.end
+    )
+    characterization = None
+    if has_unowned_quotation_delimiter(source_text, tokens):
+        if len(later_obliques) != 1:
+            return None
+        characterization = _quoted_characterization(
+            source_text, tokens, later_obliques[0], children
+        )
+        if characterization is None:
+            return None
+    elif later_obliques:
         return None
-
-    # Alternatives or a competing explicitly named earlier conjunct cannot
-    # donate a subject/time by grammatical guesswork.
-    siblings = tuple(t for t in root_dependents if t.dependency_relation == "conj")
-    for sibling in siblings:
+    # An alternative, unlike an additive conjunction, does not establish the root action.
+    for sibling in (t for t in root_dependents if t.dependency_relation == "conj"):
         connective = _one_child(sibling, tokens, "cc")
         if connective is None or connective.lemma.casefold() not in {"and", "but"}:
             return None
-        if sibling.start < head.start and any(
-            t.dependency_relation.startswith("nsubj")
-            or t.dependency_relation in {"aux", "neg", "obl"}
-            for t in direct_dependents(sibling, tokens)
-        ):
-            return None
-    dependents = direct_dependents(head, tokens)
-    if any(t.dependency_relation not in {"cc", "obj", "punct"} for t in dependents):
+    try:
+        temporal = derive_leading_trigger_time(
+            event_id=event_id,
+            source_text=source_text,
+            tokens=tokens,
+            head=governor,
+            subject=subject,
+        )
+    except TriggerTimeUnsupported:
         return None
-    coordinator = _one_child(head, tokens, "cc")
+    time = temporal.exact_range if temporal else None
+    citations = citation_token_ids(source_text, tokens)
+    if any(
+        t.part_of_speech != "PUNCT"
+        and t.token_id not in citations
+        and t.end <= subject.start
+        and (time is None or not time.start <= t.start < t.end <= time.end)
+        for t in tokens
+    ):
+        return None
+    return _RootContext(subject, name, time, characterization, children)
+
+
+def _nominal_object(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> SourceRange | None:
     object_head = _one_child(head, tokens, "obj")
-    if (
-        coordinator is None
-        or object_head is None
-        or object_head.part_of_speech not in {"NOUN", "PROPN"}
-    ):
+    if object_head is None or object_head.part_of_speech not in {"NOUN", "PROPN"}:
         return None
-    if (
-        not subject.end
-        <= governor.start
-        < governor.end
-        <= coordinator.start
-        < coordinator.end
-        <= head.start
-        or source_text[coordinator.end : head.start].strip()
-    ):
-        return None
-    object_tokens = dependency_subtree(object_head, graph)
+    object_tokens = dependency_subtree(object_head, children)
     if any(
         t.part_of_speech == "PRON"
         or t.dependency_relation
@@ -187,35 +197,110 @@ def derive_coordinated_source_arguments(
             source_text[a.end : b.start].strip()
             for a, b in zip(object_tokens, object_tokens[1:], strict=False)
         )
-    ):
-        return None
-    if any(
-        t.part_of_speech != "PUNCT"
-        and head.start <= t.start < t.end <= object_range.end
-        and t != head
-        and t not in object_tokens
-        for t in tokens
-    ):
-        return None
-    try:
-        temporal = derive_leading_trigger_time(
-            event_id=event_id,
-            source_text=source_text,
-            tokens=tokens,
-            head=governor,
-            subject=subject,
+        or any(
+            t.part_of_speech != "PUNCT"
+            and head.start <= t.start < t.end <= object_range.end
+            and t != head
+            and t not in object_tokens
+            for t in tokens
         )
-    except TriggerTimeUnsupported:
-        return None
-    time = temporal.exact_range if temporal else None
-    citations = citation_token_ids(source_text, tokens)
-    if any(
-        t.part_of_speech != "PUNCT"
-        and t.token_id not in citations
-        and t.end <= subject.start
-        and (time is None or not time.start <= t.start < t.end <= time.end)
-        for t in tokens
     ):
+        return None
+    return object_range
+
+
+def _source_arguments(
+    context: _RootContext,
+    object_range: SourceRange,
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    scope: CoordinatedSourceClause | None = None,
+) -> SourceClauseArguments:
+    parts = (context.subject, object_range, *((context.time,) if context.time else ()))
+    owned = tuple(
+        t for t in tokens if t == head or any(p.start <= t.start < t.end <= p.end for p in parts)
+    )
+    return SourceClauseArguments(
+        context.subject, context.subject_name, object_range, context.time, scope, owned
+    )
+
+
+def derive_characterized_root_arguments(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+) -> SourceClauseArguments | None:
+    """Retain the root action's exact nominal object and closed as-characterization."""
+    context = _root_context(
+        event_id=event_id, source_text=source_text, tokens=tokens, governor=head
+    )
+    if context is None or context.characterization is None:
+        return None
+    nominal = _nominal_object(source_text, tokens, head, context.children)
+    character = context.characterization
+    if (
+        nominal is None
+        or nominal.end >= character.start
+        or source_text[nominal.end : character.start].strip()
+    ):
+        return None
+    complete = SourceRange(
+        start=nominal.start, end=character.end, text=source_text[nominal.start : character.end]
+    )
+    return _source_arguments(context, complete, head, tokens)
+
+
+def derive_coordinated_source_arguments(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+) -> SourceClauseArguments | None:
+    """Own an independent additive transitive clause and its exact root subject/time."""
+    if head.dependency_relation != "conj" or not is_regular_past_verb(head):
+        return None
+    governor = next((t for t in tokens if t.token_id == head.head_token_id), None)
+    if governor is None or head.lemma.casefold() in REPORTING_PREDICATE_LEMMAS:
+        return None
+    context = _root_context(
+        event_id=event_id, source_text=source_text, tokens=tokens, governor=governor
+    )
+    if context is None:
+        return None
+    # A competing explicitly named earlier conjunct cannot donate subject/time.
+    for sibling in direct_dependents(governor, tokens):
+        if (
+            sibling.dependency_relation == "conj"
+            and sibling.start < head.start
+            and any(
+                t.dependency_relation.startswith("nsubj")
+                or t.dependency_relation in {"aux", "neg", "obl"}
+                for t in direct_dependents(sibling, tokens)
+            )
+        ):
+            return None
+    dependents = direct_dependents(head, tokens)
+    if any(t.dependency_relation not in {"cc", "obj", "punct"} for t in dependents):
+        return None
+    coordinator = _one_child(head, tokens, "cc")
+    if (
+        coordinator is None
+        or not (
+            context.subject.end
+            <= governor.start
+            < governor.end
+            <= coordinator.start
+            < coordinator.end
+            <= head.start
+        )
+        or source_text[coordinator.end : head.start].strip()
+    ):
+        return None
+    object_range = _nominal_object(source_text, tokens, head, context.children)
+    if object_range is None:
         return None
     scoped = CoordinatedSourceClause(
         governor=_range(governor),
@@ -224,12 +309,4 @@ def derive_coordinated_source_arguments(
             start=head.start, end=object_range.end, text=source_text[head.start : object_range.end]
         ),
     )
-    owned = tuple(
-        t
-        for t in tokens
-        if t == head
-        or t in subject_tokens
-        or t in object_tokens
-        or (time is not None and time.start <= t.start < t.end <= time.end)
-    )
-    return CoordinatedSourceArguments(subject, name, object_range, time, scoped, owned)
+    return _source_arguments(context, object_range, head, tokens, scoped)

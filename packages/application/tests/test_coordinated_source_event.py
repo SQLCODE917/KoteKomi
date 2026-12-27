@@ -59,3 +59,25 @@ def test_coordinated_source_scope_carries_only_owned_shared_context(case: Coordi
     assert bound.coordinated_clause.governor.text in bound.statement.text
     assert bound.coordinated_clause.governor.text not in render_bound_event_proposition(bound)
     assert bound.coordinated_clause.coordinator.text in {"and", "but"}
+
+
+def test_root_characterization_preserves_object_and_quote_but_not_later_actions() -> None:
+    case = next(c for c in CASES if c.case == "root_characterization")
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.text == "dismissed")
+    bound = derive_direct_source_event(
+        event_id="sge_root_characterization_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    assert bound is not None and bound.coordinated_clause is None
+    assert bound.object.text == 'the proposal as "risky"'
+    assert bound.subject_name.text == "Mira Chen"
+    assert bound.time is not None and bound.time.text == "In May 2024"
+    assert render_bound_event_proposition(bound) == (
+        'In May 2024, Riverside Council chair Mira Chen dismissed the proposal as "risky"'
+    )
+    assert "opposed" not in bound.statement.text

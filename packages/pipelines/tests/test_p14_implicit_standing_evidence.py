@@ -582,9 +582,10 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         stderr=err,
     )
     assert outcome.ingestion_code == 0, err.getvalue()
-    assert outcome.ingestion_run_id is not None and len(judgments) == (0 if wrong_kind else 1)
+    assert outcome.ingestion_run_id is not None
+    assert len(judgments) == (0 if wrong_kind else 2 if coordinated else 1)
     if not wrong_kind:
-        assert f"{subject} {verb} {object_value}" in judgments[0]
+        assert any(f"{subject} {verb} {object_value}" in judgment for judgment in judgments)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
@@ -601,7 +602,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             )
             assert not ledger.list_assertions()
         return
-    (assessment,) = preview.direct_assessments
+    assessments = {a.bound.predicate_label: a for a in preview.direct_assessments}
+    assert set(assessments) == ({"dismiss", "oppose"} if coordinated else {lemma})
+    assessment = assessments[lemma]
     assert not preview.governed_enrichment_requested and not preview.event_type_assignments
     assert assessment.bound.object.text == object_value
     assert assessment.bound.time is not None and assessment.bound.time.text == time_value
@@ -611,6 +614,14 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert assessment.bound.coordinated_clause.clause.text == f"{verb} {object_value}"
         assert 'dismissed the proposal as "risky"' in assessment.bound.statement.text
         assert "dismissed" not in assessment.proposition.text
+        root_assessment = assessments["dismiss"]
+        assert root_assessment.bound.coordinated_clause is None
+        assert root_assessment.bound.object.text == 'the proposal as "risky"'
+        assert (
+            root_assessment.proposition.text
+            == f'{time_value}, {subject} dismissed the proposal as "risky"'
+        )
+        assert "opposed" not in root_assessment.bound.statement.text
     else:
         assert assessment.bound.coordinated_clause is None
     assert assessment.decision.disposition.value == ("supported" if supported else "held")
@@ -632,8 +643,15 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         if not supported:
             assert not direct
             return
-        (proposal,) = direct
-        claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        claims = {
+            claim.relation_label: (item, claim)
+            for item in direct
+            for claim in [
+                ProposedAssertion.model_validate_json(json.dumps(item.proposed_json["record"]))
+            ]
+        }
+        assert set(claims) == set(assessments)
+        proposal, claim = claims[lemma]
         assert proposal.review_status is ReviewStatus.PENDING
         assert claim.relation_label == lemma
         assert claim.object_value == object_value
@@ -643,6 +661,17 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             state / "kotekomi.db", state / "archive", ledger
         )
         validator(proposal)
+        if coordinated:
+            root_proposal, root_claim = claims["dismiss"]
+            assert root_proposal.review_status is ReviewStatus.PENDING
+            assert root_claim.subject_entity_id == claim.subject_entity_id
+            assert root_claim.object_value == 'the proposal as "risky"'
+            assert root_claim.qualifiers["time"] == time_value
+            validator(root_proposal)
+            body = json.loads(json.dumps(root_proposal.proposed_json))
+            body["record"]["object_value"] = "the proposal"
+            with pytest.raises(ValueError, match="direct Event Assertion differs"):
+                validator(root_proposal.model_copy(update={"proposed_json": body}))
         for field in ("source", "predicate", "object", "time", "trace", "preview"):
             body = json.loads(json.dumps(proposal.proposed_json))
             changed = proposal
@@ -681,7 +710,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         == 0
     )
-    assert assessment.proposition.id in capsys.readouterr().out
+    cold = capsys.readouterr().out
+    assert all(item.proposition.id in cold for item in assessments.values())
 
 
 _CAPTURED_FIXTURES = Path(__file__).parents[2] / "application" / "tests" / "fixtures"

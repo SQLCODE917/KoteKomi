@@ -7,7 +7,10 @@ meaning of an unresolved subordinate or reported action.
 from __future__ import annotations
 
 from kotekomi_application.clause_content import derive_clause_content
-from kotekomi_application.coordinated_source_event import derive_coordinated_source_arguments
+from kotekomi_application.coordinated_source_event import (
+    derive_characterized_root_arguments,
+    derive_coordinated_source_arguments,
+)
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationRoleKind,
     ObjectComplementUnsupported,
@@ -61,10 +64,17 @@ def derive_direct_source_event(
         return None
     if any(source_text[token.start : token.end] != token.text for token in tokens):
         raise ValueError("Direct Event tokens do not match exact Source.")
-    if head.dependency_relation == "conj":
-        shared = derive_coordinated_source_arguments(
-            event_id=event_id, source_text=source_text, tokens=tokens, head=head
+    if head.dependency_relation not in {"root", "conj"}:
+        return None
+    if head.dependency_relation == "root" and head.lemma.casefold() == "threaten":
+        return _governed_threat(event_id, source_text, tokens, head)
+    if head.dependency_relation == "conj" or has_quotation_delimiter(source_text):
+        derive_shared = (
+            derive_coordinated_source_arguments
+            if head.dependency_relation == "conj"
+            else derive_characterized_root_arguments
         )
+        shared = derive_shared(event_id=event_id, source_text=source_text, tokens=tokens, head=head)
         if shared is None:
             return None
         return _bound_event(
@@ -77,12 +87,6 @@ def derive_direct_source_event(
             shared.time,
             coordinated_clause=shared.scope,
         )
-    if head.dependency_relation != "root":
-        return None
-    if head.lemma.casefold() == "threaten":
-        return _governed_threat(event_id, source_text, tokens, head)
-    if has_quotation_delimiter(source_text):
-        return None
     dependents = direct_dependents(head, tokens)
     if (
         sum(

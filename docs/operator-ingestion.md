@@ -75,8 +75,9 @@ Add `--plain` for ANSI-free output. Without a terminal, the command selects plai
 Fresh ingestion processes the whole Source.
 
 Ordinary ingestion also attempts a narrow direct Source Event admission.
-An exact realized regular-past main-clause Event, or an independently owned additive
-transitive clause sharing its root subject and explicit leading time, can propose an
+An exact realized regular-past main-clause Event (including its exact closed as-characterization),
+or an independently owned additive transitive clause sharing its root subject and explicit
+leading time, can propose an
 Assertion after the existing complete-proposition support and NLI checks. The subject must
 resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
