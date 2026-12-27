@@ -704,3 +704,65 @@ def test_sentence_window_does_not_promote_a_parser_split_inside_another_proper_n
         )
         is None
     )
+
+
+_QUOTED_PROGRESSIVE_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/quoted-progressive-report.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize(
+    "case", _QUOTED_PROGRESSIVE_CASES, ids=[case.case for case in _QUOTED_PROGRESSIVE_CASES]
+)
+def test_stated_closed_progressive_quote_is_content_of_only_the_outer_report(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma == "state")
+    bound = derive_direct_source_event(
+        event_id="sge_stated_quote_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    sentence_start, sentence_end = sentence[0].start, sentence[-1].end
+    source = case.source[sentence_start:sentence_end]
+    content = source.split("stated ", 1)[1]
+    name = "Ramos" if case.case == "plain_named" else "Mira"
+    time = "In July 2025" if case.case == "plain_named" else "In June 2024"
+    assert bound.subject_name.text == name
+    assert bound.predicate_label == "state" and bound.predicate.text == "stated"
+    assert bound.object.text == content
+    assert bound.time is not None and bound.time.text == time
+    statement = f"{time}, {name} stated {content}"
+    assert bound.statement.text == statement
+    assert render_bound_event_proposition(bound) == statement
+    assert bound.governed_action is None and not bound.required_references
+    assert bound.reported_unasserted_context is None
+    if case.case == "two_closed_sentences":
+        assert bound.source_sentence == SourceRange(
+            start=sentence_start, end=sentence_end, text=source
+        )
+        assert "Ramos published" not in statement
+    else:
+        assert bound.source_sentence is None
+    # The alleged activity is content of a Source report, not an asserted inner Event.
+    clause = next(
+        t for t in tokens if t.head_token_id == head.token_id and t.dependency_relation == "ccomp"
+    )
+    assert (
+        derive_direct_source_event(
+            event_id="sge_quoted_progressive_child",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(clause.start, clause.end),
+        )
+        is None
+    )

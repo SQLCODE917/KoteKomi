@@ -591,6 +591,9 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         (True, False, "sentence_window"),
         (False, False, "sentence_window"),
         (True, True, "sentence_window"),
+        (True, False, "quoted_state"),
+        (False, False, "quoted_state"),
+        (True, True, "quoted_state"),
     ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
@@ -608,6 +611,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         "stated_report",
         "causal_effect",
         "sentence_window",
+        "quoted_state",
     ],
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
@@ -616,6 +620,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     governing_move = mode == "governing_move"
     root_report = mode == "root_report"
     sentence_window = mode == "sentence_window"
+    quoted_state = mode == "quoted_state"
     stated_report = mode == "stated_report" or sentence_window
     causal_effect = mode == "causal_effect"
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
@@ -716,6 +721,20 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         time_value = "In May 2025"
         analyzer = CapturedParserAnalyzer(fixture)
+    if quoted_state:
+        selected = next(
+            row
+            for row in json.loads(
+                (_CAPTURED_FIXTURES / "quoted-progressive-report.json").read_text()
+            )
+            if row["case"] == "two_closed_sentences"
+        )
+        source = selected["source"]
+        name = subject = "Mira"
+        verb, lemma = "stated", "state"
+        object_value = 'that Harper Diaz was "using a public library."'
+        time_value = "In June 2024"
+        analyzer = CapturedParserAnalyzer("quoted-progressive-report.json")
     if causal_effect:
         selected = next(
             row
@@ -845,6 +864,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert assessment.bound.governed_action is None
         assert assessment.bound.subject_name.text == name
         assert assessment.bound.statement.text == source.removesuffix(".")
+    if quoted_state:
+        window = assessment.bound.source_sentence
+        assert window is not None and window.start == 0
+        assert window.text == source[: window.end] and window.end < len(source)
+        assert assessment.bound.subject_name.text == "Mira"
+        assert assessment.bound.governed_action is None
+        assert "Ramos published" not in assessment.proposition.text
     if sentence_window:
         window = assessment.bound.source_sentence
         assert window is not None and window.start == source.index("[2]")
@@ -903,7 +929,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         ]
         assert len(events) == (
             4
-            if coordinated or governing_move
+            if coordinated or governing_move or quoted_state
             else 3
             if root_report or sentence_window
             else 2
@@ -912,10 +938,10 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
-        if sentence_window:
+        if sentence_window or quoted_state:
             target = ledger.get_evidence_target(assessment.proposition.evidence_target_id)
             assert target is not None and target.exact_text == source
-        if stated_report:
+        if stated_report or quoted_state:
             assert not any(
                 p.proposed_json.get("record_type") == "Assertion"
                 and isinstance(record := p.proposed_json.get("record"), dict)
@@ -987,7 +1013,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             "object",
             "trace",
             "preview",
-            *(("reported_content",) if root_report or stated_report else ()),
+            *(("reported_content",) if root_report or stated_report or quoted_state else ()),
             *(
                 ("aspect", "manner")
                 if public_perfect
@@ -1010,6 +1036,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["object_value"] = (
                     object_value.replace("would expand", "expanded")
                     if stated_report
+                    else object_value.replace('was "using', "used").removesuffix('"')
+                    if quoted_state
                     else object_value.replace("would additionally lease", "leased")
                 )
             elif field == "time":

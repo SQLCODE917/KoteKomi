@@ -112,8 +112,14 @@ def quotation_confined_to(
     positions = _quotation_positions(
         source_text, tokens, allow_owned_possessives=allow_owned_possessives
     )
-    if not positions:
-        return True
+    return not positions or _closed_quotation_in_context(positions, tokens, context)
+
+
+def _closed_quotation_in_context(
+    positions: tuple[int, ...],
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange | None,
+) -> bool:
     if context is None:
         return False
     delimiters = tuple(t for t in tokens if t.text in _QUOTATION_DELIMITERS)
@@ -122,6 +128,27 @@ def quotation_confined_to(
         and all(context.start <= t.start < t.end <= context.end for t in delimiters)
         and _paired_quotation(delimiters[0], delimiters[1], tokens)
         and positions == tuple(t.start for t in delimiters)
+    )
+
+
+def quotation_confined_to_predicate_content(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange,
+    *,
+    after: int,
+    predicate_start: int,
+) -> bool:
+    """Prove the exact quote starts at the child predicate and closes its content."""
+    positions = _quotation_positions(source_text, tokens, allow_owned_possessives=True)
+    if not _closed_quotation_in_context(positions, tokens, context):
+        return False
+    opening, closing = positions
+    return (
+        after <= opening < predicate_start
+        and not source_text[after:opening].strip()
+        and not source_text[opening + 1 : predicate_start].strip()
+        and closing + 1 == context.end
     )
 
 

@@ -9,6 +9,7 @@ from kotekomi_application.quoted_reporting import (
     has_quotation_delimiter,
     has_unowned_quotation_delimiter,
     quotation_confined_to,
+    quotation_confined_to_predicate_content,
 )
 from kotekomi_application.semantic_proposition import GoverningClassification
 from kotekomi_application.source_ranges import SourceRange
@@ -414,26 +415,46 @@ def derive_clause_content(
     clause = clauses[0]
     children = children_by_head(tokens)
     if reported:
-        if state_report:
-            auxiliary = tuple(
-                t for t in direct_dependents(clause, tokens) if t.dependency_relation == "aux"
+        auxiliary = unique_direct_dependent(clause, tokens, "aux") if state_report else None
+        prospective = (
+            auxiliary is not None
+            and auxiliary.text.casefold() == "would"
+            and not has_unowned_quotation_delimiter(source_text, tokens)
+        )
+        inner_subject = unique_direct_dependent(clause, tokens, "nsubj") if state_report else None
+        quoted_progressive = (
+            auxiliary is not None
+            and auxiliary.text.casefold() in {"was", "were"}
+            and clause.part_of_speech == "VERB"
+            and clause.text.casefold().endswith("ing")
+            and inner_subject is not None
+            and inner_subject.part_of_speech == "PROPN"
+        )
+        if state_report and not (prospective or quoted_progressive):
+            raise ObjectComplementUnsupported(
+                "Expected exact unquoted prospective or closed quoted progressive stated content."
             )
-            if (
-                len(auxiliary) != 1
-                or auxiliary[0].text.casefold() != "would"
-                or has_unowned_quotation_delimiter(source_text, tokens)
-            ):
-                raise ObjectComplementUnsupported(
-                    "Expected exact unquoted prospective stated content."
-                )
-        return derive_reported_that_clause(
+        content = derive_reported_that_clause(
             source_text=source_text,
             tokens=tokens,
             head=head,
             clause=clause,
             children=children,
-            allow_nominal_additive=state_report,
+            allow_nominal_additive=state_report and prospective,
         )
+        if state_report and not prospective:
+            assert auxiliary is not None
+            if content.projected_report is not None or not quotation_confined_to_predicate_content(
+                source_text,
+                tokens,
+                content.phrase,
+                after=auxiliary.end,
+                predicate_start=clause.start,
+            ):
+                raise ObjectComplementUnsupported(
+                    "Progressive stated content requires its exact closed predicate quotation."
+                )
+        return content
     words, fragment = _adjacent_clause_fragment(
         source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
     )

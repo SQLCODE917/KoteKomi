@@ -88,6 +88,8 @@ An exact named announcement with an explicit leading time can preserve its prosp
 while retaining a separated quoted appraisal as unasserted context, without assigning its speaker.
 A named `stated that … would …` report can preserve an exact attached title and closed additive
 nominal lists as literal content, without asserting the title or the reported future action.
+A named past-progressive stated report may also keep its exact closed predicate quotation as
+attributed content, not an independent assertion of that alleged activity.
 A realized unquoted `caused … to …` clause can bind its exact named controlled actor and full
 nominal effect, retaining the literal cause and governor without minting a cause entity or repeating
 an appositive description. Modal, negated, alternate and unclosed appositive effects remain held.
