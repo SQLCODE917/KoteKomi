@@ -121,7 +121,9 @@ from kotekomi_application.hybrid_event_trigger_preview import (
     HybridEventTriggerResult,
     run_hybrid_event_trigger_preview,
 )
-from kotekomi_application.hybrid_event_triggers import HYBRID_EVENT_TRIGGER_POLICY_ID
+from kotekomi_application.hybrid_event_triggers import (
+    HYBRID_EVENT_TRIGGER_POLICY_ID,
+)
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
 )
@@ -160,6 +162,7 @@ from kotekomi_application.hybrid_standing_facts import (
     HYBRID_STANDING_FACT_SCHEMA_ID,
     STANDING_FACT_PROPOSAL_CONTEXT_VERSION,
     HybridStandingFactCommand,
+    HybridStandingFactResult,
     run_hybrid_standing_fact_plan,
 )
 from kotekomi_application.ingestion_inspection import (
@@ -185,6 +188,7 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationAnalyzer,
     NominalizationCandidate,
 )
+from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
 from kotekomi_application.semantic_proposition import (
     NaturalLanguageInferenceExecution,
     NaturalLanguageInferenceInput,
@@ -882,14 +886,70 @@ def _run_paragraph(
         stage_output=hp4.preview,
     )
 
+    def record_stage(stage: HybridParagraphStageRecord, output: object) -> None:
+        stages.append(stage)
+        _emit_stage_progress(
+            stage_progress,
+            ordinal=work_ordinal,
+            total=total,
+            representation_id=manifest.representation_id,
+            paragraph_node_id=work.paragraph_node_id,
+            stage=stage,
+            stage_output=output,
+        )
+
+    hp10 = run_hybrid_paragraph_composition(
+        config=config,
+        parent_preview_id=hp4.preview.id,
+        archive=archive,
+        resources=resources,
+        model_run_id_factory=model_run_id_factory,
+        prompts=prompts,
+        profile=profile,
+        generation=generation,
+        stage_completed=record_stage,
+    )
+    return build_hybrid_paragraph_receipt(
+        plan=plan,
+        work=work,
+        context_manifest_id=hp1.preview.context_manifest_id,
+        stages=tuple(stages),
+        proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
+    )
+
+
+def run_hybrid_paragraph_composition(
+    *,
+    config: PipelineConfig,
+    parent_preview_id: str,
+    archive: LocalArchiveStore,
+    resources: _RuntimeResources,
+    model_run_id_factory: ModelRunIdFactory,
+    prompts: dict[str, bytes],
+    profile: ContextModelProfile,
+    generation: tuple[ExecutionSetting, ...],
+    predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = (),
+    stage_completed: Callable[[HybridParagraphStageRecord, object], None] | None = None,
+) -> HybridStandingFactResult:
+    """Compose one complete HP7/HP10 Paragraph Plan from the retained HP4 parent.
+
+    Candidate receipts participate in the same HP6 pass; they never submit a second
+    paragraph plan. The ordinary Document reconciliation remains the only publisher.
+    """
+
+    def emit(stage: HybridParagraphStageRecord, output: object) -> None:
+        if stage_completed is not None:
+            stage_completed(stage, output)
+
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp6 = run_hybrid_event_semantics_preview(
             command=HybridEventSemanticsCommand(
-                hp4.preview.id,
+                parent_preview_id,
                 profile,
                 generation,
                 governed_enrichment_requested=False,
                 direct_source_assertions_requested=True,
+                predicate_argument_receipts=predicate_argument_receipts,
             ),
             ledger=ledger,
             archive=archive,
@@ -904,21 +964,12 @@ def _run_paragraph(
             nli_runtime=resources.nli,
         )
     publish_hybrid_event_semantics_preview(hp6, archive)
-    stages.append(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6))
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-        stage=stages[-1],
-        stage_output=hp6.preview,
-    )
+    emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp7 = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
     hp7_sha256, _ = publish_hybrid_proposal_plan(hp7, archive)
-    stages.append(
+    emit(
         HybridParagraphStageRecord(
             stage_id=HybridStageId.HP7_PROPOSAL_PLAN,
             disposition=HybridStageDisposition.CREATED,
@@ -926,16 +977,8 @@ def _run_paragraph(
             output_sha256=hp7_sha256,
             terminal_status=hybrid_stage_output_status(hp7),
             diagnostics=hp7.diagnostics,
-        )
-    )
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-        stage=stages[-1],
-        stage_output=hp7,
+        ),
+        hp7,
     )
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp10 = run_hybrid_standing_fact_plan(
@@ -963,7 +1006,7 @@ def _run_paragraph(
             )
         )
     )
-    stages.append(
+    emit(
         HybridParagraphStageRecord(
             stage_id=HybridStageId.HP10_STANDING_FACTS,
             disposition=HybridStageDisposition.CREATED,
@@ -971,24 +1014,10 @@ def _run_paragraph(
             output_sha256=hp10.sha256,
             terminal_status=hybrid_stage_output_status(hp10.plan),
             diagnostics=hp10_diagnostics,
-        )
+        ),
+        hp10.plan,
     )
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-        stage=stages[-1],
-        stage_output=hp10.plan,
-    )
-    return build_hybrid_paragraph_receipt(
-        plan=plan,
-        work=work,
-        context_manifest_id=hp1.preview.context_manifest_id,
-        stages=tuple(stages),
-        proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
-    )
+    return hp10
 
 
 def _stage(stage_id: HybridStageId, result: _StageResult) -> HybridParagraphStageRecord:

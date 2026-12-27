@@ -427,8 +427,30 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
             if assertion_change is not None:
                 additional = (assertion_change,)
                 planned_by_id[assertion_change.id] = assertion_change
-                source_trace_ids = tuple(sorted({trigger.trace_id, direct.linguistic_trace_id}))
-                model_run_ids = tuple(sorted({trigger.model_run_id, direct.model_run_id}))
+                source_trace_ids = tuple(
+                    sorted(
+                        {
+                            trigger.trace_id,
+                            direct.linguistic_trace_id,
+                            *(
+                                x
+                                for x in (
+                                    direct.predicate_argument_trace_id,
+                                    direct.presentation_trace_id,
+                                )
+                                if x is not None
+                            ),
+                        }
+                    )
+                )
+                presentation_runs = {
+                    t.execution_record_ids[1]
+                    for t in preview.traces
+                    if t.id == direct.presentation_trace_id
+                }
+                model_run_ids = tuple(
+                    sorted({trigger.model_run_id, direct.model_run_id, *presentation_runs})
+                )
         proposal_ids = tuple(
             sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
         )
@@ -968,6 +990,11 @@ def _direct_event_assertion_change(
         source_ids=(lineage.source_id,),
         evidence_target_ids=(target.id,),
     )
+    presentation_execution = tuple(
+        trace.execution_record_ids
+        for trace in lineage.preview.traces
+        if trace.id == assessment.presentation_trace_id
+    )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
         source_id=lineage.source_id,
@@ -994,8 +1021,23 @@ def _direct_event_assertion_change(
                 "linguistic_trace_id": assessment.linguistic_trace_id,
                 "source_segment_id": event.source_segment_id,
                 "subject_candidate_id": candidate_id,
-                "model_run_ids": [assessment.model_run_id],
-                "extraction_task_ids": [assessment.extraction_task_id],
+                "model_run_ids": [
+                    assessment.model_run_id,
+                    *(ids[1] for ids in presentation_execution),
+                ],
+                "extraction_task_ids": [
+                    assessment.extraction_task_id,
+                    *(ids[0] for ids in presentation_execution),
+                ],
+                **(
+                    {
+                        "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
+                        "presentation_trace_id": assessment.presentation_trace_id,
+                        "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+                    }
+                    if assessment.predicate_argument_trace_id is not None
+                    else {}
+                ),
             },
         },
     )

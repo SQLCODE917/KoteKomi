@@ -702,6 +702,12 @@ class _Ledger:
         self.manifests[manifest.id] = manifest
         self.analysis_units.update({item.id: item for item in child_analysis_units})
 
+    def get_extraction_task(self, record_id: str) -> ExtractionTask | None:
+        return self.extraction_tasks.get(record_id)
+
+    def get_model_run(self, record_id: str) -> ModelRun | None:
+        return self.model_runs.get(record_id)
+
     def save_extraction_task(self, record: ExtractionTask) -> None:
         self.extraction_tasks[record.id] = record
 
@@ -787,6 +793,9 @@ class _Archive:
         assert hashlib.sha256(payload).hexdigest() == expected_digest
         self.model_outputs[model_run_id] = payload
         return object()
+
+    def read_model_run_output(self, model_run_id: str) -> bytes:
+        return self.model_outputs[model_run_id]
 
     def put_hybrid_extraction_preview(
         self, preview: HybridExtractionPreview, payload: bytes, expected: str
@@ -2611,6 +2620,7 @@ def _run_source_grounding(
     runtime: _Runtime,
     *,
     receipts: tuple[PredicateArgumentReceipt, ...] = (),
+    direct: bool = False,
 ):
     result = run_hybrid_event_semantics_preview(
         command=HybridEventSemanticsCommand(
@@ -2619,6 +2629,7 @@ def _run_source_grounding(
             _generation(),
             governed_enrichment_requested=False,
             predicate_argument_receipts=receipts,
+            direct_source_assertions_requested=direct,
         ),
         ledger=cast(HybridEventSemanticsLedger, ledger),
         archive=cast(HybridEventSemanticsArchive, archive),
@@ -2848,3 +2859,82 @@ def test_predicate_argument_receipt_replays_through_source_grounding_without_adm
     with pytest.raises(ValueError, match="differs from retained"):
         load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     assert len(runtime.requests) == before
+
+
+@pytest.mark.parametrize(
+    ("modality", "polarity", "attribution", "complete", "publish"),
+    [
+        ("actual", "affirmed", "source_narrator", True, True),
+        ("planned", "affirmed", "source_narrator", True, False),
+        ("actual", "negated", "source_narrator", True, False),
+        ("actual", "affirmed", "unresolved", True, False),
+        ("actual", "affirmed", "source_narrator", False, False),
+    ],
+)
+def test_complete_specialist_roles_use_ordinary_supported_proposition(
+    modality: str, polarity: str, attribution: str, complete: bool, publish: bool
+) -> None:
+    from kotekomi_application.event_entity_connections import (
+        event_entity_linguistic_evidence_from_trace,
+    )
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+        build_predicate_argument_receipt,
+    )
+
+    source = "Ramos saw regulation"
+    mentions = (("Ramos", "person"),)
+    runtime = _Runtime(
+        mentions=mentions,
+        trigger_output=b"event: o2 | see\n",
+        semantic_output=(
+            f"polarity: {polarity}\nmodality: {modality}\nattribution: {attribution}\n"
+        ).encode(),
+    )
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        mentions,
+        runtime,
+        linguistic_analyzer=_EvaluationDependencyLinguisticAnalyzer(),
+    )
+    trace = next(t for t in hp4.preview.traces if t.stage_id == "linguistic_analysis")
+    tokens = event_entity_linguistic_evidence_from_trace(trace, source_text=source).tokens
+    roles = (
+        PredicateRoleInterval(label="ARG0", start=0, end=1),
+        PredicateRoleInterval(label="PRED", start=1, end=2),
+    )
+    if complete:
+        roles += (PredicateRoleInterval(label="ARG1", start=2, end=3),)
+    receipt = build_predicate_argument_receipt(
+        parent=hp4.preview,
+        source_text=source,
+        source_segment_id=trace.source_segment_id,
+        sentence_id=tokens[0].sentence_id,
+        model_fingerprint="a" * 64,
+        output=PredicateArgumentOutput(token_echo=tuple(t.text for t in tokens), frames=(roles,)),
+    )
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, receipts=(receipt,), direct=True)
+    requests = runtime.requests[before:]
+    assert sum(r.task_type == "hybrid_event_presentation" for r in requests) == int(complete)
+    assert sum(r.task_type == "hybrid_semantic_source_support" for r in requests) == int(publish)
+    assert len(result.preview.direct_assessments) == int(publish)
+    assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    assert sum(p.proposed_json["record_type"] == "Assertion" for p in plan.proposed_changes) == int(
+        publish
+    )
+    assert not ledger.accepted_state_called
+    if publish:
+        (assessment,) = result.preview.direct_assessments
+        trace = next(t for t in result.preview.traces if t.id == assessment.presentation_trace_id)
+        raw_id = trace.execution_record_ids[1]
+        archive.model_outputs[raw_id] = (
+            b"polarity: negated\nmodality: actual\nattribution: source_narrator\nreason: altered.\n"
+        )
+        with pytest.raises(ValueError, match="retained exact execution"):
+            load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)

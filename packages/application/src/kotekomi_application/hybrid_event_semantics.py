@@ -521,9 +521,23 @@ class DirectEventAssessment(BaseModel):
     support_judgment: SemanticSupportJudgment | None = None
     nli_observation: NliObservation | None = None
     decision: PropositionDecision
+    predicate_argument_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None = (
+        Field(default=None, exclude_if=lambda v: v is None)
+    )
+    presentation_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    role_reference_decision_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (
+            self.predicate_argument_trace_id is None and self.role_reference_decision_ids
+        ):
+            raise ValueError(
+                "Specialist direct assessment requires its complete role and presentation evidence."
+            )
+        _ordered_distinct("Role reference decision IDs", self.role_reference_decision_ids)
         p = self.proposition
         j = self.support_judgment
         n = self.nli_observation

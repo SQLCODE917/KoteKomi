@@ -45,9 +45,20 @@ A provider-neutral PredicateArgumentReceipt retains the exact HP-4 parent and
 linguistic trace, model fingerprint, raw adapter result digest, token intervals,
 and projected ranges in HP-6's existing ExtractionStageTrace. Cold inspection
 reprojects the retained candidate evidence and refuses changed lineage or
-geometry. Complete candidate geometry is not a supported Proposition; missing
-predicates or arguments remain held. Scope and identity are still qualified
-through the existing owners before any pending Assertion can be composed.
+geometry. Complete geometry is not a supported Proposition. When ordinary
+direct-source admission has no candidate, a complete literal specialist
+packet can supply its ranges. Missing or ambiguous roles remain held. The
+existing presentation task must independently confirm an affirmed, actual,
+source-narrated outer Event, then the same Source-support and NLI gates must
+qualify the complete Proposition. HP-2 reference decisions travel with the
+literal roles without becoming named-entity authority. Other presentations
+remain held.
+
+The ordinary paragraph composition operation consumes receipts only against
+their exact retained HP-4 parent and builds one HP-7/HP-10 plan, keeping sibling
+meanings. HP-9 reconciles the complete plans and owns pending publication and
+review replay. Do not append a second standalone paragraph plan to an existing
+document. No specialist provider is installed or enabled by this contract.
 
 ## Change and verification path
 
