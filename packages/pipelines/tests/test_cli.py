@@ -1095,9 +1095,11 @@ def test_hybrid_event_trigger_command_prints_portable_result(
     }
 
 
+@pytest.mark.parametrize("direct_source_assertions", [False, True])
 def test_hybrid_event_semantics_command_routes_model_and_format_arguments(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    direct_source_assertions: bool,
 ) -> None:
     config = PipelineConfig(
         ledger_path=tmp_path / "kotekomi.db",
@@ -1108,14 +1110,20 @@ def test_hybrid_event_semantics_command_routes_model_and_format_arguments(
         embedding_profiles={},
         document_retrieval_embedding_profile_id=None,
     )
-    received: list[tuple[PipelineConfig, str, str]] = []
+    received: list[tuple[PipelineConfig, str, str, bool]] = []
 
     def fake_load_config(**kwargs: object) -> PipelineConfig:
         del kwargs
         return config
 
-    def fake_build(*, config: PipelineConfig, parent_preview_id: str, output_format: str) -> int:
-        received.append((config, parent_preview_id, output_format))
+    def fake_build(
+        *,
+        config: PipelineConfig,
+        parent_preview_id: str,
+        output_format: str,
+        direct_source_assertions: bool,
+    ) -> int:
+        received.append((config, parent_preview_id, output_format, direct_source_assertions))
         return 0
 
     monkeypatch.setattr(cli, "_load_model_config", fake_load_config)
@@ -1130,11 +1138,12 @@ def test_hybrid_event_semantics_command_routes_model_and_format_arguments(
                 "htp_fixture",
                 "--format",
                 "json",
+                *(["--direct-source-assertions"] if direct_source_assertions else []),
             ]
         )
         == 0
     )
-    assert received == [(config, "htp_fixture", "json")]
+    assert received == [(config, "htp_fixture", "json", direct_source_assertions)]
 
 
 def _empty_event_semantics_preview(

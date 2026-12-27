@@ -463,3 +463,140 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         assert not ledger.list_assertions()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    supported: bool,
+) -> None:
+    """Normal ingestion reuses the named identity, evidence, exact object and time."""
+    source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
+    rows = [
+        ("In", "ADP", "case", 2),
+        ("June", "PROPN", "obl", 6),
+        ("2024", "NUM", "nmod:unmarked", 2),
+        (",", "PUNCT", "punct", 2),
+        ("Mira", "PROPN", "nsubj", 6),
+        ("announced", "VERB", "root", 0),
+        ("Beacon", "PROPN", "obj", 6),
+        (",", "PUNCT", "punct", 11),
+        ("an", "DET", "det", 11),
+        ("AI", "NOUN", "compound", 11),
+        ("service", "NOUN", "appos", 7),
+        ("for", "ADP", "case", 14),
+        ("local", "ADJ", "amod", 14),
+        ("clinics", "NOUN", "nmod", 11),
+        (".", "PUNCT", "punct", 6),
+    ]
+    analyzer = AppositionAnalyzer(source, rows, "announce")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb="announced", subjects=("Mira",)
+    )
+    _install_apposition_source(monkeypatch, source, ("Mira", "Beacon"))
+    previous = FixtureModelTaskRuntime.run_model_task
+    judgments: list[str] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_semantic_source_support":
+            judgments.append(task.rendered_input.decode())
+            value = b"directly_supported" if supported else b"ambiguous"
+            return replace(reply, raw_output=b"outcome: " + value + b"\nreason: Fixture source.")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    outcome = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/direct-event",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert outcome.ingestion_code == 0, err.getvalue()
+    assert outcome.ingestion_run_id is not None and len(judgments) == 1
+    assert "Mira announced Beacon, an AI service for local clinics" in judgments[0]
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(receipt_file.read_bytes())
+    stage = next(item for item in receipt.stages if item.stage_id.value == "hp6_event_semantics")
+    assert stage.output_id is not None
+    _, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+    (assessment,) = preview.direct_assessments
+    assert not preview.governed_enrichment_requested and not preview.event_type_assignments
+    assert assessment.bound.object.text == "Beacon, an AI service for local clinics"
+    assert assessment.bound.time is not None and assessment.bound.time.text == "In June 2024"
+    assert assessment.decision.disposition.value == ("supported" if supported else "held")
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        events = [
+            item
+            for item in ledger.list_proposed_changes()
+            if item.proposed_json.get("record_type") == "Event"
+        ]
+        direct = [
+            item
+            for item in ledger.list_proposed_changes()
+            if isinstance(item.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in item.proposed_json["hybrid_lineage"]
+        ]
+        assert len(events) == 1 and events[0].review_status is ReviewStatus.PENDING
+        assert not ledger.list_assertions()
+        if not supported:
+            assert not direct
+            return
+        (proposal,) = direct
+        claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        assert proposal.review_status is ReviewStatus.PENDING
+        assert claim.relation_label == "announce"
+        assert claim.object_value == "Beacon, an AI service for local clinics"
+        assert claim.qualifiers["time"] == "In June 2024"
+        assert claim.subject_entity_id is not None
+        validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        validator(proposal)
+        for field in ("source", "predicate", "object", "time", "trace", "preview"):
+            body = json.loads(json.dumps(proposal.proposed_json))
+            changed = proposal
+            if field == "source":
+                changed = proposal.model_copy(update={"source_id": "src_foreign"})
+            elif field == "predicate":
+                body["record"]["relation_label"] = "approve"
+            elif field == "object":
+                body["record"]["object_value"] = "Beacon"
+            elif field == "time":
+                body["record"]["qualifiers"]["time"] = "In July 2024"
+            elif field == "trace":
+                body["hybrid_lineage"]["linguistic_trace_id"] = "xst_" + "0" * 24
+            else:
+                body["identity_reconciliation"]["preview_id"] = "erp_" + "0" * 24
+            if field != "source":
+                changed = proposal.model_copy(update={"proposed_json": body})
+            with pytest.raises(ValueError, match="direct Event Assertion differs"):
+                validator(changed)
+        assert not ledger.list_assertions()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingestions",
+                "paragraph",
+                outcome.ingestion_run_id,
+                "--node",
+                receipt.paragraph_node_id,
+                "--phase",
+                stage.stage_id.value,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    assert assessment.proposition.id in capsys.readouterr().out

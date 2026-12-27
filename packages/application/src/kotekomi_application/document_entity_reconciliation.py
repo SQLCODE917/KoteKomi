@@ -6,7 +6,7 @@ import hashlib
 import json
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
@@ -29,10 +29,12 @@ from kotekomi_application.extraction_stage_trace import (
     validate_extraction_stage_trace_chain,
 )
 from kotekomi_application.hybrid_proposed_changes import (
+    HYBRID_PROPOSAL_ACTIVITY_TYPE,
     HYBRID_PROPOSAL_AGENT,
     HybridProposalLedger,
     HybridProposalPlan,
     PlannedProposedChange,
+    build_hybrid_proposal_plan,
     canonical_hybrid_proposal_plan_bytes,
     load_hybrid_proposal_plan,
     submit_planned_proposal_batch,
@@ -671,7 +673,86 @@ def validate_reconciled_standing_fact_classification(
     archive: StandingFactPublicationArchive,
 ) -> None:
     """Reopen the actual published HP9 batch and its source-qualified implicit claim."""
-    error = "The implicit classification differs from its published exact Standing Fact binding."
+
+    def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
+        return isinstance(plan, StandingFactPlan) and any(
+            draft.implicit_classification is not None
+            and any(
+                decision.draft_id == draft.id
+                and decision.disposition is StandingFactDisposition.PROPOSED
+                and change.id in decision.proposed_change_ids
+                for decision in plan.decisions
+            )
+            for draft in plan.drafts
+        )
+
+    _validate_reconciled_assertion_parent(
+        proposal,
+        ledger,
+        archive,
+        eligible,
+        error="The implicit classification differs from its published exact Standing Fact binding.",
+    )
+
+
+def validate_reconciled_direct_event_assertion(
+    proposal: ProposedChange,
+    ledger: HybridStandingFactLedger,
+    archive: StandingFactPublicationArchive,
+) -> None:
+    """Reopen the same HP9 parent path; HP10 carries the exact parent HP7 Event proposition."""
+    lineage = proposal.proposed_json.get("hybrid_lineage")
+    if not isinstance(lineage, dict) or "direct_event_complete_proposition_id" not in lineage:
+        return
+    if "identity_reconciliation" not in proposal.proposed_json:
+        # The existing standalone HP7 submit command uses this same deterministic plan.
+        preview_id = lineage.get("hp6_preview_id")
+        activity = (
+            ledger.get_provenance_activity(proposal.provenance_activity_id)
+            if proposal.provenance_activity_id
+            else None
+        )
+        error = "The direct Event Assertion differs from its exact published source proposition."
+        if (
+            not isinstance(preview_id, str)
+            or activity is None
+            or activity.activity_type != HYBRID_PROPOSAL_ACTIVITY_TYPE
+            or activity.input_ids != (preview_id,)
+            or proposal.id not in activity.output_ids
+        ):
+            raise ValueError(error)
+        plan = build_hybrid_proposal_plan(preview_id, ledger, archive)
+        matches = [change for change in plan.proposed_changes if change.id == proposal.id]
+        if (
+            plan.provenance_activity_id != activity.id
+            or tuple(change.id for change in plan.proposed_changes) != activity.output_ids
+            or len(matches) != 1
+            or matches[0].proposed_json != proposal.proposed_json
+            or matches[0].source_id != proposal.source_id
+            or matches[0].document_id != proposal.document_id
+        ):
+            raise ValueError(error)
+        return
+    _validate_reconciled_assertion_parent(
+        proposal,
+        ledger,
+        archive,
+        lambda plan, change: (
+            isinstance(change.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in change.proposed_json["hybrid_lineage"]
+        ),
+        error="The direct Event Assertion differs from its exact published source proposition.",
+    )
+
+
+def _validate_reconciled_assertion_parent(
+    proposal: ProposedChange,
+    ledger: HybridStandingFactLedger,
+    archive: StandingFactPublicationArchive,
+    eligible: Callable[[ParagraphProposalPlan, PlannedProposedChange], bool],
+    *,
+    error: str,
+) -> None:
     reconciliation = proposal.proposed_json.get("identity_reconciliation")
     if not isinstance(reconciliation, dict):
         raise ValueError(error)
@@ -700,16 +781,10 @@ def validate_reconciled_standing_fact_classification(
     parents = [
         change
         for plan in plans
-        if isinstance(plan, StandingFactPlan)
-        for draft in plan.drafts
-        if draft.implicit_classification is not None
-        for decision in plan.decisions
-        if decision.draft_id == draft.id
-        and decision.disposition is StandingFactDisposition.PROPOSED
         for change in plan.proposed_changes
         if change.id == parent_change_id
-        and change.id in decision.proposed_change_ids
         and change.proposed_json.get("record_type") == "Assertion"
+        and eligible(plan, change)
     ]
     if len(parents) != 1 or (
         parents[0].proposed_json.get("hybrid_lineage")

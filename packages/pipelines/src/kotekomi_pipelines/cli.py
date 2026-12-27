@@ -663,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             parent_preview_id=args.preview_id,
             output_format=args.output_format,
+            direct_source_assertions=args.direct_source_assertions,
         )
 
     if args.command == "extraction" and args.extraction_command == "submit-event-changes":
@@ -1388,6 +1389,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build governed semantics directly from one HP-4 trigger Preview.",
     )
     build_event_semantics_parser.add_argument("--preview-id", required=True)
+    build_event_semantics_parser.add_argument(
+        "--direct-source-assertions",
+        action="store_true",
+        help="Run direct Source Event admission, not governed classification.",
+    )
     build_event_semantics_parser.add_argument("--ledger-path", type=Path, default=None)
     build_event_semantics_parser.add_argument("--archive-path", type=Path, default=None)
     build_event_semantics_parser.add_argument(
@@ -2713,8 +2719,9 @@ def build_hybrid_event_semantics(
     config: PipelineConfig,
     parent_preview_id: str,
     output_format: str = "text",
+    direct_source_assertions: bool = False,
 ) -> int:
-    """Run HP-6 and print one portable governed-semantics Preview result."""
+    """Run HP-6 and print one portable semantic Preview result."""
     archive = LocalArchiveStore(config.archive_path)
     archive.initialize()
     runtime = build_model_task_runtime(config.model_execution)
@@ -2735,6 +2742,8 @@ def build_hybrid_event_semantics(
                     256,
                 ),
                 generation_parameters=generation_parameters(config.model_execution),
+                governed_enrichment_requested=not direct_source_assertions,
+                direct_source_assertions_requested=direct_source_assertions,
             ),
             ledger=repository,
             archive=archive,
@@ -2784,6 +2793,12 @@ def build_hybrid_event_semantics(
         "status": result.preview.terminal_status.value,
         "task_count": len(result.preview.extraction_task_ids),
     }
+    if direct_source_assertions:
+        payload["direct_assessment_count"] = len(result.preview.direct_assessments)
+        payload["direct_supported_count"] = sum(
+            item.decision.disposition.value == "supported"
+            for item in result.preview.direct_assessments
+        )
     if output_format == "json":
         print(json.dumps(payload, sort_keys=True))
     else:
