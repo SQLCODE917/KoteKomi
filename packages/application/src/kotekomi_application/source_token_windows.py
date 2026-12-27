@@ -149,7 +149,7 @@ def bind_role_references(
     ):
         raise ValueError("Role Source range differs from its retained support or HP2 preview.")
     start, end = support.start_char + span.start, support.start_char + span.end
-    decisions = []
+    decisions: list[ReferenceDecision] = []
     for decision in preview.reference_decisions:
         reference = decision.reference_span
         if (
