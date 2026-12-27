@@ -70,13 +70,13 @@ At a handoff, Ferro tells the operator who acts next and what will trigger the n
 Say explicitly when the operator need not act.
 Keep routine progress in the task or Activity rather than sending duplicate status messages.
 
-Use these two delayed campaign handoffs to check the decision rules:
+Use these handoff decisions to check the rules:
 
-- A pinned preflight passed at 04:28; launch waited until 04:55.
-  With the same launch already inside an approved envelope, pass means start after the successful preflight.
+- A pinned preflight passes while Ferro is unavailable.
+  With the launch already inside an approved envelope, start after the successful preflight.
   A Source outside the envelope, exceeded cap or missing approval means hold the launch.
-- A whole-Document run sealed around 06:00; grading and the next approval waited until around 06:56.
-  Dispatch the independent assessor at completion and schedule a check for its result.
+- A sealed ordinary run awaits independent whole-Document assessment.
+  Dispatch the assessor at completion and schedule a check for the result.
   A passing assessment triggers the eligible next probe within the approved caps without another supervisor instruction.
   An absent, ambiguous or failing assessment blocks that probe, not independent safe work.
 
@@ -84,7 +84,7 @@ Use these two delayed campaign handoffs to check the decision rules:
 
 A failed required check leaves the branch unverified and blocks merge.
 Diagnose, fix or revert the regression within scope and the declared iteration limits.
-Publish only an authorized corrective commit for rechecking on that branch.
+Do not publish a candidate with a known required local failure except an authorized corrective commit for rechecking on that branch.
 Never rewrite history.
 While the gate remains closed, preserve verified work and continue authorized independent checks.
 Stop or rescope unfinished work only for exhausted limits, missing authority or a real conflict.
