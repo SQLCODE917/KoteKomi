@@ -1,5 +1,7 @@
 """Shared dependency lookups for selection, review and composition."""
 
+import re
+
 from pydantic import BaseModel, ConfigDict
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -145,3 +147,17 @@ def source_exact_range(
         if start < token.start and token.end < end:
             return None
     return SourceRange(start=start, end=end, text=source_text[start:end])
+
+
+def citation_token_ids(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> frozenset[str]:
+    ranges = tuple(
+        (match.start(), match.end()) for match in re.finditer(r"\[[0-9]+\]", source_text)
+    )
+    return frozenset(
+        token.token_id
+        for token in tokens
+        if any(start <= token.start and token.end <= end for start, end in ranges)
+    )

@@ -6,6 +6,7 @@ meaning of an unresolved subordinate or reported action.
 
 from __future__ import annotations
 
+from kotekomi_application.clause_content import derive_clause_content
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationRoleKind,
     ObjectComplementUnsupported,
@@ -15,7 +16,7 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.quoted_reporting import has_quotation_delimiter
+from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
 from kotekomi_application.semantic_proposition import DirectSourceEvent
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
@@ -24,7 +25,14 @@ from kotekomi_application.source_grounded_selection import (
 )
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_subject_title
-from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    citation_token_ids,
+    dependency_subtree,
+    direct_dependents,
+    source_exact_range,
+    trigger_head_token,
+)
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -44,12 +52,7 @@ def derive_direct_source_event(
     or exact time. Doubt about subject, scope, complements, or adjuncts is a hold.
     The ordinary role and qualifier selectors supply the ranges.
     """
-    if (
-        not tokens
-        or len({token.sentence_id for token in tokens}) != 1
-        or "?" in source_text
-        or has_quotation_delimiter(source_text)
-    ):
+    if not tokens or len({token.sentence_id for token in tokens}) != 1 or "?" in source_text:
         return None
     head = trigger_head_token(*trigger_span, tokens)
     if (
@@ -58,6 +61,12 @@ def derive_direct_source_event(
         or not head.text.casefold().endswith("ed")
         or head.text.casefold() == head.lemma.casefold()
     ):
+        return None
+    if any(source_text[token.start : token.end] != token.text for token in tokens):
+        raise ValueError("Direct Event tokens do not match exact Source.")
+    if head.lemma.casefold() == "threaten":
+        return _governed_threat(event_id, source_text, tokens, head)
+    if has_quotation_delimiter(source_text):
         return None
     dependents = direct_dependents(head, tokens)
     if (
@@ -91,8 +100,6 @@ def derive_direct_source_event(
         )
     ):
         return None
-    if any(source_text[token.start : token.end] != token.text for token in tokens):
-        raise ValueError("Direct Event tokens do not match exact Source.")
     inventory = build_constituent_candidate_inventory(
         source_text=source_text,
         event_id=event_id,
@@ -137,9 +144,131 @@ def derive_direct_source_event(
         return None
     if completion is not None:
         object_range = completion.completed_range
-    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     time = args.time.exact_range if args.time is not None else None
     name = name_after_subject_title(subject, tokens) or subject
+    return _bound_event(source_text, tokens, head, subject, name, object_range, time)
+
+
+def _governed_threat(
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+) -> DirectSourceEvent | None:
+    """Bind the governing threat, its prospective action, and exact reference roles."""
+    try:
+        args = derive_trigger_arguments(
+            event_id=event_id,
+            source_text=source_text,
+            tokens=tokens,
+            trigger_head_start=head.start,
+            trigger_head_end=head.end,
+        )
+        content = derive_clause_content(
+            source_text=source_text,
+            tokens=tokens,
+            trigger_span=(head.start, head.end),
+            relative_time_clause_head_id=args.relative_time_clause_head_id,
+        )
+    except (TriggerTimeUnsupported, ObjectComplementUnsupported):
+        return None
+    if (
+        content is None
+        or content.action_verb is None
+        or args.bound is not None
+        or args.partners is not None
+        or args.prepositional is not None
+        or args.reporting_carrier is not None
+    ):
+        return None
+    time = args.time.exact_range if args.time else None
+    if not quotation_confined_to(source_text, tokens, time):
+        return None
+    citations = citation_token_ids(source_text, tokens)
+    if any(t.dependency_relation == "discourse" and t.token_id not in citations for t in tokens):
+        return None
+    children = children_by_head(tokens)
+    subject_head = next(
+        t for t in direct_dependents(head, tokens) if t.dependency_relation == "nsubj"
+    )
+    subject_tokens = dependency_subtree(subject_head, children)
+    subject = source_exact_range(source_text, subject_tokens, tokens)
+    if (
+        subject is None
+        or subject_head.part_of_speech != "NOUN"
+        or len(subject_tokens) != 2
+        or subject_tokens[0].dependency_relation != "det"
+        or subject_tokens[0].lemma.casefold() != "the"
+    ):
+        return None
+    # No independently completed action is inferred from an infinitival threat.
+    action = trigger_head_token(content.action_verb.start, content.action_verb.end, tokens)
+    if action is None:
+        return None
+    object_heads = tuple(
+        t for t in direct_dependents(action, tokens) if t.dependency_relation == "obj"
+    )
+    if len(object_heads) != 1:
+        return None
+    (object_head,) = object_heads
+    object_dependents = direct_dependents(object_head, tokens)
+    possessives = tuple(t for t in object_dependents if t.dependency_relation == "nmod:poss")
+    counterparts = tuple(t for t in object_dependents if t.dependency_relation == "nmod")
+    if (
+        len(possessives) != 1
+        or possessives[0].part_of_speech != "PRON"
+        or len(counterparts) != 1
+        or counterparts[0].part_of_speech != "NOUN"
+    ):
+        return None
+    counterpart = counterparts[0]
+    modifiers = direct_dependents(counterpart, tokens)
+    determiners = tuple(t for t in modifiers if t.dependency_relation == "det")
+    if (
+        len(determiners) != 1
+        or determiners[0].lemma.casefold() != "the"
+        or len(modifiers) != 2
+        or sum(t.dependency_relation == "case" for t in modifiers) != 1
+    ):
+        return None
+    counterpart_range = source_exact_range(source_text, (determiners[0], counterpart), tokens)
+    possession = possessives[0]
+    possession_range = SourceRange(start=possession.start, end=possession.end, text=possession.text)
+    if counterpart_range is None or any(
+        t.part_of_speech == "PRON"
+        and t != possession
+        and content.phrase.start <= t.start < t.end <= content.phrase.end
+        for t in tokens
+    ):
+        return None
+    return _bound_event(
+        source_text,
+        tokens,
+        head,
+        subject,
+        subject,
+        content.phrase,
+        time,
+        governed_action=content.action_verb,
+        required_references=(subject, possession_range, counterpart_range),
+        excluded_token_ids=citations,
+    )
+
+
+def _bound_event(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    subject: SourceRange,
+    name: SourceRange,
+    object_range: SourceRange,
+    time: SourceRange | None,
+    *,
+    governed_action: SourceRange | None = None,
+    required_references: tuple[SourceRange, ...] = (),
+    excluded_token_ids: frozenset[str] = frozenset(),
+) -> DirectSourceEvent | None:
+    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     if not (subject.end <= predicate.start < predicate.end <= object_range.start):
         return None
     parts = tuple(
@@ -152,6 +281,7 @@ def derive_direct_source_event(
         return None
     if any(
         token.part_of_speech != "PUNCT"
+        and token.token_id not in excluded_token_ids
         and not any(part.start <= token.start < token.end <= part.end for part in parts)
         for token in tokens
     ):
@@ -169,4 +299,6 @@ def derive_direct_source_event(
         object=object_range,
         time=time,
         statement=statement,
+        governed_action=governed_action,
+        required_references=required_references,
     )

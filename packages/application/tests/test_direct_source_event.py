@@ -160,3 +160,58 @@ def test_common_role_or_pronoun_is_not_named_subject_authority(name: str, pos: s
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ("supported", "negated_root", "modal_root", "wrong_counterpart_attachment", "unclosed_quote"),
+)
+def test_governed_threat_preserves_content_and_preceding_time_without_promoting_action(
+    variant: str,
+) -> None:
+    specification = (
+        ("After", "after", "SCONJ", "mark", 3),
+        ("Mira", "Mira", "PROPN", "nsubj", 3),
+        ("declined", "decline", "VERB", "advcl", 7),
+        (",", ",", "PUNCT", "punct", 3),
+        ("the", "the", "DET", "det", 6),
+        ("committee", "committee", "NOUN", "nsubj", 7),
+        ("threatened", "threaten", "VERB", "root", None),
+        ("to", "to", "PART", "mark", 9),
+        ("withdraw", "withdraw", "VERB", "xcomp", 7),
+        ("its", "its", "PRON", "nmod:poss", 11),
+        ("funds", "fund", "NOUN", "obj", 9),
+        ("from", "from", "ADP", "case", 14),
+        ("the", "the", "DET", "det", 14),
+        ("foundation", "foundation", "NOUN", "nmod", 11),
+        (".", ".", "PUNCT", "punct", 7),
+    )
+    if variant in {"negated_root", "modal_root", "unclosed_quote"}:
+        added = {
+            "negated_root": ("not", "not", "ADV", "advmod", 7),
+            "modal_root": ("could", "could", "AUX", "aux", 7),
+            "unclosed_quote": ('"', '"', "PUNCT", "punct", 7),
+        }[variant]
+        specification = (*specification, added)
+    elif variant == "wrong_counterpart_attachment":
+        specification = (
+            *specification[:13],
+            ("foundation", "foundation", "NOUN", "obl", 9),
+            specification[14],
+        )
+    if variant != "supported":
+        assert _derive(specification, "threatened") is None
+        return
+    candidate = _derive(specification, "threatened")
+    assert candidate is not None
+    assert candidate.subject.text == "the committee"
+    assert candidate.predicate_label == "threaten"
+    assert candidate.object.text == "to withdraw its funds from the foundation"
+    assert candidate.time is not None and candidate.time.text == "After Mira declined"
+    assert candidate.governed_action is not None and candidate.governed_action.text == "withdraw"
+    assert tuple(r.text for r in candidate.required_references) == (
+        "the committee",
+        "its",
+        "the foundation",
+    )
+    assert _derive(specification, "withdraw") is None

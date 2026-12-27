@@ -25,13 +25,23 @@ from kotekomi_application.hybrid_standing_facts import (
     load_standing_fact_plan,
     standing_fact_plan_from_bytes,
 )
-from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
+from kotekomi_application.mention_proposer import (
+    MentionProposal,
+    MentionProposalBatch,
+    MentionProposalInput,
+)
+from kotekomi_application.semantic_references import (
+    CoreferenceExecution,
+    CoreferenceInput,
+    CoreferenceSpanProposal,
+)
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
 from kotekomi_domain import ProposedAssertion, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
 from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureCoreference,  # pyright: ignore[reportPrivateUsage]
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
@@ -603,6 +613,254 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 changed = proposal.model_copy(update={"proposed_json": body})
             with pytest.raises(ValueError, match="direct Event Assertion differs"):
                 validator(changed)
+        assert not ledger.list_assertions()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingestions",
+                "paragraph",
+                outcome.ingestion_run_id,
+                "--node",
+                receipt.paragraph_node_id,
+                "--phase",
+                stage.stage_id.value,
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    assert assessment.proposition.id in capsys.readouterr().out
+
+
+# Exact dependency rows captured from the pinned Stanza EWT CPU model
+# (resource identity 9ed4ef7688d02d2e5001feef1e7c7bcabae1e333e73ca1a1a91a52480302d6ae).
+_THREAT_PREVIOUS = "Riverton Foundation requested support. "
+_THREAT_CURRENT = (
+    "After Northlake Council rejected a proposal, the council threatened "
+    "to terminate its agreement with the foundation."
+)
+_THREAT_ROWS = {
+    _THREAT_PREVIOUS.rstrip(): (
+        ("Riverton", "Riverton", "PROPN", "compound", 2),
+        ("Foundation", "Foundation", "PROPN", "nsubj", 3),
+        ("requested", "request", "VERB", "root", 0),
+        ("support", "support", "NOUN", "obj", 3),
+        (".", ".", "PUNCT", "punct", 3),
+    ),
+    _THREAT_CURRENT: (
+        ("After", "after", "SCONJ", "mark", 4),
+        ("Northlake", "Northlake", "PROPN", "compound", 3),
+        ("Council", "Council", "PROPN", "nsubj", 4),
+        ("rejected", "reject", "VERB", "advcl", 10),
+        ("a", "a", "DET", "det", 6),
+        ("proposal", "proposal", "NOUN", "obj", 4),
+        (",", ",", "PUNCT", "punct", 4),
+        ("the", "the", "DET", "det", 9),
+        ("council", "council", "NOUN", "nsubj", 10),
+        ("threatened", "threaten", "VERB", "root", 0),
+        ("to", "to", "PART", "mark", 12),
+        ("terminate", "terminate", "VERB", "xcomp", 10),
+        ("its", "its", "PRON", "nmod:poss", 14),
+        ("agreement", "agreement", "NOUN", "obj", 12),
+        ("with", "with", "ADP", "case", 17),
+        ("the", "the", "DET", "det", 17),
+        ("foundation", "foundation", "NOUN", "nmod", 14),
+        (".", ".", "PUNCT", "punct", 10),
+    ),
+}
+
+
+class CapturedThreatAnalyzer(ChosenAnalyzer):
+    """Pinned parser response at its external Port, with exact segment geometry."""
+
+    def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+        rows = _THREAT_ROWS.get(request.source_text.rstrip())
+        if rows is None:
+            return super().analyze(request)
+        analysis = dependency_analysis(
+            request.source_text, [(t, p, d, h) for t, _, p, d, h in rows], "unused"
+        )
+        return replace(
+            analysis,
+            tokens=tuple(
+                replace(token, lemma=row[1])
+                for token, row in zip(analysis.tokens, rows, strict=True)
+            ),
+        )
+
+
+@pytest.mark.parametrize("missing_reference", [False, True])
+def test_governing_threat_carries_three_owned_reference_decisions_through_normal_ingestion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing_reference: bool,
+) -> None:
+    source = _THREAT_PREVIOUS + _THREAT_CURRENT
+    analyzer = CapturedThreatAnalyzer()
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("threatened", "terminate")
+    )
+    _install_apposition_source(monkeypatch, source, ())
+
+    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
+        proposals = tuple(
+            MentionProposal(
+                seg.label,
+                name,
+                seg.exact_text.index(name),
+                seg.exact_text.index(name) + len(name),
+                ("organization",),
+                0.98,
+            )
+            for seg in request.source_segments
+            for name in (
+                "Riverton Foundation",
+                "Northlake Council",
+                "the council",
+                "its",
+                "the foundation",
+            )
+            if name in seg.exact_text
+        )
+        return MentionProposalBatch("fixture:1", "names", "1", (), 0, 0, proposals)
+
+    def coreference(_: _FixtureCoreference, request: CoreferenceInput) -> CoreferenceExecution:
+        names = {
+            "the council": "Northlake Council",
+            "its": "Northlake Council",
+            "the foundation": "Riverton Foundation",
+        }
+        antecedent = names.get(request.target_text)
+        clusters = ()
+        if antecedent:
+            start = request.source_text.index(antecedent)
+            clusters = (
+                (
+                    CoreferenceSpanProposal(start, start + len(antecedent)),
+                    CoreferenceSpanProposal(request.target_start, request.target_end),
+                ),
+            )
+        return CoreferenceExecution(
+            "fixture-coreference",
+            "1",
+            "fixture-coreference-resource",
+            clusters,
+            0,
+            repr(clusters).encode(),
+        )
+
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
+    previous = FixtureModelTaskRuntime.run_model_task
+    support_inputs: list[str] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        rendered = task.rendered_input.decode()
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3" and any(
+            f"candidate_text: {name}" in rendered
+            for name in ("Riverton Foundation", "Northlake Council")
+        ):
+            label = next(
+                line.removeprefix("candidate_source: ")
+                for line in rendered.splitlines()
+                if line.startswith("candidate_source: ")
+            )
+            return replace(
+                reply,
+                raw_output=(
+                    "referentiality: specific_entity\ncontextual_kind: organization\n"
+                    "discourse_role: participant\nsupport: " + label + "\n"
+                ).encode(),
+            )
+        if task.execution_spec.schema_id == "semantic_reference_candidate_validation_text_v1":
+            verdict = (
+                "unclear"
+                if missing_reference and "target_reference: the foundation" in rendered
+                else "supported"
+            )
+            return replace(
+                reply, raw_output=f"verdict: {verdict}\nreason: Source fixture.\n".encode()
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            support_inputs.append(rendered)
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Source fixture."
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    outcome = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/governing-threat",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert outcome.ingestion_code == 0, err.getvalue()
+    assert outcome.ingestion_run_id is not None
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(receipt_file.read_bytes())
+    stage = next(item for item in receipt.stages if item.stage_id.value == "hp6_event_semantics")
+    assert stage.output_id is not None
+    _, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        direct = [
+            item
+            for item in ledger.list_proposed_changes()
+            if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in lineage
+        ]
+        assert not ledger.list_assertions()
+        if missing_reference:
+            assert not support_inputs and not preview.direct_assessments and not direct
+            return
+        assert len(support_inputs) == 1
+        (assessment,) = preview.direct_assessments
+        assert len(assessment.resolved_references) == 3
+        assert assessment.bound.governed_action is not None
+        assert assessment.bound.governed_action.text == "terminate"
+        assert (
+            assessment.object_value
+            == "to terminate Northlake Council's agreement with Riverton Foundation"
+        )
+        assert _THREAT_PREVIOUS.rstrip() in support_inputs[0]
+        assert assessment.proposition.text == (
+            "After Northlake Council rejected a proposal, Northlake Council threatened "
+            "to terminate Northlake Council's agreement with Riverton Foundation"
+        )
+        (proposal,) = direct
+        claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        assert proposal.review_status is ReviewStatus.PENDING
+        assert claim.relation_label == "threaten" and claim.object_value == assessment.object_value
+        assert claim.qualifiers == {
+            "polarity": "affirmed",
+            "modality": "actual",
+            "governed_action_modality": "prospective",
+            "time": "After Northlake Council rejected a proposal",
+        }
+        assert set(claim.evidence_target_ids) == {assessment.proposition.evidence_target_id}
+        validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        validator(proposal)
+        for field, value in (
+            ("reference_decision_ids", ["rfd_" + "0" * 24]),
+            ("subject_candidate_id", "mnc_" + "0" * 24),
+        ):
+            body = json.loads(json.dumps(proposal.proposed_json))
+            body["hybrid_lineage"][field] = value
+            with pytest.raises(ValueError, match="direct Event Assertion differs"):
+                validator(proposal.model_copy(update={"proposed_json": body}))
         assert not ledger.list_assertions()
     assert (
         cli.main(

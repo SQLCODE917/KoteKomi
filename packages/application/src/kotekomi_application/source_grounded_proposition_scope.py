@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections import defaultdict
 from enum import StrEnum
 from typing import Annotated, Literal, Self
@@ -17,6 +16,7 @@ from kotekomi_application.event_entity_connections import (
 )
 from kotekomi_application.hybrid_event_semantics import SourceGroundedEventDraft
 from kotekomi_application.hybrid_event_triggers import EventTriggerDraft
+from kotekomi_application.trigger_dependencies import citation_token_ids
 
 _ID = r"^[a-z]+_[a-f0-9]{24}$"
 _SHA256 = r"^[a-f0-9]{64}$"
@@ -312,7 +312,7 @@ def build_proposition_fragment_candidates(
     proposal_reasons: dict[tuple[int, int, str], set[PropositionFragmentReason]] = {}
     proposal_tokens: dict[tuple[int, int, str], set[str]] = {}
     proposal_records: dict[tuple[int, int, str], set[str]] = {}
-    citation_token_ids = _citation_token_ids(source_text, tokens)
+    citation_ids = citation_token_ids(source_text, tokens)
 
     def propose(
         start: int,
@@ -353,7 +353,7 @@ def build_proposition_fragment_candidates(
             children,
             source_text=source_text,
             sentence_id=head.sentence_id,
-            citation_token_ids=citation_token_ids,
+            citation_token_ids=citation_ids,
         ):
             group_range = (
                 min(item.start for item in group),
@@ -835,20 +835,6 @@ def _subtree_tokens(
 
 
 _DETACHED_CLAUSE_RELATIONS = frozenset({"acl", "acl:relcl", "advcl", "parataxis"})
-
-
-def _citation_token_ids(
-    source_text: str,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> frozenset[str]:
-    ranges = tuple(
-        (match.start(), match.end()) for match in re.finditer(r"\[[0-9]+\]", source_text)
-    )
-    return frozenset(
-        token.token_id
-        for token in tokens
-        if any(start <= token.start and token.end <= end for start, end in ranges)
-    )
 
 
 def _clause_local_constituents(

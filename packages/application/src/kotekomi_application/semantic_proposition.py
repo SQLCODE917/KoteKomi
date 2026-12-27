@@ -11,6 +11,7 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.hybrid_document_references import ReferenceSpan
 from kotekomi_application.source_ranges import SourceRange
 
 
@@ -98,6 +99,8 @@ class DirectSourceEvent(BaseModel):
     object: SourceRange
     time: SourceRange | None = None
     statement: SourceRange
+    governed_action: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    required_references: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -115,6 +118,22 @@ class DirectSourceEvent(BaseModel):
             not contains(self.subject, self.subject_name)
             or not all(contains(self.statement, part) for part in parts)
             or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
+            or (self.governed_action is None and self.required_references)
+            or (
+                self.governed_action is not None
+                and (
+                    not contains(self.object, self.governed_action)
+                    or len(self.required_references) != 3
+                    or self.required_references[0] != self.subject
+                    or any(not contains(self.object, r) for r in self.required_references[1:])
+                    or any(
+                        a.end > b.start
+                        for a, b in zip(
+                            self.required_references, self.required_references[1:], strict=False
+                        )
+                    )
+                )
+            )
             or self.statement.start != parts[0].start
             or self.statement.end != parts[-1].end
             or not self.subject.end
@@ -124,6 +143,34 @@ class DirectSourceEvent(BaseModel):
         ):
             raise ValueError("Direct Source Event ranges disagree.")
         return self
+
+
+class ResolvedEventReference(BaseModel):
+    """An exact role occurrence bound to one already decided HP-2 antecedent."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    occurrence: SourceRange
+    decision_id: Annotated[str, Field(pattern=r"^rfd_[a-f0-9]{24}$")]
+    antecedent: ReferenceSpan
+    antecedent_candidate_id: Annotated[str, Field(pattern=r"^mnc_[a-f0-9]{24}$")]
+    possessive: bool = False
+
+
+def render_event_reference_ranges(
+    fragment: SourceRange, references: tuple[ResolvedEventReference, ...]
+) -> str:
+    """Render only the admitted exact local occurrences, retaining all other text."""
+    result = fragment.text
+    for reference in reversed(references):
+        r = reference.occurrence
+        if fragment.start <= r.start < r.end <= fragment.end:
+            start, end = r.start - fragment.start, r.end - fragment.start
+            if fragment.text[start:end] != r.text:
+                raise ValueError("Resolved Event reference differs from its Source occurrence.")
+            replacement = reference.antecedent.text + ("'s" if reference.possessive else "")
+            result = result[:start] + replacement + result[end:]
+    return result
 
 
 class CompleteProposition(BaseModel):

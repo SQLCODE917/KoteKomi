@@ -28,6 +28,18 @@ Add a rule only from captured, approved Source evidence. Require the narrow
 dependency shape, source-exact contiguous ranges, and explicit negative or
 near-miss coverage. Keep unsupported shapes on the general held route.
 
+The ordinary direct Event admission also supports a bounded realized governing
+threat whose infinitival content stays prospective. It consumes the existing
+clause-content and temporal owners; the governing subject, possessive and
+counterpart must each have one retained specialist-validated HP-2 antecedent
+with exact source and corroborated named occurrence evidence. The source literal
+and the reference-resolved CompleteProposition remain distinct and replayable.
+Qualification and independent NLI receive the same pinned source interval
+(including referenced earlier sentences). HP-7/HP-9 carry that proposition
+into a pending Assertion, never into an accepted or completed inner action.
+Missing, ambiguous, foreign, uncorroborated or differently attached evidence
+keeps this path unavailable without changing the ordinary review route.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in

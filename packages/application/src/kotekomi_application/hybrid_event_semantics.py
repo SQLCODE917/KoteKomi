@@ -27,11 +27,13 @@ from kotekomi_application.semantic_proposition import (
     NliObservation,
     PropositionDecision,
     PropositionKind,
+    ResolvedEventReference,
     build_proposition_decision,
+    render_event_reference_ranges,
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v7"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v8"
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
@@ -521,6 +523,16 @@ class DirectEventAssessment(BaseModel):
     support_judgment: SemanticSupportJudgment | None = None
     nli_observation: NliObservation | None = None
     decision: PropositionDecision
+    resolved_references: tuple[ResolvedEventReference, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
+    reference_premise_sha256: Annotated[str, Field(pattern=_SHA256)] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
+    @property
+    def object_value(self) -> str:
+        return render_event_reference_ranges(self.bound.object, self.resolved_references)
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
@@ -530,7 +542,20 @@ class DirectEventAssessment(BaseModel):
         if (
             p.kind is not PropositionKind.EVENT
             or p.subject_record_id != self.source_grounded_event_id
-            or p.text != self.bound.statement.text
+            or p.text
+            != render_event_reference_ranges(self.bound.statement, self.resolved_references)
+            or tuple(r.occurrence for r in self.resolved_references)
+            != self.bound.required_references
+            or bool(self.resolved_references) != (self.reference_premise_sha256 is not None)
+            or (
+                self.resolved_references
+                and (
+                    self.resolved_references[0].antecedent_candidate_id != self.subject_candidate_id
+                    or tuple(r.possessive for r in self.resolved_references) != (False, True, False)
+                    or self.resolved_references[0].antecedent
+                    != self.resolved_references[1].antecedent
+                )
+            )
             or (
                 j is not None
                 and (
@@ -544,7 +569,8 @@ class DirectEventAssessment(BaseModel):
                 n is not None
                 and (
                     n.proposition_id != p.id
-                    or n.premise_sha256 != self.source_text_sha256
+                    or n.premise_sha256
+                    != (self.reference_premise_sha256 or self.source_text_sha256)
                     or n.hypothesis_sha256 != hashlib.sha256(p.text.encode()).hexdigest()
                 )
             )
@@ -666,7 +692,12 @@ class HybridEventSemanticsPreview(BaseModel):
                 event is None
                 or event.scope_prerequisite is not None
                 or item.source_text_sha256 != event.source_text_sha256
-                or item.proposition.evidence_target_id != event.mention.support_evidence_target_id
+                or (
+                    not item.resolved_references
+                    and item.proposition.evidence_target_id
+                    != event.mention.support_evidence_target_id
+                )
+                or item.proposition.evidence_target_id not in self.evidence_target_ids
                 or item.extraction_task_id not in self.extraction_task_ids
                 or item.model_run_id not in self.model_run_ids
             ):

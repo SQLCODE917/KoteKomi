@@ -49,6 +49,25 @@ def _paired_quotation(
     )
 
 
+def quotation_confined_to(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange | None,
+) -> bool:
+    """A single closed quotation may be content inside an already-owned context."""
+    if not has_quotation_delimiter(source_text):
+        return True
+    if context is None:
+        return False
+    delimiters = tuple(t for t in tokens if t.text in _QUOTATION_DELIMITERS)
+    return (
+        len(delimiters) == 2
+        and all(context.start <= t.start < t.end <= context.end for t in delimiters)
+        and _paired_quotation(delimiters[0], delimiters[1], tokens)
+        and sum(c in _QUOTATION_DELIMITERS for c in source_text) == 2
+    )
+
+
 class QuotedReportingArguments(BaseModel):
     """One reporting predicate's exact speaker and quoted content."""
 
