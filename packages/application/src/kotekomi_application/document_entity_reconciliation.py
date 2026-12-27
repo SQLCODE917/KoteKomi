@@ -667,7 +667,7 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
-def validate_reconciled_standing_fact_classification(
+def validate_reconciled_standing_fact_implicit_relation(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
@@ -676,7 +676,7 @@ def validate_reconciled_standing_fact_classification(
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            draft.implicit_classification is not None
+            draft.implicit_relation is not None
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED
@@ -691,7 +691,15 @@ def validate_reconciled_standing_fact_classification(
         ledger,
         archive,
         eligible,
-        error="The implicit classification differs from its published exact Standing Fact binding.",
+        error=(
+            "The implicit Actor role differs from its published exact Standing Fact binding."
+            if "implicit_actor_role"
+            in cast(dict[str, JsonValue], proposal.proposed_json.get("hybrid_lineage", {}))
+            else (
+                "The implicit classification differs from its published exact "
+                "Standing Fact binding."
+            )
+        ),
     )
 
 

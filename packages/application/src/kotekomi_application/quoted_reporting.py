@@ -49,6 +49,43 @@ def _paired_quotation(
     )
 
 
+def source_owned_possessive_marker(
+    marker: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """A parser-owned proper-name possessive marker is not a quotation delimiter."""
+    if (marker.text, marker.part_of_speech, marker.dependency_relation) not in {
+        ("'s", "PART", "case"),
+        ("’s", "PART", "case"),
+    }:
+        return False
+    head = next((t for t in tokens if t.token_id == marker.head_token_id), None)
+    if head is None or (head.part_of_speech, head.dependency_relation) != ("PROPN", "nmod:poss"):
+        return False
+    return any(
+        t.part_of_speech == "PROPN"
+        and t.end == marker.start
+        and t.sentence_id == head.sentence_id == marker.sentence_id
+        and (
+            t == head
+            or (t.head_token_id == head.token_id and t.dependency_relation in {"flat", "compound"})
+        )
+        for t in tokens
+    )
+
+
+def has_unowned_quotation_delimiter(
+    source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Keep all quotation holds except the exact grammatical possessive marker."""
+    owned = {
+        t.start
+        for t in tokens
+        if source_text[t.start : t.end] == t.text and source_owned_possessive_marker(t, tokens)
+    }
+    return any(c in _QUOTATION_DELIMITERS and i not in owned for i, c in enumerate(source_text))
+
+
 def quotation_confined_to(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],

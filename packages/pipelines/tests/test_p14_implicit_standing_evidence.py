@@ -46,6 +46,7 @@ from kotekomi_pipelines.hybrid_document_ingestion import (
 )
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
+from pydantic import TypeAdapter
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
@@ -635,61 +636,28 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert assessment.proposition.id in capsys.readouterr().out
 
 
-# Exact dependency rows captured from the pinned Stanza EWT CPU model
-# (resource identity 9ed4ef7688d02d2e5001feef1e7c7bcabae1e333e73ca1a1a91a52480302d6ae).
+_CAPTURED_FIXTURES = Path(__file__).parents[2] / "application" / "tests" / "fixtures"
 _THREAT_PREVIOUS = "Riverton Foundation requested support. "
 _THREAT_CURRENT = (
     "After Northlake Council rejected a proposal, the council threatened "
     "to terminate its agreement with the foundation."
 )
-_THREAT_ROWS = {
-    _THREAT_PREVIOUS.rstrip(): (
-        ("Riverton", "Riverton", "PROPN", "compound", 2),
-        ("Foundation", "Foundation", "PROPN", "nsubj", 3),
-        ("requested", "request", "VERB", "root", 0),
-        ("support", "support", "NOUN", "obj", 3),
-        (".", ".", "PUNCT", "punct", 3),
-    ),
-    _THREAT_CURRENT: (
-        ("After", "after", "SCONJ", "mark", 4),
-        ("Northlake", "Northlake", "PROPN", "compound", 3),
-        ("Council", "Council", "PROPN", "nsubj", 4),
-        ("rejected", "reject", "VERB", "advcl", 10),
-        ("a", "a", "DET", "det", 6),
-        ("proposal", "proposal", "NOUN", "obj", 4),
-        (",", ",", "PUNCT", "punct", 4),
-        ("the", "the", "DET", "det", 9),
-        ("council", "council", "NOUN", "nsubj", 10),
-        ("threatened", "threaten", "VERB", "root", 0),
-        ("to", "to", "PART", "mark", 12),
-        ("terminate", "terminate", "VERB", "xcomp", 10),
-        ("its", "its", "PRON", "nmod:poss", 14),
-        ("agreement", "agreement", "NOUN", "obj", 12),
-        ("with", "with", "ADP", "case", 17),
-        ("the", "the", "DET", "det", 17),
-        ("foundation", "foundation", "NOUN", "nmod", 14),
-        (".", ".", "PUNCT", "punct", 10),
-    ),
-}
 
 
-class CapturedThreatAnalyzer(ChosenAnalyzer):
-    """Pinned parser response at its external Port, with exact segment geometry."""
+class CapturedParserAnalyzer(ChosenAnalyzer):
+    """Replay exact pinned CPU Stanza records at the external analysis Port."""
+
+    def __init__(self, fixture_name: str) -> None:
+        super().__init__()
+        self.captured: dict[str, LinguisticAnalysis] = {}
+        for row in json.loads((_CAPTURED_FIXTURES / fixture_name).read_text()):
+            self.captured[row["source"]] = TypeAdapter(LinguisticAnalysis).validate_python(
+                row["analysis"]
+            )
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-        rows = _THREAT_ROWS.get(request.source_text.rstrip())
-        if rows is None:
-            return super().analyze(request)
-        analysis = dependency_analysis(
-            request.source_text, [(t, p, d, h) for t, _, p, d, h in rows], "unused"
-        )
-        return replace(
-            analysis,
-            tokens=tuple(
-                replace(token, lemma=row[1])
-                for token, row in zip(analysis.tokens, rows, strict=True)
-            ),
-        )
+        result = self.captured.get(request.source_text)
+        return result if result is not None else super().analyze(request)
 
 
 @pytest.mark.parametrize("missing_reference", [False, True])
@@ -700,7 +668,7 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
     missing_reference: bool,
 ) -> None:
     source = _THREAT_PREVIOUS + _THREAT_CURRENT
-    analyzer = CapturedThreatAnalyzer()
+    analyzer = CapturedParserAnalyzer("governed-threat-parser.json")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=("threatened", "terminate")
     )
@@ -881,3 +849,157 @@ def test_governing_threat_carries_three_owned_reference_decisions_through_normal
         == 0
     )
     assert assessment.proposition.id in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("one_held", [False, True])
+def test_exact_actor_title_roles_survive_normal_ingestion_and_cold_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    one_held: bool,
+) -> None:
+    case = json.loads((_CAPTURED_FIXTURES / "actor-role-titles.json").read_text())[0]
+    source = case["source"]
+    analyzer = CapturedParserAnalyzer("actor-role-titles.json")
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb="criticized")
+
+    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
+        return QuotationPdfParser(source)
+
+    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
+        return MentionProposalBatch(
+            "fixture:1",
+            "names",
+            "1",
+            (),
+            0,
+            0,
+            tuple(
+                MentionProposal(
+                    seg.label,
+                    name,
+                    seg.exact_text.index(name),
+                    seg.exact_text.index(name) + len(name),
+                    (kind,),
+                    0.98,
+                )
+                for seg in request.source_segments
+                for name, kind in (
+                    ("Morgan", "person"),
+                    ("Avery Chen", "person"),
+                    ("Lakeside Foundation", "organization"),
+                )
+                if name in seg.exact_text
+            ),
+        )
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    previous = FixtureModelTaskRuntime.run_model_task
+    hypotheses: set[str] = set()
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        rendered = task.rendered_input.decode()
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            label = next(
+                line.removeprefix("candidate_source: ")
+                for line in rendered.splitlines()
+                if line.startswith("candidate_source: ")
+            )
+            kind = "organization" if "candidate_text: Lakeside Foundation" in rendered else "person"
+            return replace(
+                reply,
+                raw_output=(
+                    f"referentiality: specific_entity\ncontextual_kind: {kind}\n"
+                    f"discourse_role: actor\nsupport: {label}\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_standing_fact_qualification":
+            line = next(
+                line
+                for line in rendered.splitlines()
+                if line.startswith("complete_proposition_json: ")
+            )
+            hypothesis = json.loads(line.split(": ", 1)[1])
+            hypotheses.add(hypothesis)
+            value = (
+                "ambiguous"
+                if one_held and "Avery Chen" in hypothesis
+                else "supported_standing_fact"
+            )
+            return replace(reply, raw_output=f"outcome: {value}\nreason: Fixture source.".encode())
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingest",
+                str(PDF_FIXTURE),
+                "--url",
+                "https://example.test/actor-title-roles",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    (path,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(path.read_bytes())
+    stage = next(s for s in receipt.stages if s.stage_id.value == "hp10_standing_facts")
+    assert stage.output_id is not None
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        roles = [d for d in plan.drafts if d.implicit_actor_role is not None]
+        assert len(roles) == 2 and all(
+            d.relation_start is None and d.relation_end is None for d in roles
+        )
+        assert {(d.subject_text, d.object_text) for d in roles} == {
+            ("Morgan", "the city treasurer"),
+            ("Avery Chen", "Lakeside Foundation chair"),
+        }
+        assert hypotheses == {
+            "The source describes Morgan's role as the city treasurer.",
+            "The source describes Avery Chen's role as Lakeside Foundation chair.",
+        }
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        (work,) = manifest.work_items
+        assert (
+            validate_hybrid_paragraph_receipt(receipt, manifest, work, ledger, archive).receipt
+            == receipt
+        )
+        pending = [
+            c
+            for c in ledger.list_proposed_changes()
+            if c.proposed_json.get("record_type") == "Assertion"
+        ]
+        assert len(pending) == (1 if one_held else 2)
+        assert not ledger.list_assertions()
+        validate = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        for proposal in pending:
+            claim = ProposedAssertion.model_validate_json(
+                json.dumps(proposal.proposed_json["record"])
+            )
+            assert claim.relation_label == "role_description"
+            assert claim.object_entity_id is None and claim.subject_entity_id is not None
+            assert claim.object_value in {"the city treasurer", "Lakeside Foundation chair"}
+            assert proposal.review_status is ReviewStatus.PENDING
+            validate(proposal)
+            for field in ("role_form", "value", "subject"):
+                body = json.loads(json.dumps(proposal.proposed_json))
+                if field == "role_form":
+                    body["hybrid_lineage"]["implicit_actor_role"]["title_form"] = "wrong"
+                elif field == "value":
+                    body["record"]["object_value"] = "chair of an invented organization"
+                else:
+                    body["record"]["subject_entity_id"] = "act_" + "0" * 24
+                with pytest.raises(ValueError, match="implicit Actor role differs"):
+                    validate(proposal.model_copy(update={"proposed_json": body}))
+        assert not ledger.list_assertions()

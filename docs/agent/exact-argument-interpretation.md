@@ -40,6 +40,17 @@ into a pending Assertion, never into an accepted or completed inner action.
 Missing, ambiguous, foreign, uncorroborated or differently attached evidence
 keeps this path unavailable without changing the ordinary review route.
 
+The HP-10 source-owned standing relation path also binds exact Actor title
+descriptions. Its specialized owner `standing_fact_actor_role.py` distinguishes
+a definite, comma-bounded nominal apposition after the proper name and an
+exact attached title before the proper name (including a parser-owned
+possessive marker outside that name). The role is a source-reported literal
+description, not an Employer relationship, an accepted Actor, or an inferred
+literal predicate. These roles use the same typed complete proposition,
+qualification, independent NLI, and pending HP-9 replay as the existing
+implicit Organization classification; order and exact role proof must match
+the distinct relation type. Unsupported or reported/quoted attachment holds.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in
