@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from kotekomi_application.clause_content import (
+    ObjectComplementUnsupported,
+    derive_reported_that_clause,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.quoted_reporting import (
     has_unowned_quotation_delimiter,
@@ -259,11 +263,14 @@ def derive_coordinated_source_arguments(
     tokens: tuple[EventEntityLinguisticToken, ...],
     head: EventEntityLinguisticToken,
 ) -> SourceClauseArguments | None:
-    """Own an independent additive transitive clause and its exact root subject/time."""
+    """Own an independent additive clause and its exact root subject/time."""
     if head.dependency_relation != "conj" or not is_regular_past_verb(head):
         return None
     governor = next((t for t in tokens if t.token_id == head.head_token_id), None)
-    if governor is None or head.lemma.casefold() in REPORTING_PREDICATE_LEMMAS:
+    reported_note = head.lemma.casefold() == "note"
+    if governor is None or (
+        head.lemma.casefold() in REPORTING_PREDICATE_LEMMAS and not reported_note
+    ):
         return None
     context = _root_context(
         event_id=event_id, source_text=source_text, tokens=tokens, governor=governor
@@ -283,7 +290,8 @@ def derive_coordinated_source_arguments(
         ):
             return None
     dependents = direct_dependents(head, tokens)
-    if any(t.dependency_relation not in {"cc", "obj", "punct"} for t in dependents):
+    object_relation = "ccomp" if reported_note else "obj"
+    if any(t.dependency_relation not in {"cc", object_relation, "punct"} for t in dependents):
         return None
     coordinator = _one_child(head, tokens, "cc")
     if (
@@ -299,9 +307,27 @@ def derive_coordinated_source_arguments(
         or source_text[coordinator.end : head.start].strip()
     ):
         return None
-    object_range = _nominal_object(source_text, tokens, head, context.children)
-    if object_range is None:
-        return None
+    if reported_note:
+        clause = _one_child(head, tokens, "ccomp")
+        if clause is None:
+            return None
+        inner_subject = _one_child(clause, tokens, "nsubj")
+        if inner_subject is None or inner_subject.part_of_speech != "PROPN":
+            return None
+        try:
+            object_range = derive_reported_that_clause(
+                source_text=source_text,
+                tokens=tokens,
+                head=head,
+                clause=clause,
+                children=context.children,
+            ).phrase
+        except ObjectComplementUnsupported:
+            return None
+    else:
+        object_range = _nominal_object(source_text, tokens, head, context.children)
+        if object_range is None:
+            return None
     scoped = CoordinatedSourceClause(
         governor=_range(governor),
         coordinator=_range(coordinator),

@@ -200,6 +200,71 @@ def _action_verb(
     return SourceRange(start=clause.start, end=clause.end, text=clause.text)
 
 
+def _adjacent_clause_fragment(
+    *,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    clause: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> tuple[tuple[EventEntityLinguisticToken, ...], SourceRange]:
+    words = dependency_subtree(clause, children)
+    if (
+        words[0].start <= head.end
+        or any(t.sentence_id != head.sentence_id for t in words)
+        or any(
+            a.end > b.start or source_text[a.end : b.start].strip()
+            for a, b in pairwise((head, *words))
+        )
+    ):
+        raise ObjectComplementUnsupported("Disconnected clause content.")
+    fragment = source_exact_range(source_text, words, tokens)
+    if fragment is None:
+        raise ObjectComplementUnsupported("The clause overlaps another argument.")
+    return words, fragment
+
+
+def derive_reported_that_clause(
+    *,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    clause: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> ClauseContent:
+    """Bind an already-owned reporting carrier's exact adjacent that-clause.
+
+    This is content of the reporting act, not an independently established fact.
+    The caller owns admission of the carrier and its subject/scope.
+    """
+    if (
+        clause.dependency_relation != "ccomp"
+        or clause.head_token_id != head.token_id
+        or head.part_of_speech != "VERB"
+    ):
+        raise ObjectComplementUnsupported("Expected one governed reporting complement.")
+    words, fragment = _adjacent_clause_fragment(
+        source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
+    )
+    arguments = children.get(clause.token_id, ())
+    markers = [t for t in arguments if t.dependency_relation == "mark"]
+    if (
+        clause.part_of_speech != "VERB"
+        or markers != [words[0]]
+        or words[0].text.casefold() != "that"
+        or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
+        or any(
+            t.dependency_relation in {"conj", "parataxis", "ccomp"} for t in words if t != clause
+        )
+    ):
+        raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
+    # Citation markers can attach to the last name in a reported clause.
+    text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
+    return ClauseContent(
+        SourceRange(start=fragment.start, end=fragment.start + len(text), text=text)
+    )
+
+
 def derive_clause_content(
     *,
     source_text: str,
@@ -248,48 +313,21 @@ def derive_clause_content(
         raise ObjectComplementUnsupported("Expected one independent governing action.")
     clause = clauses[0]
     children = children_by_head(tokens)
-    words = dependency_subtree(clause, children)
-    if (
-        words[0].start <= head.end
-        or any(t.sentence_id != head.sentence_id for t in words)
-        or any(
-            a.end > b.start or source_text[a.end : b.start].strip()
-            for a, b in pairwise((head, *words))
+    if reported:
+        return derive_reported_that_clause(
+            source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
         )
-    ):
-        raise ObjectComplementUnsupported("Disconnected clause content.")
-    fragment = source_exact_range(source_text, words, tokens)
-    if fragment is None:
-        raise ObjectComplementUnsupported("The clause overlaps another argument.")
-    if not reported:
-        subject = dependency_subtree(subjects[0], children)
-        if (
-            subject[-1].end >= head.start
-            or source_text[subject[-1].end : head.start].strip()
-            or any(
-                t.dependency_relation == "punct" and (t.text != "." or t.start < fragment.end)
-                for t in dependents
-            )
-        ):
-            raise ObjectComplementUnsupported(
-                "Expected a declarative action with a preceding subject."
-            )
-        return ClauseContent(fragment, _action_verb(head, clause, words))
-
-    arguments = children.get(clause.token_id, ())
-    markers = [t for t in arguments if t.dependency_relation == "mark"]
-    if (
-        clause.part_of_speech != "VERB"
-        or markers != [words[0]]
-        or words[0].text.casefold() != "that"
-        or sum(t.dependency_relation == "nsubj" for t in arguments) != 1
-        or any(
-            t.dependency_relation in {"conj", "parataxis", "ccomp"} for t in words if t != clause
-        )
-    ):
-        raise ObjectComplementUnsupported("Expected a single adjacent that-clause.")
-    # Citation markers can attach to the last name in a reported clause.
-    text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
-    return ClauseContent(
-        SourceRange(start=fragment.start, end=fragment.start + len(text), text=text)
+    words, fragment = _adjacent_clause_fragment(
+        source_text=source_text, tokens=tokens, head=head, clause=clause, children=children
     )
+    subject = dependency_subtree(subjects[0], children)
+    if (
+        subject[-1].end >= head.start
+        or source_text[subject[-1].end : head.start].strip()
+        or any(
+            t.dependency_relation == "punct" and (t.text != "." or t.start < fragment.end)
+            for t in dependents
+        )
+    ):
+        raise ObjectComplementUnsupported("Expected a declarative action with a preceding subject.")
+    return ClauseContent(fragment, _action_verb(head, clause, words))

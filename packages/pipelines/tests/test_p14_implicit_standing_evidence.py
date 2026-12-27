@@ -512,17 +512,18 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     object_value = "Beacon, an AI service for local clinics"
     time_value = "In June 2024"
     subject = name
+    report_object = ""
     if coordinated:
         case = next(
             item
             for item in json.loads(
                 (_CAPTURED_FIXTURES / "coordinated-event-clauses.json").read_text()
             )
-            if item["case"] == "root_characterization"
+            if item["case"] == "reported_that"
         )
-        source, verb = case["source"], case["trigger"]
-        subject, name, object_value, time_value = case["expected"]
-        lemma = "oppose"
+        source = case["source"]
+        subject, name, report_object, time_value = case["expected"]
+        verb, lemma, object_value = "opposed", "oppose", "Cedar Foundation's revised budget"
         analyzer = CapturedParserAnalyzer("coordinated-event-clauses.json")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=verb, subjects=(name,)
@@ -583,7 +584,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     )
     assert outcome.ingestion_code == 0, err.getvalue()
     assert outcome.ingestion_run_id is not None
-    assert len(judgments) == (0 if wrong_kind else 2 if coordinated else 1)
+    assert len(judgments) == (0 if wrong_kind else 3 if coordinated else 1)
     if not wrong_kind:
         assert any(f"{subject} {verb} {object_value}" in judgment for judgment in judgments)
     state = tmp_path / "state"
@@ -603,7 +604,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             assert not ledger.list_assertions()
         return
     assessments = {a.bound.predicate_label: a for a in preview.direct_assessments}
-    assert set(assessments) == ({"dismiss", "oppose"} if coordinated else {lemma})
+    assert set(assessments) == ({"dismiss", "oppose", "note"} if coordinated else {lemma})
     assessment = assessments[lemma]
     assert not preview.governed_enrichment_requested and not preview.event_type_assignments
     assert assessment.bound.object.text == object_value
@@ -622,6 +623,15 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             == f'{time_value}, {subject} dismissed the proposal as "risky"'
         )
         assert "opposed" not in root_assessment.bound.statement.text
+        reported = assessments["note"]
+        assert reported.bound.coordinated_clause is not None
+        assert reported.bound.coordinated_clause.clause.text == f"noted {report_object}"
+        assert reported.proposition.text == f"{time_value}, {subject} noted {report_object}"
+        assert (
+            "dismissed" not in reported.proposition.text
+            and "opposed" not in reported.proposition.text
+        )
+        assert reported.bound.governed_action is None
     else:
         assert assessment.bound.coordinated_clause is None
     assert assessment.decision.disposition.value == ("supported" if supported else "held")
@@ -637,7 +647,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
             and "direct_event_complete_proposition_id" in lineage
         ]
-        assert len(events) == (2 if coordinated else 1)
+        assert len(events) == (4 if coordinated else 1)
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
         if not supported:
@@ -662,16 +672,21 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         validator(proposal)
         if coordinated:
-            root_proposal, root_claim = claims["dismiss"]
-            assert root_proposal.review_status is ReviewStatus.PENDING
-            assert root_claim.subject_entity_id == claim.subject_entity_id
-            assert root_claim.object_value == 'the proposal as "risky"'
-            assert root_claim.qualifiers["time"] == time_value
-            validator(root_proposal)
-            body = json.loads(json.dumps(root_proposal.proposed_json))
-            body["record"]["object_value"] = "the proposal"
-            with pytest.raises(ValueError, match="direct Event Assertion differs"):
-                validator(root_proposal.model_copy(update={"proposed_json": body}))
+            for role, expected_object, incomplete in (
+                ("dismiss", 'the proposal as "risky"', "the proposal"),
+                ("note", report_object, report_object.removeprefix("that ")),
+            ):
+                additional, owned = claims[role]
+                assert additional.review_status is ReviewStatus.PENDING
+                assert owned.subject_entity_id == claim.subject_entity_id
+                assert owned.object_value == expected_object
+                assert owned.qualifiers["time"] == time_value
+                assert owned.qualifiers["modality"] == "actual"
+                validator(additional)
+                body = json.loads(json.dumps(additional.proposed_json))
+                body["record"]["object_value"] = incomplete
+                with pytest.raises(ValueError, match="direct Event Assertion differs"):
+                    validator(additional.model_copy(update={"proposed_json": body}))
         for field in ("source", "predicate", "object", "time", "trace", "preview"):
             body = json.loads(json.dumps(proposal.proposed_json))
             changed = proposal

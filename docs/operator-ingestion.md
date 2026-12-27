@@ -76,13 +76,14 @@ Fresh ingestion processes the whole Source.
 
 Ordinary ingestion also attempts a narrow direct Source Event admission.
 An exact realized regular-past main-clause Event (including its exact closed as-characterization),
-or an independently owned additive transitive clause sharing its root subject and explicit
-leading time, can propose an
+or an independently owned additive clause sharing its root subject and explicit leading time, can
+propose an
 Assertion after the existing complete-proposition support and NLI checks. The subject must
 resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
-governor's action or characterization. The pending Assertion uses the existing document
-reconciliation. Ambiguous identities, missing content, modal or alternative coordination,
+governor's action or characterization. An admitted coordinated note retains an exact adjacent
+that-clause as the content of the reporting act, never an independent assertion of the embedded
+action. The pending Assertion uses the existing document reconciliation. Ambiguous identities, missing content, modal or alternative coordination,
 quoted speech, subordinate and unsupported qualifier constructions remain reviewable holds;
 no Event or Assertion is accepted automatically.
 This does not enable the optional governed frame classification.
