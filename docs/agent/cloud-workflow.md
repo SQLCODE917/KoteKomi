@@ -1,8 +1,8 @@
 # Cloud workflow
 
 Ferro supervises one Cloud worker at a time.
-Ferro assigns the branch and confirms the budget.
-The worker owns all writes on that branch.
+Ferro records the operator's authorization and assigns the branch.
+The worker owns code writes on that branch.
 Git establishes what survived a restart.
 Continuous integration (CI) verifies a specific revision.
 
@@ -14,14 +14,24 @@ Use [Long-Running Operations](long-running-operations.md) for deadlines, access 
 Keep a short plan with the work:
 
 - Goal and constraints — observable result, preserved behavior and exclusions.
-- Ownership and limits — repository, branch, worker, permitted writes, time, spending and approval gates.
-- Last evidence — expected full SHA, worker status, commands, outcomes and CI run link with tested SHA.
-- Next action — first safe step, files, restart command, checks and success measures.
+- Approved envelope — repository, branch, worker, workspace, permitted writes and operations.
+  Pin applicable Source identities, permitted model and runtime versions, and destinations.
+  Declare cumulative spend, call and time limits, per-run protective caps and stop conditions.
+  Record the operator's approval at assignment. Preserve tool, system and explicit human approval gates.
+- Last evidence — exact SHA, worker status, run identifiers, commands, outcomes, checks and CI links.
+- Next action — outcome-dependent eligibility, checks, owner and restart command.
+  Name the independent assessor when required, who dispatches it, and the next observation time.
+
+The envelope authorizes only its stated work; silence grants no permission.
+The worker proceeds with the next eligible slice inside that envelope without a second supervisory approval.
+Work outside the envelope or a materially different outcome requires a scope decision.
 
 ## Start or recover
 
-1. Ferro checks the original Cloud task by ID for terminal status and outstanding operations.
-   Silence, stale updates and unknown status leave ownership unchanged.
+1. At assignment, Ferro arranges a bounded status check or completion notification.
+   On recovery, check the original Cloud task by ID for terminal status and outstanding operations.
+   Use the next observation time to detect a stale pending handoff.
+   Resume the recorded decision or dispatch its named assessor; silence and unknown status leave ownership unchanged.
    Confirm termination and reconcile outstanding writes before assigning another worker.
 2. Compare the assigned SHA with Git and the worker's last report.
    Run these commands from the checkout with the assigned branch in `branch`.
@@ -35,11 +45,23 @@ Keep a short plan with the work:
    ```
 
 3. Inspect any unexpected commit and recover the original operation's result before repeating it.
-   While waiting, continue disjoint safe work such as reading fixtures or testing an isolated copy.
+   At each terminal checkpoint, the worker records the verified results and remaining limits.
+   Dispatch the declared independent assessment at completion through the assigned owner, without a new operator instruction.
+   Apply the recorded eligibility and stop criteria before starting dependent work.
+   Continue independent authorized work while a required assessment or decision is pending.
+   Escalate a material scope change, unresolved ambiguity, exhausted limit or missing authority.
+   Also escalate a failure that risks unsupported output or irreversible change.
+   Correct a proven reversible check or zero-send preflight failure under [Long-Running Operations](long-running-operations.md#start-wait-and-recover).
    Keep competing writes blocked.
-4. Check the branch and remote base again after local verification.
-   Make one atomic local commit per verified slice.
-   When the task and repository policies allow grouping, push locally verified commits together.
+4. Before launching multi-shard local verification, choose the coherent batch's final revision and check selection.
+   Make one atomic local commit per independently verified slice and run its focused checks.
+   Use fast and applicable production-boundary proof for intermediate candidates.
+   Run full local shards only when the task's independent or offline verification requires them.
+   When grouping is permitted, push locally verified commits together; the final exact head must pass
+   the [full PR merge gate](implement-tdd-workflow.md#long-checks-and-ci).
+   If the final candidate fails, preserve earlier independently verified slices and identify their outstanding checks.
+   Do not interrupt meaningful checks or bypass a cancellation refusal.
+   Check the branch and remote base again after local verification.
    Use normal pushes to the assigned branch only.
    Before releasing custody, confirm the remote checkpoint SHA and record its checks and next action.
    Identify intermediate SHAs that did not run hosted CI.
@@ -48,17 +70,27 @@ At a handoff, Ferro tells the operator who acts next and what will trigger the n
 Say explicitly when the operator need not act.
 Keep routine progress in the task or Activity rather than sending duplicate status messages.
 
+Use these two delayed campaign handoffs to check the decision rules:
+
+- A pinned preflight passed at 04:28; launch waited until 04:55.
+  With the same launch already inside an approved envelope, pass means start after the successful preflight.
+  A Source outside the envelope, exceeded cap or missing approval means hold the launch.
+- A whole-Document run sealed around 06:00; grading and the next approval waited until around 06:56.
+  Dispatch the independent assessor at completion and schedule a check for its result.
+  A passing assessment triggers the eligible next probe within the approved caps without another supervisor instruction.
+  An absent, ambiguous or failing assessment blocks that probe, not independent safe work.
+
 ## Publication and acceptance
 
-A failed required check blocks publication and merge.
-Allow tested offline work and one bounded in-scope attempt to diagnose and fix or revert the regression.
+A failed required check leaves the branch unverified and blocks merge.
+Diagnose, fix or revert the regression within scope and the declared iteration limits.
 Publish only an authorized corrective commit for rechecking on that branch.
 Never rewrite history.
-If the attempt fails, keep the gate closed and use remaining time for independent evidence.
+While the gate remains closed, preserve verified work and continue authorized independent checks.
 Stop or rescope unfinished work only for exhausted limits, missing authority or a real conflict.
 
 Exercise the gate locally with `./scripts/verify.sh aggregate fast=success shard=failure`.
-Expect exit 1 and withhold publication.
+Expect exit 1 and keep merge blocked.
 This simulation leaves shared checks untouched.
 Use [current PR evidence](implement-tdd-workflow.md#long-checks-and-ci) before recommending merge.
 Missing or stale CI leaves verification open.
@@ -71,7 +103,3 @@ The operator decides meaning, UAT acceptance and merge.
 Use the [retrospective in the existing handoff](long-running-operations.md#retrospective).
 When evaluating grouped pushes, compare push count, hosted jobs or runner time, and the delay from local verification to a recoverable remote checkpoint.
 Preserve authorization, provenance and release gates.
-
-This guide preserves the current instructions from the
-[pinned source revision](https://github.com/SQLCODE917/KoteKomi/blob/160735011ba3a1dd07ffc2e1828969a15d5520e9/docs/agent/cloud-workflow.md)
-without restoring its superseded trial note or unrelated code.

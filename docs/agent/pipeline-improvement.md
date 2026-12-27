@@ -163,7 +163,11 @@ Report review effort separately when measured.
 For UAT show the complete Source alongside supported items, connected participants, exact evidence, omissions and uncertain readings.
 Expose unexpected additions and duplicates. Describe any substitutions in the run.
 Ask for a judgment on the resulting intelligence. Prepare lower-level diagnostics independently.
-A mechanism test or selected replay cannot establish whole-Document performance.
+A mechanism test establishes a boundary, not whole-Document performance.
+Credit a targeted actual probe only for an independently assessed novel Source meaning.
+Repeated support or additional proposal rows are not yield.
+Update the whole-Document score on its declared denominator only after fresh ordinary full-Source execution and assessment.
+Report additional independently assessed meanings outside the frozen cohort separately.
 
 ## Assessment Integrity
 
