@@ -41,6 +41,16 @@ def direct_dependents(
     )
 
 
+def unique_direct_dependent(
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    relation: str,
+) -> EventEntityLinguisticToken | None:
+    """One exact dependency role, or no deterministic selection."""
+    matches = tuple(t for t in direct_dependents(head, tokens) if t.dependency_relation == relation)
+    return matches[0] if len(matches) == 1 else None
+
+
 def selects_subject_possessor(
     tokens: tuple[EventEntityLinguisticToken, ...],
     *,

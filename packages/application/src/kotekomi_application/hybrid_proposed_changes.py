@@ -958,6 +958,11 @@ def _direct_event_assertion_change(
         qualifiers["time"] = bound.time.text
     if bound.governed_action is not None:
         qualifiers["governed_action_modality"] = "prospective"
+    if (
+        bound.governing_classification is not None
+        and bound.governing_classification.additive is not None
+    ):
+        qualifiers["discourse_additive"] = bound.governing_classification.additive.text
     if bound.public_perfect_predicate is not None:
         qualifiers["aspect"] = "present_perfect"
         qualifiers["manner"] = bound.public_perfect_predicate.manner.text

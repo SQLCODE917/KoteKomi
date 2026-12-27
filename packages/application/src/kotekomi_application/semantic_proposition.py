@@ -130,6 +130,27 @@ class PublicPerfectPredicate(BaseModel):
         return self
 
 
+class GoverningClassification(BaseModel):
+    """Exact prospective classification and the conditional consequence left unasserted."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    classification: SourceRange
+    additive: SourceRange | None = None
+    conditional_consequence: SourceRange | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        if (
+            self.additive is not None
+            and self.additive.text.casefold() not in {"also", "additionally"}
+        ) or (
+            self.conditional_consequence is not None
+            and self.classification.end > self.conditional_consequence.start
+        ):
+            raise ValueError("Governing classification has inconsistent source scope.")
+        return self
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -150,6 +171,9 @@ class DirectSourceEvent(BaseModel):
     public_perfect_predicate: PublicPerfectPredicate | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    governing_classification: GoverningClassification | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -160,7 +184,12 @@ class DirectSourceEvent(BaseModel):
             )
 
         public = self.public_perfect_predicate
-        scope_parts = (public.auxiliary, public.manner) if public is not None else ()
+        classification = self.governing_classification
+        scope_parts = (
+            (public.auxiliary, public.manner)
+            if public is not None
+            else ((classification.additive,) if classification and classification.additive else ())
+        )
         parts = sorted(
             (
                 self.subject,
@@ -179,6 +208,7 @@ class DirectSourceEvent(BaseModel):
                 public is not None
                 and (
                     self.governed_action is not None
+                    or classification is not None
                     or self.coordinated_clause is not None
                     or self.required_references
                     or self.time is not None
@@ -192,10 +222,13 @@ class DirectSourceEvent(BaseModel):
             )
             or (self.governed_action is None and self.required_references)
             or (
+                self.governed_action is not None and not contains(self.object, self.governed_action)
+            )
+            or (
                 self.governed_action is not None
+                and classification is None
                 and (
-                    not contains(self.object, self.governed_action)
-                    or len(self.required_references) != 3
+                    len(self.required_references) != 3
                     or self.required_references[0] != self.subject
                     or any(not contains(self.object, r) for r in self.required_references[1:])
                     or any(
@@ -203,6 +236,30 @@ class DirectSourceEvent(BaseModel):
                         for a, b in zip(
                             self.required_references, self.required_references[1:], strict=False
                         )
+                    )
+                )
+            )
+            or (
+                classification is not None
+                and (
+                    self.predicate_label != "move"
+                    or self.governed_action is None
+                    or self.governed_action.text.casefold() != "label"
+                    or self.required_references
+                    or self.time is not None
+                    or not contains(self.object, classification.classification)
+                    or self.governed_action.end > classification.classification.start
+                    or classification.classification.end != self.object.end
+                    or (
+                        classification.additive is not None
+                        and not self.subject.end
+                        <= classification.additive.start
+                        < classification.additive.end
+                        <= self.predicate.start
+                    )
+                    or (
+                        classification.conditional_consequence is not None
+                        and self.statement.end > classification.conditional_consequence.start
                     )
                 )
             )

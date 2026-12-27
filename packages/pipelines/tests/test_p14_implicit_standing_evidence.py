@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from kotekomi_adapters import DoclingPdfParserConfig, LocalArchiveStore, sqlite_ledger_transaction
@@ -566,15 +567,18 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
 
 
 @pytest.mark.parametrize(
-    ("supported", "wrong_kind", "coordinated", "public_perfect"),
+    ("supported", "wrong_kind", "mode"),
     [
-        (True, False, False, False),
-        (False, False, False, False),
-        (True, True, False, False),
-        (True, False, True, False),
-        (True, False, False, True),
-        (False, False, False, True),
-        (True, True, False, True),
+        (True, False, "direct"),
+        (False, False, "direct"),
+        (True, True, "direct"),
+        (True, False, "coordinated"),
+        (True, False, "public_perfect"),
+        (False, False, "public_perfect"),
+        (True, True, "public_perfect"),
+        (True, False, "governing_move"),
+        (False, False, "governing_move"),
+        (True, True, "governing_move"),
     ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
@@ -583,10 +587,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     capsys: pytest.CaptureFixture[str],
     supported: bool,
     wrong_kind: bool,
-    coordinated: bool,
-    public_perfect: bool,
+    mode: Literal["direct", "coordinated", "public_perfect", "governing_move"],
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
+    coordinated = mode == "coordinated"
+    public_perfect = mode == "public_perfect"
+    governing_move = mode == "governing_move"
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
     rows = [
         ("In", "ADP", "case", 2),
@@ -638,7 +644,26 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         time_value = None
         analyzer = CapturedParserAnalyzer("public-perfect-action.json")
-    phrase = "has openly criticized" if public_perfect else verb
+    if governing_move:
+        selected = next(
+            row
+            for row in json.loads(
+                (_CAPTURED_FIXTURES / "governing-classification.json").read_text()
+            )
+            if row["case"] == "additive_single"
+        )
+        source = selected["source"]
+        name = subject = "Ramos"
+        verb, lemma, object_value = "moved", "move", 'to label Bellhaven a "dangerous area"'
+        time_value = None
+        analyzer = CapturedParserAnalyzer("governing-classification.json")
+    phrase = (
+        "has openly criticized"
+        if public_perfect
+        else "additionally moved"
+        if governing_move
+        else verb
+    )
     statement = f"{subject} {phrase} {object_value}"
     if time_value is not None:
         statement = f"{time_value}, {statement}"
@@ -648,8 +673,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     _install_apposition_source(
         monkeypatch,
         source,
-        (name,) if coordinated or public_perfect else (name, "Beacon"),
-        kinds={name: "person"} if coordinated or public_perfect else None,
+        (name,) if mode != "direct" else (name, "Beacon"),
+        kinds={name: "person"} if mode != "direct" else None,
     )
     previous = FixtureModelTaskRuntime.run_model_task
     judgments: list[str] = []
@@ -657,7 +682,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
         if (
-            (wrong_kind or coordinated or public_perfect)
+            (wrong_kind or mode != "direct")
             and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
             and f"candidate_text: {name}".encode() in task.rendered_input
         ):
@@ -666,7 +691,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 for line in task.rendered_input.decode().splitlines()
                 if line.startswith("candidate_source: ")
             )
-            kind = "organization" if public_perfect and wrong_kind else "person"
+            kind = "organization" if mode != "direct" and wrong_kind else "person"
             return replace(
                 reply,
                 raw_output=(
@@ -723,6 +748,18 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert assessment.bound.public_perfect_predicate is not None
         assert assessment.bound.public_perfect_predicate.auxiliary.text == "has"
         assert assessment.bound.public_perfect_predicate.manner.text == "openly"
+    if governing_move:
+        assert assessment.bound.governed_action is not None
+        assert assessment.bound.governed_action.text == "label"
+        scope = assessment.bound.governing_classification
+        assert scope is not None and scope.classification.text == 'a "dangerous area"'
+        assert scope.additive is not None and scope.additive.text == "additionally"
+        assert scope.conditional_consequence is not None
+        assert (
+            scope.conditional_consequence.text
+            == ", which would have forced officials to close the road"
+        )
+        assert "forced" not in assessment.proposition.text
     if coordinated:
         assert assessment.bound.coordinated_clause is not None
         assert assessment.bound.coordinated_clause.clause.text == f"{verb} {object_value}"
@@ -760,7 +797,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
             and "direct_event_complete_proposition_id" in lineage
         ]
-        assert len(events) == (4 if coordinated else 1)
+        assert len(events) == (4 if coordinated or governing_move else 1)
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
         if not supported:
@@ -784,6 +821,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 "modality": "actual",
                 "aspect": "present_perfect",
                 "manner": "openly",
+            }
+        elif governing_move:
+            assert claim.qualifiers == {
+                "polarity": "affirmed",
+                "modality": "actual",
+                "governed_action_modality": "prospective",
+                "discourse_additive": "additionally",
             }
         else:
             assert claim.qualifiers["time"] == time_value
@@ -814,7 +858,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             "object",
             "trace",
             "preview",
-            *(("aspect", "manner") if public_perfect else ("time",)),
+            *(
+                ("aspect", "manner")
+                if public_perfect
+                else ("governed_action_modality", "discourse_additive")
+                if governing_move
+                else ("time",)
+            ),
         ):
             body = json.loads(json.dumps(proposal.proposed_json))
             changed = proposal
@@ -830,6 +880,10 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["qualifiers"]["aspect"] = "simple_past"
             elif field == "manner":
                 body["record"]["qualifiers"]["manner"] = "quietly"
+            elif field == "governed_action_modality":
+                body["record"]["qualifiers"][field] = "actual"
+            elif field == "discourse_additive":
+                body["record"]["qualifiers"][field] = "reportedly"
             elif field == "trace":
                 body["hybrid_lineage"]["linguistic_trace_id"] = "xst_" + "0" * 24
             else:

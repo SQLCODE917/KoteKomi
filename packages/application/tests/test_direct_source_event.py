@@ -236,20 +236,22 @@ def test_governed_threat_preserves_content_and_preceding_time_without_promoting_
     assert _derive(specification, "withdraw") is None
 
 
-class PublicPerfectCase(BaseModel):
+class CapturedDirectSourceCase(BaseModel):
     case: str
     source: str
     admitted: bool
     analysis: LinguisticAnalysis
 
 
-_PUBLIC_CASES = TypeAdapter(tuple[PublicPerfectCase, ...]).validate_json(
+_PUBLIC_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
     (Path(__file__).parent / "fixtures/public-perfect-action.json").read_bytes()
 )
 
 
 @pytest.mark.parametrize("case", _PUBLIC_CASES, ids=[case.case for case in _PUBLIC_CASES])
-def test_public_present_perfect_uses_one_exact_source_role_owner(case: PublicPerfectCase) -> None:
+def test_public_present_perfect_uses_one_exact_source_role_owner(
+    case: CapturedDirectSourceCase,
+) -> None:
     source = case.source
     tokens = tuple(
         EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
@@ -298,3 +300,62 @@ def test_public_present_perfect_uses_one_exact_source_role_owner(case: PublicPer
         DecontextualizationRoleKind.SUBJECT: bound.subject,
         DecontextualizationRoleKind.OBJECT: bound.object,
     }
+
+
+_GOVERNING_CLASSIFICATION_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/governing-classification.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    _GOVERNING_CLASSIFICATION_CASES,
+    ids=[case.case for case in _GOVERNING_CLASSIFICATION_CASES],
+)
+def test_governing_classification_does_not_assert_the_prospective_label_or_consequence(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    governor = next(t for t in tokens if t.lemma == "move")
+    bound = derive_direct_source_event(
+        event_id="sge_governing_move_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(governor.start, governor.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None
+    assert bound.predicate_label == "move"
+    assert bound.governed_action is not None and bound.governed_action.text == "label"
+    assert bound.governing_classification is not None
+    expected = case.source.split(", which", 1)[0].removesuffix(".")
+    assert bound.statement.text == expected
+    assert bound.object.text == expected.split("moved ", 1)[1]
+    assert bound.governing_classification.classification.text == 'a "' + expected.split('a "', 1)[1]
+    modifier = next((x for x in ("additionally", "also") if x in expected), None)
+    assert (
+        bound.governing_classification.additive.text
+        if bound.governing_classification.additive
+        else None
+    ) == modifier
+    consequence = bound.governing_classification.conditional_consequence
+    assert (consequence.text if consequence else None) == (
+        ", which" + case.source.split(", which", 1)[1].removesuffix(".")
+        if ", which" in case.source
+        else None
+    )
+    assert not bound.required_references
+    action = next(t for t in tokens if t.lemma == "label" and t.part_of_speech == "VERB")
+    assert (
+        derive_direct_source_event(
+            event_id="sge_governing_move_fixture_child",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(action.start, action.end),
+        )
+        is None
+    )

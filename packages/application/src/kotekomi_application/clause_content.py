@@ -5,14 +5,20 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
+from kotekomi_application.semantic_proposition import GoverningClassification
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.subject_names import source_named_subject
 from kotekomi_application.trigger_dependencies import (
     announcement_clauses,
     children_by_head,
+    citation_token_ids,
     dependency_subtree,
     direct_dependents,
+    is_regular_past_verb,
     source_exact_range,
     trigger_head_token,
+    unique_direct_dependent,
 )
 
 
@@ -331,3 +337,180 @@ def derive_clause_content(
     ):
         raise ObjectComplementUnsupported("Expected a declarative action with a preceding subject.")
     return ClauseContent(fragment, _action_verb(head, clause, words))
+
+
+@dataclass(frozen=True)
+class GoverningClassificationContent:
+    subject: SourceRange
+    subject_name: SourceRange
+    clause: ClauseContent
+    scope: GoverningClassification
+    excluded_token_ids: frozenset[str]
+
+
+def _conditional_classification_consequence(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> tuple[SourceRange, tuple[EventEntityLinguisticToken, ...]] | None:
+    """Only a detached which-would-have relative clause may be left unasserted."""
+    words = dependency_subtree(head, children)
+    dependents = direct_dependents(head, tokens)
+    prefix = tuple(t for t in words if t.end <= head.start)
+    if (
+        not is_regular_past_verb(head)
+        or tuple((t.text.casefold(), t.dependency_relation) for t in prefix)
+        != ((",", "punct"), ("which", "nsubj"), ("would", "aux"), ("have", "aux"))
+        or any(t.head_token_id != head.token_id for t in prefix)
+        or tuple(t.part_of_speech for t in prefix) != ("PUNCT", "PRON", "AUX", "AUX")
+        or any(t.dependency_relation in {"conj", "cc", "parataxis", "ccomp"} for t in words)
+        or tuple(t for t in dependents if t.dependency_relation == "nsubj") != (prefix[1],)
+        or tuple(t for t in dependents if t.dependency_relation == "aux") != prefix[2:]
+    ):
+        return None
+    span = source_exact_range(source_text, words, tokens)
+    return (span, words) if span is not None else None
+
+
+def derive_governing_classification_content(
+    *,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    governor: EventEntityLinguisticToken,
+) -> GoverningClassificationContent | None:
+    """Bind a realized move to label, not an actual label or hypothetical consequence."""
+    if (
+        governor.dependency_relation != "root"
+        or governor.head_token_id is not None
+        or governor.lemma.casefold() != "move"
+        or not is_regular_past_verb(governor)
+    ):
+        return None
+    citations = citation_token_ids(source_text, tokens)
+    children = children_by_head(tokens)
+    subject_head = unique_direct_dependent(governor, tokens, "nsubj")
+    action = unique_direct_dependent(governor, tokens, "advcl")
+    if (
+        subject_head is None
+        or action is None
+        or action.part_of_speech != "VERB"
+        or action.lemma.casefold() != "label"
+    ):
+        return None
+    named = source_named_subject(source_text, subject_head, tokens, children)
+    if named is None:
+        return None
+    subject, name = named
+    additions = tuple(
+        t for t in direct_dependents(governor, tokens) if t.dependency_relation == "advmod"
+    )
+    if len(additions) > 1 or any(
+        t.part_of_speech != "ADV" or t.lemma.casefold() not in {"also", "additionally"}
+        for t in additions
+    ):
+        return None
+    if any(
+        t not in (subject_head, action, *additions)
+        and t.token_id not in citations
+        and (t.dependency_relation != "punct" or t.text != ".")
+        for t in direct_dependents(governor, tokens)
+    ):
+        return None
+    marker = unique_direct_dependent(action, tokens, "mark")
+    target = unique_direct_dependent(action, tokens, "obj")
+    designation = unique_direct_dependent(action, tokens, "xcomp")
+    if (
+        marker is None
+        or marker.text.casefold() != "to"
+        or target is None
+        or target.part_of_speech != "PROPN"
+        or designation is None
+        or designation.part_of_speech != "NOUN"
+        or any(t not in (marker, target, designation) for t in direct_dependents(action, tokens))
+    ):
+        return None
+    target_words = dependency_subtree(target, children)
+    if any(
+        t.part_of_speech != "PROPN"
+        or (t != target and t.dependency_relation not in {"flat", "compound"})
+        for t in target_words
+    ):
+        return None
+    relative = tuple(
+        t for t in direct_dependents(designation, tokens) if t.dependency_relation == "acl:relcl"
+    )
+    if len(relative) > 1:
+        return None
+    consequence = None
+    excluded: tuple[EventEntityLinguisticToken, ...] = ()
+    if relative:
+        conditional = _conditional_classification_consequence(
+            source_text, tokens, relative[0], children
+        )
+        if conditional is None:
+            return None
+        consequence, excluded = conditional
+    designation_words = tuple(
+        t for t in dependency_subtree(designation, children) if t not in excluded
+    )
+    if any(
+        t != designation and t.dependency_relation not in {"det", "compound", "amod", "punct"}
+        for t in designation_words
+    ):
+        return None
+    determiner = unique_direct_dependent(designation, tokens, "det")
+    designation_range = source_exact_range(source_text, designation_words, tokens)
+    if (
+        determiner is None
+        or determiner.lemma.casefold() not in {"a", "an"}
+        or designation_range is None
+        or sum(t.dependency_relation == "punct" for t in designation_words) != 2
+        or not has_quotation_delimiter(designation_range.text)
+        or not quotation_confined_to(source_text, tokens, designation_range)
+    ):
+        return None
+    phrase = source_exact_range(
+        source_text, (marker, action, *target_words, *designation_words), tokens
+    )
+    additive = source_exact_range(source_text, additions, tokens) if additions else None
+    if (
+        phrase is None
+        or subject.end > governor.start
+        or governor.end >= phrase.start
+        or source_text[governor.end : phrase.start].strip()
+        or not marker.end <= action.start < action.end <= target_words[0].start
+        or target_words[-1].end > designation_range.start
+        or any(
+            source_text[a.end : b.start].strip()
+            for a, b in pairwise((marker, action, *target_words, *designation_words))
+        )
+        or (
+            additive is not None
+            and not subject.end < additive.start < additive.end < governor.start
+        )
+        or (
+            consequence is not None
+            and (phrase.end != consequence.start or not consequence.text.startswith(","))
+        )
+    ):
+        return None
+    if any(
+        t.part_of_speech != "PUNCT"
+        and t.token_id not in citations
+        and t not in excluded
+        and t != governor
+        and t not in additions
+        and not any(span.start <= t.start < t.end <= span.end for span in (subject, phrase))
+        for t in tokens
+    ):
+        return None
+    return GoverningClassificationContent(
+        subject,
+        name,
+        ClauseContent(phrase, SourceRange(start=action.start, end=action.end, text=action.text)),
+        GoverningClassification(
+            classification=designation_range, additive=additive, conditional_consequence=consequence
+        ),
+        citations | frozenset(t.token_id for t in excluded),
+    )

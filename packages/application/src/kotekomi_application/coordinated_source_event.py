@@ -15,7 +15,7 @@ from kotekomi_application.quoted_reporting import (
 )
 from kotekomi_application.semantic_proposition import CoordinatedSourceClause
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import name_after_subject_title
+from kotekomi_application.subject_names import source_named_subject
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     citation_token_ids,
@@ -23,6 +23,7 @@ from kotekomi_application.trigger_dependencies import (
     direct_dependents,
     is_regular_past_verb,
     source_exact_range,
+    unique_direct_dependent,
 )
 from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
 from kotekomi_application.trigger_time_qualifier import (
@@ -50,15 +51,6 @@ class _RootContext:
     children: dict[str, tuple[EventEntityLinguisticToken, ...]]
 
 
-def _one_child(
-    head: EventEntityLinguisticToken,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    relation: str,
-) -> EventEntityLinguisticToken | None:
-    matches = tuple(t for t in direct_dependents(head, tokens) if t.dependency_relation == relation)
-    return matches[0] if len(matches) == 1 else None
-
-
 def _range(token: EventEntityLinguisticToken) -> SourceRange:
     return SourceRange(start=token.start, end=token.end, text=token.text)
 
@@ -70,7 +62,7 @@ def _quoted_characterization(
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
 ) -> SourceRange | None:
     """Return only an exact root-owned as-ADJ characterization, not quoted speech."""
-    case = _one_child(characterization, tokens, "case")
+    case = unique_direct_dependent(characterization, tokens, "case")
     if characterization.part_of_speech != "ADJ" or case is None or case.lemma.casefold() != "as":
         return None
     branch = dependency_subtree(characterization, children)
@@ -107,19 +99,14 @@ def _root_context(
         for t in root_dependents
     ):
         return None
-    subject_head = _one_child(governor, tokens, "nsubj")
-    if subject_head is None or subject_head.part_of_speech != "PROPN":
+    subject_head = unique_direct_dependent(governor, tokens, "nsubj")
+    if subject_head is None:
         return None
     children = children_by_head(tokens)
-    subject_tokens = dependency_subtree(subject_head, children)
-    subject = source_exact_range(source_text, subject_tokens, tokens)
-    if subject is None or subject.end > governor.start:
+    named = source_named_subject(source_text, subject_head, tokens, children)
+    if named is None or named[0].end > governor.start:
         return None
-    name = name_after_subject_title(subject, tokens)
-    if name is None:
-        if any(t.part_of_speech != "PROPN" for t in subject_tokens):
-            return None
-        name = subject
+    subject, name = named
     later_obliques = tuple(
         t for t in root_dependents if t.dependency_relation == "obl" and t.start >= subject.end
     )
@@ -136,7 +123,7 @@ def _root_context(
         return None
     # An alternative, unlike an additive conjunction, does not establish the root action.
     for sibling in (t for t in root_dependents if t.dependency_relation == "conj"):
-        connective = _one_child(sibling, tokens, "cc")
+        connective = unique_direct_dependent(sibling, tokens, "cc")
         if connective is None or connective.lemma.casefold() not in {"and", "but"}:
             return None
     try:
@@ -168,7 +155,7 @@ def _nominal_object(
     head: EventEntityLinguisticToken,
     children: dict[str, tuple[EventEntityLinguisticToken, ...]],
 ) -> SourceRange | None:
-    object_head = _one_child(head, tokens, "obj")
+    object_head = unique_direct_dependent(head, tokens, "obj")
     if object_head is None or object_head.part_of_speech not in {"NOUN", "PROPN"}:
         return None
     object_tokens = dependency_subtree(object_head, children)
@@ -293,7 +280,7 @@ def derive_coordinated_source_arguments(
     object_relation = "ccomp" if reported_note else "obj"
     if any(t.dependency_relation not in {"cc", object_relation, "punct"} for t in dependents):
         return None
-    coordinator = _one_child(head, tokens, "cc")
+    coordinator = unique_direct_dependent(head, tokens, "cc")
     if (
         coordinator is None
         or not (
@@ -308,10 +295,10 @@ def derive_coordinated_source_arguments(
     ):
         return None
     if reported_note:
-        clause = _one_child(head, tokens, "ccomp")
+        clause = unique_direct_dependent(head, tokens, "ccomp")
         if clause is None:
             return None
-        inner_subject = _one_child(clause, tokens, "nsubj")
+        inner_subject = unique_direct_dependent(clause, tokens, "nsubj")
         if inner_subject is None or inner_subject.part_of_speech != "PROPN":
             return None
         try:

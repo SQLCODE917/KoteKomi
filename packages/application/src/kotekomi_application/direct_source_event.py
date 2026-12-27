@@ -6,7 +6,10 @@ meaning of an unresolved subordinate or reported action.
 
 from __future__ import annotations
 
-from kotekomi_application.clause_content import derive_clause_content
+from kotekomi_application.clause_content import (
+    derive_clause_content,
+    derive_governing_classification_content,
+)
 from kotekomi_application.coordinated_source_event import (
     derive_characterized_root_arguments,
     derive_coordinated_source_arguments,
@@ -28,6 +31,7 @@ from kotekomi_application.quoted_reporting import has_quotation_delimiter, quota
 from kotekomi_application.semantic_proposition import (
     CoordinatedSourceClause,
     DirectSourceEvent,
+    GoverningClassification,
     PublicPerfectPredicate,
 )
 from kotekomi_application.source_grounded_selection import (
@@ -76,6 +80,23 @@ def derive_direct_source_event(
         return None
     if head.dependency_relation == "root" and head.lemma.casefold() == "threaten":
         return _governed_threat(event_id, source_text, tokens, head)
+    if head.dependency_relation == "root" and head.lemma.casefold() == "move":
+        governed = derive_governing_classification_content(
+            source_text=source_text, tokens=tokens, governor=head
+        )
+        if governed is not None:
+            return _bound_event(
+                source_text,
+                tokens,
+                head,
+                governed.subject,
+                governed.subject_name,
+                governed.clause.phrase,
+                None,
+                governed_action=governed.clause.action_verb,
+                governing_classification=governed.scope,
+                excluded_token_ids=governed.excluded_token_ids,
+            )
     if head.dependency_relation == "root" and any(
         t.dependency_relation == "aux" for t in direct_dependents(head, tokens)
     ):
@@ -315,6 +336,7 @@ def _bound_event(
     governed_action: SourceRange | None = None,
     coordinated_clause: CoordinatedSourceClause | None = None,
     public_perfect_predicate: PublicPerfectPredicate | None = None,
+    governing_classification: GoverningClassification | None = None,
     required_references: tuple[SourceRange, ...] = (),
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
@@ -324,7 +346,11 @@ def _bound_event(
     scope_parts = (
         (public_perfect_predicate.auxiliary, public_perfect_predicate.manner)
         if public_perfect_predicate
-        else ()
+        else (
+            (governing_classification.additive,)
+            if governing_classification and governing_classification.additive
+            else ()
+        )
     )
     parts = tuple(
         sorted(
@@ -363,5 +389,6 @@ def _bound_event(
         governed_action=governed_action,
         coordinated_clause=coordinated_clause,
         public_perfect_predicate=public_perfect_predicate,
+        governing_classification=governing_classification,
         required_references=required_references,
     )

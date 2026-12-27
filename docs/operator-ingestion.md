@@ -82,6 +82,8 @@ Assertion after the existing complete-proposition support and NLI checks. A name
 unquoted public present-perfect action with exact `has`/`have` and `publicly`/`openly`
 retains those source tokens, its full nominal object, and literal aspect/manner qualifiers.
 It reuses the exact argument owner and accepts no other auxiliary or manner by default.
+A realized `moved to label` construction can retain its exact quoted classification and additive
+modifier; the label remains prospective and a separate conditional consequence is not asserted.
 The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent
