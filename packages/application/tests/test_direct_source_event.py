@@ -19,7 +19,10 @@ from kotekomi_application.exact_argument_interpretation import (
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.semantic_proposition import (
+    DirectSourceEvent,
+    render_bound_event_proposition,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
@@ -497,3 +500,59 @@ def test_report_actor_uses_exact_title_geometry_without_standalone_role_publicat
     assert name.text == ("Harper Diaz" if case.case == "postnominal_report" else "Ramos")
     assert subject.text == case.source[name.start : head.start].rstrip()
     assert actor_role_title(case.source, tokens, name) is None
+
+
+_CAUSAL_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/causal-effect.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize("case", _CAUSAL_CASES, ids=[case.case for case in _CAUSAL_CASES])
+def test_realized_causal_effect_uses_exact_object_controller_without_inventing_cause(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma in {"abandon", "withdraw"})
+    bound = derive_direct_source_event(
+        event_id="sge_causal_effect_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None
+    name = {
+        "named_appositive": "Harbor Fund",
+        "numeric_controller": "2040 Capital",
+        "direct_appositive": "Northbridge Capital",
+    }.get(case.case, "Cedar Foundation")
+    cause = case.source.split(" caused ", 1)[0]
+    effect_object = case.source.split(f"to {head.text} ", 1)[1].removesuffix(".")
+    assert bound.subject_name.text == bound.subject.text == name
+    assert bound.predicate.text == head.text and bound.object.text == effect_object
+    assert bound.statement.text == case.source.removesuffix(".")
+    assert bound.time is None and bound.governed_action is None
+    assert bound.causal_effect is not None
+    scope = bound.causal_effect
+    assert scope.cause.text == cause
+    assert scope.governor.text == "caused" and scope.marker.text == "to"
+    context = case.source[bound.subject.end : scope.marker.start].strip()
+    assert (scope.appositive_context.text if scope.appositive_context else "") == context
+    assert render_bound_event_proposition(bound) == (
+        f"{cause} caused {name} to {head.text} {effect_object}"
+    )
+    governor = next(t for t in tokens if t.lemma == "cause")
+    # The source owns only one exact cause+effect assertion, not a second bare cause Event.
+    assert (
+        derive_direct_source_event(
+            event_id="sge_causal_governor",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(governor.start, governor.end),
+        )
+        is None
+    )

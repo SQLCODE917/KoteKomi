@@ -12,7 +12,7 @@ from typing import Annotated, Literal, Protocol, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.hybrid_document_references import ReferenceSpan
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceRange, whitespace_separated_ranges
 
 
 class PropositionKind(StrEnum):
@@ -151,6 +151,51 @@ class GoverningClassification(BaseModel):
         return self
 
 
+class CausalEffectScope(BaseModel):
+    """A realized causative with a literal cause and an independently controlled effect."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    cause: SourceRange
+    governor: SourceRange
+    marker: SourceRange
+    appositive_context: SourceRange | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        if (
+            self.governor.text.casefold() != "caused"
+            or self.marker.text.casefold() != "to"
+            or not self.cause.end <= self.governor.start < self.marker.start
+            or (
+                self.appositive_context is not None
+                and (
+                    not self.appositive_context.text.startswith(",")
+                    or not self.appositive_context.text.endswith(",")
+                    or not self.governor.end
+                    <= self.appositive_context.start
+                    < self.appositive_context.end
+                    <= self.marker.start
+                )
+            )
+        ):
+            raise ValueError("Causal effect requires an exact ordered cause and controller.")
+        return self
+
+
+def direct_event_scope_parts(
+    public: PublicPerfectPredicate | None,
+    classification: GoverningClassification | None,
+    causal: CausalEffectScope | None,
+) -> tuple[SourceRange, ...]:
+    """Account for source scope in construction and replay with the same range owner."""
+    return (
+        *((public.auxiliary, public.manner) if public else ()),
+        *((classification.additive,) if classification and classification.additive else ()),
+        *((causal.cause, causal.governor, causal.marker) if causal else ()),
+        *((causal.appositive_context,) if causal and causal.appositive_context else ()),
+    )
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -177,6 +222,7 @@ class DirectSourceEvent(BaseModel):
     reported_unasserted_context: SourceRange | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    causal_effect: CausalEffectScope | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -188,20 +234,19 @@ class DirectSourceEvent(BaseModel):
 
         public = self.public_perfect_predicate
         classification = self.governing_classification
-        scope_parts = (
-            (public.auxiliary, public.manner)
-            if public is not None
-            else ((classification.additive,) if classification and classification.additive else ())
-        )
-        parts = sorted(
-            (
-                self.subject,
-                self.predicate,
-                self.object,
-                *scope_parts,
-                *((self.time,) if self.time else ()),
-            ),
-            key=lambda r: r.start,
+        causal = self.causal_effect
+        scope_parts = direct_event_scope_parts(public, classification, causal)
+        parts = tuple(
+            sorted(
+                (
+                    self.subject,
+                    self.predicate,
+                    self.object,
+                    *scope_parts,
+                    *((self.time,) if self.time else ()),
+                ),
+                key=lambda r: r.start,
+            )
         )
         if (
             not contains(self.subject, self.subject_name)
@@ -221,6 +266,31 @@ class DirectSourceEvent(BaseModel):
                     <= public.manner.start
                     < public.manner.end
                     <= self.predicate.start
+                )
+            )
+            or (
+                causal is not None
+                and (
+                    self.subject != self.subject_name
+                    or self.time is not None
+                    or self.governed_action is not None
+                    or self.coordinated_clause is not None
+                    or self.required_references
+                    or public is not None
+                    or classification is not None
+                    or self.reported_unasserted_context is not None
+                    or not causal.governor.end <= self.subject.start
+                    or not self.subject.end
+                    <= causal.marker.start
+                    < causal.marker.end
+                    <= self.predicate.start
+                    or (
+                        causal.appositive_context is not None
+                        and causal.appositive_context.start != self.subject.end
+                    )
+                    or not whitespace_separated_ranges(
+                        self.statement.text, parts, origin=self.statement.start
+                    )
                 )
             )
             or (self.governed_action is None and self.required_references)
@@ -345,6 +415,20 @@ def render_bound_event_proposition(
     references: tuple[ResolvedEventReference, ...] = (),
 ) -> str:
     """Render the qualified meaning, not a misleading contiguous evidence envelope."""
+    if bound.causal_effect is not None:
+        if references:
+            raise ValueError("Unresolved causal reference rendering is not admitted.")
+        causal = bound.causal_effect
+        return " ".join(
+            (
+                causal.cause.text,
+                causal.governor.text,
+                bound.subject.text,
+                causal.marker.text,
+                bound.predicate.text,
+                bound.object.text,
+            )
+        )
     if bound.coordinated_clause is None:
         return render_event_reference_ranges(bound.statement, references)
     if references:

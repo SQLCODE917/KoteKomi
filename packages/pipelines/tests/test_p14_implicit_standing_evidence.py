@@ -585,6 +585,9 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         (True, False, "stated_report"),
         (False, False, "stated_report"),
         (True, True, "stated_report"),
+        (True, False, "causal_effect"),
+        (False, False, "causal_effect"),
+        (True, True, "causal_effect"),
     ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
@@ -594,7 +597,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     supported: bool,
     wrong_kind: bool,
     mode: Literal[
-        "direct", "coordinated", "public_perfect", "governing_move", "root_report", "stated_report"
+        "direct",
+        "coordinated",
+        "public_perfect",
+        "governing_move",
+        "root_report",
+        "stated_report",
+        "causal_effect",
     ],
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
@@ -603,6 +612,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     governing_move = mode == "governing_move"
     root_report = mode == "root_report"
     stated_report = mode == "stated_report"
+    causal_effect = mode == "causal_effect"
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
     rows = [
         ("In", "ADP", "case", 2),
@@ -698,6 +708,17 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         time_value = "In May 2025"
         analyzer = CapturedParserAnalyzer("report-title-nominal.json")
+    if causal_effect:
+        selected = next(
+            row
+            for row in json.loads((_CAPTURED_FIXTURES / "causal-effect.json").read_text())
+            if row["case"] == "simple_controller"
+        )
+        source = selected["source"]
+        name = subject = "Cedar Foundation"
+        verb, lemma, object_value = "abandon", "abandon", "a project worth millions of dollars"
+        time_value = None
+        analyzer = CapturedParserAnalyzer("causal-effect.json")
     phrase = (
         "has openly criticized"
         if public_perfect
@@ -706,6 +727,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         else verb
     )
     statement = f"{subject} {phrase} {object_value}"
+    if causal_effect:
+        statement = f"The flood caused {subject} to {phrase} {object_value}"
+    expected_kind = "organization" if mode in {"direct", "causal_effect"} else "person"
     if time_value is not None:
         statement = f"{time_value}, {statement}"
     install_ingestion_analysis_fixtures(
@@ -715,7 +739,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         monkeypatch,
         source,
         (name,) if mode != "direct" else (name, "Beacon"),
-        kinds={name: "person"} if mode != "direct" else None,
+        kinds={name: expected_kind} if mode != "direct" else None,
     )
     previous = FixtureModelTaskRuntime.run_model_task
     judgments: list[str] = []
@@ -732,7 +756,11 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 for line in task.rendered_input.decode().splitlines()
                 if line.startswith("candidate_source: ")
             )
-            kind = "organization" if mode != "direct" and wrong_kind else "person"
+            kind = (
+                ("person" if expected_kind == "organization" else "organization")
+                if wrong_kind
+                else expected_kind
+            )
             return replace(
                 reply,
                 raw_output=(
@@ -761,7 +789,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert outcome.ingestion_run_id is not None
     assert len(judgments) == (0 if wrong_kind else 3 if coordinated else 1)
     if not wrong_kind:
-        assert any(f"{subject} {phrase} {object_value}" in judgment for judgment in judgments)
+        supported_text = statement if causal_effect else f"{subject} {phrase} {object_value}"
+        assert any(supported_text in judgment for judgment in judgments)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
@@ -801,6 +830,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             == ", which would have forced officials to close the road"
         )
         assert "forced" not in assessment.proposition.text
+    if causal_effect:
+        assert assessment.bound.causal_effect is not None
+        assert assessment.bound.causal_effect.cause.text == "The flood"
+        assert assessment.bound.causal_effect.governor.text == "caused"
+        assert assessment.bound.governed_action is None
+        assert assessment.bound.subject_name.text == name
+        assert assessment.bound.statement.text == source.removesuffix(".")
     if stated_report:
         assert assessment.bound.subject_name.text == name
         assert assessment.bound.subject.text == subject
@@ -852,7 +888,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             and "direct_event_complete_proposition_id" in lineage
         ]
         assert len(events) == (
-            4 if coordinated or governing_move else 3 if root_report else 2 if stated_report else 1
+            4
+            if coordinated or governing_move
+            else 3
+            if root_report
+            else 2
+            if stated_report or causal_effect
+            else 1
         )
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
@@ -892,6 +934,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 "governed_action_modality": "prospective",
                 "discourse_additive": "additionally",
             }
+        elif causal_effect:
+            assert claim.qualifiers == {
+                "polarity": "affirmed",
+                "modality": "actual",
+                "cause": "The flood",
+                "causal_governor": "caused",
+            }
         else:
             assert claim.qualifiers["time"] == time_value
         assert claim.subject_entity_id is not None
@@ -927,6 +976,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 if public_perfect
                 else ("governed_action_modality", "discourse_additive")
                 if governing_move
+                else ("cause", "causal_governor", "modality")
+                if causal_effect
                 else ("time",)
             ),
         ):
@@ -954,6 +1005,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["qualifiers"][field] = "actual"
             elif field == "discourse_additive":
                 body["record"]["qualifiers"][field] = "reportedly"
+            elif causal_effect and field in {"cause", "causal_governor", "modality"}:
+                body["record"]["qualifiers"][field] = "forged"
             elif field == "trace":
                 body["hybrid_lineage"]["linguistic_trace_id"] = "xst_" + "0" * 24
             else:

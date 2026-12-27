@@ -88,6 +88,9 @@ An exact named announcement with an explicit leading time can preserve its prosp
 while retaining a separated quoted appraisal as unasserted context, without assigning its speaker.
 A named `stated that … would …` report can preserve an exact attached title and closed additive
 nominal lists as literal content, without asserting the title or the reported future action.
+A realized unquoted `caused … to …` clause can bind its exact named controlled actor and full
+nominal effect, retaining the literal cause and governor without minting a cause entity or repeating
+an appositive description. Modal, negated, alternate and unclosed appositive effects remain held.
 The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
 evidence envelope and its separate source ranges; its proposition does not repeat the
 governor's action or characterization. An admitted coordinated note retains an exact adjacent

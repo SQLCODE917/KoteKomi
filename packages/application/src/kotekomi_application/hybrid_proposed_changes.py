@@ -966,6 +966,9 @@ def _direct_event_assertion_change(
     if bound.public_perfect_predicate is not None:
         qualifiers["aspect"] = "present_perfect"
         qualifiers["manner"] = bound.public_perfect_predicate.manner.text
+    if bound.causal_effect is not None:
+        qualifiers["cause"] = bound.causal_effect.cause.text
+        qualifiers["causal_governor"] = bound.causal_effect.governor.text
     assertion = ProposedAssertion(
         id=_id(
             "ast",

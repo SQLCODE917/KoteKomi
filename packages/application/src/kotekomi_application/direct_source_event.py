@@ -6,6 +6,7 @@ meaning of an unresolved subordinate or reported action.
 
 from __future__ import annotations
 
+from kotekomi_application.causal_effect import derive_causal_effect
 from kotekomi_application.clause_content import (
     derive_clause_content,
     derive_governing_classification_content,
@@ -29,17 +30,19 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 )
 from kotekomi_application.quoted_reporting import has_quotation_delimiter, quotation_confined_to
 from kotekomi_application.semantic_proposition import (
+    CausalEffectScope,
     CoordinatedSourceClause,
     DirectSourceEvent,
     GoverningClassification,
     PublicPerfectPredicate,
+    direct_event_scope_parts,
 )
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceRange, whitespace_separated_ranges
 from kotekomi_application.subject_names import name_after_subject_title, source_named_subject
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -74,10 +77,24 @@ def derive_direct_source_event(
     if not tokens or len({token.sentence_id for token in tokens}) != 1 or "?" in source_text:
         return None
     head = trigger_head_token(*trigger_span, tokens)
-    if head is None or not is_regular_past_verb(head):
+    if head is None:
         return None
     if any(source_text[token.start : token.end] != token.text for token in tokens):
         raise ValueError("Direct Event tokens do not match exact Source.")
+    if not is_regular_past_verb(head):
+        causal = derive_causal_effect(source_text, tokens, head)
+        if causal is None:
+            return None
+        return _bound_event(
+            source_text,
+            tokens,
+            head,
+            causal.controller,
+            causal.controller,
+            causal.object,
+            None,
+            causal_effect=causal.scope,
+        )
     if head.dependency_relation not in {"root", "conj"}:
         return None
     if head.dependency_relation == "root" and head.lemma.casefold() in {"announce", "state"}:
@@ -397,20 +414,15 @@ def _bound_event(
     public_perfect_predicate: PublicPerfectPredicate | None = None,
     governing_classification: GoverningClassification | None = None,
     reported_unasserted_context: SourceRange | None = None,
+    causal_effect: CausalEffectScope | None = None,
     required_references: tuple[SourceRange, ...] = (),
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     if not (subject.end <= predicate.start < predicate.end <= object_range.start):
         return None
-    scope_parts = (
-        (public_perfect_predicate.auxiliary, public_perfect_predicate.manner)
-        if public_perfect_predicate
-        else (
-            (governing_classification.additive,)
-            if governing_classification and governing_classification.additive
-            else ()
-        )
+    scope_parts = direct_event_scope_parts(
+        public_perfect_predicate, governing_classification, causal_effect
     )
     parts = tuple(
         sorted(
@@ -425,6 +437,8 @@ def _bound_event(
         )
     )
     if any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False)):
+        return None
+    if causal_effect is not None and not whitespace_separated_ranges(source_text, parts):
         return None
     if any(
         token.part_of_speech != "PUNCT"
@@ -451,5 +465,6 @@ def _bound_event(
         public_perfect_predicate=public_perfect_predicate,
         governing_classification=governing_classification,
         reported_unasserted_context=reported_unasserted_context,
+        causal_effect=causal_effect,
         required_references=required_references,
     )
