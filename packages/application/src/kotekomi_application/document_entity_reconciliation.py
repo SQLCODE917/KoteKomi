@@ -672,14 +672,14 @@ def validate_reconciled_standing_fact_parent(
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
     *,
-    implicit: bool,
+    source_owned: bool,
     error: str,
 ) -> PlannedProposedChange:
     """Reopen the actual HP9 batch and return its exact qualified HP10 parent claim."""
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            (draft.implicit_relation is not None) == implicit
+            draft.source_owned == source_owned
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED

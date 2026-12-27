@@ -59,6 +59,14 @@ qualification, independent NLI, and pending HP-9 replay as the existing
 implicit Organization classification; order and exact role proof must match
 the distinct relation type. Unsupported or reported/quoted attachment holds.
 
+A specialist-validated non-entity HP-2 reference can also support an exact
+literal source status. `standing_fact_literal_status.py` owns only the narrow
+unmodalized, unquoted negated copular construction. HP-10 carries the original
+reference decision, antecedent span and exact HP-4 token ranges into its existing
+complete-proposition qualification and HP-9 replay. It preserves the literal
+subject, negation and status; no separate entity, predicate guess or proposal
+execution is introduced. Unresolved or differently scoped references hold.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal, Self, cast
 
@@ -37,6 +38,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
 )
 from kotekomi_application.semantic_references import (
     SEMANTIC_REFERENCE_MAX_INPUT_TOKENS,
+    CoreferenceAntecedentCandidate,
     CoreferenceAntecedentInput,
     CoreferenceInput,
     CoreferenceObservation,
@@ -237,6 +239,15 @@ class ReferenceDecision(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class SourceOnlyNominalReference:
+    """The HP2 decision and exact source antecedent, without an entity identity."""
+
+    decision: ReferenceDecision
+    antecedent: ReferenceSpan
+    selected_candidate: CoreferenceAntecedentCandidate
+
+
 class HybridReferencePreview(BaseModel):
     """Immutable derived evidence for one complete HP-2 replay."""
 
@@ -264,6 +275,54 @@ class HybridReferencePreview(BaseModel):
         spans = {item.expanded_span.id: item.expanded_span for item in self.alias_declarations}
         spans.update({span.id: span for span in self.semantic_antecedent_spans})
         return spans
+
+    def source_only_nominal_references(
+        self,
+    ) -> tuple[SourceOnlyNominalReference, ...]:
+        """Return only exact, specialist-validated non-entity references, not identity guesses."""
+        semantics = {item.id: item for item in self.semantic_reference_decisions}
+        observations = {item.id: item for item in self.coreference_observations}
+        spans = self.antecedent_spans_by_id()
+        result: list[SourceOnlyNominalReference] = []
+        for reference in self.reference_decisions:
+            if reference.status is not ReferenceStatus.RESOLVED:
+                continue
+            decision = semantics.get(reference.semantic_reference_decision_id or "")
+            if (
+                decision is None
+                or decision.status is not SemanticReferenceStatus.RESOLVED
+                or decision.reason is not SemanticReferenceReason.SPECIALIST_VALIDATION_SUPPORTED
+            ):
+                continue
+            observation = observations[decision.observation_id]
+            choices = [
+                candidate
+                for candidate in observation.antecedent_candidates
+                if candidate.span.id in decision.antecedent_span_ids
+                and candidate.source_candidate_id is None
+                and candidate.specialist_target_span_id is not None
+            ]
+            if len(choices) != 1:
+                continue
+            (choice,) = choices
+            (prior_id,) = reference.antecedent_span_ids
+            prior = spans[prior_id]
+            target = reference.reference_span
+            offset = target.start_char - observation.target_span.start
+            if (
+                observation.target_span.id != decision.target_span_id
+                or target.text != observation.target_span.text
+                or target.end_char != offset + observation.target_span.end
+                or prior.text != choice.span.text
+                or prior.start_char != offset + choice.span.start
+                or prior.end_char != offset + choice.span.end
+                or prior.end_char > target.start_char
+                or (prior.representation_id, prior.text_view_id, prior.node_id)
+                != (target.representation_id, target.text_view_id, target.node_id)
+            ):
+                continue
+            result.append(SourceOnlyNominalReference(reference, prior, choice))
+        return tuple(result)
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:

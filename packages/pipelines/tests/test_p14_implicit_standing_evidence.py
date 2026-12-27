@@ -18,6 +18,7 @@ from kotekomi_application import (
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+from kotekomi_application.hybrid_document_references import hybrid_reference_preview_from_bytes
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
     _content_id,  # pyright: ignore[reportPrivateUsage]
@@ -1125,4 +1126,169 @@ def test_exact_actor_title_roles_survive_normal_ingestion_and_cold_replay(
                     body["record"]["subject_entity_id"] = "act_" + "0" * 24
                 with pytest.raises(ValueError, match="implicit Actor role differs"):
                     validate(proposal.model_copy(update={"proposed_json": body}))
+        assert not ledger.list_assertions()
+
+
+@pytest.mark.parametrize("control", ("supported", "unresolved", "modal"))
+def test_source_only_literal_status_survives_normal_ingestion_and_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    control: str,
+) -> None:
+    previous_sentence = "In March 2024, the council issued a revised timetable. "
+    status = (
+        "The March timetable might not be final."
+        if control == "modal"
+        else "The March timetable is not final."
+    )
+    source = previous_sentence + status
+    analyzer = CapturedParserAnalyzer("negated-literal-status.json")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb="no-fixture-event"
+    )
+    _install_apposition_source(monkeypatch, source, ("In March 2024", "March timetable"))
+
+    def coreference(_: _FixtureCoreference, request: CoreferenceInput) -> CoreferenceExecution:
+        def span(text: str) -> CoreferenceSpanProposal:
+            start = request.source_text.index(text)
+            return CoreferenceSpanProposal(start, start + len(text))
+
+        clusters = ((span("a revised timetable"), span("The March timetable")),)
+        return CoreferenceExecution(
+            "fixture-coreference",
+            "1",
+            "fixture-coreference-resource",
+            clusters,
+            0,
+            repr(clusters).encode(),
+        )
+
+    monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
+    previous = FixtureModelTaskRuntime.run_model_task
+    hypotheses: list[str] = []
+    status_proposal_tasks: list[str] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        rendered = task.rendered_input.decode()
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            label = next(
+                line.removeprefix("candidate_source: ")
+                for line in rendered.splitlines()
+                if line.startswith("candidate_source: ")
+            )
+            referentiality = (
+                "anaphoric" if "candidate_text: March timetable" in rendered else "specific_entity"
+            )
+            return replace(
+                reply,
+                raw_output=(
+                    f"referentiality: {referentiality}\ncontextual_kind: other\n"
+                    f"discourse_role: object\nsupport: {label}\n"
+                ).encode(),
+            )
+        if task.execution_spec.schema_id == "semantic_reference_candidate_validation_text_v1":
+            verdict = "unclear" if control == "unresolved" else "supported"
+            return replace(
+                reply, raw_output=f"verdict: {verdict}\nreason: Source fixture.\n".encode()
+            )
+        if task.task_type == "hybrid_standing_fact_proposal" and status in rendered:
+            status_proposal_tasks.append(rendered)
+        if task.task_type == "hybrid_standing_fact_qualification":
+            line = next(
+                line
+                for line in rendered.splitlines()
+                if line.startswith("complete_proposition_json: ")
+            )
+            hypotheses.append(json.loads(line.split(": ", 1)[1]))
+            return replace(
+                reply, raw_output=b"outcome: supported_standing_fact\nreason: Exact source fixture."
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingest",
+                str(PDF_FIXTURE),
+                "--url",
+                "https://example.test/nominal-status",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    (receipt_file,) = (state / "archive" / "extraction" / "paragraph-receipts").glob("*.json")
+    receipt = hybrid_paragraph_receipt_from_bytes(receipt_file.read_bytes())
+    stage = next(s for s in receipt.stages if s.stage_id.value == "hp10_standing_facts")
+    assert stage.output_id is not None
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        drafts = [d for d in plan.drafts if d.source_owned_literal_status is not None]
+        pending = [
+            p
+            for p in ledger.list_proposed_changes()
+            if isinstance(lineage := p.proposed_json.get("hybrid_lineage"), dict)
+            and "source_owned_literal_status" in lineage
+        ]
+        assert not ledger.list_assertions()
+        assert not status_proposal_tasks
+        if control != "supported":
+            assert not drafts and not pending and not hypotheses
+            return
+        (draft,) = drafts
+        (proposal,) = pending
+        assert draft.model_run_id is None and draft.extraction_task_id is None
+        assert draft.subject_candidate_id is None and draft.object_candidate_id is None
+        assert hypotheses == [status]
+        claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
+        assert proposal.review_status is ReviewStatus.PENDING
+        assert (claim.subject_value, claim.relation_label, claim.object_value) == (
+            "The March timetable",
+            "is not",
+            "final",
+        )
+        assert claim.subject_entity_id is None and claim.object_entity_id is None
+        assert draft.source_owned_literal_status is not None
+        reference = draft.source_owned_literal_status
+        references = hybrid_reference_preview_from_bytes(
+            archive.read_hybrid_reference_preview(plan.reference_preview_id)
+        )
+        (nominal,) = references.source_only_nominal_references()
+        resolved, prior, specialist_span = (
+            nominal.decision,
+            nominal.antecedent,
+            nominal.selected_candidate,
+        )
+        assert (
+            reference.reference_decision_id,
+            reference.semantic_reference_decision_id,
+            reference.antecedent_span_id,
+            reference.antecedent_candidate_id,
+        ) == (resolved.id, resolved.semantic_reference_decision_id, prior.id, specialist_span.id)
+        assert prior.text == "a revised timetable"
+        assert specialist_span.source_candidate_id is None
+        assert resolved.reference_span.text == "March timetable"
+        validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        validator(proposal)
+        for field, value in (
+            ("reference_decision_id", "rfd_" + "0" * 24),
+            ("semantic_reference_decision_id", "srd_" + "0" * 24),
+            ("antecedent_candidate_id", "cfa_" + "0" * 24),
+            ("antecedent_span_id", "rsp_" + "0" * 24),
+            ("linguistic_trace_id", "xst_" + "0" * 24),
+        ):
+            changed = json.loads(json.dumps(proposal.proposed_json))
+            changed["hybrid_lineage"]["source_owned_literal_status"][field] = value
+            with pytest.raises(ValueError, match="source-owned literal status differs"):
+                validator(proposal.model_copy(update={"proposed_json": changed}))
         assert not ledger.list_assertions()
