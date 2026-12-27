@@ -40,6 +40,7 @@ from kotekomi_application import (
     paragraph_source_segments,
     reconcile_mention_boundaries,
 )
+from kotekomi_application.context_planning import SourceSegment
 from kotekomi_application.event_entity_connections import (
     EventEntityCandidateGapReason,
     select_event_entity_mentions,
@@ -55,6 +56,7 @@ from kotekomi_application.hybrid_entity_grounding import (
 from kotekomi_application.hybrid_event_semantics import build_source_grounded_event_draft
 from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
+    _observation_key,  # pyright: ignore[reportPrivateUsage]
     build_mention_interpretation,
     fuse_mention_observations,
     observation_from_proposal,
@@ -331,20 +333,27 @@ def test_validated_semantic_reference_becomes_a_source_bound_hp2_decision() -> N
     assert preview.coreference_observations[0].clusters[0][0].text == "Trump"
 
 
-@pytest.mark.parametrize("nominal_kind", [ContextualKind.OTHER, ContextualKind.ORGANIZATION])
+@pytest.mark.parametrize(
+    ("nominal_kind", "known_recurrence"),
+    [
+        (ContextualKind.OTHER, False),
+        (ContextualKind.ORGANIZATION, False),
+        (ContextualKind.ORGANIZATION, True),
+    ],
+)
 def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
     nominal_kind: ContextualKind,
+    known_recurrence: bool,
 ) -> None:
+    target = "March Timetable" if known_recurrence else "March timetable"
+    expanded = "The " + target
     text = (
-        "In March 2024, the council issued a revised timetable. "
-        "The March timetable remains provisional."
+        (f"{target} issued a report. " if known_recurrence else "")
+        + "In March 2024, the council issued a revised timetable. "
+        + f"{expanded} remains provisional."
     )
-    date, target, expanded, antecedent = (
-        "In March 2024",
-        "March timetable",
-        "The March timetable",
-        "a revised timetable",
-    )
+    date, antecedent = "In March 2024", "a revised timetable"
+    target_occurrence = (target, int(known_recurrence))
 
     def span(value: str) -> tuple[int, int]:
         start = text.index(value)
@@ -354,8 +363,8 @@ def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
     parent = _parent_preview(
         bundle,
         paragraph_index=0,
-        candidate_texts=(date, target),
-        nominal_anaphors=(target,),
+        candidate_texts=((target, date, target_occurrence) if known_recurrence else (date, target)),
+        nominal_anaphors=(target_occurrence,),
         nominal_kind=nominal_kind,
     )
     preview = build_hybrid_reference_preview(
@@ -399,8 +408,11 @@ def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
     segment = next(
         item
         for item in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
-        if target in item.exact_text
+        if hybrid_source_segment_id(bundle.representation.id, _paragraphs(bundle)[0].id, item)
+        == candidate.source_segment_id
     )
+    if known_recurrence:
+        assert any(item.text == target and item.id != candidate.id for item in parent.candidates)
     grounding = build_hybrid_entity_grounding_preview_record(
         parent_preview_id=preview.id,
         parent_preview_sha256=hashlib.sha256(encoded).hexdigest(),
@@ -420,7 +432,7 @@ def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
         trigger_id="etd_" + "2" * 24,
         source_segment_id=candidate.source_segment_id,
         source_text_sha256=candidate.source_text_sha256,
-        expression_text="March timetable remains",
+        expression_text=f"{target} remains",
         head_text="remains",
         head_evidence_target_id="etg_" + "1" * 24,
         expression_evidence_target_id="etg_" + "2" * 24,
@@ -845,21 +857,24 @@ def _parent_preview(
     bundle: DocumentRepresentationBundle,
     *,
     paragraph_index: int,
-    candidate_texts: tuple[str, ...],
-    nominal_anaphors: tuple[str, ...] = (),
+    candidate_texts: tuple[str | tuple[str, int], ...],
+    nominal_anaphors: tuple[str | tuple[str, int], ...] = (),
     nominal_kind: ContextualKind = ContextualKind.OTHER,
 ) -> HybridExtractionPreview:
     node = _paragraphs(bundle)[paragraph_index]
     view = bundle.text_views[0]
     paragraph = view.text[node.start_char : node.end_char]
     segments = paragraph_source_segments(paragraph, PARAGRAPH_SEGMENT_V2)
-    located = tuple(
-        (
-            text,
-            next(item for item in segments if text in item.exact_text),
-        )
-        for text in candidate_texts
-    )
+
+    def locate(spec: str | tuple[str, int]) -> tuple[str, SourceSegment]:
+        text, index = (spec, 0) if isinstance(spec, str) else spec
+        return text, tuple(item for item in segments if text in item.exact_text)[index]
+
+    located = tuple(locate(spec) for spec in candidate_texts)
+    nominal_occurrences = {
+        (text, hybrid_source_segment_id(bundle.representation.id, node.id, segment))
+        for text, segment in map(locate, nominal_anaphors)
+    }
     source_segments = {
         hybrid_source_segment_id(bundle.representation.id, node.id, segment): segment.exact_text
         for _, segment in located
@@ -966,18 +981,18 @@ def _parent_preview(
                 draft=MentionInterpretationDraft(
                     referentiality=(
                         Referentiality.ANAPHORIC
-                        if candidate.text in nominal_anaphors
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
                         or candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
                         else Referentiality.SPECIFIC_ENTITY
                     ),
                     contextual_kind=(
                         nominal_kind
-                        if candidate.text in nominal_anaphors
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
                         else ContextualKind.ORGANIZATION
                     ),
                     discourse_role=(
                         DiscourseRole.OBJECT
-                        if candidate.text in nominal_anaphors
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
                         else DiscourseRole.ACTOR
                     ),
                     support_segment_label="s1",
@@ -993,7 +1008,7 @@ def _parent_preview(
         paragraph_node_id=node.id,
         context_manifest_id="ctx_reference_fixture",
         ontology_card_sha256="a" * 64,
-        observations=observations,
+        observations=tuple(sorted(observations, key=_observation_key)),
         candidates=candidates,
         boundary_decisions=boundary_decisions,
         interpretations=tuple(interpretations),

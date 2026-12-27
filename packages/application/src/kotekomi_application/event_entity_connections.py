@@ -1465,7 +1465,8 @@ def select_event_entity_mentions(
         mention_preview=mention_preview,
         reference_preview=reference_preview,
         grounding_preview=grounding_preview,
-        existing_candidate_ids={item.source_span.mention_candidate_id for item in mentions},
+        excluded_candidate_ids={item.source_span.mention_candidate_id for item in mentions}
+        | source_only_references,
     )
     mentions.extend(rescued_mentions)
     denotation_decisions.extend(rescued_decisions)
@@ -1807,7 +1808,7 @@ def _coreference_name_rescues(
     mention_preview: HybridExtractionPreview,
     reference_preview: HybridReferencePreview,
     grounding_preview: HybridEntityGroundingPreview,
-    existing_candidate_ids: set[str],
+    excluded_candidate_ids: set[str],
 ) -> tuple[list[EventEntityMentionInput], list[EventEntityDenotationDecision]]:
     known = _known_entity_denotations(mention_preview, grounding_preview)
     if not known:
@@ -1862,7 +1863,7 @@ def _coreference_name_rescues(
             str(end),
             text,
         )
-        if mention_candidate_id in existing_candidate_ids:
+        if mention_candidate_id in excluded_candidate_ids:
             continue
         source_evidence_ids = tuple(
             sorted(
@@ -1898,7 +1899,7 @@ def _coreference_name_rescues(
             )
         )
         rescued_decisions.append(denotation)
-        existing_candidate_ids.add(mention_candidate_id)
+        excluded_candidate_ids.add(mention_candidate_id)
     return rescued_mentions, rescued_decisions
 
 
