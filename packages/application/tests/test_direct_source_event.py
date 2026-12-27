@@ -667,3 +667,40 @@ def test_sentence_window_rejects_a_cross_sentence_dependency_and_forged_source_w
     }
     with pytest.raises(ValueError, match="outside its exact Source sentence"):
         DirectSourceEvent.model_validate(forged)
+
+
+def test_sentence_window_does_not_promote_a_parser_split_inside_another_proper_name() -> None:
+    case = next(case for case in _SENTENCE_CASES if case.case == "plain_two")
+    original = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    first = next(t for t in original if t.text == "Harper")
+    second = next(t for t in original if t.text == "Diaz")
+    action = next(t for t in original if t.text == "published")
+    # Source-disjoint structural fault injection reproduces the observed split-name
+    # parser shape without changing source characters or inventing a speaker.
+    split = tuple(
+        t.model_copy(update={"dependency_relation": "root", "head_token_id": None})
+        if t == first
+        else t.model_copy(
+            update={
+                "sentence_id": "s3",
+                "dependency_relation": "nsubj",
+                "head_token_id": action.token_id,
+            }
+        )
+        if t == second
+        else t.model_copy(update={"sentence_id": "s3"})
+        if t.sentence_id == first.sentence_id
+        else t
+        for t in original
+    )
+    assert (
+        derive_direct_source_event(
+            event_id="sge_split_proper_name",
+            source_text=case.source,
+            tokens=split,
+            trigger_span=(action.start, action.end),
+        )
+        is None
+    )
