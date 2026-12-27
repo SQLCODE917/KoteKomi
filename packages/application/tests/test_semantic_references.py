@@ -25,6 +25,11 @@ from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateValidation,
     SemanticReferenceCandidateVerdict,
 )
+from kotekomi_application.semantic_references import (
+    CoreferenceObservation,
+    _id,  # pyright: ignore[reportPrivateUsage]
+    _observation_id,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_domain import ModelRunStatus
 
 
@@ -766,3 +771,106 @@ def test_reordered_candidate_label_binding_cannot_resolve_reference() -> None:
 
 def _model_attempts(payload: object) -> list[dict[str, Any]]:
     return cast(dict[str, list[dict[str, Any]]], payload)["model_attempts"]
+
+
+@pytest.mark.parametrize("judgment", ("supported", "unsupported", "unclear", "invalid"))
+def test_exact_specialist_nominal_span_is_not_replaced_by_a_date(judgment: str) -> None:
+    text = (
+        "In March 2024, the council issued a revised timetable. "
+        "The March timetable remains provisional."
+    )
+    antecedent = "a revised timetable"
+    target = "March timetable"
+    expanded = "The March timetable"
+    date = "In March 2024"
+
+    def span(value: str) -> tuple[int, int]:
+        start = text.index(value)
+        return start, start + len(value)
+
+    request = CoreferenceInput(
+        "seg_fixture",
+        text,
+        *span(target),
+        (CoreferenceAntecedentInput("candidate_date", *span(date)),),
+    )
+    challenger = _Challenger(validation=judgment)
+    result = resolve_semantic_reference(
+        request, _Proposer(((span(antecedent), span(expanded)),)), _Tokenizer(), challenger
+    )
+    assert len(challenger.validation_requests) == 1 and not challenger.requests
+    selected = challenger.validation_requests[0].antecedent_candidate
+    assert selected.span.text == antecedent
+    assert selected.source_candidate_id is None
+    assert selected.specialist_target_span_id is not None
+    assert len(result.observation.antecedent_candidates) == 2
+    assert result.observation.challenge_antecedent_candidate_ids == (selected.id,)
+    if judgment == "supported":
+        assert result.decision.status is SemanticReferenceStatus.RESOLVED
+        assert result.decision.antecedent_span_ids == (selected.span.id,)
+        # Rehash a syntactically valid but stale specialist-target pointer.
+        # The observation must still rederive its exact cluster proof.
+        payload = result.observation.model_dump(mode="json", exclude={"id"})
+        raw = next(x for x in payload["antecedent_candidates"] if x["id"] == selected.id)
+        raw["specialist_target_span_id"] = selected.span.id
+        raw["id"] = _id(
+            "cfa", f"specialist_span:{selected.span.id}", selected.span.id, selected.literal_key
+        )
+        payload["specialist_proposed_antecedent_candidate_ids"] = [raw["id"]]
+        payload["challenge_antecedent_candidate_ids"] = [raw["id"]]
+        with pytest.raises(ValueError, match="lacks exact cluster proof"):
+            CoreferenceObservation.model_validate_json(
+                json.dumps({"id": _observation_id(payload), **payload})
+            )
+        # A raw specialist reference cannot masquerade as an HP1 mention.
+        raw["source_candidate_id"] = "mnc_foreign"
+        with pytest.raises(ValueError, match="exactly one source owner"):
+            CoreferenceObservation.model_validate_json(
+                json.dumps({"id": _observation_id(payload), **payload})
+            )
+    else:
+        assert result.decision.status is SemanticReferenceStatus.UNRESOLVED
+        assert not result.decision.antecedent_span_ids
+
+
+@pytest.mark.parametrize(
+    ("prior", "expanded", "competing"),
+    (
+        ("a revised budget", "The March timetable", False),
+        ("a revised timetable", "Last March timetable", False),
+        ("a revised timetable", "The March timetable", True),
+    ),
+)
+def test_unproven_specialist_nominal_span_holds_instead_of_guessing_date(
+    prior: str, expanded: str, competing: bool
+) -> None:
+    text = (
+        f"In March 2024, the council issued {prior} and a temporary timetable. "
+        f"{expanded} remains provisional."
+    )
+
+    def span(value: str) -> tuple[int, int]:
+        start = text.index(value)
+        return start, start + len(value)
+
+    target = "March timetable"
+    cluster = (
+        span(prior),
+        *((span("a temporary timetable"),) if competing else ()),
+        span(expanded),
+    )
+    challenger = _Challenger()
+    result = resolve_semantic_reference(
+        CoreferenceInput(
+            "seg_fixture",
+            text,
+            *span(target),
+            (CoreferenceAntecedentInput("candidate_date", *span("In March 2024")),),
+        ),
+        _Proposer((cluster,)),
+        _Tokenizer(),
+        challenger,
+    )
+    assert not challenger.validation_requests and not challenger.requests
+    assert result.decision.status is SemanticReferenceStatus.UNRESOLVED
+    assert not result.decision.antecedent_span_ids

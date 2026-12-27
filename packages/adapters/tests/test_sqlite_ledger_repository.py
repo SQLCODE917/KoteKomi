@@ -7,6 +7,10 @@ from kotekomi_adapters import (
     SQLiteLedgerInitializer,
     sqlite_ledger_transaction,
 )
+from kotekomi_application.proposed_change_review import (
+    ProposalSupersessionAuthority,
+    plan_pending_proposal_supersession,
+)
 from kotekomi_domain import (
     Event,
     EventMention,
@@ -216,6 +220,47 @@ def test_hybrid_proposal_batch_rolls_back_provenance_when_a_proposal_fails(
         assert repository.get_source(source.id) == source
         assert repository.get_provenance_activity(provenance_activity.id) is None
         assert repository.get_proposed_change(proposed_change.id) is None
+
+
+def test_hybrid_batch_rolls_back_new_provenance_and_all_supersessions_on_stale_review(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "kotekomi.db"
+    SQLiteLedgerInitializer(path).initialize()
+    provenance, proposal = sample_domain_records()[12:14]
+    first = proposal.model_copy(
+        update={"id": "pcg_" + "1" * 24, "review_status": ReviewStatus.PENDING}
+    )
+    second = proposal.model_copy(
+        update={"id": "pcg_" + "2" * 24, "review_status": ReviewStatus.PENDING}
+    )
+    replacement_first = first.model_copy(update={"id": "pcg_" + "3" * 24})
+    replacement_second = second.model_copy(update={"id": "pcg_" + "4" * 24})
+    transitions = tuple(
+        plan_pending_proposal_supersession(
+            old,
+            new,
+            now=proposal.updated_at,
+            authority=ProposalSupersessionAuthority.DOCUMENT_PROPOSAL_REPLAY,
+        )
+        for old, new in ((first, replacement_first), (second, replacement_second))
+    )
+    rejected = second.model_copy(update={"review_status": ReviewStatus.REJECTED})
+    with sqlite_ledger_transaction(path) as repository:
+        repository.save_proposed_change(first)
+        repository.save_proposed_change(rejected)  # a human decision arrived after stale planning
+        with pytest.raises(ValueError, match="no longer matches pending/history authority"):
+            repository.commit_hybrid_proposal_batch(
+                provenance_activity=provenance,
+                proposed_changes=(replacement_first, replacement_second),
+                supersessions=transitions,
+            )
+        assert repository.get_proposed_change(first.id) == first
+        assert repository.get_proposed_change(second.id) == rejected
+        assert repository.get_proposed_change(replacement_first.id) is None
+        assert repository.get_proposed_change(replacement_second.id) is None
+        assert repository.get_provenance_activity(provenance.id) is None
+        assert all(repository.get_provenance_activity(t.provenance.id) is None for t in transitions)
 
 
 def test_immutable_document_conflict_rolls_back_preceding_transaction_writes(

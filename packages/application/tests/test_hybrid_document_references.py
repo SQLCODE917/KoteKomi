@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from kotekomi_application import (
     ExtractionStageTrace,
     HybridExtractionPreview,
     HybridPreviewStatus,
+    HybridReferencePreview,
     MentionInterpretation,
     MentionProposal,
     ReferenceKind,
@@ -38,9 +40,23 @@ from kotekomi_application import (
     paragraph_source_segments,
     reconcile_mention_boundaries,
 )
+from kotekomi_application.context_planning import SourceSegment
+from kotekomi_application.event_entity_connections import (
+    EventEntityCandidateGapReason,
+    select_event_entity_mentions,
+)
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityReason,
+    EntityGroundingEligibilityStatus,
+    HybridEntityGroundingStatus,
+    build_hybrid_entity_grounding_preview_record,
+    evaluate_entity_grounding_eligibility,
+)
+from kotekomi_application.hybrid_event_semantics import build_source_grounded_event_draft
 from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
+    _observation_key,  # pyright: ignore[reportPrivateUsage]
     build_mention_interpretation,
     fuse_mention_observations,
     observation_from_proposal,
@@ -52,10 +68,17 @@ from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateValidation,
     SemanticReferenceCandidateVerdict,
 )
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_token_windows import (
+    ProjectedSourceRole,
+    RoleReferenceBinding,
+    bind_role_references,
+)
 from kotekomi_domain import (
     DocumentNode,
     DocumentRepresentation,
     DocumentRepresentationBundle,
+    EvidenceTarget,
     ModelRunStatus,
     ParseQualityReport,
     RepresentationAnalyzability,
@@ -308,6 +331,189 @@ def test_validated_semantic_reference_becomes_a_source_bound_hp2_decision() -> N
     assert decision.semantic_reference_decision_id == preview.semantic_reference_decisions[0].id
     assert [item.text for item in preview.semantic_antecedent_spans] == ["Trump"]
     assert preview.coreference_observations[0].clusters[0][0].text == "Trump"
+
+
+@pytest.mark.parametrize(
+    ("nominal_kind", "known_recurrence"),
+    [
+        (ContextualKind.OTHER, False),
+        (ContextualKind.ORGANIZATION, False),
+        (ContextualKind.ORGANIZATION, True),
+    ],
+)
+def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity(
+    nominal_kind: ContextualKind,
+    known_recurrence: bool,
+) -> None:
+    target = "March Timetable" if known_recurrence else "March timetable"
+    expanded = "The " + target
+    text = (
+        (f"{target} issued a report. " if known_recurrence else "")
+        + "In March 2024, the council issued a revised timetable. "
+        + f"{expanded} remains provisional."
+    )
+    date, antecedent = "In March 2024", "a revised timetable"
+    target_occurrence = (target, int(known_recurrence))
+
+    def span(value: str) -> tuple[int, int]:
+        start = text.index(value)
+        return start, start + len(value)
+
+    bundle = _bundle((text,))
+    parent = _parent_preview(
+        bundle,
+        paragraph_index=0,
+        candidate_texts=((target, date, target_occurrence) if known_recurrence else (date, target)),
+        nominal_anaphors=(target_occurrence,),
+        nominal_kind=nominal_kind,
+    )
+    preview = build_hybrid_reference_preview(
+        parent_preview=parent,
+        parent_preview_sha256=hybrid_extraction_preview_sha256(parent),
+        bundle=bundle,
+        coreference_proposer=_CoreferenceProposer(((span(antecedent), span(expanded)),)),
+        coreference_tokenizer=_Tokenizer(),
+        semantic_reference_challenger=_Challenger(antecedent),
+    )
+    (decision,) = preview.reference_decisions
+    (prior,) = preview.semantic_antecedent_spans
+    assert preview.policy_id == "hybrid_document_reference_v6"
+    assert decision.status is ReferenceStatus.RESOLVED
+    assert decision.antecedent_span_ids == (prior.id,)
+    assert preview.source_only_reference_candidate_ids() == {decision.candidate_id}
+    local_start, local_end = span(antecedent)
+    paragraph_start = _paragraphs(bundle)[0].start_char
+    assert prior.text == antecedent
+    assert (prior.start_char, prior.end_char) == (
+        paragraph_start + local_start,
+        paragraph_start + local_end,
+    )
+    assert bundle.text_views[0].text[prior.start_char : prior.end_char] == antecedent
+    (observation,) = preview.coreference_observations
+    (source_span,) = [x for x in observation.antecedent_candidates if x.source_candidate_id is None]
+    assert source_span.span.text == antecedent
+    assert source_span.specialist_target_span_id is not None
+    assert not any(x.text == antecedent for x in parent.candidates)
+    encoded = canonical_hybrid_reference_preview_bytes(preview)
+    assert hybrid_reference_preview_from_bytes(encoded) == preview
+    eligibility = evaluate_entity_grounding_eligibility(parent, preview)
+    target_id = decision.candidate_id
+    assert {item.candidate_id for item in eligibility} == {item.id for item in parent.candidates}
+    target_eligibility = next(item for item in eligibility if item.candidate_id == target_id)
+    assert target_eligibility.status is EntityGroundingEligibilityStatus.INELIGIBLE
+    assert target_eligibility.reason is EntityGroundingEligibilityReason.ANAPHORIC
+    # Even a misleading upstream named kind cannot turn an exact source-only
+    # antecedent into a named Event participant. Use the current HP6 selector.
+    candidate = next(item for item in parent.candidates if item.id == target_id)
+    segment = next(
+        item
+        for item in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
+        if hybrid_source_segment_id(bundle.representation.id, _paragraphs(bundle)[0].id, item)
+        == candidate.source_segment_id
+    )
+    if known_recurrence:
+        assert any(item.text == target and item.id != candidate.id for item in parent.candidates)
+    grounding = build_hybrid_entity_grounding_preview_record(
+        parent_preview_id=preview.id,
+        parent_preview_sha256=hashlib.sha256(encoded).hexdigest(),
+        mention_preview_id=parent.id,
+        mention_preview_sha256=hybrid_extraction_preview_sha256(parent),
+        representation_id=bundle.representation.id,
+        eligibility=eligibility,
+        terminal_status=HybridEntityGroundingStatus.PARTIAL.value,
+        link_evidence=(),
+        extraction_task_ids=(),
+        model_run_ids=(),
+        traces=(),
+        diagnostics=(),
+    )
+    event = build_source_grounded_event_draft(
+        event_subject_id="esd_" + "1" * 24,
+        trigger_id="etd_" + "2" * 24,
+        source_segment_id=candidate.source_segment_id,
+        source_text_sha256=candidate.source_text_sha256,
+        expression_text=f"{target} remains",
+        head_text="remains",
+        head_evidence_target_id="etg_" + "1" * 24,
+        expression_evidence_target_id="etg_" + "2" * 24,
+        support_evidence_target_id="etg_" + "3" * 24,
+    )
+    selection = select_event_entity_mentions(
+        source_text=segment.exact_text,
+        event=event,
+        mention_preview=parent,
+        reference_preview=preview,
+        grounding_preview=grounding,
+    )
+    assert all(item.source_span.mention_candidate_id != target_id for item in selection.mentions)
+    assert any(
+        item.mention_candidate_id == target_id
+        and item.reason is EventEntityCandidateGapReason.REFERENCE_ANTECEDENT_MISSING
+        for item in selection.gaps
+    )
+
+    # Role label and original source occurrence carry the exact same HP2 decision,
+    # even when the source-only binding cannot provide a named identity.
+    node = _paragraphs(bundle)[0]
+    view = bundle.text_views[0]
+    support = EvidenceTarget(
+        id="etg_" + "6" * 24,
+        source_id="src_fixture",
+        document_id=bundle.representation.document_id,
+        representation_id=bundle.representation.id,
+        text_view_id=view.id,
+        text_view_digest=view.content_digest,
+        start_char=node.start_char + segment.start_char,
+        end_char=node.start_char + segment.end_char,
+        exact_text=segment.exact_text,
+        normalization_policy=view.normalization_policy,
+        node_ids=(node.id,),
+        created_at=NOW,
+    )
+    role = ProjectedSourceRole(
+        label="ARG1",
+        source_range=SourceRange(start=candidate.start, end=candidate.end, text=candidate.text),
+        token_ids=("t1", "t2"),
+        sentence_id="s1",
+        source_text_sha256=candidate.source_text_sha256,
+    )
+
+    def bind(
+        role: ProjectedSourceRole,
+        target: EvidenceTarget = support,
+        parent_preview: HybridReferencePreview = preview,
+    ) -> RoleReferenceBinding:
+        return bind_role_references(
+            role,
+            target,
+            parent_preview,
+            support_target_id=support.id,
+            reference_preview_id=preview.id,
+        )
+
+    bound = bind(role)
+    assert bound.role is role and bound.support_target_id == support.id
+    assert bound.decisions == (decision,)
+    assert bound.decisions[0] is decision
+    assert decision.candidate_id in preview.source_only_reference_candidate_ids()
+    unrelated = replace(role, source_range=SourceRange(start=0, end=3, text=segment.exact_text[:3]))
+    assert not bind(unrelated).decisions
+    partial = replace(
+        role,
+        source_range=SourceRange(
+            start=candidate.start, end=candidate.end - 1, text=candidate.text[:-1]
+        ),
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        bind(partial)
+    with pytest.raises(ValueError, match="retained support"):
+        bind(replace(role, source_text_sha256="0" * 64))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, support.model_copy(update={"representation_id": "rep_foreign"}))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, support.model_copy(update={"id": "etg_" + "7" * 24}))
+    with pytest.raises(ValueError, match="retained support"):
+        bind(role, parent_preview=preview.model_copy(update={"id": "hrp_" + "7" * 24}))
 
 
 def test_contrastively_confirmed_specialist_becomes_a_resolved_hp2_decision() -> None:
@@ -651,19 +857,24 @@ def _parent_preview(
     bundle: DocumentRepresentationBundle,
     *,
     paragraph_index: int,
-    candidate_texts: tuple[str, ...],
+    candidate_texts: tuple[str | tuple[str, int], ...],
+    nominal_anaphors: tuple[str | tuple[str, int], ...] = (),
+    nominal_kind: ContextualKind = ContextualKind.OTHER,
 ) -> HybridExtractionPreview:
     node = _paragraphs(bundle)[paragraph_index]
     view = bundle.text_views[0]
     paragraph = view.text[node.start_char : node.end_char]
     segments = paragraph_source_segments(paragraph, PARAGRAPH_SEGMENT_V2)
-    located = tuple(
-        (
-            text,
-            next(item for item in segments if text in item.exact_text),
-        )
-        for text in candidate_texts
-    )
+
+    def locate(spec: str | tuple[str, int]) -> tuple[str, SourceSegment]:
+        text, index = (spec, 0) if isinstance(spec, str) else spec
+        return text, tuple(item for item in segments if text in item.exact_text)[index]
+
+    located = tuple(locate(spec) for spec in candidate_texts)
+    nominal_occurrences = {
+        (text, hybrid_source_segment_id(bundle.representation.id, node.id, segment))
+        for text, segment in map(locate, nominal_anaphors)
+    }
     source_segments = {
         hybrid_source_segment_id(bundle.representation.id, node.id, segment): segment.exact_text
         for _, segment in located
@@ -770,11 +981,20 @@ def _parent_preview(
                 draft=MentionInterpretationDraft(
                     referentiality=(
                         Referentiality.ANAPHORIC
-                        if candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
+                        or candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
                         else Referentiality.SPECIFIC_ENTITY
                     ),
-                    contextual_kind=ContextualKind.ORGANIZATION,
-                    discourse_role=DiscourseRole.ACTOR,
+                    contextual_kind=(
+                        nominal_kind
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
+                        else ContextualKind.ORGANIZATION
+                    ),
+                    discourse_role=(
+                        DiscourseRole.OBJECT
+                        if (candidate.text, candidate.source_segment_id) in nominal_occurrences
+                        else DiscourseRole.ACTOR
+                    ),
                     support_segment_label="s1",
                 ),
                 candidate=candidate,
@@ -788,7 +1008,7 @@ def _parent_preview(
         paragraph_node_id=node.id,
         context_manifest_id="ctx_reference_fixture",
         ontology_card_sha256="a" * 64,
-        observations=observations,
+        observations=tuple(sorted(observations, key=_observation_key)),
         candidates=candidates,
         boundary_decisions=boundary_decisions,
         interpretations=tuple(interpretations),

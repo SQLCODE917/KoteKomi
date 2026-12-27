@@ -303,25 +303,23 @@ class EventEntityLinguisticEvidence(BaseModel):
 
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:
-        token_ids = tuple(item.token_id for item in self.tokens)
-        if token_ids != tuple(f"t{ordinal}" for ordinal in range(1, len(token_ids) + 1)):
-            raise ValueError("Event entity linguistic tokens must be complete and ordered.")
-        token_id_set = set(token_ids)
-        if any(
-            item.head_token_id is not None and item.head_token_id not in token_id_set
-            for item in self.tokens
-        ):
-            raise ValueError("Event entity linguistic token references an unavailable head.")
-        if any(
-            item.head_token_id is not None
-            and next(
-                token for token in self.tokens if token.token_id == item.head_token_id
-            ).sentence_id
-            != item.sentence_id
-            for item in self.tokens
-        ):
-            raise ValueError("Event entity linguistic dependency crosses a sentence boundary.")
+        validate_event_entity_linguistic_tokens(self.tokens)
         return self
+
+
+def validate_event_entity_linguistic_tokens(tokens: tuple[EventEntityLinguisticToken, ...]) -> None:
+    """Own the retained token IDs and same-sentence dependency contract."""
+    token_ids = tuple(item.token_id for item in tokens)
+    if token_ids != tuple(f"t{ordinal}" for ordinal in range(1, len(token_ids) + 1)):
+        raise ValueError("Event entity linguistic tokens must be complete and ordered.")
+    by_id = {item.token_id: item for item in tokens}
+    if any(item.head_token_id is not None and item.head_token_id not in by_id for item in tokens):
+        raise ValueError("Event entity linguistic token references an unavailable head.")
+    if any(
+        item.head_token_id is not None and by_id[item.head_token_id].sentence_id != item.sentence_id
+        for item in tokens
+    ):
+        raise ValueError("Event entity linguistic dependency crosses a sentence boundary.")
 
 
 class EventEntityMentionInput(BaseModel):
@@ -1284,6 +1282,7 @@ def select_event_entity_mentions(
     ambiguous.difference_update(monotonic_specialist_candidates)
     link_evidence = {item.candidate_id: item for item in grounding_preview.link_evidence}
     antecedents = _reference_spans(reference_preview)
+    source_only_references = reference_preview.source_only_reference_candidate_ids()
     known_denotations = _known_entity_denotations(mention_preview, grounding_preview)
     mentions: list[EventEntityMentionInput] = []
     denotation_decisions: list[EventEntityDenotationDecision] = []
@@ -1325,6 +1324,17 @@ def select_event_entity_mentions(
                 dependencies=gap_dependencies,
                 candidate=candidate,
                 reason=EventEntityCandidateGapReason.REFERENCE_UNRESOLVED,
+                reference=reference,
+                event=event,
+                source_text=source_text,
+            )
+            continue
+        if candidate.id in source_only_references:
+            _record_dependent_gap(
+                gaps=gaps,
+                dependencies=gap_dependencies,
+                candidate=candidate,
+                reason=EventEntityCandidateGapReason.REFERENCE_ANTECEDENT_MISSING,
                 reference=reference,
                 event=event,
                 source_text=source_text,
@@ -1455,7 +1465,8 @@ def select_event_entity_mentions(
         mention_preview=mention_preview,
         reference_preview=reference_preview,
         grounding_preview=grounding_preview,
-        existing_candidate_ids={item.source_span.mention_candidate_id for item in mentions},
+        excluded_candidate_ids={item.source_span.mention_candidate_id for item in mentions}
+        | source_only_references,
     )
     mentions.extend(rescued_mentions)
     denotation_decisions.extend(rescued_decisions)
@@ -1797,7 +1808,7 @@ def _coreference_name_rescues(
     mention_preview: HybridExtractionPreview,
     reference_preview: HybridReferencePreview,
     grounding_preview: HybridEntityGroundingPreview,
-    existing_candidate_ids: set[str],
+    excluded_candidate_ids: set[str],
 ) -> tuple[list[EventEntityMentionInput], list[EventEntityDenotationDecision]]:
     known = _known_entity_denotations(mention_preview, grounding_preview)
     if not known:
@@ -1852,7 +1863,7 @@ def _coreference_name_rescues(
             str(end),
             text,
         )
-        if mention_candidate_id in existing_candidate_ids:
+        if mention_candidate_id in excluded_candidate_ids:
             continue
         source_evidence_ids = tuple(
             sorted(
@@ -1888,7 +1899,7 @@ def _coreference_name_rescues(
             )
         )
         rescued_decisions.append(denotation)
-        existing_candidate_ids.add(mention_candidate_id)
+        excluded_candidate_ids.add(mention_candidate_id)
     return rescued_mentions, rescued_decisions
 
 

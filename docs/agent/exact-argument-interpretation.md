@@ -28,6 +28,19 @@ Add a rule only from captured, approved Source evidence. Require the narrow
 dependency shape, source-exact contiguous ranges, and explicit negative or
 near-miss coverage. Keep unsupported shapes on the general held route.
 
+HP-2 retains an exact specialist-owned prior Source span separately from an
+upstream MentionCandidate. A unique determiner-bounded cluster span must align
+with the exact target suffix and lexical head before bounded semantic reference
+validation. Ambiguous, unsupported or declined evidence holds. A resolved
+source-only antecedent is not named-entity authority for HP-3 or Event identity.
+
+`source_token_windows.py` projects a specialist's pretokenized role intervals
+against the original validated linguistic token IDs and Source characters.
+Require exact token echo and pinned support/HP-2 identities when carrying a
+role's existing reference decisions. A parser sentence window is geometry,
+not complete semantic scope: keep the entire Source and trace, and leave
+current admission, attribution, qualification and publication gates unchanged.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in

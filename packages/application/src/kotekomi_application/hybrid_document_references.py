@@ -51,7 +51,7 @@ from kotekomi_application.semantic_references import (
     resolve_semantic_reference,
 )
 
-HYBRID_REFERENCE_POLICY_ID = "hybrid_document_reference_v5"
+HYBRID_REFERENCE_POLICY_ID = "hybrid_document_reference_v6"
 ALIAS_DECLARATION_RULE_ID = "exact_parenthetical_initialism_v1"
 
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
@@ -247,7 +247,9 @@ class HybridReferencePreview(BaseModel):
     parent_preview_id: Annotated[str, Field(pattern=r"^hxp_[a-f0-9]{24}$")]
     parent_preview_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     representation_id: Annotated[str, Field(min_length=1)]
-    policy_id: Literal["hybrid_document_reference_v5"] = HYBRID_REFERENCE_POLICY_ID
+    policy_id: Literal["hybrid_document_reference_v5", "hybrid_document_reference_v6"] = (
+        HYBRID_REFERENCE_POLICY_ID
+    )
     alias_declarations: tuple[AliasDeclaration, ...] = ()
     reference_decisions: tuple[ReferenceDecision, ...] = ()
     semantic_antecedent_spans: tuple[ReferenceSpan, ...] = ()
@@ -262,6 +264,32 @@ class HybridReferencePreview(BaseModel):
         spans = {item.expanded_span.id: item.expanded_span for item in self.alias_declarations}
         spans.update({span.id: span for span in self.semantic_antecedent_spans})
         return spans
+
+    def source_only_reference_candidate_ids(self) -> frozenset[str]:
+        """Resolved HP2 source spans without upstream named-mention authority."""
+        if not self.semantic_reference_decisions:
+            return frozenset()
+        source_only = {
+            (observation.id, antecedent.span.id)
+            for observation in self.coreference_observations
+            for antecedent in observation.antecedent_candidates
+            if antecedent.source_candidate_id is None
+        }
+        source_decisions = {
+            decision.id
+            for decision in self.semantic_reference_decisions
+            if decision.status is SemanticReferenceStatus.RESOLVED
+            and any(
+                (decision.observation_id, span_id) in source_only
+                for span_id in decision.antecedent_span_ids
+            )
+        }
+        return frozenset(
+            decision.candidate_id
+            for decision in self.reference_decisions
+            if decision.status is ReferenceStatus.RESOLVED
+            and decision.semantic_reference_decision_id in source_decisions
+        )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
@@ -547,6 +575,7 @@ def build_hybrid_reference_preview(
         parent_preview_id=parent_preview.id,
         parent_preview_sha256=parent_preview_sha256,
         representation_id=bundle.representation.id,
+        policy_id=HYBRID_REFERENCE_POLICY_ID,
         alias_declarations=declarations,
         reference_decisions=tuple(sorted(decisions, key=_decision_key)),
         semantic_antecedent_spans=tuple(
@@ -835,7 +864,7 @@ def build_hybrid_reference_preview_record(**values: object) -> HybridReferencePr
     """Construct one strictly validated HybridReferencePreview DTO."""
     payload = dict(values)
     payload.setdefault("schema_version", "hybrid_reference_preview_v4")
-    payload.setdefault("policy_id", HYBRID_REFERENCE_POLICY_ID)
+    payload.setdefault("policy_id", "hybrid_document_reference_v5")
     payload.setdefault("terminal_status", "complete")
     payload.setdefault("diagnostics", ())
     payload.setdefault("semantic_antecedent_spans", ())
