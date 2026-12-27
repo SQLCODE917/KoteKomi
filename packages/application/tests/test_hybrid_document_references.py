@@ -39,6 +39,14 @@ from kotekomi_application import (
     reconcile_mention_boundaries,
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.hybrid_entity_grounding import (
+    EntityGroundingEligibilityReason,
+    EntityGroundingEligibilityStatus,
+    evaluate_entity_grounding_eligibility,
+)
+from kotekomi_application.hybrid_event_semantics_preview import (
+    _reference_source_mention,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretationDraft,
     build_mention_interpretation,
@@ -308,6 +316,69 @@ def test_validated_semantic_reference_becomes_a_source_bound_hp2_decision() -> N
     assert decision.semantic_reference_decision_id == preview.semantic_reference_decisions[0].id
     assert [item.text for item in preview.semantic_antecedent_spans] == ["Trump"]
     assert preview.coreference_observations[0].clusters[0][0].text == "Trump"
+
+
+def test_specialist_nominal_antecedent_is_source_evidence_not_a_new_entity() -> None:
+    text = (
+        "In March 2024, the council issued a revised timetable. "
+        "The March timetable remains provisional."
+    )
+    date, target, expanded, antecedent = (
+        "In March 2024",
+        "March timetable",
+        "The March timetable",
+        "a revised timetable",
+    )
+
+    def span(value: str) -> tuple[int, int]:
+        start = text.index(value)
+        return start, start + len(value)
+
+    bundle = _bundle((text,))
+    parent = _parent_preview(
+        bundle, paragraph_index=0, candidate_texts=(date, target), nominal_anaphors=(target,)
+    )
+    preview = build_hybrid_reference_preview(
+        parent_preview=parent,
+        parent_preview_sha256=hybrid_extraction_preview_sha256(parent),
+        bundle=bundle,
+        coreference_proposer=_CoreferenceProposer(((span(antecedent), span(expanded)),)),
+        coreference_tokenizer=_Tokenizer(),
+        semantic_reference_challenger=_Challenger(antecedent),
+    )
+    (decision,) = preview.reference_decisions
+    (prior,) = preview.semantic_antecedent_spans
+    assert decision.status is ReferenceStatus.RESOLVED
+    assert decision.antecedent_span_ids == (prior.id,)
+    local_start, local_end = span(antecedent)
+    paragraph_start = _paragraphs(bundle)[0].start_char
+    assert prior.text == antecedent
+    assert (prior.start_char, prior.end_char) == (
+        paragraph_start + local_start,
+        paragraph_start + local_end,
+    )
+    assert bundle.text_views[0].text[prior.start_char : prior.end_char] == antecedent
+    (observation,) = preview.coreference_observations
+    (source_span,) = [x for x in observation.antecedent_candidates if x.source_candidate_id is None]
+    assert source_span.span.text == antecedent
+    assert source_span.specialist_target_span_id is not None
+    assert not any(x.text == antecedent for x in parent.candidates)
+    # HP6 may follow only a genuine HP1 mention into its named-identity
+    # checks; a resolved source-only reference cannot donate an Actor ID.
+    mentions = {x.id: x for x in parent.candidates}
+    assert _reference_source_mention(source_span, mentions) is None
+    upstream = next(
+        x for x in observation.antecedent_candidates if x.source_candidate_id is not None
+    )
+    assert _reference_source_mention(upstream, mentions) in parent.candidates
+    encoded = canonical_hybrid_reference_preview_bytes(preview)
+    assert hybrid_reference_preview_from_bytes(encoded) == preview
+    eligibility = evaluate_entity_grounding_eligibility(parent, preview)
+    target_id = decision.candidate_id
+    assert {item.candidate_id for item in eligibility} == {item.id for item in parent.candidates}
+    target_eligibility = next(item for item in eligibility if item.candidate_id == target_id)
+    assert target_eligibility.status is EntityGroundingEligibilityStatus.INELIGIBLE
+    assert target_eligibility.reason is EntityGroundingEligibilityReason.ANAPHORIC
 
 
 def test_contrastively_confirmed_specialist_becomes_a_resolved_hp2_decision() -> None:
@@ -652,6 +723,7 @@ def _parent_preview(
     *,
     paragraph_index: int,
     candidate_texts: tuple[str, ...],
+    nominal_anaphors: tuple[str, ...] = (),
 ) -> HybridExtractionPreview:
     node = _paragraphs(bundle)[paragraph_index]
     view = bundle.text_views[0]
@@ -770,11 +842,20 @@ def _parent_preview(
                 draft=MentionInterpretationDraft(
                     referentiality=(
                         Referentiality.ANAPHORIC
-                        if candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
+                        if candidate.text in nominal_anaphors
+                        or candidate.text.casefold() in {"him", "his", "it", "its", "the institute"}
                         else Referentiality.SPECIFIC_ENTITY
                     ),
-                    contextual_kind=ContextualKind.ORGANIZATION,
-                    discourse_role=DiscourseRole.ACTOR,
+                    contextual_kind=(
+                        ContextualKind.OTHER
+                        if candidate.text in nominal_anaphors
+                        else ContextualKind.ORGANIZATION
+                    ),
+                    discourse_role=(
+                        DiscourseRole.OBJECT
+                        if candidate.text in nominal_anaphors
+                        else DiscourseRole.ACTOR
+                    ),
                     support_segment_label="s1",
                 ),
                 candidate=candidate,

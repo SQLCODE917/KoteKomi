@@ -22,6 +22,10 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.document_proposal_replay import (
+    DocumentReplayLedger,
+    plan_document_replay_supersessions,
+)
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -650,11 +654,15 @@ def publish_reconciled_document_proposal_plan(
     return digest, stored.object.relative_path
 
 
+class DocumentProposalPublicationLedger(HybridProposalLedger, DocumentReplayLedger, Protocol):
+    """The existing atomic publication port plus indexed prior-document lookup."""
+
+
 def submit_reconciled_document_proposal_plan(
     plan: ReconciledDocumentProposalPlan,
     *,
     submitted_at: datetime,
-    ledger: HybridProposalLedger,
+    ledger: DocumentProposalPublicationLedger,
 ) -> str:
     return submit_planned_proposal_batch(
         proposed_changes=plan.proposed_changes,
@@ -664,19 +672,29 @@ def submit_reconciled_document_proposal_plan(
         submitted_at=submitted_at,
         ledger=ledger,
         error_label="HP-9",
+        supersession_policy=lambda changes: plan_document_replay_supersessions(
+            changes,
+            ledger,
+            now=submitted_at,
+            activity_type=DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
+            activity_agent=HYBRID_PROPOSAL_AGENT,
+        ),
     )
 
 
-def validate_reconciled_standing_fact_classification(
+def validate_reconciled_standing_fact_parent(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
-) -> None:
-    """Reopen the actual published HP9 batch and its source-qualified implicit claim."""
+    *,
+    source_owned: bool,
+    error: str,
+) -> PlannedProposedChange:
+    """Reopen the actual HP9 batch and return its exact qualified HP10 parent claim."""
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            draft.implicit_classification is not None
+            draft.source_owned == source_owned
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED
@@ -686,13 +704,7 @@ def validate_reconciled_standing_fact_classification(
             for draft in plan.drafts
         )
 
-    _validate_reconciled_assertion_parent(
-        proposal,
-        ledger,
-        archive,
-        eligible,
-        error="The implicit classification differs from its published exact Standing Fact binding.",
-    )
+    return _validate_reconciled_assertion_parent(proposal, ledger, archive, eligible, error=error)
 
 
 def validate_reconciled_direct_event_assertion(
@@ -757,7 +769,7 @@ def _validate_reconciled_assertion_parent(
     eligible: Callable[[ParagraphProposalPlan, PlannedProposedChange], bool],
     *,
     error: str,
-) -> None:
+) -> PlannedProposedChange:
     reconciliation = proposal.proposed_json.get("identity_reconciliation")
     if not isinstance(reconciliation, dict):
         raise ValueError(error)
@@ -807,6 +819,7 @@ def _validate_reconciled_assertion_parent(
         or matches[0].document_id != proposal.document_id
     ):
         raise ValueError(error)
+    return parents[0]
 
 
 def load_document_entity_reconciliation_preview(

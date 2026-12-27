@@ -28,7 +28,11 @@ Gate the credentialed step on the successful no-key preflight.
 ## Start, wait and recover
 
 1. Choose a bounded deadline and define success before starting.
-   Use the existing command or workflow and a fresh output location for local checks.
+   Use the existing command or workflow and a fresh disposable output location for local checks.
+   Pin the applicable checkout, Source, retained receipts and candidate census, runtime/model,
+   call or spend cap and destination from the current evidence, not a previous run's filenames.
+   For local full-suite shards, use the [Check Plan](../CHECK_PLAN.md) command
+   `./scripts/verify.sh shard <name>`.
    Before the first expensive offline suite, preflight the pinned dependencies and model assets its scope requires.
    Include the declared Docling layout or TableFormer assets only when the suite exercises them.
    Docling requests the complete snapshot for each model it opens.
@@ -37,8 +41,11 @@ Gate the credentialed step on the successful no-key preflight.
    If an input is missing, record the environment blocker, provision the approved pinned input and rerun the same scope.
    Split local checks that accumulate large fixtures into serial groups with separate scratch directories.
    Compare collected pytest node IDs so the groups cover the original selection exactly once.
-2. Start once. Retain the exact tested SHA, environment profile, command or workflow, and outcome.
-   Report failures and skips separately with their reasons. Keep JUnit output if the runner emits it.
+2. Start once. Retain the exact tested SHA, environment profile, actual runner arguments,
+   configuration and resolved tool paths, and outcome.
+   Preserve and correct a proven zero-send/no-start preflight failure; that is not an inference retry.
+   Treat an uncertain launch under step 5. Report failures and skips separately with their reasons.
+   Missing optional measurements are unmeasured, not zero. Keep JUnit output if the runner emits it.
    Record the run identifier for jobs that provide one.
    Use ordinary logs outside the checkout or the GitHub run link.
    Preserve raw logs and test results outside each group's scratch directory before reclaiming its disposable state.

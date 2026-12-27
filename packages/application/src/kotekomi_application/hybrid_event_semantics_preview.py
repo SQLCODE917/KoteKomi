@@ -164,15 +164,23 @@ from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     DirectSourceEvent,
+    EventReferenceRole,
     NaturalLanguageInferenceInput,
     NaturalLanguageInferencePort,
     NliObservation,
     PropositionDecision,
     PropositionDisposition,
     PropositionKind,
+    ResolvedEventReference,
     build_complete_proposition,
     build_nli_observation,
     build_proposition_decision,
+    render_bound_event_proposition,
+)
+from kotekomi_application.semantic_references import (
+    CoreferenceAntecedentCandidate,
+    SemanticReferenceReason,
+    SemanticReferenceStatus,
 )
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
@@ -185,6 +193,7 @@ from kotekomi_application.source_name_admission import (
     interpreted_source_mentions,
 )
 from kotekomi_application.source_occurrences import SourceOccurrence
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
     BoundedExtractionOutcome,
@@ -270,6 +279,15 @@ class _SourceContext:
     segments: dict[str, _SegmentContext]
     source_id: str
     document_id: str
+
+
+@dataclass(frozen=True)
+class _DirectCandidate:
+    bound: DirectSourceEvent
+    subject_candidate_id: str
+    linguistic_trace_id: str
+    resolved_references: tuple[ResolvedEventReference, ...] = ()
+    reference_support: SourceSegment | None = None
 
 
 @dataclass(frozen=True)
@@ -438,12 +456,28 @@ def run_hybrid_event_semantics_preview(
                 direct = _direct_source_candidate(context, source_event, trigger, segment)
                 if direct is None:
                     continue
-                bound, candidate_id, linguistic_trace_id = direct
+                bound = direct.bound
+                support_segment = segment
+                if direct.reference_support is not None:
+                    target, attempt = _direct_reference_evidence(direct, context, ledger)
+                    support_segment = _SegmentContext(
+                        direct.reference_support,
+                        hybrid_source_segment_id(
+                            context.parent.representation_id,
+                            context.parent.paragraph_node_id,
+                            direct.reference_support,
+                        ),
+                        target,
+                        attempt,
+                    )
+                    evidence_targets[target.id] = target
+                    evidence_attempts[attempt.id] = attempt
+                    _persist_evidence_records((target,), (attempt,), ledger)
                 proposition = build_complete_proposition(
                     kind=PropositionKind.EVENT,
                     subject_record_id=source_event.id,
-                    text=bound.statement.text,
-                    evidence_target_id=segment.support_target.id,
+                    text=render_bound_event_proposition(bound, direct.resolved_references),
+                    evidence_target_id=support_segment.support_target.id,
                 )
                 unit = create_analysis_unit_from_source_segment(
                     SourceSegmentAnalysisUnitInput(
@@ -472,7 +506,7 @@ def run_hybrid_event_semantics_preview(
                 task_input, outcome = _execute_source_support(
                     statement=proposition,
                     context=context,
-                    segment=segment,
+                    segment=support_segment,
                     manifest=support_manifest,
                     command=command,
                     ledger=ledger,
@@ -496,13 +530,13 @@ def run_hybrid_event_semantics_preview(
                 )
                 observation, decision, error = _challenge_proposition(
                     proposition,
-                    segment.support_target.exact_text,
+                    support_segment.support_target.exact_text,
                     judgment,
                     nli_runtime,
                 )
                 support_trace = _support_trace(
                     statement=proposition,
-                    segment=segment,
+                    segment=support_segment,
                     task_input=task_input,
                     prompt_bytes=support_prompt_bytes,
                     schema=support_schema,
@@ -516,8 +550,8 @@ def run_hybrid_event_semantics_preview(
                 traces.append(
                     _nli_trace(
                         proposition=proposition,
-                        premise=segment.support_target.exact_text,
-                        source_segment_id=segment.segment_id,
+                        premise=support_segment.support_target.exact_text,
+                        source_segment_id=support_segment.segment_id,
                         observation=observation,
                         decision=decision,
                         error=error,
@@ -527,8 +561,8 @@ def run_hybrid_event_semantics_preview(
                 direct_assessments.append(
                     DirectEventAssessment(
                         source_grounded_event_id=source_event.id,
-                        subject_candidate_id=candidate_id,
-                        linguistic_trace_id=linguistic_trace_id,
+                        subject_candidate_id=direct.subject_candidate_id,
+                        linguistic_trace_id=direct.linguistic_trace_id,
                         source_text_sha256=source_event.source_text_sha256,
                         bound=bound,
                         proposition=proposition,
@@ -537,6 +571,14 @@ def run_hybrid_event_semantics_preview(
                         support_judgment=judgment,
                         nli_observation=observation,
                         decision=decision,
+                        resolved_references=direct.resolved_references,
+                        reference_premise_sha256=(
+                            hashlib.sha256(
+                                support_segment.support_target.exact_text.encode()
+                            ).hexdigest()
+                            if direct.resolved_references
+                            else None
+                        ),
                     )
                 )
         if context.parent.terminal_status is HybridEventTriggerStatus.PARTIAL:
@@ -1337,16 +1379,42 @@ def load_hybrid_event_semantics_with_trigger(
             parent.traces,
         )
     source_events_by_id = {item.id: item for item in preview.source_grounded_events}
+    reference_context: _SourceContext | None = None
     for assessment in preview.direct_assessments:
         source_event = source_events_by_id[assessment.source_grounded_event_id]
         trigger = trigger_by_id[source_event.trigger_id]
-        text = evidence_by_id[assessment.proposition.evidence_target_id].exact_text
+        text = evidence_by_id[source_event.mention.support_evidence_target_id].exact_text
         replayed = _replay_direct_arguments(source_event, trigger, text, parent.traces)
         if replayed != (assessment.bound, assessment.linguistic_trace_id):
             raise ValueError(
                 "Direct Event assessment differs from retained source argument evidence."
             )
         target = evidence_by_id[assessment.proposition.evidence_target_id]
+        if assessment.resolved_references:
+            if reference_context is None:
+                reference_context = _load_context(parent.id, ledger, archive)
+            direct = _direct_source_candidate(
+                reference_context,
+                source_event,
+                trigger,
+                reference_context.segments[trigger.source_segment_id],
+            )
+            if (
+                direct is None
+                or direct.resolved_references != assessment.resolved_references
+                or direct.subject_candidate_id != assessment.subject_candidate_id
+                or direct.reference_support is None
+            ):
+                raise ValueError("Direct Event reference differs from retained semantic evidence.")
+            exact_target, _ = _direct_reference_evidence(direct, reference_context, ledger)
+            if (
+                exact_target != target
+                or hashlib.sha256(target.exact_text.encode()).hexdigest()
+                != assessment.reference_premise_sha256
+            ):
+                raise ValueError(
+                    "Direct Event reference evidence does not match its exact pinned premise."
+                )
         attempt_id = hybrid_event_evidence_attempt_id(target.id)
         attempt = ledger.get_evidence_validation_attempt(attempt_id)
         if (
@@ -1355,7 +1423,7 @@ def load_hybrid_event_semantics_with_trigger(
             or not verify_evidence_target(target, attempt, ledger).valid
         ):
             raise ValueError("Direct Event requires its exact HP-6 evidence validation attempt.")
-        _verify_direct_support_execution(assessment, text, preview, ledger, archive)
+        _verify_direct_support_execution(assessment, target.exact_text, preview, ledger, archive)
     return preview, parent
 
 
@@ -1417,6 +1485,8 @@ def _verify_direct_support_execution(
         or support[0].output.get("raw_output_sha256") != run.output_digest
         or support[0].output.get("support_judgment") != judgment.model_dump(mode="json")
         or nli[0].parent_trace_ids != (support[0].id,)
+        or nli[0].input.get("premise") != text
+        or nli[0].input.get("hypothesis") != proposition.text
         or nli[0].output.get("decision") != assessment.decision.model_dump(mode="json")
         or assessment.nli_observation is None
         or nli[0].output.get("observation") != assessment.nli_observation.model_dump(mode="json")
@@ -1426,13 +1496,17 @@ def _verify_direct_support_execution(
 
 def _load_context(
     parent_id: str,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
 ) -> _SourceContext:
     parent = load_hybrid_event_trigger_preview(parent_id, archive)
-    mentions = hybrid_extraction_preview_from_bytes(
-        archive.read_hybrid_extraction_preview(parent.mention_preview_id)
-    )
+    mention_payload = archive.read_hybrid_extraction_preview(parent.mention_preview_id)
+    mentions = hybrid_extraction_preview_from_bytes(mention_payload)
+    if (
+        mentions.id != parent.mention_preview_id
+        or hashlib.sha256(mention_payload).hexdigest() != parent.mention_preview_sha256
+    ):
+        raise ValueError("HP-6 mention evidence does not match HP-4 lineage.")
     reference_payload = archive.read_hybrid_reference_preview(parent.reference_preview_id)
     references = hybrid_reference_preview_from_bytes(reference_payload)
     if (
@@ -1655,7 +1729,7 @@ def _build_segment_evidence(
     segment: SourceSegment,
     segment_id: str,
     source_id: str,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
 ) -> tuple[EvidenceTarget, EvidenceValidationAttempt]:
     text_view = next(item for item in bundle.text_views if item.id == node.text_view_id)
     start = node.start_char + segment.start_char
@@ -2083,7 +2157,7 @@ def hybrid_event_evidence_attempt_id(target_id: str) -> str:
 
 def _validate_evidence_records(
     target: EvidenceTarget,
-    ledger: HybridEventSemanticsLedger,
+    ledger: EvidenceTargetReplayLedger,
     *,
     target_conflict: str,
     attempt_conflict: str,
@@ -2723,63 +2797,257 @@ def _challenge_proposition(
     )
 
 
-def _direct_source_candidate(
+def _named_source_candidate(
     context: _SourceContext,
-    source_event: SourceGroundedEventDraft,
-    trigger: EventTriggerDraft,
     segment: _SegmentContext,
-) -> tuple[DirectSourceEvent, str, str] | None:
-    if source_event.scope_prerequisite is not None:
-        return None
+    occurrence: SourceRange,
+) -> MentionCandidate | None:
     text = segment.support_target.exact_text
-    bound_and_trace = _replay_direct_arguments(source_event, trigger, text, context.parent.traces)
-    if bound_and_trace is None:
-        return None
-    bound, trace_id = bound_and_trace
-    if "\n" in bound.statement.text or "\r" in bound.statement.text:
-        return None
-    interpretations = {record.candidate_id: record for record in context.mentions.interpretations}
     selected = set(
         effective_mention_candidate_ids(
             context.mentions.boundary_decisions, context.mentions.boundary_adjudications
         )
     )
     matches = tuple(
-        candidate
-        for candidate in context.mentions.candidates
-        if candidate.id in selected
-        and candidate.source_segment_id == trigger.source_segment_id
-        and candidate.source_text_sha256 == source_event.source_text_sha256
-        and (candidate.start, candidate.end, candidate.text)
-        == (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
-        and (kind := interpretations.get(candidate.id)) is not None
-        and kind.contextual_kind
-        in {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
-        and kind.referentiality is Referentiality.SPECIFIC_ENTITY
+        c
+        for c in context.mentions.candidates
+        if c.id in selected
+        and c.source_segment_id == segment.segment_id
+        and c.source_text_sha256
+        == hashlib.sha256(segment.support_target.exact_text.encode()).hexdigest()
+        and (c.start, c.end, c.text) == (occurrence.start, occurrence.end, occurrence.text)
     )
     if len(matches) != 1:
         return None
     candidate = matches[0]
-    kind = interpretations[candidate.id].contextual_kind
-    named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
-    if set(candidate.type_hints) & named_kinds != {kind}:
-        return None
     names = tuple(
         item
         for item in interpreted_source_mentions(
             context.mentions.candidates, context.mentions.interpretations
         )
-        if item.source_segment_id == trigger.source_segment_id
+        if item.source_segment_id == segment.segment_id
     )
     named = next((item for item in names if item.candidate_id == candidate.id), None)
+    named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
     if (
         named is None
+        or named.contextual_kind not in named_kinds
+        or named.referentiality is not Referentiality.SPECIFIC_ENTITY
+        or set(candidate.type_hints) & named_kinds != {named.contextual_kind}
         or not evaluate_source_name_admission(
             source_text=text, candidate=named, mentions=names
         ).admitted
     ):
         return None
-    return bound, candidate.id, trace_id
+    return candidate
+
+
+def _direct_source_candidate(
+    context: _SourceContext,
+    source_event: SourceGroundedEventDraft,
+    trigger: EventTriggerDraft,
+    segment: _SegmentContext,
+) -> _DirectCandidate | None:
+    if source_event.scope_prerequisite is not None:
+        return None
+    text = segment.support_target.exact_text
+    result = _replay_direct_arguments(source_event, trigger, text, context.parent.traces)
+    if result is None:
+        return None
+    bound, trace_id = result
+    if "\n" in bound.statement.text or "\r" in bound.statement.text:
+        return None
+    if bound.reference_requirements:
+        return _reference_bound_event(context, segment, bound, trace_id)
+    named = _named_source_candidate(context, segment, bound.subject_name)
+    return _DirectCandidate(bound, named.id, trace_id) if named is not None else None
+
+
+def _reference_source_mention(
+    antecedent: CoreferenceAntecedentCandidate, candidates: dict[str, MentionCandidate]
+) -> MentionCandidate | None:
+    """A source-only antecedent is not a named entity occurrence."""
+    source_candidate_id = antecedent.source_candidate_id
+    return candidates.get(source_candidate_id) if source_candidate_id is not None else None
+
+
+def _reference_bound_event(
+    context: _SourceContext,
+    segment: _SegmentContext,
+    bound: DirectSourceEvent,
+    trace_id: str,
+) -> _DirectCandidate | None:
+    """Consume HP-2's exact specialist decisions; no re-resolution or name minting."""
+    selected = set(
+        effective_mention_candidate_ids(
+            context.mentions.boundary_decisions, context.mentions.boundary_adjudications
+        )
+    )
+    refs = context.references
+    spans = refs.antecedent_spans_by_id()
+    semantic = {x.id: x for x in refs.semantic_reference_decisions}
+    observations = {x.id: x for x in refs.coreference_observations}
+    origin = segment.support_target
+    node = next(n for n in context.bundle.nodes if n.id == context.parent.paragraph_node_id)
+    view = next(v for v in context.bundle.text_views if v.id == origin.text_view_id)
+    bindings: list[ResolvedEventReference] = []
+    support_start = segment.segment.start_char
+    for requirement in bound.reference_requirements:
+        occurrence = requirement.occurrence
+        decisions = tuple(
+            d
+            for d in refs.reference_decisions
+            if d.candidate_id in selected
+            and d.reference_span.start_char == origin.start_char + occurrence.start
+            and d.reference_span.end_char == origin.start_char + occurrence.end
+            and d.reference_span.text == occurrence.text
+            and (
+                d.reference_span.representation_id,
+                d.reference_span.node_id,
+                d.reference_span.text_view_id,
+            )
+            == (origin.representation_id, context.parent.paragraph_node_id, origin.text_view_id)
+        )
+        if len(decisions) != 1:
+            return None
+        (decision,) = decisions
+        c = context.candidates.get(decision.candidate_id)
+        judgment = semantic.get(decision.semantic_reference_decision_id or "")
+        if (
+            c is None
+            or c.source_segment_id != segment.segment_id
+            or (c.start, c.end, c.text) != (occurrence.start, occurrence.end, occurrence.text)
+            or c.source_text_sha256
+            != hashlib.sha256(segment.support_target.exact_text.encode()).hexdigest()
+            or decision.status is not ReferenceStatus.RESOLVED
+            or len(decision.antecedent_span_ids) != 1
+            or judgment is None
+            or judgment.status is not SemanticReferenceStatus.RESOLVED
+            or judgment.reason
+            not in {
+                SemanticReferenceReason.SPECIALIST_VALIDATION_SUPPORTED,
+                SemanticReferenceReason.SPECIALIST_CONTRASTIVE_CONFIRMATION,
+            }
+        ):
+            return None
+        observation = observations.get(judgment.observation_id)
+        if (
+            observation is None
+            or judgment.target_span_id != observation.target_span.id
+            or observation.source_segment_id != segment.segment_id
+            or observation.target_span.source_segment_id != segment.segment_id
+        ):
+            return None
+        chosen = tuple(
+            a
+            for a in observation.antecedent_candidates
+            if a.span.id in judgment.antecedent_span_ids
+        )
+        if len(chosen) != 1:
+            return None
+        (antecedent_option,) = chosen
+        antecedent = spans.get(decision.antecedent_span_ids[0])
+        offset = decision.reference_span.start_char - observation.target_span.start
+        if (
+            antecedent is None
+            or not node.start_char <= offset <= origin.start_char
+            or hashlib.sha256(view.text[offset : origin.end_char].encode()).hexdigest()
+            != observation.source_text_sha256
+            or observation.target_span.text != occurrence.text
+            or observation.target_span.end + offset != decision.reference_span.end_char
+            or (antecedent.start_char, antecedent.end_char, antecedent.text)
+            != (
+                antecedent_option.span.start + offset,
+                antecedent_option.span.end + offset,
+                antecedent_option.span.text,
+            )
+            or antecedent.end_char > decision.reference_span.start_char
+            or (antecedent.representation_id, antecedent.node_id, antecedent.text_view_id)
+            != (origin.representation_id, context.parent.paragraph_node_id, origin.text_view_id)
+        ):
+            return None
+        name = _reference_source_mention(antecedent_option, context.candidates)
+        if name is None:
+            return None
+        source = context.segments.get(name.source_segment_id)
+        if (
+            source is None
+            or (
+                source.support_target.start_char + name.start,
+                source.support_target.start_char + name.end,
+                name.text,
+            )
+            != (antecedent.start_char, antecedent.end_char, antecedent.text)
+            or (requirement.requires_local_name and source.segment_id != segment.segment_id)
+            or _named_source_candidate(
+                context, source, SourceRange(start=name.start, end=name.end, text=name.text)
+            )
+            != name
+        ):
+            return None
+        # A purported named identity must actually have a proper-name linguistic occurrence.
+        traces = tuple(
+            t
+            for t in context.parent.traces
+            if t.stage_id == "linguistic_analysis" and t.source_segment_id == source.segment_id
+        )
+        if len(traces) != 1:
+            return None
+        linguistic = event_entity_linguistic_evidence_from_trace(
+            traces[0], source_text=source.support_target.exact_text
+        )
+        if not any(
+            t.part_of_speech == "PROPN" and name.start <= t.start < t.end <= name.end
+            for t in linguistic.tokens
+        ):
+            return None
+        support_start = min(support_start, source.segment.start_char)
+        bindings.append(
+            ResolvedEventReference(
+                occurrence=occurrence,
+                decision_id=decision.id,
+                antecedent=antecedent,
+                antecedent_candidate_id=name.id,
+                possessive=requirement.possessive,
+            )
+        )
+    resolved = tuple(bindings)
+    outer_reference = bound.reference_for_role(resolved, EventReferenceRole.SUBJECT)
+    if outer_reference is not None:
+        subject_candidate_id = outer_reference.antecedent_candidate_id
+    else:
+        named = _named_source_candidate(context, segment, bound.subject_name)
+        if named is None:
+            return None
+        subject_candidate_id = named.id
+    if not bound.reference_bindings_match(resolved, subject_candidate_id):
+        return None
+    support_end = segment.segment.end_char
+    evidence = SourceSegment(
+        label="direct_reference_support",
+        start_char=support_start,
+        end_char=support_end,
+        exact_text=view.text[node.start_char + support_start : node.start_char + support_end],
+    )
+    return _DirectCandidate(bound, subject_candidate_id, trace_id, resolved, evidence)
+
+
+def _direct_reference_evidence(
+    candidate: _DirectCandidate,
+    context: _SourceContext,
+    ledger: EvidenceTargetReplayLedger,
+) -> tuple[EvidenceTarget, EvidenceValidationAttempt]:
+    support = candidate.reference_support
+    assert support is not None
+    node = next(n for n in context.bundle.nodes if n.id == context.parent.paragraph_node_id)
+    return _build_segment_evidence(
+        bundle=context.bundle,
+        node=node,
+        segment=support,
+        segment_id=hybrid_source_segment_id(context.parent.representation_id, node.id, support),
+        source_id=context.source_id,
+        ledger=ledger,
+    )
 
 
 def _replay_direct_arguments(

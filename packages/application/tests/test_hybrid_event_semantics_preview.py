@@ -100,6 +100,7 @@ from kotekomi_application.hybrid_reference_preview import (
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
+from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
     Actor,
@@ -753,9 +754,13 @@ class _Ledger:
         *,
         provenance_activity: ProvenanceActivity,
         proposed_changes: tuple[ProposedChange, ...],
+        supersessions: tuple[PendingProposalSupersession, ...] = (),
     ) -> None:
         self.provenance_activities[provenance_activity.id] = provenance_activity
         self.proposed_changes.update({item.id: item for item in proposed_changes})
+        for item in supersessions:
+            self.provenance_activities[item.provenance.id] = item.provenance
+            self.proposed_changes[item.transition.id] = item.transition
 
     def commit_successful_model_run_and_candidate_batch(
         self, *, model_run: ModelRun, batch: object

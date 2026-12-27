@@ -78,6 +78,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
@@ -240,6 +241,7 @@ class HybridProposalLedger(Protocol):
         *,
         provenance_activity: ProvenanceActivity,
         proposed_changes: tuple[ProposedChange, ...],
+        supersessions: tuple[PendingProposalSupersession, ...] = (),
     ) -> None: ...
 
 
@@ -533,6 +535,10 @@ def submit_planned_proposal_batch(
     submitted_at: datetime,
     ledger: HybridProposalLedger,
     error_label: str,
+    supersession_policy: Callable[
+        [tuple[ProposedChange, ...]], tuple[PendingProposalSupersession, ...]
+    ]
+    | None = None,
 ) -> str:
     """Atomically publish a validated proposal batch or prove exact prior publication."""
     validate_planned_proposed_changes(proposed_changes, ledger, error_label=error_label)
@@ -580,6 +586,7 @@ def submit_planned_proposal_batch(
     ledger.commit_hybrid_proposal_batch(
         provenance_activity=activity,
         proposed_changes=changes,
+        supersessions=supersession_policy(changes) if supersession_policy is not None else (),
     )
     return "created"
 
@@ -919,13 +926,23 @@ def _direct_event_assertion_change(
         for item in lineage.preview.source_grounded_events
         if item.id == assessment.source_grounded_event_id
     )
+    event_support = lineage.evidence_by_id[event.mention.support_evidence_target_id]
+    outer_reference = assessment.outer_subject_reference
+    expected = (
+        (
+            outer_reference.antecedent.start_char - event_support.start_char,
+            outer_reference.antecedent.end_char - event_support.start_char,
+            outer_reference.antecedent.text,
+        )
+        if outer_reference is not None
+        else (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
+    )
     if (
         candidate is None
         or candidate_id not in selected_candidate_ids
         or candidate.source_segment_id != event.source_segment_id
         or candidate.source_text_sha256 != assessment.source_text_sha256
-        or (candidate.start, candidate.end, candidate.text)
-        != (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
+        or (candidate.start, candidate.end, candidate.text) != expected
     ):
         raise ValueError("Direct Event subject does not match its retained named occurrence.")
     subject = typed_candidates[candidate_id]
@@ -940,13 +957,26 @@ def _direct_event_assertion_change(
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if bound.time is not None:
         qualifiers["time"] = bound.time.text
+    if bound.governed_action is not None:
+        qualifiers["governed_action_modality"] = "prospective"
+    if (
+        bound.governing_classification is not None
+        and bound.governing_classification.additive is not None
+    ):
+        qualifiers["discourse_additive"] = bound.governing_classification.additive.text
+    if bound.public_perfect_predicate is not None:
+        qualifiers["aspect"] = "present_perfect"
+        qualifiers["manner"] = bound.public_perfect_predicate.manner.text
+    if bound.causal_effect is not None:
+        qualifiers["cause"] = bound.causal_effect.cause.text
+        qualifiers["causal_governor"] = bound.causal_effect.governor.text
     assertion = ProposedAssertion(
         id=_id(
             "ast",
             lineage.preview.representation_id,
             subject.record_id,
             bound.predicate_label,
-            bound.object.text,
+            assessment.object_value,
             _canonical_json(qualifiers),
             target.id,
         ),
@@ -954,7 +984,7 @@ def _direct_event_assertion_change(
         epistemic_scope=EpistemicScope.SOURCE_REPORT,
         subject_entity_id=subject.record_id,
         relation_label=bound.predicate_label,
-        object_value=bound.object.text,
+        object_value=assessment.object_value,
         source_authority=SourceAuthority.UNKNOWN,
         attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
         qualifiers=qualifiers,
@@ -987,6 +1017,15 @@ def _direct_event_assertion_change(
                 "linguistic_trace_id": assessment.linguistic_trace_id,
                 "source_segment_id": event.source_segment_id,
                 "subject_candidate_id": candidate_id,
+                **(
+                    {
+                        "reference_decision_ids": [
+                            r.decision_id for r in assessment.resolved_references
+                        ]
+                    }
+                    if assessment.resolved_references
+                    else {}
+                ),
                 "model_run_ids": [assessment.model_run_id],
                 "extraction_task_ids": [assessment.extraction_task_id],
             },

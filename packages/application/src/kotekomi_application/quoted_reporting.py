@@ -49,6 +49,132 @@ def _paired_quotation(
     )
 
 
+def source_owned_possessive_marker(
+    marker: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """A parser-owned proper-name possessive marker is not a quotation delimiter."""
+    if (marker.text, marker.part_of_speech, marker.dependency_relation) not in {
+        ("'s", "PART", "case"),
+        ("’s", "PART", "case"),
+    }:
+        return False
+    head = next((t for t in tokens if t.token_id == marker.head_token_id), None)
+    if head is None or (head.part_of_speech, head.dependency_relation) != ("PROPN", "nmod:poss"):
+        return False
+    return any(
+        t.part_of_speech == "PROPN"
+        and t.end == marker.start
+        and t.sentence_id == head.sentence_id == marker.sentence_id
+        and (
+            t == head
+            or (t.head_token_id == head.token_id and t.dependency_relation in {"flat", "compound"})
+        )
+        for t in tokens
+    )
+
+
+def has_unowned_quotation_delimiter(
+    source_text: str, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Keep all quotation holds except the exact grammatical possessive marker."""
+    return bool(_quotation_positions(source_text, tokens, allow_owned_possessives=True))
+
+
+def _quotation_positions(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    allow_owned_possessives: bool,
+) -> tuple[int, ...]:
+    owned: set[int] = (
+        {
+            t.start
+            for t in tokens
+            if source_text[t.start : t.end] == t.text and source_owned_possessive_marker(t, tokens)
+        }
+        if allow_owned_possessives
+        else set()
+    )
+    return tuple(
+        i for i, c in enumerate(source_text) if c in _QUOTATION_DELIMITERS and i not in owned
+    )
+
+
+def quotation_confined_to(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange | None,
+    *,
+    allow_owned_possessives: bool = False,
+) -> bool:
+    """A single closed quotation may be content inside an already-owned context."""
+    positions = _quotation_positions(
+        source_text, tokens, allow_owned_possessives=allow_owned_possessives
+    )
+    return not positions or _closed_quotation_in_context(positions, tokens, context)
+
+
+def _closed_quotation_in_context(
+    positions: tuple[int, ...],
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange | None,
+) -> bool:
+    if context is None:
+        return False
+    delimiters = tuple(t for t in tokens if t.text in _QUOTATION_DELIMITERS)
+    return (
+        len(delimiters) == 2
+        and all(context.start <= t.start < t.end <= context.end for t in delimiters)
+        and _paired_quotation(delimiters[0], delimiters[1], tokens)
+        and positions == tuple(t.start for t in delimiters)
+    )
+
+
+def quotation_confined_to_predicate_content(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    context: SourceRange,
+    *,
+    after: int,
+    predicate_start: int,
+) -> bool:
+    """Prove the exact quote starts at the child predicate and closes its content."""
+    positions = _quotation_positions(source_text, tokens, allow_owned_possessives=True)
+    if not _closed_quotation_in_context(positions, tokens, context):
+        return False
+    opening, closing = positions
+    return (
+        after <= opening < predicate_start
+        and not source_text[after:opening].strip()
+        and not source_text[opening + 1 : predicate_start].strip()
+        and closing + 1 == context.end
+    )
+
+
+def quotations_are_sentence_local(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    sentences: tuple[SourceRange, ...],
+) -> bool:
+    """Only independently closed local pairs may be separated from sibling context."""
+    positions = _quotation_positions(source_text, tokens, allow_owned_possessives=True)
+    delimiters = tuple(
+        t for t in tokens if t.text in _QUOTATION_DELIMITERS and t.start in positions
+    )
+    if positions != tuple(t.start for t in delimiters):
+        return False
+    covered = 0
+    for sentence in sentences:
+        marks = tuple(t for t in delimiters if sentence.start <= t.start < t.end <= sentence.end)
+        if not marks:
+            continue
+        if len(marks) != 2 or not _paired_quotation(marks[0], marks[1], tokens):
+            return False
+        covered += len(marks)
+    return covered == len(delimiters)
+
+
 class QuotedReportingArguments(BaseModel):
     """One reporting predicate's exact speaker and quoted content."""
 

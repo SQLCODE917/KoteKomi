@@ -1,5 +1,7 @@
 """Shared dependency lookups for selection, review and composition."""
 
+import re
+
 from pydantic import BaseModel, ConfigDict
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -37,6 +39,61 @@ def direct_dependents(
         for token in tokens
         if token.head_token_id == head.token_id and token.sentence_id == head.sentence_id
     )
+
+
+def unique_direct_dependent(
+    head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    relation: str,
+) -> EventEntityLinguisticToken | None:
+    """One exact dependency role, or no deterministic selection."""
+    matches = tuple(t for t in direct_dependents(head, tokens) if t.dependency_relation == relation)
+    return matches[0] if len(matches) == 1 else None
+
+
+def additive_nominal_conjunct(
+    conjunct: EventEntityLinguisticToken, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[EventEntityLinguisticToken, EventEntityLinguisticToken] | None:
+    """Prove one closed additive nominal/nominal-modifier branch, never another predicate."""
+    if conjunct.dependency_relation != "conj":
+        return None
+    by_id = {t.token_id: t for t in tokens}
+    parent = by_id.get(conjunct.head_token_id or "")
+    governor = by_id.get(parent.head_token_id or "") if parent is not None else None
+    coordinator = unique_direct_dependent(conjunct, tokens, "cc")
+    if (
+        parent is None
+        or governor is None
+        or coordinator is None
+        or governor.part_of_speech not in {"NOUN", "PROPN"}
+        or coordinator.part_of_speech != "CCONJ"
+        or coordinator.lemma.casefold() != "and"
+        or direct_dependents(conjunct, tokens) != (coordinator,)
+        or any(
+            t != conjunct and t.dependency_relation not in {"case", "det", "amod", "compound"}
+            for t in direct_dependents(parent, tokens)
+        )
+    ):
+        return None
+    nominal = {"NOUN", "PROPN"}
+    modifiers = {"ADJ", "VERB"}
+    if (
+        parent.dependency_relation == "nmod"
+        and parent.part_of_speech in nominal
+        and conjunct.part_of_speech in nominal
+    ):
+        return conjunct, coordinator
+    if (
+        parent.dependency_relation == "amod"
+        and parent.part_of_speech in modifiers
+        and conjunct.part_of_speech in modifiers
+        and all(
+            t.part_of_speech != "VERB" or t.text.casefold().endswith(("ed", "ing"))
+            for t in (parent, conjunct)
+        )
+    ):
+        return conjunct, coordinator
+    return None
 
 
 def selects_subject_possessor(
@@ -145,3 +202,39 @@ def source_exact_range(
         if start < token.start and token.end < end:
             return None
     return SourceRange(start=start, end=end, text=source_text[start:end])
+
+
+def citation_token_ids(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> frozenset[str]:
+    ranges = tuple(
+        (match.start(), match.end()) for match in re.finditer(r"\[[0-9]+\]", source_text)
+    )
+    return frozenset(
+        token.token_id
+        for token in tokens
+        if any(start <= token.start and token.end <= end for start, end in ranges)
+    )
+
+
+def citation_only_prefix(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    end: int,
+    cited: frozenset[str],
+) -> bool:
+    """Prove prefix characters from the caller's already-resolved citation tokens."""
+    return all(
+        char.isspace() or any(t.token_id in cited and t.start <= offset < t.end for t in tokens)
+        for offset, char in enumerate(source_text[:end])
+    )
+
+
+def is_regular_past_verb(token: EventEntityLinguisticToken) -> bool:
+    """A conservative finite action form, not a claim of realized scope."""
+    return (
+        token.part_of_speech == "VERB"
+        and token.text.casefold().endswith("ed")
+        and token.text.casefold() != token.lemma.casefold()
+    )

@@ -28,6 +28,45 @@ Add a rule only from captured, approved Source evidence. Require the narrow
 dependency shape, source-exact contiguous ranges, and explicit negative or
 near-miss coverage. Keep unsupported shapes on the general held route.
 
+The ordinary direct Event admission also supports a bounded realized governing
+threat whose infinitival content stays prospective. It consumes the existing
+clause-content and temporal owners; the governing subject, possessive and
+counterpart must each have one retained specialist-validated HP-2 antecedent
+with exact source and corroborated named occurrence evidence. The source literal
+and the reference-resolved CompleteProposition remain distinct and replayable.
+Qualification and independent NLI receive the same pinned source interval
+(including referenced earlier sentences). HP-7/HP-9 carry that proposition
+into a pending Assertion, never into an accepted or completed inner action.
+Missing, ambiguous, foreign, uncorroborated or differently attached evidence
+keeps this path unavailable without changing the ordinary review route.
+
+HP-2 can retain a specialist's exact prior nominal span without inventing a
+MentionCandidate or entity identity: the selected multiword target must be the
+exact suffix of its unique definite-article cluster member, and the prior
+determiner-bound phrase must share its lexical head. The existing bounded
+semantic validation decides that reference. Ambiguous or declined evidence
+holds rather than substituting an unrelated catalog item; HP-3 still does not
+ground an anaphoric source span as an independent entity.
+
+The HP-10 source-owned standing relation path also binds exact Actor title
+descriptions. Its specialized owner `standing_fact_actor_role.py` distinguishes
+a definite, comma-bounded nominal apposition after the proper name and an
+exact attached title before the proper name (including a parser-owned
+possessive marker outside that name). The role is a source-reported literal
+description, not an Employer relationship, an accepted Actor, or an inferred
+literal predicate. These roles use the same typed complete proposition,
+qualification, independent NLI, and pending HP-9 replay as the existing
+implicit Organization classification; order and exact role proof must match
+the distinct relation type. Unsupported or reported/quoted attachment holds.
+
+A specialist-validated non-entity HP-2 reference can also support an exact
+literal source status. `standing_fact_literal_status.py` owns only the narrow
+unmodalized, unquoted negated copular construction. HP-10 carries the original
+reference decision, antecedent span and exact HP-4 token ranges into its existing
+complete-proposition qualification and HP-9 replay. It preserves the literal
+subject, negation and status; no separate entity, predicate guess or proposal
+execution is introduced. Unresolved or differently scoped references hold.
+
 ## Change and verification path
 
 Put the next same-kind semantic rule in

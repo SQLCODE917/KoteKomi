@@ -303,6 +303,31 @@ def derive_trigger_arguments(
         return resolve(reporting_carrier)
 
 
+def derive_leading_trigger_time(
+    *,
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    subject: SourceRange,
+) -> TriggerTimeQualifier | None:
+    """A shared coordinate context can only inherit one explicit leading time."""
+    children = children_by_head(tokens)
+    adjuncts = tuple(
+        t
+        for t in children.get(head.token_id, ())
+        if t.dependency_relation in {"obl", "obl:unmarked"} and t.start < subject.start
+    )
+    if not adjuncts:
+        return None
+    if len(adjuncts) != 1:
+        raise TriggerTimeUnsupported("Competing leading coordinate time attachments.")
+    result = _time_from_oblique(event_id, source_text, tokens, adjuncts[0], children)
+    if result.exact_range.end > subject.start:
+        raise TriggerTimeUnsupported("Shared time is not before the subject.")
+    return result
+
+
 def _leading_relative_time_clause(
     source_text: str,
     head: EventEntityLinguisticToken,

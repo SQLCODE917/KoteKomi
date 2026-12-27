@@ -75,12 +75,39 @@ Add `--plain` for ANSI-free output. Without a terminal, the command selects plai
 Fresh ingestion processes the whole Source.
 
 Ordinary ingestion also attempts a narrow direct Source Event admission.
-One exact realized regular-past main-clause Event with a complete source-bound subject,
-predicate, object and any explicit time can propose an Assertion after the existing
-complete-proposition support and NLI checks. The subject must resolve to an eligible exact
-named candidate. The pending Assertion uses the existing document reconciliation.
-Ambiguous identities, missing content, modal, quoted, subordinate and unsupported qualifier
-constructions remain reviewable holds; no Event or Assertion is accepted automatically.
+An exact realized regular-past main-clause Event (including its exact closed as-characterization),
+or an independently owned additive clause sharing its root subject and explicit leading time, can
+propose an
+Assertion after the existing complete-proposition support and NLI checks. A named,
+unquoted public present-perfect action with exact `has`/`have` and `publicly`/`openly`
+retains those source tokens, its full nominal object, and literal aspect/manner qualifiers.
+It reuses the exact argument owner and accepts no other auxiliary or manner by default.
+A realized `moved to label` construction can retain its exact quoted classification and additive
+modifier; the label remains prospective and a separate conditional consequence is not asserted.
+An exact named announcement with an explicit leading time can preserve its prospective that-clause
+while retaining a separated quoted appraisal as unasserted context, without assigning its speaker.
+An exact prospective announced that-clause may carry its single already-resolved inner subject
+from HP2; only the qualified meaning is rendered, never the original Source or the outer actor.
+A named `stated that … would …` report can preserve an exact attached title and closed additive
+nominal lists as literal content, without asserting the title or the reported future action.
+A named past-progressive stated report may also keep its exact closed predicate quotation as
+attributed content, not an independent assertion of that alleged activity.
+A realized unquoted `caused … to …` clause can bind its exact named controlled actor and full
+nominal effect, retaining the literal cause and governor without minting a cause entity or repeating
+an appositive description. Modal, negated, alternate and unclosed appositive effects remain held.
+If a retained Source segment contains multiple parser sentences, direct admission binds only the
+owned exact sentence; the complete original segment remains evidence. Unclosed or cross-sentence
+quotation scope stays held rather than borrowing another sentence's authority.
+The subject must resolve to an eligible exact named candidate. A coordinated clause retains the literal
+evidence envelope and its separate source ranges; its proposition does not repeat the
+governor's action or characterization. An admitted coordinated note retains an exact adjacent
+that-clause as the content of the reporting act, never an independent assertion of the embedded
+action. Pending document-reconciled Assertions retain their qualified source binding and
+the exact HP9 canonical identity mapping; approval validates both, rather than comparing
+the final identities to the pre-reconciliation IDs. Ambiguous identities, missing content,
+modal or alternative coordination, quoted speech, subordinate and unsupported qualifier
+constructions remain reviewable holds;
+no Event or Assertion is accepted automatically.
 This does not enable the optional governed frame classification.
 
 For a bounded replay of one retained HP-4 Preview, the existing semantic command offers
@@ -203,6 +230,8 @@ uv run kotekomi --config <config> review list --run <igr_...> --record-type Even
 ```
 
 The queue limits this view to the selected IngestionRun's ChangeSet. Ready Events appear before other Event rows. Each blocked packet shows its reason. The saved Intelligence Viewer shows the same readiness beside the Event. A ready packet still requires the operator's identity, predicate and attribution decisions. A reviewed packet describes a recorded construction decision. Any resulting Assertion ProposedChange has its own review status.
+
+When a changed ingestion plan submits the same source-owned record and evidence again, HP-9 supersedes the earlier pending proposal in the same publication transaction. A previous review decision stays authoritative; replay never reopens an approved, edited or rejected proposal. Distinct records or evidence remain separate, and the superseded proposals and their provenance stay inspectable. An exact plan replay does not change the Ledger.
 
 2. Open the Event's review packet. It shows the source passage, the trigger, the
    statement span, the review candidates, the required decisions, and any hold:

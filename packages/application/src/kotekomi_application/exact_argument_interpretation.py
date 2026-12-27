@@ -8,11 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.prepositional_predicate import prepositional_predicate_arguments
+from kotekomi_application.public_perfect_action import bind_public_perfect_action
 from kotekomi_application.quoted_reporting import (
     ContinuedQuotationAttribution,
     continued_quotation_attribution,
     quoted_reporting_arguments,
 )
+from kotekomi_application.semantic_proposition import PublicPerfectPredicate
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import children_by_head
 
@@ -39,6 +41,7 @@ class ExactArgumentRule(StrEnum):
     COPULAR_ABOUT_GERUND = "copular_about_gerund"
     COPULAR_EXCITED_XCOMP = "copular_excited_xcomp"
     COMMUNITY_INVITATION = "community_invitation"
+    PUBLIC_PERFECT_TRANSITIVE = "public_perfect_transitive"
 
 
 class ExactArgumentInterpretation(BaseModel):
@@ -55,6 +58,12 @@ class ExactArgumentInterpretation(BaseModel):
     object: SourceRange
     object_head_token_id: str = Field(pattern=r"^t[1-9][0-9]*$")
     continued_attribution: ContinuedQuotationAttribution | None = None
+    source_named_subject: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    public_perfect_predicate: PublicPerfectPredicate | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def interpret_exact_arguments(
@@ -83,6 +92,20 @@ def interpret_exact_arguments(
             subject_head_token_id=quoted.speaker_head_token_id,
             object_range=quoted.quotation,
             object_head_token_id=quoted.quotation_head_token_id,
+        )
+
+    public = bind_public_perfect_action(source_text, predicate_head, tokens)
+    if public is not None:
+        return _interpretation(
+            rule=ExactArgumentRule.PUBLIC_PERFECT_TRANSITIVE,
+            predicate_head=predicate_head,
+            source_text=source_text,
+            subject=public.subject,
+            subject_head_token_id=public.subject_head.token_id,
+            object_range=public.object,
+            object_head_token_id=public.object_head.token_id,
+            source_named_subject=public.subject_name,
+            public_perfect_predicate=public.predicate,
         )
 
     invitation = _community_invitation(source_text, predicate_head, tokens)
@@ -376,6 +399,37 @@ def validate_exact_argument_interpretation(
     ):
         raise ValueError("Stored exact relation disagrees with its linguistic evidence.")
 
+    public = interpretation.public_perfect_predicate
+    name = interpretation.source_named_subject
+    if interpretation.rule is ExactArgumentRule.PUBLIC_PERFECT_TRANSITIVE:
+        if public is None or name is None:
+            raise ValueError("Public perfect exact roles lack their bound predicate and name.")
+        for value in (public.auxiliary, public.manner, name):
+            _validate_source_range(source_text, value)
+        if not (
+            interpretation.subject.start
+            <= name.start
+            < name.end
+            <= interpretation.subject.end
+            <= public.auxiliary.start
+            < public.auxiliary.end
+            <= public.manner.start
+            < public.manner.end
+            <= relation_tokens[0].start
+        ):
+            raise ValueError("Public perfect scope disagrees with its exact source roles.")
+        for value, relation in ((public.auxiliary, "aux"), (public.manner, "advmod")):
+            if not any(
+                t.start == value.start
+                and t.end == value.end
+                and t.dependency_relation == relation
+                and t.head_token_id == predicate_head.token_id
+                for t in tokens
+            ):
+                raise ValueError("Public perfect scope differs from its dependency owner.")
+    elif public is not None or name is not None:
+        raise ValueError("Unrelated exact arguments cannot carry public perfect scope.")
+
     continued = interpretation.continued_attribution
     if continued is None:
         return
@@ -402,6 +456,8 @@ def _interpretation(
     object_head_token_id: str,
     relation: EventEntityLinguisticToken | None = None,
     continued: ContinuedQuotationAttribution | None = None,
+    source_named_subject: SourceRange | None = None,
+    public_perfect_predicate: PublicPerfectPredicate | None = None,
 ) -> ExactArgumentInterpretation:
     relation_token = relation or predicate_head
     relation_range = SourceRange(
@@ -419,6 +475,8 @@ def _interpretation(
         object=object_range,
         object_head_token_id=object_head_token_id,
         continued_attribution=continued,
+        source_named_subject=source_named_subject,
+        public_perfect_predicate=public_perfect_predicate,
     )
 
 
