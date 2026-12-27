@@ -27,11 +27,21 @@ class ObjectComplementUnsupported(ValueError):
 
 
 @dataclass(frozen=True)
+class ProjectedReportContent:
+    """Exact reported content and the detached quotation context not asserted with it."""
+
+    phrase: SourceRange
+    unasserted_context: SourceRange
+    excluded_token_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
 class ClauseContent:
     """Only the governing predicate makes a claim. Keep the inner wording intact."""
 
     phrase: SourceRange
     action_verb: SourceRange | None = None
+    projected_report: ProjectedReportContent | None = None
 
 
 # An xcomp can also express raising ("seems to") or take a different subject
@@ -230,6 +240,65 @@ def _adjacent_clause_fragment(
     return words, fragment
 
 
+def _detached_report_projection(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    clause: EventEntityLinguisticToken,
+    words: tuple[EventEntityLinguisticToken, ...],
+    children: dict[str, tuple[EventEntityLinguisticToken, ...]],
+) -> ProjectedReportContent | None:
+    """Keep a prospective that-clause, without assigning the trailing quoted appraisal."""
+    dependents = direct_dependents(clause, tokens)
+    auxiliaries = tuple(t for t in dependents if t.dependency_relation == "aux")
+    tail_heads = tuple(t for t in dependents if t.dependency_relation == "advcl")
+    if len(auxiliaries) != 1 or auxiliaries[0].text.casefold() != "would" or len(tail_heads) != 1:
+        return None
+    (tail_head,) = tail_heads
+    tail_words = dependency_subtree(tail_head, children)
+    if (
+        tail_head.part_of_speech != "VERB"
+        or tail_head.lemma.casefold() not in {"decry", "criticize"}
+        or not tail_head.text.casefold().endswith("ing")
+        or len(tail_words) < 5
+        or tail_words[0].text != ","
+        or tail_words[0].dependency_relation != "punct"
+        or tail_words[0].head_token_id != tail_head.token_id
+        or tail_words[1] != tail_head
+        or words[-len(tail_words) :] != tail_words
+    ):
+        return None
+    tail = source_exact_range(source_text, tail_words, tokens)
+    if tail is None or not quotation_confined_to(
+        source_text, tokens, tail, allow_owned_possessives=True
+    ):
+        return None
+    delimiters = tuple(
+        t for t in tail_words if t.part_of_speech == "PUNCT" and has_quotation_delimiter(t.text)
+    )
+    if len(delimiters) != 2 or delimiters[0] != tail_words[2] or delimiters[-1] != tail_words[-1]:
+        return None
+    opening, closing = delimiters
+    if (
+        source_text[tail_head.end : opening.start].strip()
+        or any(
+            t not in (tail_words[0], tail_head)
+            and not opening.start <= t.start < t.end <= closing.end
+            for t in tail_words
+        )
+        or any(
+            t not in (tail_words[0], tail_head)
+            and t.dependency_relation in {"nsubj", "csubj", "aux", "mark", "parataxis"}
+            for t in direct_dependents(tail_head, tokens)
+        )
+    ):
+        return None
+    core_words = words[: -len(tail_words)]
+    core = source_exact_range(source_text, core_words, tokens)
+    if core is None or core.end != tail.start:
+        return None
+    return ProjectedReportContent(core, tail, frozenset(t.token_id for t in tail_words))
+
+
 def derive_reported_that_clause(
     *,
     source_text: str,
@@ -267,7 +336,8 @@ def derive_reported_that_clause(
     # Citation markers can attach to the last name in a reported clause.
     text = re.sub(r"(?<=\.)\s*(?:\[\d+\]\s*)+$", "", fragment.text)
     return ClauseContent(
-        SourceRange(start=fragment.start, end=fragment.start + len(text), text=text)
+        SourceRange(start=fragment.start, end=fragment.start + len(text), text=text),
+        projected_report=_detached_report_projection(source_text, tokens, clause, words, children),
     )
 
 

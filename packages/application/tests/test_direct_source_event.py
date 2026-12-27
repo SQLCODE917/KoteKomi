@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from kotekomi_application import LinguisticAnalysis
+from kotekomi_application.clause_content import derive_clause_content
 from kotekomi_application.decontextualization_composition import DecontextualizationRoleKind
 from kotekomi_application.direct_source_event import derive_direct_source_event
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -356,6 +357,59 @@ def test_governing_classification_does_not_assert_the_prospective_label_or_conse
             source_text=case.source,
             tokens=tokens,
             trigger_span=(action.start, action.end),
+        )
+        is None
+    )
+
+
+_ROOT_REPORTED_CASES = TypeAdapter(tuple[CapturedDirectSourceCase, ...]).validate_json(
+    (Path(__file__).parent / "fixtures/root-reported-clause.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize(
+    "case", _ROOT_REPORTED_CASES, ids=[case.case for case in _ROOT_REPORTED_CASES]
+)
+def test_realized_root_report_keeps_projected_content_and_unasserted_quoted_tail(
+    case: CapturedDirectSourceCase,
+) -> None:
+    tokens = tuple(
+        EventEntityLinguisticToken.model_validate(asdict(t)) for t in case.analysis.tokens
+    )
+    head = next(t for t in tokens if t.lemma == "announce")
+    bound = derive_direct_source_event(
+        event_id="sge_root_report_fixture",
+        source_text=case.source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+    )
+    if not case.admitted:
+        assert bound is None
+        return
+    assert bound is not None and bound.predicate_label == "announce"
+    statement, tail = case.source.split(", criticizing", 1)
+    assert bound.statement.text == statement
+    assert bound.object.text == statement.split("announced ", 1)[1]
+    assert bound.reported_unasserted_context is not None
+    assert bound.reported_unasserted_context.text == ", criticizing" + tail.removesuffix(".")
+    shared = derive_clause_content(
+        source_text=case.source, tokens=tokens, trigger_span=(head.start, head.end)
+    )
+    assert shared is not None and shared.projected_report is not None
+    assert shared.phrase.text == case.source.split("announced ", 1)[1].removesuffix(".")
+    assert shared.projected_report.phrase == bound.object
+    assert shared.projected_report.unasserted_context == bound.reported_unasserted_context
+    assert bound.time is not None and bound.time.text == statement.split(",", 1)[0]
+    assert bound.governed_action is None and not bound.required_references
+    child = next(
+        t for t in tokens if t.head_token_id == head.token_id and t.dependency_relation == "ccomp"
+    )
+    assert (
+        derive_direct_source_event(
+            event_id="sge_root_report_child",
+            source_text=case.source,
+            tokens=tokens,
+            trigger_span=(child.start, child.end),
         )
         is None
     )

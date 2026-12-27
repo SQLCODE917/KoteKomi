@@ -174,6 +174,9 @@ class DirectSourceEvent(BaseModel):
     governing_classification: GoverningClassification | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    reported_unasserted_context: SourceRange | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -261,6 +264,22 @@ class DirectSourceEvent(BaseModel):
                         classification.conditional_consequence is not None
                         and self.statement.end > classification.conditional_consequence.start
                     )
+                )
+            )
+            or (
+                self.reported_unasserted_context is not None
+                and (
+                    self.predicate_label != "announce"
+                    or self.time is None
+                    or self.governed_action is not None
+                    or self.coordinated_clause is not None
+                    or self.required_references
+                    or public is not None
+                    or classification is not None
+                    or not self.object.text.casefold().startswith("that ")
+                    or self.object.end != self.statement.end
+                    or self.object.end != self.reported_unasserted_context.start
+                    or not self.reported_unasserted_context.text.startswith(",")
                 )
             )
             or (

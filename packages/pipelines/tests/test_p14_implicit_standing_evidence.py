@@ -579,6 +579,9 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         (True, False, "governing_move"),
         (False, False, "governing_move"),
         (True, True, "governing_move"),
+        (True, False, "root_report"),
+        (False, False, "root_report"),
+        (True, True, "root_report"),
     ],
 )
 def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
@@ -587,12 +590,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     capsys: pytest.CaptureFixture[str],
     supported: bool,
     wrong_kind: bool,
-    mode: Literal["direct", "coordinated", "public_perfect", "governing_move"],
+    mode: Literal["direct", "coordinated", "public_perfect", "governing_move", "root_report"],
 ) -> None:
     """Normal ingestion reuses the named identity, evidence, exact object and time."""
     coordinated = mode == "coordinated"
     public_perfect = mode == "public_perfect"
     governing_move = mode == "governing_move"
+    root_report = mode == "root_report"
     source = "In June 2024, Mira announced Beacon, an AI service for local clinics."
     rows = [
         ("In", "ADP", "case", 2),
@@ -657,6 +661,21 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         verb, lemma, object_value = "moved", "move", 'to label Bellhaven a "dangerous area"'
         time_value = None
         analyzer = CapturedParserAnalyzer("governing-classification.json")
+    if root_report:
+        selected = next(
+            row
+            for row in json.loads((_CAPTURED_FIXTURES / "root-reported-clause.json").read_text())
+            if row["case"] == "relative"
+        )
+        source = selected["source"]
+        name = subject = "Ramos"
+        verb, lemma, object_value = (
+            "announced",
+            "announce",
+            "that the city would additionally lease Bellhaven Hall for use as a library",
+        )
+        time_value = "The following month"
+        analyzer = CapturedParserAnalyzer("root-reported-clause.json")
     phrase = (
         "has openly criticized"
         if public_perfect
@@ -760,6 +779,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             == ", which would have forced officials to close the road"
         )
         assert "forced" not in assessment.proposition.text
+    if root_report:
+        assert assessment.bound.reported_unasserted_context is not None
+        assert assessment.bound.reported_unasserted_context.text == ', criticizing "red tape"'
+        assert "criticizing" not in assessment.proposition.text
+        assert "would additionally lease" in assessment.proposition.text
+        assert assessment.bound.governed_action is None
     if coordinated:
         assert assessment.bound.coordinated_clause is not None
         assert assessment.bound.coordinated_clause.clause.text == f"{verb} {object_value}"
@@ -797,7 +822,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
             and "direct_event_complete_proposition_id" in lineage
         ]
-        assert len(events) == (4 if coordinated or governing_move else 1)
+        assert len(events) == (4 if coordinated or governing_move else 3 if root_report else 1)
         assert all(event.review_status is ReviewStatus.PENDING for event in events)
         assert not ledger.list_assertions()
         if not supported:
@@ -858,6 +883,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             "object",
             "trace",
             "preview",
+            *(("reported_content",) if root_report else ()),
             *(
                 ("aspect", "manner")
                 if public_perfect
@@ -874,6 +900,10 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 body["record"]["relation_label"] = "approve"
             elif field == "object":
                 body["record"]["object_value"] = "Beacon"
+            elif field == "reported_content":
+                body["record"]["object_value"] = object_value.replace(
+                    "would additionally lease", "leased"
+                )
             elif field == "time":
                 body["record"]["qualifiers"]["time"] = "In July 2024"
             elif field == "aspect":

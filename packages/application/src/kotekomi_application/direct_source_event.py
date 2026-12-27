@@ -40,7 +40,7 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import name_after_subject_title
+from kotekomi_application.subject_names import name_after_subject_title, source_named_subject
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     citation_token_ids,
@@ -49,9 +49,11 @@ from kotekomi_application.trigger_dependencies import (
     is_regular_past_verb,
     source_exact_range,
     trigger_head_token,
+    unique_direct_dependent,
 )
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
+    derive_leading_trigger_time,
     derive_trigger_arguments,
 )
 
@@ -78,6 +80,10 @@ def derive_direct_source_event(
         raise ValueError("Direct Event tokens do not match exact Source.")
     if head.dependency_relation not in {"root", "conj"}:
         return None
+    if head.dependency_relation == "root" and head.lemma.casefold() == "announce":
+        projected = _root_projected_report(event_id, source_text, tokens, head)
+        if projected is not None:
+            return projected
     if head.dependency_relation == "root" and head.lemma.casefold() == "threaten":
         return _governed_threat(event_id, source_text, tokens, head)
     if head.dependency_relation == "root" and head.lemma.casefold() == "move":
@@ -218,6 +224,46 @@ def derive_direct_source_event(
     return _bound_event(source_text, tokens, head, subject, name, object_range, time)
 
 
+def _root_projected_report(
+    event_id: str,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+) -> DirectSourceEvent | None:
+    """Use the shared reported-content owner; do not assert its prospective content as action."""
+    subject_head = unique_direct_dependent(head, tokens, "nsubj")
+    if subject_head is None:
+        return None
+    named = source_named_subject(source_text, subject_head, tokens, children_by_head(tokens))
+    if named is None:
+        return None
+    subject, name = named
+    try:
+        content = derive_clause_content(
+            source_text=source_text, tokens=tokens, trigger_span=(head.start, head.end)
+        )
+        time = derive_leading_trigger_time(
+            event_id=event_id, source_text=source_text, tokens=tokens, head=head, subject=subject
+        )
+    except (ObjectComplementUnsupported, TriggerTimeUnsupported):
+        return None
+    if content is None or content.projected_report is None or time is None:
+        return None
+    projection = content.projected_report
+    citations = citation_token_ids(source_text, tokens)
+    return _bound_event(
+        source_text,
+        tokens,
+        head,
+        subject,
+        name,
+        projection.phrase,
+        time.exact_range,
+        reported_unasserted_context=projection.unasserted_context,
+        excluded_token_ids=citations | projection.excluded_token_ids,
+    )
+
+
 def _governed_threat(
     event_id: str,
     source_text: str,
@@ -337,6 +383,7 @@ def _bound_event(
     coordinated_clause: CoordinatedSourceClause | None = None,
     public_perfect_predicate: PublicPerfectPredicate | None = None,
     governing_classification: GoverningClassification | None = None,
+    reported_unasserted_context: SourceRange | None = None,
     required_references: tuple[SourceRange, ...] = (),
     excluded_token_ids: frozenset[str] = frozenset(),
 ) -> DirectSourceEvent | None:
@@ -390,5 +437,6 @@ def _bound_event(
         coordinated_clause=coordinated_clause,
         public_perfect_predicate=public_perfect_predicate,
         governing_classification=governing_classification,
+        reported_unasserted_context=reported_unasserted_context,
         required_references=required_references,
     )
