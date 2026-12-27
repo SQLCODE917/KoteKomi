@@ -21,6 +21,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.grounded_candidates import GroundedCandidateBatchCommit
 from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
+from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.record_serialization import canonical_record_json
 from kotekomi_application.representation_identity import deterministic_representation_id
 from kotekomi_domain import (
@@ -1988,13 +1989,25 @@ class SQLiteLedgerRepository:
         *,
         provenance_activity: ProvenanceActivity,
         proposed_changes: tuple[ProposedChange, ...],
+        supersessions: tuple[PendingProposalSupersession, ...] = (),
     ) -> None:
-        """Commit one prevalidated HP-7 proposal graph without partial publication."""
+        """Commit one proposal graph and its exact replay transitions atomically."""
         self._connection.execute("SAVEPOINT hybrid_proposal_batch")
         try:
             self.save_provenance_activity(provenance_activity)
             for proposed_change in proposed_changes:
                 self.save_proposed_change(proposed_change)
+            for supersession in supersessions:
+                if (
+                    self.get_proposed_change(supersession.pending.id) != supersession.pending
+                    or self.get_proposed_change(supersession.replacement.id)
+                    != supersession.replacement
+                ):
+                    raise ValueError(
+                        "Proposal replay supersession no longer matches pending/history authority."
+                    )
+                self.save_provenance_activity(supersession.provenance)
+                self.save_proposed_change(supersession.transition)
         except Exception:
             self._connection.execute("ROLLBACK TO SAVEPOINT hybrid_proposal_batch")
             self._connection.execute("RELEASE SAVEPOINT hybrid_proposal_batch")

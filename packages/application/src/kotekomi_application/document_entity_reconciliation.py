@@ -22,6 +22,10 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.document_proposal_replay import (
+    DocumentReplayLedger,
+    plan_document_replay_supersessions,
+)
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -650,11 +654,15 @@ def publish_reconciled_document_proposal_plan(
     return digest, stored.object.relative_path
 
 
+class DocumentProposalPublicationLedger(HybridProposalLedger, DocumentReplayLedger, Protocol):
+    """The existing atomic publication port plus indexed prior-document lookup."""
+
+
 def submit_reconciled_document_proposal_plan(
     plan: ReconciledDocumentProposalPlan,
     *,
     submitted_at: datetime,
-    ledger: HybridProposalLedger,
+    ledger: DocumentProposalPublicationLedger,
 ) -> str:
     return submit_planned_proposal_batch(
         proposed_changes=plan.proposed_changes,
@@ -664,6 +672,13 @@ def submit_reconciled_document_proposal_plan(
         submitted_at=submitted_at,
         ledger=ledger,
         error_label="HP-9",
+        supersession_policy=lambda changes: plan_document_replay_supersessions(
+            changes,
+            ledger,
+            now=submitted_at,
+            activity_type=DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
+            activity_agent=HYBRID_PROPOSAL_AGENT,
+        ),
     )
 
 

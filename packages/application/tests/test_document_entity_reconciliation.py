@@ -10,6 +10,7 @@ import pytest
 from kotekomi_application.document_entity_reconciliation import (
     DocumentEntityReconciliationArchive,
     DocumentEntityReconciliationPreview,
+    DocumentProposalPublicationLedger,
     IdentityDecisionStatus,
     IdentityMatchMethod,
     ReconciledDocumentProposalPlan,
@@ -36,6 +37,7 @@ from kotekomi_application.hybrid_proposed_changes import (
     canonical_hybrid_proposal_plan_bytes,
 )
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
+from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_domain import (
     Actor,
     AssertionType,
@@ -93,6 +95,15 @@ class _Ledger:
     def get_proposed_change(self, record_id: str) -> ProposedChange | None:
         return self.proposed_changes.get(record_id)
 
+    def list_proposed_changes_for_stable_labels(
+        self, stable_labels: tuple[str, ...]
+    ) -> tuple[ProposedChange, ...]:
+        return tuple(
+            change
+            for change in self.proposed_changes.values()
+            if change.proposed_json.get("stable_label") in stable_labels
+        )
+
     def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None:
         return self.provenance_activities.get(record_id)
 
@@ -101,9 +112,13 @@ class _Ledger:
         *,
         provenance_activity: ProvenanceActivity,
         proposed_changes: tuple[ProposedChange, ...],
+        supersessions: tuple[PendingProposalSupersession, ...] = (),
     ) -> None:
         self.provenance_activities[provenance_activity.id] = provenance_activity
         self.proposed_changes.update({item.id: item for item in proposed_changes})
+        for item in supersessions:
+            self.provenance_activities[item.provenance.id] = item.provenance
+            self.proposed_changes[item.transition.id] = item.transition
 
 
 def test_reconciliation_publications_report_the_paths_committed_by_the_archive() -> None:
@@ -639,7 +654,7 @@ def test_submission_reuses_exact_batch_without_resetting_review_status() -> None
         changes=(_organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),),
     )
     fake = _Ledger()
-    ledger = cast(HybridProposalLedger, fake)
+    ledger = cast(DocumentProposalPublicationLedger, fake)
     preview = build_document_entity_reconciliation_preview((parent,), ledger)
     plan = build_reconciled_document_proposal_plan(preview, (parent,), ledger)
 
@@ -654,6 +669,43 @@ def test_submission_reuses_exact_batch_without_resetting_review_status() -> None
     assert reused == "reused"
     assert fake.proposed_changes[proposal_id].review_status is ReviewStatus.APPROVED
     assert len(fake.provenance_activities) == 1
+
+
+def test_replay_keeps_distinct_nested_entity_mention_evidence_reviewable() -> None:
+    first = _plan(1, (_organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),))
+    second = _plan(
+        2,
+        (
+            _organization_change(
+                "org_" + "2" * 24, TEXT.rindex("Anthropic"), "Anthropic", "company"
+            ),
+        ),
+    )
+    fake = _Ledger()
+    ledger = cast(DocumentProposalPublicationLedger, fake)
+    before = build_reconciled_document_proposal_plan(
+        build_document_entity_reconciliation_preview((first,), ledger), (first,), ledger
+    )
+    after = build_reconciled_document_proposal_plan(
+        build_document_entity_reconciliation_preview((first, second), ledger),
+        (first, second),
+        ledger,
+    )
+    (old,), (new,) = before.proposed_changes, after.proposed_changes
+    assert old.proposed_json["record"] == new.proposed_json["record"]
+    assert old.proposed_json["evidence"] == new.proposed_json["evidence"]
+    assert old.proposed_json["stable_label"] == new.proposed_json["stable_label"]
+    assert (
+        old.proposed_json["identity_reconciliation"] != new.proposed_json["identity_reconciliation"]
+    )
+    submit_reconciled_document_proposal_plan(before, submitted_at=NOW, ledger=ledger)
+    submit_reconciled_document_proposal_plan(after, submitted_at=NOW, ledger=ledger)
+    assert set(fake.proposed_changes) == {old.id, new.id}
+    assert all(row.review_status is ReviewStatus.PENDING for row in fake.proposed_changes.values())
+    assert set(fake.provenance_activities) == {
+        before.provenance_activity_id,
+        after.provenance_activity_id,
+    }
 
 
 def _organization_change(

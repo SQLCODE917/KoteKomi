@@ -78,6 +78,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
     build_source_grounded_event,
@@ -240,6 +241,7 @@ class HybridProposalLedger(Protocol):
         *,
         provenance_activity: ProvenanceActivity,
         proposed_changes: tuple[ProposedChange, ...],
+        supersessions: tuple[PendingProposalSupersession, ...] = (),
     ) -> None: ...
 
 
@@ -533,6 +535,10 @@ def submit_planned_proposal_batch(
     submitted_at: datetime,
     ledger: HybridProposalLedger,
     error_label: str,
+    supersession_policy: Callable[
+        [tuple[ProposedChange, ...]], tuple[PendingProposalSupersession, ...]
+    ]
+    | None = None,
 ) -> str:
     """Atomically publish a validated proposal batch or prove exact prior publication."""
     validate_planned_proposed_changes(proposed_changes, ledger, error_label=error_label)
@@ -580,6 +586,7 @@ def submit_planned_proposal_batch(
     ledger.commit_hybrid_proposal_batch(
         provenance_activity=activity,
         proposed_changes=changes,
+        supersessions=supersession_policy(changes) if supersession_policy is not None else (),
     )
     return "created"
 

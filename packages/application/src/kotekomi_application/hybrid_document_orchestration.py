@@ -36,6 +36,7 @@ from kotekomi_application.context_planning import (
 from kotekomi_application.document_entity_reconciliation import (
     DocumentEntityReconciliationArchive,
     DocumentEntityReconciliationPreview,
+    DocumentProposalPublicationLedger,
     ReconciledDocumentProposalPlan,
     build_document_entity_reconciliation_preview,
     build_reconciled_document_proposal_plan,
@@ -390,7 +391,9 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
     def read_hybrid_document_coverage_report(self, report_id: str) -> bytes: ...
 
 
-class HybridDocumentLedger(AnalysisCoverageLedger, HybridStandingFactLedger, Protocol):
+class HybridDocumentLedger(
+    AnalysisCoverageLedger, HybridStandingFactLedger, DocumentProposalPublicationLedger, Protocol
+):
     def save_ingestion_change_set(self, record: IngestionChangeSet) -> None: ...
 
     def get_ingestion_change_set(self, record_id: str) -> IngestionChangeSet | None: ...
