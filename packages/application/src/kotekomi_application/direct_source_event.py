@@ -16,7 +16,10 @@ from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
 from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
-from kotekomi_application.quoted_reporting import has_quotation_delimiter
+from kotekomi_application.quoted_reporting import (
+    close_literal_object_quotation,
+    has_quotation_delimiter,
+)
 from kotekomi_application.semantic_proposition import DirectSourceEvent
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
@@ -173,28 +176,63 @@ def derive_direct_source_event(
     )
 
 
+def _literal_role_span(
+    source_text: str,
+    ranges: tuple[SourceRange, ...],
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    allow_punctuation: bool,
+) -> SourceRange | None:
+    """Combine adjacent exact literal fragments without inventing intervening words."""
+    if not ranges:
+        return None
+    ordered = tuple(sorted(ranges, key=lambda span: span.start))
+    for left, right in zip(ordered, ordered[1:], strict=False):
+        if left.end > right.start:
+            return None
+        gap = source_text[left.end : right.start]
+        if gap.strip() and (
+            not allow_punctuation
+            or any(
+                t.part_of_speech != "PUNCT"
+                for t in tokens
+                if left.end <= t.start < t.end <= right.start
+            )
+        ):
+            return None
+    return SourceRange(
+        start=ordered[0].start,
+        end=ordered[-1].end,
+        text=source_text[ordered[0].start : ordered[-1].end],
+    )
+
+
 def bind_complete_predicate_arguments(
     *,
     receipt: PredicateArgumentReceipt,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
+    named_subjects: tuple[SourceRange, ...] | None = None,
 ) -> DirectSourceEvent | None:
-    """Project a complete specialist candidate; presentation is independently judged.
+    """Bind one exact native literal candidate to a source name, never publish it.
 
-    The provider labels are structural candidates, not grammatical or semantic authority.
-    Only a closed outer literal packet is eligible for the already existing direct gate.
-    Missing, discontinuous or unfamiliar role evidence remains held.
+    Finite core role labels do not assign business roles. For current observations
+    the retained parser's grammatical subject and independently admitted named
+    occurrence must select one exact role. Historical receipts keep their original
+    conservative interpretation for immutable replay.
     """
+    current = named_subjects is not None
     head = trigger_head_token(*trigger_span, tokens)
     if (
         head is None
         or "?" in source_text
-        or has_quotation_delimiter(source_text)
+        or (not current and has_quotation_delimiter(source_text))
         or head.sentence_id != receipt.sentence_id
         or (head.part_of_speech, head.dependency_relation) != ("VERB", "root")
     ):
         return None
+    sentence = tuple(t for t in tokens if t.sentence_id == receipt.sentence_id)
     matches = [
         frame
         for frame in receipt.frames
@@ -208,40 +246,84 @@ def bind_complete_predicate_arguments(
     if len(matches) != 1:
         return None
     roles = matches[0].roles
+    core = {"ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5"}
     labels = {role.label for role in roles}
-    if not labels <= {"PRED", "ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5", "ARGM-TMP"}:
+    allowed = core | {"PRED", "ARGM-TMP"}
+    if current:
+        allowed.add("ARGM-MNR")
+    if not labels <= allowed:
         return None
-    if len(labels) != len(roles) or not {"ARG0", "PRED"} <= labels:
+    if not current and (len(labels) != len(roles) or not {"ARG0", "PRED"} <= labels):
         return None
-    by_label = {r.label: r.source_range for r in roles}
-    subject, predicate = by_label["ARG0"], by_label["PRED"]
     subjects = [r for r in direct_dependents(head, tokens) if r.dependency_relation == "nsubj"]
-    if (
-        len(subjects) != 1
-        or not subject.start <= subjects[0].start < subjects[0].end <= subject.end
-    ):
+    if len(subjects) != 1:
         return None
-    arguments = sorted(
+    (subject_head,) = subjects
+    predicates = tuple(role for role in roles if role.label == "PRED")
+    if len(predicates) != 1:
+        return None
+    predicate = predicates[0].source_range
+    subject_candidates = tuple(
+        role
+        for role in roles
+        if role.label in (core if current else {"ARG0"})
+        and role.source_range.start
+        <= subject_head.start
+        < subject_head.end
+        <= role.source_range.end
+    )
+    if len(subject_candidates) != 1:
+        return None
+    (subject_role,) = subject_candidates
+    subject = subject_role.source_range
+    if named_subjects is None:
+        subject_name = name_after_subject_title(subject, tokens) or subject
+    else:
+        exact_names = tuple(
+            name
+            for name in named_subjects
+            if subject.start
+            <= name.start
+            <= subject_head.start
+            < subject_head.end
+            <= name.end
+            <= subject.end
+            and source_text[name.start : name.end] == name.text
+        )
+        if len(exact_names) != 1:
+            return None
+        (subject_name,) = exact_names
+    # The literal complement preserves every original role separately in the
+    # receipt. It is not a decision that distinct role labels mean the same thing.
+    object_range = _literal_role_span(
+        source_text,
+        tuple(
+            role.source_range for role in roles if role.label in core and role is not subject_role
+        ),
+        sentence,
+        allow_punctuation=current,
+    )
+    if object_range is None:
+        return None
+    if current:
+        object_range = close_literal_object_quotation(source_text, object_range, sentence)
+        if object_range is None:
+            return None
+    time_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-TMP")
+    manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
+    time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
+    manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
+    if (time_ranges and time is None) or (manner_ranges and manner is None):
+        return None
+    parts = sorted(
         (
-            span
-            for label, span in by_label.items()
-            if label in {"ARG1", "ARG2", "ARG3", "ARG4", "ARG5"}
+            subject,
+            predicate,
+            object_range,
+            *((time,) if time else ()),
+            *((manner,) if manner else ()),
         ),
         key=lambda span: span.start,
-    )
-    if not arguments or any(
-        left.end > right.start or source_text[left.end : right.start].strip()
-        for left, right in zip(arguments, arguments[1:], strict=False)
-    ):
-        return None
-    object_range = SourceRange(
-        start=arguments[0].start,
-        end=arguments[-1].end,
-        text=source_text[arguments[0].start : arguments[-1].end],
-    )
-    time = by_label.get("ARGM-TMP")
-    parts = sorted(
-        (subject, predicate, object_range, *((time,) if time else ())), key=lambda span: span.start
     )
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
@@ -249,8 +331,7 @@ def bind_complete_predicate_arguments(
         or any(
             token.part_of_speech != "PUNCT"
             and not any(span.start <= token.start < token.end <= span.end for span in parts)
-            for token in tokens
-            if token.sentence_id == receipt.sentence_id
+            for token in sentence
         )
     ):
         return None
@@ -261,10 +342,11 @@ def bind_complete_predicate_arguments(
         return None
     return DirectSourceEvent(
         subject=subject,
-        subject_name=name_after_subject_title(subject, tokens) or subject,
+        subject_name=subject_name,
         predicate=predicate,
         predicate_label=head.lemma.casefold(),
         object=object_range,
         time=time,
+        manner=manner,
         statement=statement,
     )

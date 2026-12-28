@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
-from kotekomi_application.direct_source_event import derive_direct_source_event
+from kotekomi_application.direct_source_event import (
+    bind_complete_predicate_arguments,
+    derive_direct_source_event,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentFrame,
+    PredicateArgumentOutput,
+    PredicateArgumentReceipt,
+    PredicateArgumentRole,
+    PredicateRoleInterval,
+)
 from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_token_windows import source_token_windows
 
 
 def _sentence(
@@ -160,3 +174,115 @@ def test_common_role_or_pronoun_is_not_named_subject_authority(name: str, pos: s
         )
         is None
     )
+
+
+def _native_receipt(
+    source: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    roles: tuple[tuple[str, int, int], ...],
+) -> PredicateArgumentReceipt:
+    (window,) = source_token_windows(source, tokens)
+    aligned = window.bind_echo(window.token_texts)
+    raw = PredicateArgumentOutput(
+        token_echo=window.token_texts,
+        frames=(
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in roles
+            ),
+        ),
+    )
+    mapped = tuple(aligned.project_role(label, start, end) for label, start, end in roles)
+    return PredicateArgumentReceipt(
+        parent_preview_id="fixture",
+        parent_preview_sha256="a" * 64,
+        linguistic_trace_id="xst_" + "b" * 24,
+        source_segment_id="fixture",
+        source_text_sha256=window.source_text_sha256,
+        sentence_id="s1",
+        model_fingerprint="c" * 64,
+        raw_result=raw,
+        raw_result_sha256=hashlib.sha256(raw.model_dump_json().encode()).hexdigest(),
+        frames=(
+            PredicateArgumentFrame(
+                status="complete",
+                roles=tuple(
+                    PredicateArgumentRole(
+                        label=r.label, source_range=r.source_range, token_ids=r.token_ids
+                    )
+                    for r in mapped
+                ),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "adverse",
+    [
+        None,
+        "wrong_subject",
+        "ambiguous_subject",
+        "missing_object",
+        "gap",
+        "passive",
+        "negated",
+        "open_quote",
+    ],
+)
+def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
+    adverse: str | None,
+) -> None:
+    specification = (
+        ("Director", "director", "NOUN", "nmod:desc", 2),
+        ("Mira", "Mira", "PROPN", "nsubj:pass" if adverse == "passive" else "nsubj", 4),
+        ("publicly", "publicly", "ADV", "advmod", 4),
+        ("described", "describe", "VERB", "root", None),
+        ("the", "the", "DET", "det", 6),
+        ("proposal", "proposal", "NOUN", "obj", 4),
+        ("as", "as", "ADP", "case", 9),
+        ('"', '"', "PUNCT", "punct", 9),
+        ("urgent", "urgent", "ADJ", "xcomp", 4),
+        ('"', '"', "PUNCT", "punct", 9),
+    )
+    if adverse == "open_quote":
+        specification = specification[:-1]
+    source, tokens = _sentence(specification)
+    role_label = "ARGM-NEG" if adverse == "negated" else "ARGM-MNR"
+    roles = (
+        ("ARG1", 0, 2),
+        (role_label, 2, 3),
+        ("PRED", 3, 4),
+        ("ARG2", 4, 6),
+        ("ARG2", 7 if adverse == "gap" else 6, 9),
+    )
+    if adverse == "missing_object":
+        roles = roles[:3]
+    receipt = _native_receipt(source, tokens, roles)
+    name = SourceRange(start=tokens[1].start, end=tokens[1].end, text=tokens[1].text)
+    names = (name,)
+    if adverse == "wrong_subject":
+        names = (SourceRange(start=tokens[5].start, end=tokens[5].end, text=tokens[5].text),)
+    if adverse == "ambiguous_subject":
+        names = (
+            *names,
+            SourceRange(
+                start=tokens[0].start,
+                end=tokens[1].end,
+                text=source[tokens[0].start : tokens[1].end],
+            ),
+        )
+    result = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[3].start, tokens[3].end),
+        named_subjects=names,
+    )
+    if adverse is not None:
+        assert result is None
+    else:
+        assert result is not None and result.subject_name == name
+        assert result.manner is not None and result.manner.text == "publicly"
+        assert result.object.text == source[tokens[4].start : tokens[9].end]
+        assert result.statement.text == source

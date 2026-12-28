@@ -528,11 +528,15 @@ class DirectEventAssessment(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     role_reference_decision_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    specialist_binding_policy: Literal["native_literal_roles_v2"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
         if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (
-            self.predicate_argument_trace_id is None and self.role_reference_decision_ids
+            self.predicate_argument_trace_id is None
+            and (self.role_reference_decision_ids or self.specialist_binding_policy is not None)
         ):
             raise ValueError(
                 "Specialist direct assessment requires its complete role and presentation evidence."

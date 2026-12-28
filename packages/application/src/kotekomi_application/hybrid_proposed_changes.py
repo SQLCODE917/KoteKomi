@@ -933,6 +933,11 @@ def specialist_semantic_proof_sha256(
             exclude={"parent_preview_id", "parent_preview_sha256", "linguistic_trace_id"},
         ),
         "bound": assessment.bound.model_dump(mode="json"),
+        **(
+            {"binding_policy": assessment.specialist_binding_policy}
+            if assessment.specialist_binding_policy
+            else {}
+        ),
         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
         "presentation": execution(*presentation.execution_record_ids),
         "support": execution(assessment.extraction_task_id, assessment.model_run_id),
@@ -1042,6 +1047,8 @@ def _direct_event_assertion_change(
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if bound.time is not None:
         qualifiers["time"] = bound.time.text
+    if bound.manner is not None:
+        qualifiers["manner"] = bound.manner.text
     assertion = ProposedAssertion(
         id=_id(
             "ast",

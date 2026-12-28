@@ -49,6 +49,39 @@ def _paired_quotation(
     )
 
 
+def close_literal_object_quotation(
+    source_text: str,
+    object_range: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> SourceRange | None:
+    """Keep one exact quote within a literal argument, not a new speaker claim.
+
+    A provider sometimes omits the adjacent closing punctuation from its span.
+    The already retained token pair can supply that punctuation only. Any
+    competing, unclosed, or outside-scope quotation stays held.
+    """
+    delimiters = tuple(t for t in tokens if t.text in _QUOTATION_DELIMITERS)
+    if not delimiters:
+        return object_range
+    if len(delimiters) != 2:
+        return None
+    opening, closing = delimiters
+    if (
+        not _paired_quotation(opening, closing, tokens)
+        or not object_range.start <= opening.start < opening.end <= object_range.end
+    ):
+        return None
+    if closing.end <= object_range.end:
+        return object_range
+    if closing.start < object_range.end or source_text[object_range.end : closing.start].strip():
+        return None
+    return SourceRange(
+        start=object_range.start,
+        end=closing.end,
+        text=source_text[object_range.start : closing.end],
+    )
+
+
 class QuotedReportingArguments(BaseModel):
     """One reporting predicate's exact speaker and quoted content."""
 

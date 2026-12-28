@@ -173,6 +173,7 @@ from kotekomi_application.predicate_argument_receipt import (
     replay_predicate_argument_trace,
 )
 from kotekomi_application.semantic_proposition import (
+    NATIVE_LITERAL_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
     NaturalLanguageInferenceInput,
@@ -196,6 +197,7 @@ from kotekomi_application.source_name_admission import (
     interpreted_source_mentions,
 )
 from kotekomi_application.source_occurrences import SourceOccurrence
+from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.source_token_windows import ProjectedSourceRole, bind_role_references
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
@@ -460,17 +462,34 @@ def run_hybrid_event_semantics_preview(
             for source_event in source_grounded_events:
                 trigger = context.triggers[source_event.trigger_id]
                 segment = context.segments[trigger.source_segment_id]
-                direct = _direct_source_candidate(context, source_event, trigger, segment)
+                binding_policy = NATIVE_LITERAL_ROLE_POLICY_ID if observations else None
+                specialist = (
+                    _specialist_literal_candidate(
+                        context,
+                        source_event,
+                        trigger,
+                        segment,
+                        traces,
+                        binding_policy=binding_policy,
+                    )
+                    if binding_policy
+                    else None
+                )
                 receipt_trace: ExtractionStageTrace | None = None
                 presentation_trace = None
                 reference_ids: tuple[str, ...] = ()
-                if direct is None:
-                    specialist = _specialist_literal_candidate(
-                        context, source_event, trigger, segment, traces
-                    )
-                    if specialist is None:
-                        continue
+                if specialist is not None:
                     direct, receipt_trace, reference_ids = specialist
+                else:
+                    direct = _direct_source_candidate(context, source_event, trigger, segment)
+                    if direct is None and binding_policy is None:
+                        specialist = _specialist_literal_candidate(
+                            context, source_event, trigger, segment, traces
+                        )
+                        if specialist is not None:
+                            direct, receipt_trace, reference_ids = specialist
+                    if direct is None:
+                        continue
                 bound, candidate_id, linguistic_trace_id = direct
                 proposition = build_complete_proposition(
                     kind=PropositionKind.EVENT,
@@ -635,6 +654,9 @@ def run_hybrid_event_semantics_preview(
                         else None,
                         presentation_trace_id=presentation_trace.id if presentation_trace else None,
                         role_reference_decision_ids=reference_ids,
+                        specialist_binding_policy=NATIVE_LITERAL_ROLE_POLICY_ID
+                        if receipt_trace is not None and binding_policy is not None
+                        else None,
                     )
                 )
         if context.parent.terminal_status is HybridEventTriggerStatus.PARTIAL:
@@ -1463,7 +1485,12 @@ def load_hybrid_event_semantics_with_trigger(
             context = _load_context(parent.id, ledger, archive)
             segment = context.segments[trigger.source_segment_id]
             specialist = _specialist_literal_candidate(
-                context, source_event, trigger, segment, preview.traces
+                context,
+                source_event,
+                trigger,
+                segment,
+                preview.traces,
+                binding_policy=assessment.specialist_binding_policy,
             )
             if specialist is None:
                 raise ValueError("Specialist direct assessment has no retained source candidate.")
@@ -2771,6 +2798,8 @@ def _event_presentation_task_input(
         lines.extend((f"subject | {literal.subject.text}", f"object | {literal.object.text}"))
         if literal.time is not None:
             lines.append(f"time | {literal.time.text}")
+        if literal.manner is not None:
+            lines.append(f"manner | {literal.manner.text}")
     else:
         raise ValueError("Event presentation requires fixed source-bound roles.")
     lines.append("mention_candidate_catalog:")
@@ -2847,10 +2876,20 @@ def _specialist_literal_candidate(
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
     traces: list[ExtractionStageTrace] | tuple[ExtractionStageTrace, ...],
+    *,
+    binding_policy: str | None = None,
 ) -> tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]] | None:
     if source_event.scope_prerequisite is not None:
         return None
     text = segment.support_target.exact_text
+    if binding_policy not in (None, NATIVE_LITERAL_ROLE_POLICY_ID):
+        raise ValueError("Unknown specialist direct binding policy.")
+    names = _direct_name_candidates(context, source_event, trigger) if binding_policy else None
+    named_subjects = (
+        tuple(SourceRange(start=c.start, end=c.end, text=c.text) for c, _ in names)
+        if names is not None
+        else None
+    )
     matches: list[
         tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]]
     ] = []
@@ -2872,6 +2911,7 @@ def _specialist_literal_candidate(
             source_text=text,
             tokens=tokens,
             trigger_span=(trigger.head_start, trigger.head_end),
+            named_subjects=named_subjects,
         )
         if bound is None:
             continue
@@ -2882,6 +2922,7 @@ def _specialist_literal_candidate(
             text,
             bound,
             linguistic_trace.id,
+            name_candidates=names,
         )
         if direct is None:
             continue
@@ -2890,6 +2931,8 @@ def _specialist_literal_candidate(
             roles = (("subject", bound.subject), ("object", bound.object))
             if bound.time is not None:
                 roles += (("time", bound.time),)
+            if bound.manner is not None:
+                roles += (("manner", bound.manner),)
             for label, span in roles:
                 role = ProjectedSourceRole(
                     label=label,
@@ -3150,6 +3193,30 @@ def _direct_source_candidate(
     return _admit_direct_source_candidate(context, source_event, trigger, text, bound, trace_id)
 
 
+def _direct_name_candidates(
+    context: _SourceContext,
+    source_event: SourceGroundedEventDraft,
+    trigger: EventTriggerDraft,
+) -> tuple[tuple[MentionCandidate, ContextualKind], ...]:
+    interpretations = {record.candidate_id: record for record in context.mentions.interpretations}
+    selected = set(
+        effective_mention_candidate_ids(
+            context.mentions.boundary_decisions, context.mentions.boundary_adjudications
+        )
+    )
+    return tuple(
+        (candidate, kind.contextual_kind)
+        for candidate in context.mentions.candidates
+        if candidate.id in selected
+        and candidate.source_segment_id == trigger.source_segment_id
+        and candidate.source_text_sha256 == source_event.source_text_sha256
+        and (kind := interpretations.get(candidate.id)) is not None
+        and kind.contextual_kind
+        in {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
+        and kind.referentiality is Referentiality.SPECIFIC_ENTITY
+    )
+
+
 def _admit_direct_source_candidate(
     context: _SourceContext,
     source_event: SourceGroundedEventDraft,
@@ -3157,32 +3224,25 @@ def _admit_direct_source_candidate(
     text: str,
     bound: DirectSourceEvent,
     trace_id: str,
+    *,
+    name_candidates: tuple[tuple[MentionCandidate, ContextualKind], ...] | None = None,
 ) -> tuple[DirectSourceEvent, str, str] | None:
     if "\n" in bound.statement.text or "\r" in bound.statement.text:
         return None
-    interpretations = {record.candidate_id: record for record in context.mentions.interpretations}
-    selected = set(
-        effective_mention_candidate_ids(
-            context.mentions.boundary_decisions, context.mentions.boundary_adjudications
-        )
+    supplied = (
+        _direct_name_candidates(context, source_event, trigger)
+        if name_candidates is None
+        else name_candidates
     )
     matches = tuple(
-        candidate
-        for candidate in context.mentions.candidates
-        if candidate.id in selected
-        and candidate.source_segment_id == trigger.source_segment_id
-        and candidate.source_text_sha256 == source_event.source_text_sha256
-        and (candidate.start, candidate.end, candidate.text)
+        (candidate, kind)
+        for candidate, kind in supplied
+        if (candidate.start, candidate.end, candidate.text)
         == (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
-        and (kind := interpretations.get(candidate.id)) is not None
-        and kind.contextual_kind
-        in {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
-        and kind.referentiality is Referentiality.SPECIFIC_ENTITY
     )
     if len(matches) != 1:
         return None
-    candidate = matches[0]
-    kind = interpretations[candidate.id].contextual_kind
+    candidate, kind = matches[0]
     named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
     if set(candidate.type_hints) & named_kinds != {kind}:
         return None

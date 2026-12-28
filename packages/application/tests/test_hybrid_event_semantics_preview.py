@@ -280,6 +280,8 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "saw"
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
+                        else UniversalPartOfSpeech.ADVERB
+                        if item.text == "publicly"
                         else UniversalPartOfSpeech.PROPER_NOUN
                     ),
                     dependency_relation=(
@@ -287,6 +289,8 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "saw"
                         else "obj"
                         if item.text == "regulation"
+                        else "advmod"
+                        if item.text == "publicly"
                         else "nsubj"
                     ),
                     head_token_id=None if item.text == "saw" else token_ids["saw"],
@@ -3002,9 +3006,12 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
             load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
 
 
-@pytest.mark.parametrize("missing_arguments", [False, True])
+@pytest.mark.parametrize(
+    ("missing_arguments", "manner"), [(False, False), (False, True), (True, False)]
+)
 def test_native_observations_are_carried_once_and_never_invent_participants(
     missing_arguments: bool,
+    manner: bool,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3018,12 +3025,20 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
 
     source = (
-        "The council postponed the vote yesterday" if missing_arguments else "Ramos saw regulation"
+        "The council postponed the vote yesterday"
+        if missing_arguments
+        else "Ramos publicly saw regulation"
+        if manner
+        else "Ramos saw regulation"
     )
     mentions = () if missing_arguments else (("Ramos", "person"),)
     runtime = _Runtime(
         mentions=mentions,
-        trigger_output=b"event: o3 | postpone\n" if missing_arguments else b"event: o2 | see\n",
+        trigger_output=b"event: o3 | postpone\n"
+        if missing_arguments
+        else b"event: o3 | see\n"
+        if manner
+        else b"event: o2 | see\n",
         semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
     )
 
@@ -3043,10 +3058,12 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                     PredicateRoleInterval(label="ARGM-TMP", start=5, end=6),
                 )
             else:
+                offset = int(manner)
                 roles = (
-                    PredicateRoleInterval(label="ARG0", start=0, end=1),
-                    PredicateRoleInterval(label="PRED", start=1, end=2),
-                    PredicateRoleInterval(label="ARG1", start=2, end=3),
+                    PredicateRoleInterval(label="ARG1", start=0, end=1),
+                    PredicateRoleInterval(label="PRED", start=1 + offset, end=2 + offset),
+                    PredicateRoleInterval(label="ARG2", start=2 + offset, end=3 + offset),
+                    *((PredicateRoleInterval(label="ARGM-MNR", start=1, end=2),) if manner else ()),
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
@@ -3082,6 +3099,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assert len(result.preview.direct_assessments) == int(not missing_arguments)
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
     assert provider.calls == 1 and not ledger.accepted_state_called
+    if manner:
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.bound.manner is not None
+        assert assessment.bound.manner.text == "publicly"
+        assert "publicly" in str(assertions[0].proposed_json)
     if missing_arguments:
         assert [r.label for r in receipt.frames[0].roles] == ["PRED", "ARGM-TMP"]
         assert receipt.frames[0].roles[-1].source_range.text == "yesterday"

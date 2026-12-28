@@ -86,6 +86,9 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v2"
+
+
 class DirectSourceEvent(BaseModel):
     """One exact Source argument packet; no identity or review decisions."""
 
@@ -97,6 +100,7 @@ class DirectSourceEvent(BaseModel):
     predicate_label: Annotated[str, Field(min_length=1)]
     object: SourceRange
     time: SourceRange | None = None
+    manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     statement: SourceRange
 
     @model_validator(mode="after")
@@ -108,7 +112,13 @@ class DirectSourceEvent(BaseModel):
             )
 
         parts = sorted(
-            (self.subject, self.predicate, self.object, *((self.time,) if self.time else ())),
+            (
+                self.subject,
+                self.predicate,
+                self.object,
+                *((self.time,) if self.time else ()),
+                *((self.manner,) if self.manner else ()),
+            ),
             key=lambda r: r.start,
         )
         if (

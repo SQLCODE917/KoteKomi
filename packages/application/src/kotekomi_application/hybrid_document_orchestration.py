@@ -78,6 +78,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_RESOURCE_PIN,
     validate_predicate_argument_policy,
 )
+from kotekomi_application.semantic_proposition import NATIVE_LITERAL_ROLE_POLICY_ID
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -705,6 +706,24 @@ def validate_hybrid_paragraph_receipt(
         validate_predicate_argument_policy(
             hp4, hp6.traces, fingerprint, native_discovery=discovery is not None
         )
+        binding = next(
+            (pin for pin in manifest.pins if pin.identity == NATIVE_LITERAL_ROLE_POLICY_ID), None
+        )
+        if binding is not None and (
+            binding.kind != "policy"
+            or binding.sha256 != hashlib.sha256(NATIVE_LITERAL_ROLE_POLICY_ID.encode()).hexdigest()
+            or discovery is None
+        ):
+            raise ValueError("Paragraph Receipt native literal role policy is invalid.")
+        if any(
+            item.specialist_binding_policy
+            != (NATIVE_LITERAL_ROLE_POLICY_ID if binding is not None else None)
+            for item in hp6.direct_assessments
+            if item.predicate_argument_trace_id is not None
+        ):
+            raise ValueError(
+                "Paragraph Receipt literal binding policy differs from its specialist assessment."
+            )
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
     replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):
