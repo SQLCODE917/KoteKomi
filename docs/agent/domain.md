@@ -166,7 +166,14 @@ Coverage creation uses the Run's ordered committed checkpoint receipt IDs and
 digests; cold replay reads the exact listed receipt rather than rediscovering
 a cache variant, and closure checks those bindings against the closing Run.
 The AnalysisRun's planned item uses the selected execution fingerprint.
-This contract is a compatibility seam only: no new context selection,
+A context-only variant miss reuses exact HP-1 evidence from an existing
+verified v1 receipt, or the first verified contextual receipt linked by the
+immutable static Work mention receipt binding. This is a receipt reference,
+not a separate stage cache. The exact Source, manifest, prompt/schema, actual
+task/ModelRun/trace and raw output are checked before reuse. The stage carries
+its original preview ID, digest, context manifest and execution lineage.
+A missing or altered bound receipt is an error, not a new inference request.
+The binding is a compatibility seam only: no new context selection,
 interpretation, model behavior or identity authority is implied.
 
 The Application read owner `project_local_identities` folds ordered committed

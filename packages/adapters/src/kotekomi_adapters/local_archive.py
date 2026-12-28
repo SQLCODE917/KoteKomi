@@ -52,9 +52,11 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphReceipt,
     HybridPipelinePolicyManifest,
     HybridStageId,
+    StaticMentionReceiptBinding,
     hybrid_document_coverage_report_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
+    static_mention_receipt_binding_from_bytes,
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
@@ -103,6 +105,7 @@ _HYBRID_STAGE_DIRECTORIES = {
 }
 HYBRID_DOCUMENT_POLICIES_DIR = Path("extraction/document-policies")
 HYBRID_PARAGRAPH_RECEIPTS_DIR = Path("extraction/paragraph-receipts")
+STATIC_MENTION_RECEIPT_BINDINGS_DIR = Path("extraction/static-mention-receipts")
 HYBRID_DOCUMENT_COVERAGE_DIR = Path("extraction/document-coverage")
 DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR = Path("extraction/entity-reconciliation-previews")
 RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR = Path("extraction/document-proposal-plans")
@@ -539,6 +542,27 @@ class LocalArchiveStore:
             receipt_id,
             hybrid_paragraph_receipt_from_bytes,
             identity_error="Stored Paragraph Receipt failed canonical validation.",
+        )[0]
+
+    def put_static_mention_receipt_binding(
+        self, binding: StaticMentionReceiptBinding, payload: bytes, expected_sha256: str
+    ) -> ArchivePutOutcome:
+        if static_mention_receipt_binding_from_bytes(payload) != binding:
+            raise ValueError("Static mention receipt binding is not canonical.")
+        return self._put_hybrid_evidence(
+            STATIC_MENTION_RECEIPT_BINDINGS_DIR,
+            binding.id,
+            payload,
+            expected_sha256,
+            "Static mention receipt binding",
+        )
+
+    def read_static_mention_receipt_binding(self, binding_id: str) -> bytes:
+        return self._read_canonical_hybrid_evidence(
+            STATIC_MENTION_RECEIPT_BINDINGS_DIR,
+            binding_id,
+            static_mention_receipt_binding_from_bytes,
+            identity_error="Stored static mention receipt binding failed canonical validation.",
         )[0]
 
     def put_hybrid_document_coverage_report(

@@ -72,13 +72,17 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageDisposition,
     HybridStageId,
     IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+    bind_static_mention_receipt,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     close_hybrid_document_ingestion,
     hybrid_stage_output_status,
     plan_hybrid_document,
     publish_hybrid_paragraph_receipt,
+    read_static_mention_receipt,
     read_validated_hybrid_paragraph_receipt,
+    verify_static_mention_execution,
 )
 from kotekomi_application.hybrid_document_references import HYBRID_REFERENCE_POLICY_ID
 from kotekomi_application.hybrid_entity_grounding import (
@@ -139,6 +143,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     PROPOSER_CONTEXTUAL_KINDS,
+    HybridExtractionPreview,
     HybridPreviewStatus,
 )
 from kotekomi_application.hybrid_mention_preview import (
@@ -655,7 +660,16 @@ def run_hybrid_document_ingestion(
                 )
             reused = checked is not None
             published_digest = None
+            static_mention_receipt = None
             if not reused:
+                with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                    static_mention_receipt = read_static_mention_receipt(
+                        manifest=plan.manifest,
+                        work=work,
+                        ledger=ledger,
+                        archive=archive,
+                        include_legacy=context_packet is not None,
+                    )
                 receipt = _run_paragraph(
                     config=config,
                     plan=plan,
@@ -669,6 +683,7 @@ def run_hybrid_document_ingestion(
                     stage_progress=stage_progress,
                     total=total,
                     context_packet=context_packet,
+                    prior_mentions=static_mention_receipt[0] if static_mention_receipt else None,
                 )
                 published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
@@ -686,6 +701,12 @@ def run_hybrid_document_ingestion(
                         )
                 validated, receipt_digest = checked
                 receipt = validated.receipt
+                if not reused and context_packet is not None:
+                    if static_mention_receipt is None:
+                        verify_static_mention_execution(
+                            plan.manifest, work, validated, ledger, archive
+                        )
+                    bind_static_mention_receipt(validated, receipt_digest, archive)
                 checkpoint = IngestionParagraphCheckpoint(
                     input.ingestion_run_id,
                     work.ordinal,
@@ -803,33 +824,21 @@ def _emit_stage_progress(
     )
 
 
-def _run_paragraph(
+def _prepare_paragraph_mentions(
     *,
     config: PipelineConfig,
     plan: HybridDocumentPlan,
-    work_ordinal: int,
+    work: HybridParagraphWork,
     archive: LocalArchiveStore,
     resources: _RuntimeResources,
     model_run_id_factory: ModelRunIdFactory,
     prompts: dict[str, bytes],
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
-    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
-    total: int = 1,
-    context_packet: HybridParagraphContextPacket | None = None,
-) -> HybridParagraphReceipt:
+) -> HybridMentionPreviewResult:
     manifest = plan.manifest
-    work = manifest.work_items[work_ordinal]
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-    )
-    stages: list[HybridParagraphStageRecord] = []
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        hp1 = run_hybrid_mention_preview(
+        return run_hybrid_mention_preview(
             command=HybridMentionPreviewCommand(
                 representation_id=manifest.representation_id,
                 paragraph_node_id=work.paragraph_node_id,
@@ -849,7 +858,58 @@ def _run_paragraph(
             interpretation_prompt_bytes=prompts[f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md"],
             ontology_card_bytes=prompts["hybrid_mention_ontology_card_v1.md"],
         )
-    stages.append(_stage(HybridStageId.HP1_MENTIONS, hp1))
+
+
+def _run_paragraph(
+    *,
+    config: PipelineConfig,
+    plan: HybridDocumentPlan,
+    work_ordinal: int,
+    archive: LocalArchiveStore,
+    resources: _RuntimeResources,
+    model_run_id_factory: ModelRunIdFactory,
+    prompts: dict[str, bytes],
+    profile: ContextModelProfile,
+    generation: tuple[ExecutionSetting, ...],
+    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
+    total: int = 1,
+    context_packet: HybridParagraphContextPacket | None = None,
+    prior_mentions: ValidatedHybridParagraphReceipt | None = None,
+) -> HybridParagraphReceipt:
+    manifest = plan.manifest
+    work = manifest.work_items[work_ordinal]
+    _emit_stage_progress(
+        stage_progress,
+        ordinal=work_ordinal,
+        total=total,
+        representation_id=manifest.representation_id,
+        paragraph_node_id=work.paragraph_node_id,
+    )
+    stages: list[HybridParagraphStageRecord] = []
+    if prior_mentions is None:
+        hp1 = _prepare_paragraph_mentions(
+            config=config,
+            plan=plan,
+            work=work,
+            archive=archive,
+            resources=resources,
+            model_run_id_factory=model_run_id_factory,
+            prompts=prompts,
+            profile=profile,
+            generation=generation,
+        )
+        hp1_preview = hp1.preview
+        stages.append(_stage(HybridStageId.HP1_MENTIONS, hp1))
+    else:
+        hp1_output = prior_mentions.stage_outputs[HybridStageId.HP1_MENTIONS]
+        if not isinstance(hp1_output, HybridExtractionPreview):
+            raise ValueError("Static Work is missing its verified HP1 preview.")
+        hp1_preview = hp1_output
+        stages.append(
+            prior_mentions.receipt.stages[0].model_copy(
+                update={"disposition": HybridStageDisposition.REUSED}
+            )
+        )
     _emit_stage_progress(
         stage_progress,
         ordinal=work_ordinal,
@@ -857,21 +917,21 @@ def _run_paragraph(
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
         stage=stages[-1],
-        stage_output=hp1.preview,
+        stage_output=hp1_preview,
     )
-    if hp1.preview.terminal_status is HybridPreviewStatus.BLOCKED:
+    if hp1_preview.terminal_status is HybridPreviewStatus.BLOCKED:
         stages.extend(_not_run_stages(HybridStageId.HP1_MENTIONS, "blocked"))
         return build_hybrid_paragraph_receipt(
             plan=plan,
             work=work,
-            context_manifest_id=hp1.preview.context_manifest_id,
+            context_manifest_id=hp1_preview.context_manifest_id,
             context_packet=context_packet,
             stages=tuple(stages),
         )
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp2 = run_hybrid_reference_preview(
-            command=HybridReferencePreviewCommand(hp1.preview.id, profile, generation),
+            command=HybridReferencePreviewCommand(hp1_preview.id, profile, generation),
             ledger=ledger,
             archive=archive,
             coreference_proposer=resources.coreference,
@@ -974,7 +1034,7 @@ def _run_paragraph(
     return build_hybrid_paragraph_receipt(
         plan=plan,
         work=work,
-        context_manifest_id=hp1.preview.context_manifest_id,
+        context_manifest_id=hp1_preview.context_manifest_id,
         context_packet=context_packet,
         stages=tuple(stages),
         proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
