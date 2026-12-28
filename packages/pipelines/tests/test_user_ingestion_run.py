@@ -1616,6 +1616,7 @@ def test_cli_named_source_context_qualification_pins_work_and_reuses_retry(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from kotekomi_application.hybrid_document_orchestration import (
+        ValidatedHybridParagraphReceipt,
         load_hybrid_pipeline_policy_manifest,
         named_source_policy,
     )
@@ -1642,8 +1643,8 @@ def test_cli_named_source_context_qualification_pins_work_and_reuses_retry(
             is None
         )
 
-    runs = []
-    counts = []
+    runs: list[tuple[ValidatedHybridParagraphReceipt, ...]] = []
+    counts: list[int] = []
     for flags in (["--named-source-context"], ["--named-source-context"], []):
         assert main([*command, *flags]) == 0
         output = capsys.readouterr()
