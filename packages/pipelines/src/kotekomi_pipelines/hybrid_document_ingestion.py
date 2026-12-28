@@ -88,7 +88,6 @@ from kotekomi_application.hybrid_entity_grounding_preview import (
     run_hybrid_entity_grounding_preview,
 )
 from kotekomi_application.hybrid_event_semantics import (
-    HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID,
     HYBRID_EVENT_PRESENTATION_SCHEMA_ID,
     HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID,
@@ -96,7 +95,6 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
 )
 from kotekomi_application.hybrid_event_semantics_model_output import (
-    event_frame_fit_schema_bytes,
     event_frame_selection_schema_bytes,
     event_presentation_schema_bytes,
     event_semantic_role_target_schema_bytes,
@@ -257,7 +255,6 @@ _PROMPT_NAMES = (
     "hybrid_event_frame_selection_v1.md",
     "hybrid_event_frame_fit_v1.md",
     "hybrid_event_role_selection_v1.md",
-    "hybrid_event_literal_object_fit_v1.md",
     "hybrid_event_presentation_v1.md",
     "hybrid_semantic_support_v1.md",
     "hybrid_standing_fact_task_v3.md",
@@ -985,7 +982,6 @@ def run_hybrid_paragraph_composition(
             frame_selection_prompt_bytes=prompts["hybrid_event_frame_selection_v1.md"],
             frame_fit_prompt_bytes=prompts["hybrid_event_frame_fit_v1.md"],
             role_selection_prompt_bytes=prompts["hybrid_event_role_selection_v1.md"],
-            literal_object_fit_prompt_bytes=prompts["hybrid_event_literal_object_fit_v1.md"],
             presentation_prompt_bytes=prompts["hybrid_event_presentation_v1.md"],
             support_prompt_bytes=prompts["hybrid_semantic_support_v1.md"],
             nli_runtime=resources.nli,
@@ -1114,7 +1110,6 @@ def _policy_input(
         EVENT_VERB_ROLE_SCHEMA_ID: event_verb_role_answer_schema_bytes(),
         EVENT_BINARY_SEMANTIC_SCHEMA_ID: binary_semantic_answer_schema_bytes(),
         HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID: event_frame_selection_schema_bytes(),
-        HYBRID_EVENT_FRAME_FIT_SCHEMA_ID: event_frame_fit_schema_bytes(),
         HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID: event_semantic_role_target_schema_bytes(),
         HYBRID_EVENT_PRESENTATION_SCHEMA_ID: event_presentation_schema_bytes(),
         HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID: semantic_support_schema_bytes(),
