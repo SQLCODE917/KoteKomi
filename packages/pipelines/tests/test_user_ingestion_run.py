@@ -1615,6 +1615,7 @@ def test_user_ingestion_selects_contextual_receipts_without_changing_static_work
 ) -> None:
     from kotekomi_application.hybrid_document_orchestration import (
         HybridDocumentClosureInput,
+        HybridDocumentCoverageReport,
         HybridParagraphContextPacket,
         HybridParagraphWork,
         close_hybrid_document_ingestion,
@@ -1635,7 +1636,7 @@ def test_user_ingestion_selects_contextual_receipts_without_changing_static_work
     baseline_receipt = hybrid_paragraph_receipt_from_bytes(original_bytes[f"{old.receipt_id}.json"])
     with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
         before_runs = len(ledger.list_model_runs())
-    completed = []
+    completed: list[tuple[HybridParagraphProgress, HybridDocumentCoverageReport, int]] = []
 
     for semantic_tag in ("packet-a", "packet-b", "packet-a", None):
         progress: list[HybridParagraphProgress] = []
