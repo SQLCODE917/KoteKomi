@@ -50,7 +50,7 @@ from kotekomi_application.document_entity_reconciliation import (
     publish_reconciled_document_proposal_plan,
     submit_reconciled_document_proposal_plan,
 )
-from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
@@ -800,6 +800,18 @@ def verify_static_mention_execution(
     execution_ids = {item for trace in preview.traces for item in trace.execution_record_ids}
     if not set((*preview.extraction_task_ids, *preview.model_run_ids)).issubset(execution_ids):
         raise ValueError(error)
+    traces_by_run: dict[str, list[ExtractionStageTrace]] = {}
+    trace_error = "Static HP1 output differs from its exact retained HP1 execution trace."
+    for trace in preview.traces:
+        if not any(item.startswith("ext_") for item in trace.execution_record_ids):
+            continue
+        if (
+            len(trace.execution_record_ids) != 2
+            or trace.execution_record_ids[0] not in preview.extraction_task_ids
+            or trace.execution_record_ids[1] not in preview.model_run_ids
+        ):
+            raise ValueError(trace_error)
+        traces_by_run.setdefault(trace.execution_record_ids[1], []).append(trace)
     contexts: dict[str, ContextManifest] = {}
 
     def context_for(context_id: str) -> ContextManifest:
@@ -837,6 +849,41 @@ def verify_static_mention_execution(
         ):
             raise ValueError(error)
         task_ids.add(task.id)
+        traces = traces_by_run.get(run.id, [])
+        authoritative = {
+            trace.id
+            for trace in traces
+            if trace.stage_id
+            in {"mention_proposal", "mention_interpretation", "mention_boundary_adjudication"}
+        }
+        if not authoritative:
+            raise ValueError(trace_error)
+        for trace in traces:
+            if (
+                trace.execution_record_ids != (task.id, run.id)
+                or trace.output.get("model_run_status") != run.status.value
+                or trace.output.get("model_run_id", run.id) != run.id
+            ):
+                raise ValueError(trace_error)
+            if trace.stage_id == "mention_interpretation_reuse":
+                original_trace_id = trace.output.get("reused_from_trace_id")
+                if not isinstance(original_trace_id, str) or original_trace_id not in authoritative:
+                    raise ValueError(trace_error)
+                continue
+            if (
+                trace.id not in authoritative
+                or "raw_output_sha256" not in trace.output
+                or trace.output.get("raw_output_sha256") != run.output_digest
+            ):
+                raise ValueError(trace_error)
+            if run.execution_receipt is not None:
+                visible = trace.input.get("model_visible_input")
+                if not isinstance(visible, str) or hashlib.sha256(visible.encode()).hexdigest() != (
+                    run.execution_receipt.get("rendered_input_digest")
+                ):
+                    raise ValueError(trace_error)
+            elif run.output_digest is not None:
+                raise ValueError(trace_error)
         context = context_for(task.context_manifest_id)
         if task.context_manifest_digest != context.manifest_digest:
             raise ValueError(error)

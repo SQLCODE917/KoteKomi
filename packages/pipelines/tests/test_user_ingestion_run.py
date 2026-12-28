@@ -80,6 +80,7 @@ from kotekomi_domain import (
     IngestionChangeSetOrigin,
     IngestionFailureCode,
     IngestionRunStatus,
+    ModelRun,
     ModelRunStatus,
     PdfPageAccountingBundle,
     ProcessingAttemptStatus,
@@ -1897,10 +1898,12 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
                 )
                 + "\n"
             ).encode()
+
+            def binding_overlay(_id: str, raw: bytes = raw) -> bytes:
+                return raw
+
             with monkeypatch.context() as patch:
-                patch.setattr(
-                    archive, "read_static_mention_receipt_binding", lambda _id, raw=raw: raw
-                )
+                patch.setattr(archive, "read_static_mention_receipt_binding", binding_overlay)
                 with pytest.raises(ValueError, match=case):
                     read_static_mention_receipt(
                         manifest=manifest, work=work, ledger=ledger, archive=archive
@@ -1918,13 +1921,41 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
         changed = run.model_copy(
             update={"model_identity": {**run.model_identity, "name": "foreign-fixture-model"}}
         )
+
+        def foreign_run(record_id: str) -> ModelRun | None:
+            return changed if record_id == model_id else read_run(record_id)
+
         with monkeypatch.context() as patch:
-            patch.setattr(
-                ledger,
-                "get_model_run",
-                lambda record_id: changed if record_id == model_id else read_run(record_id),
-            )
+            patch.setattr(ledger, "get_model_run", foreign_run)
             with pytest.raises(ValueError, match="exact source or execution policy"):
+                read_static_mention_receipt(
+                    manifest=manifest, work=work, ledger=ledger, archive=archive
+                )
+        # A genuine foreign response with a matching edited row hash is still
+        # not the original model response retained in the HP1 trace.
+        foreign = next(
+            item
+            for item in ledger.list_model_runs()
+            if item.id != run.id
+            and item.runtime_identity == run.runtime_identity
+            and item.output_digest is not None
+            and item.output_digest != run.output_digest
+        )
+        foreign_raw = archive.read_model_run_output(foreign.id)
+        assert hashlib.sha256(foreign_raw).hexdigest() == foreign.output_digest
+        rewritten = run.model_copy(update={"output_digest": foreign.output_digest})
+        read_raw = archive.read_model_run_output
+
+        def substituted_run(record_id: str) -> ModelRun | None:
+            return rewritten if record_id == run.id else read_run(record_id)
+
+        def substituted_raw(record_id: str) -> bytes:
+            return foreign_raw if record_id == run.id else read_raw(record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "get_model_run", substituted_run)
+            patch.setattr(archive, "read_model_run_output", substituted_raw)
+            with pytest.raises(ValueError, match="exact retained HP1 execution trace"):
                 read_static_mention_receipt(
                     manifest=manifest, work=work, ledger=ledger, archive=archive
                 )
