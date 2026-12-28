@@ -7,7 +7,7 @@ import json
 from dataclasses import replace
 from typing import Annotated, Literal, Protocol, cast
 
-from kotekomi_domain import Event, EventMention
+from kotekomi_domain import DocumentRepresentationBundle, Event, EventMention
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,13 +19,20 @@ from kotekomi_application.accepted_graph_base import (
 )
 from kotekomi_application.document_entity_reconciliation import bind_direct_event_subject
 from kotekomi_application.hybrid_document_orchestration import (
+    HybridParagraphContextPacket,
     HybridParagraphStageRecord,
     HybridParagraphStatus,
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    load_hybrid_pipeline_policy_manifest,
 )
-from kotekomi_application.hybrid_document_references import HybridReferencePreview
+from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
+    HybridReferencePreview,
+    NamedSourceContextCandidate,
+    NamedSourceContextPacket,
+)
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
@@ -42,6 +49,7 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityFold,
     LocalIdentityProjection,
 )
+from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.record_serialization import canonical_record_json
 
@@ -169,10 +177,41 @@ class CommittedGraphFold:
         self._digests: list[str] = []
         self._deltas: list[CommittedGraphDelta] = []
         self._document_scope: tuple[str, str] | None = None
+        self._named_context: NamedSourceContextIndex | None = None
+        self._prepared_named: (
+            tuple[LocalIdentityAppend, tuple[NamedSourceContextCandidate, ...]] | None
+        ) = None
         self._expected_scope = (
             expected_source_id,
             expected_document_id,
             expected_representation_id,
+        )
+
+    def enable_named_source_context(self) -> None:
+        if self._deltas:
+            raise ValueError("Named context mode must be pinned before the first paragraph.")
+        self._named_context = NamedSourceContextIndex()
+
+    def named_source_context_packet(
+        self,
+        preview: HybridExtractionPreview,
+        preview_sha256: str,
+        bundle: DocumentRepresentationBundle,
+        ordinal: int,
+        source_id: str,
+    ) -> NamedSourceContextPacket | None:
+        if self._named_context is None:
+            return None
+        if ordinal != len(self._deltas):
+            raise ValueError("Named source context requires the next committed source ordinal.")
+        return self._named_context.packet(
+            preview,
+            preview_sha256,
+            bundle,
+            ordinal,
+            has_exact_authority=lambda span: self._identities.has_exact_actor_authority(
+                source_id, bundle, span
+            ),
         )
 
     def prepare(
@@ -205,16 +244,52 @@ class CommittedGraphFold:
             document = ledger.get_document(document_id)
             if document is None or (document.id, document.source_id) != (document_id, source_id):
                 raise ValueError("Graph delta source differs from the validated Document.")
-        identity = self._identities.prepare(
-            validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
-        )
         if checkpoint.ordinal < len(self._deltas):
             prior = self._deltas[checkpoint.ordinal]
+            identity = self._identities.prepare(
+                validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
+            )
             if prior.identity != identity:
                 raise ValueError("Repeated committed graph delta differs from its exact receipt.")
             return prior
         if checkpoint.ordinal != len(self._deltas):
             raise ValueError("Graph delta requires the next contiguous paragraph.")
+        hp2 = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
+        named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
+        if self._named_context is not None:
+            hp1 = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
+            digest = receipt.stages[0].output_sha256
+            if not isinstance(hp1, HybridExtractionPreview) or digest is None:
+                raise ValueError("Named source context lacks the exact HP1 proof.")
+            expected = self.named_source_context_packet(
+                hp1,
+                digest,
+                validated.bundle,
+                checkpoint.ordinal,
+                source_id,
+            )
+            expected_binding = (
+                HybridParagraphContextPacket(
+                    work_input_fingerprint=receipt.input_fingerprint,
+                    semantic_packet_sha256=expected.semantic_packet_sha256,
+                )
+                if expected is not None
+                else None
+            )
+            if named != expected or receipt.context_packet != expected_binding:
+                raise ValueError(
+                    "Named source context differs from the exact committed source prefix."
+                )
+        elif named is not None:
+            raise ValueError("Named source context requires its pinned policy.")
+        identity = self._identities.prepare(
+            validated,
+            checkpoint.receipt_sha256,
+            ordinal=checkpoint.ordinal,
+            named_context_verified=self._named_context is not None,
+        )
+        if self._named_context is not None:
+            self._prepared_named = (identity, self._named_context.prepare(identity, validated))
         stages = tuple(
             GraphDeltaStageReference(
                 stage=stage,
@@ -269,7 +344,15 @@ class CommittedGraphFold:
             )
         ):
             raise ValueError("Graph delta must extend the exact committed source cursor.")
+        if self._named_context is not None and (
+            self._prepared_named is None or self._prepared_named[0] != delta.identity
+        ):
+            raise ValueError("Named source context requires its exact prepared committed receipt.")
         self._identities.apply(delta.identity)
+        if self._named_context is not None:
+            assert self._prepared_named is not None
+            self._named_context.apply(self._prepared_named[1])
+            self._prepared_named = None
         self._document_scope = (delta.source_id, delta.document_id)
         self._digests.append(sha256)
         self._deltas.append(delta)
@@ -453,6 +536,14 @@ def read_committed_graph_prefix(
         if digest is None:
             raise ValueError("Committed graph delta is unavailable for this legacy checkpoint.")
         if document_id is None:
+            manifest = load_hybrid_pipeline_policy_manifest(
+                validated.receipt.policy_manifest_id, archive
+            )
+            if any(
+                pin.kind == "policy" and pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
+                for pin in manifest.pins
+            ):
+                fold.enable_named_source_context()
             document_id = validated.bundle.representation.document_id
             document = ledger.get_document(document_id)
             if document is None or document.id != document_id:

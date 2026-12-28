@@ -27,11 +27,22 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         packages / "pipelines" / "src" / "kotekomi_pipelines",
     )
     declarations: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    named_owners: list[tuple[ast.ClassDef, ast.FunctionDef]] = []
     for root in roots:
         for path in root.rglob("*.py"):
             for node in ast.parse(path.read_text()).body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    declarations.setdefault(node.name, []).append(node)
+                    if not any(
+                        ast.unparse(decorator) == "overload" for decorator in node.decorator_list
+                    ):
+                        declarations.setdefault(node.name, []).append(node)
+                elif isinstance(node, ast.ClassDef):
+                    named_owners.extend(
+                        (node, method)
+                        for method in node.body
+                        if isinstance(method, ast.FunctionDef)
+                        and method.name == "named_source_context_packet"
+                    )
 
     def owner(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
         matches = declarations.get(name, [])
@@ -120,6 +131,19 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_hybrid_document_ingestion", "bind_static_mention_receipt")
     calls("read_static_mention_receipt", "_read_bound_hybrid_paragraph_receipt")
     calls("read_static_mention_receipt", "verify_static_mention_execution")
+    calls("run_hybrid_document_ingestion", "named_source_context_packet")
+    calls("_run_paragraph", "run_hybrid_reference_preview")
+    calls("run_hybrid_reference_preview", "run_bounded_reference_task")
+    calls("validate_hybrid_paragraph_receipt", "verify_named_source_decisions")
+    assert len(named_owners) == 1, "Named source context must have one discoverable fold owner."
+    named_fold, named_packet = named_owners[0]
+    assert named_fold.name == "CommittedGraphFold"
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "packet"
+        for node in ast.walk(named_packet)
+    ), "Follow the committed fold to its actual indexed named-source packet builder."
     calls("_run_paragraph", "_prepare_paragraph_mentions")
     calls("_prepare_paragraph_mentions", "run_hybrid_mention_preview")
     calls("run_hybrid_document_ingestion", "build_hybrid_document_coverage_report")
@@ -153,7 +177,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     for callee in (
         "entity_mention_evidence",
         "local_provisional_entity_id",
-        "build_identity_occurrence_evidence_target",
+        "_source_occurrence_target",
         "_explicit_alias_redirect",
     ):
         owner(callee)
@@ -163,6 +187,18 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
             and node.func.id == callee
             for node in ast.walk(prepare_owner)
         )
+    calls("_source_occurrence_target", "build_identity_occurrence_evidence_target")
+    (authority_owner,) = [
+        node
+        for node in fold_owner.body
+        if isinstance(node, ast.FunctionDef) and node.name == "has_exact_actor_authority"
+    ]
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_source_occurrence_target"
+        for node in ast.walk(authority_owner)
+    )
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

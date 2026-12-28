@@ -173,8 +173,27 @@ not a separate stage cache. The exact Source, manifest, prompt/schema, actual
 task/ModelRun/trace and raw output are checked before reuse. The stage carries
 its original preview ID, digest, context manifest and execution lineage.
 A missing or altered bound receipt is an error, not a new inference request.
-The binding is a compatibility seam only: no new context selection,
-interpretation, model behavior or identity authority is implied.
+The static mention binding itself is a compatibility seam, not new identity
+authority. The ordinary ingestion API may explicitly request
+`named_source_context_requested`; its separately pinned policy and bounded
+named-source judgment are not the CLI default. After HP-1, the committed
+graph fold selects a Work-scoped packet from its indexed, already committed
+source prefix. Each prior occurrence retains its exact name, kind, source
+position, authority and any qualified HP-10 organizational role proof.
+Only a selected `SPECIFIC_ENTITY` person with a longer earlier name match
+and one admitted prior identity with qualified role evidence is eligible for
+the bounded same-referent judgment. Spelling alone is not a binding.
+Ambiguous, incompatible, overflowing or unsupported candidates remain held
+without another model call; a reviewed prior occurrence can be carried as
+evidence but is not by itself approval of the new occurrence. Earlier exact
+occurrence authority and explicit source references retain precedence.
+A supported judgment can redirect the new provisional handle, never change
+its MentionID, accepted graph or the old batch HP-9 identity decision.
+Unrelated prior evidence does not enter the packet; relevant evidence does.
+The original pinned prefix and immutable HP-2 execution are checked on cold
+read. Source-only receipts with no relevant packet use v1 within the opted
+policy. The current/latest legacy identity read does not reinterpret the
+historical named decision; the normative committed graph prefix retains it.
 
 The Application read owner `project_local_identities` folds ordered committed
 paragraph receipts. A provisional handle identifies the exact admitted source
@@ -218,7 +237,7 @@ committed delta chain from one Ledger snapshot. It uses the same indexed fold
 once, verifies exact receipt and delta proof, and refuses missing, foreign or
 legacy NULL delta membership. The older source receipt/current identity
 projections remain compatible reads, not reconstructed historical delta
-records. No subscription, context ranking, automatic rebase or graph editor
+records. No subscription, general context ranking, automatic rebase or graph editor
 is introduced.
 
 ## Confidence Dimensions

@@ -174,7 +174,9 @@ class IdentityMatchJustification(BaseModel):
         if self.method is IdentityMatchMethod.UNIQUE_DOCUMENT_SUFFIX_ALIAS:
             if self.name_key not in member_name_keys or len(member_name_keys) < 2:
                 raise ValueError("Suffix-alias justification requires a canonical observed name.")
-            if any(not _terminal_name_match(item, self.name_key) for item in member_name_keys):
+            if any(
+                not terminal_entity_name_match(item, self.name_key) for item in member_name_keys
+            ):
                 raise ValueError("Suffix-alias evidence does not match the canonical name key.")
         elif member_name_keys != {self.name_key}:
             raise ValueError("Identity justification evidence has conflicting name keys.")
@@ -1454,7 +1456,7 @@ def _match_method(
     member_keys = {item.name_key for item in members}
     if len(member_keys) > 1:
         if canonical_name_key not in member_keys or any(
-            not _terminal_name_match(item, canonical_name_key) for item in member_keys
+            not terminal_entity_name_match(item, canonical_name_key) for item in member_keys
         ):
             raise ValueError("Entity suffix-alias cluster is not source-explainable.")
         return IdentityMatchMethod.UNIQUE_DOCUMENT_SUFFIX_ALIAS
@@ -1479,14 +1481,14 @@ def _document_local_name_keys(
             sorted(
                 key
                 for key in keys_by_type[item.record_type]
-                if key != item.name_key and _terminal_name_match(item.name_key, key)
+                if key != item.name_key and terminal_entity_name_match(item.name_key, key)
             )
         )
         resolved[item.proposed_change_id] = candidates[0] if len(candidates) == 1 else item.name_key
     return resolved
 
 
-def _terminal_name_match(shorter: str, longer: str) -> bool:
+def terminal_entity_name_match(shorter: str, longer: str) -> bool:
     shorter_words = shorter.split()
     longer_words = longer.split()
     return (

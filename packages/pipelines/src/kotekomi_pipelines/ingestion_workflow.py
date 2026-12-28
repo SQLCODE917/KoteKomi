@@ -107,6 +107,7 @@ def run_ingestion_workflow(
     on_composed: Callable[[tuple[EventCompositionRecord, ...]], None] | None = None,
     inspection_ledger_path: Path | None = None,
     prepare_inspection: Callable[[PipelineConfig, IngestionRun], InspectionSession] | None = None,
+    named_source_context_requested: bool = False,
 ) -> IngestionWorkflowResult:
     """Ingest the source, then derive composition bound to the assigned run.
 
@@ -119,6 +120,7 @@ def run_ingestion_workflow(
         source_url=source_url,
         stage_progress=stage_progress,
         paragraph_progress=paragraph_progress,
+        named_source_context_requested=named_source_context_requested,
         stdout=stdout,
         stderr=stderr,
         ingestion_run_id_factory=ingestion_run_id_factory,
@@ -170,6 +172,7 @@ def ingest_user_file(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
+    named_source_context_requested: bool = False,
 ) -> int:
     """Run user ingestion and return its command exit code."""
     return run_user_ingestion(
@@ -179,6 +182,7 @@ def ingest_user_file(
         stage_progress=stage_progress,
         paragraph_progress=paragraph_progress,
         paragraph_context_packet=paragraph_context_packet,
+        named_source_context_requested=named_source_context_requested,
         stdout=stdout,
         stderr=stderr,
         ingestion_run_id_factory=ingestion_run_id_factory,
@@ -199,6 +203,7 @@ def run_user_ingestion(
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
     inspection_ledger_path: Path | None = None,
     prepare_inspection: Callable[[PipelineConfig, IngestionRun], InspectionSession] | None = None,
+    named_source_context_requested: bool = False,
 ) -> UserIngestionResult:
     """Return the admitted Run and pass its configuration to Composition on success."""
     out = sys.stdout if stdout is None else stdout
@@ -456,6 +461,7 @@ def run_user_ingestion(
             ),
             stage_progress=stage_progress,
             paragraph_context_packet=paragraph_context_packet,
+            named_source_context_requested=named_source_context_requested,
             model_run_id_factory=Uuid4ModelRunIdFactory(),
         )
         captured = extraction.closure.ingestion_run

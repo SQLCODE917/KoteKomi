@@ -46,6 +46,7 @@ from packages.pipelines.tests.support.operator_journey_fixtures import (
     ChosenAnalyzer,
     dependency_analysis,
     install_ingestion_analysis_fixtures,
+    install_ingestion_fixtures,
     write_fixture_ingestion_config,
 )
 from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
@@ -1091,6 +1092,424 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
                 project_qualified_event_subject_links(document_plan.stem, ledger, archive)
         assert not ledger.list_assertions()
         assert project_qualified_event_subject_links(document_plan.stem, ledger, archive) == links
+
+
+@pytest.mark.parametrize("verdict", ("supported", "unsupported", "unclear"))
+def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.committed_graph_delta import (
+        open_committed_graph_fold,
+        read_committed_graph_prefix,
+    )
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridStageId,
+        read_hybrid_stage_output,
+    )
+    from kotekomi_application.hybrid_document_references import (
+        HybridReferencePreview,
+        NamedSourceContextPacket,
+    )
+    from kotekomi_application.identity_occurrence_acceptance import (
+        IdentityOccurrenceProposalInput,
+        accept_identity_occurrence,
+        ingested_grounding_candidates,
+        propose_reviewed_identity_occurrence,
+    )
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_domain import IdentityOccurrenceKind, ModelRun
+    from kotekomi_pipelines.ingestion_workflow import ingest_user_file
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    first = "Northstar director Mira Linden announced a plan."
+    later = "Linden announced a plan."
+    competing = "Northstar director Leona Linden announced a plan."
+    paragraphs = (first, later, competing, later)
+
+    class NamedAnalyzer(ChosenAnalyzer):
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            if request.source_text in (first, competing):
+                given = "Mira" if request.source_text == first else "Leona"
+                rows = [
+                    ("Northstar", "PROPN", "compound", 2),
+                    ("director", "NOUN", "nmod:desc", 4),
+                    (given, "PROPN", "flat", 4),
+                    ("Linden", "PROPN", "nsubj", 5),
+                    ("announced", "VERB", "root", 0),
+                    ("a", "DET", "det", 7),
+                    ("plan", "NOUN", "obj", 5),
+                    (".", "PUNCT", "punct", 5),
+                ]
+            elif request.source_text == later:
+                rows = [
+                    ("Linden", "PROPN", "nsubj", 2),
+                    ("announced", "VERB", "root", 0),
+                    ("a", "DET", "det", 4),
+                    ("plan", "NOUN", "obj", 2),
+                    (".", "PUNCT", "punct", 2),
+                ]
+            else:
+                return super().analyze(request)
+            return dependency_analysis(request.source_text, rows, "announce")
+
+    install_ingestion_fixtures(
+        monkeypatch,
+        analyzer=NamedAnalyzer(),
+        event_verb="announced",
+        subjects=("Northstar", "Mira Linden", "Leona Linden", "Linden"),
+    )
+
+    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
+        return QuotationPdfParser("\n\n".join(paragraphs), paragraphs)
+
+    def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
+        proposals: list[MentionProposal] = []
+        for segment in request.source_segments:
+            names = (
+                ("Northstar", "Mira Linden")
+                if segment.exact_text == first
+                else ("Northstar", "Leona Linden")
+                if segment.exact_text == competing
+                else ("Linden",)
+                if segment.exact_text == later
+                else ()
+            )
+            for name in names:
+                start = segment.exact_text.index(name)
+                proposals.append(
+                    MentionProposal(
+                        segment.label,
+                        name,
+                        start,
+                        start + len(name),
+                        ("organization" if name == "Northstar" else "person",),
+                        0.99,
+                    )
+                )
+        return MentionProposalBatch(
+            "fixture:1", "fixture-empty-mention-proposer", "1", (), 0, 0, tuple(proposals)
+        )
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+    previous = FixtureModelTaskRuntime.run_model_task
+    named_calls: list[ModelTaskRequest] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            for name in ("Northstar", "Mira Linden", "Leona Linden", "Linden"):
+                if f"candidate_text: {name}\n".encode() in task.rendered_input:
+                    kind = "organization" if name == "Northstar" else "person"
+                    return replace(
+                        reply,
+                        raw_output=(
+                            "referentiality: specific_entity\n"
+                            f"contextual_kind: {kind}\n"
+                            "discourse_role: participant\nsupport: s1\n"
+                        ).encode(),
+                    )
+        if task.task_type == "named_source_context_validation":
+            named_calls.append(task)
+            return replace(
+                reply,
+                raw_output=f"verdict: {verdict}\nreason: Fixture bounded source judgment.".encode(),
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        if task.task_type == "hybrid_standing_fact_qualification":
+            return replace(
+                reply, raw_output=b"outcome: supported_standing_fact\nreason: Fixture source."
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "announced" not in window:
+            return ()
+        index = window.index("announced")
+        return (
+            (
+                PredicateRoleInterval(label="ARG0", start=0, end=index),
+                PredicateRoleInterval(label="PRED", start=index, end=index + 1),
+                PredicateRoleInterval(label="ARG1", start=index + 1, end=len(window) - 1),
+            ),
+        )
+
+    config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    runs: list[list[HybridParagraphProgress]] = []
+    for _ in range(2):
+        progress: list[HybridParagraphProgress] = []
+        err = StringIO()
+        assert (
+            ingest_user_file(
+                config_path=config,
+                source_file_path=PDF_FIXTURE,
+                source_url="https://example.test/named-source-context",
+                named_source_context_requested=True,
+                paragraph_progress=progress.append,
+                stdout=StringIO(),
+                stderr=err,
+            )
+            == 0
+        ), err.getvalue()
+        assert len(progress) == 4
+        runs.append(progress)
+    before, retry = runs
+    assert all(item.receipt_reused for item in retry)
+    assert len(named_calls) == 1
+    assert before[0].receipt.context_packet is None and before[2].receipt.context_packet is None
+    assert (
+        before[1].receipt.context_packet is not None
+        and before[3].receipt.context_packet is not None
+    )
+    assert [item.receipt.id for item in before] == [item.receipt.id for item in retry]
+    packets: list[NamedSourceContextPacket | None] = []
+    previews: list[HybridReferencePreview] = []
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        for item in before:
+            stage = item.receipt.stages[1]
+            assert stage.output_id is not None
+            _, output = read_hybrid_stage_output(
+                HybridStageId.HP2_REFERENCES, stage.output_id, archive
+            )
+            assert isinstance(output, HybridReferencePreview)
+            previews.append(output)
+            packets.append(output.named_source_context)
+        assert packets[0] is None and packets[2] is None
+        first_packet = packets[1]
+        assert first_packet is not None
+        (unique,) = first_packet.targets
+        assert unique.status == "unique_role_candidate" and unique.span.text == "Linden"
+        (prior,) = unique.candidates
+        assert prior.span.text == "Mira Linden" and prior.paragraph_ordinal == 0
+        (role,) = prior.qualified_roles
+        assert (
+            role.title.text == "director"
+            and role.organization is not None
+            and role.organization.text == "Northstar"
+        )
+        last_packet = packets[3]
+        assert last_packet is not None
+        (ambiguous,) = last_packet.targets
+        assert ambiguous.status == "ambiguous"
+        assert {entry.span.text for entry in ambiguous.candidates} == {
+            "Mira Linden",
+            "Linden",
+            "Leona Linden",
+        }
+        assert all(entry.paragraph_ordinal < 3 for entry in ambiguous.candidates)
+        first_graph = read_committed_graph_prefix(
+            before[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        replay_graph = read_committed_graph_prefix(
+            retry[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        assert [d.identity.receipt_sha256 for d in first_graph.deltas] == [
+            d.identity.receipt_sha256 for d in replay_graph.deltas
+        ]
+        (decision,) = previews[1].named_source_decisions
+        assert decision.verdict is not None and decision.verdict.value == verdict
+        assert not previews[3].named_source_decisions
+        assert first_graph.identities == replay_graph.identities.model_copy(
+            update={"ingestion_run_id": first_graph.identities.ingestion_run_id}
+        )
+        if verdict != "supported":
+            assert not first_graph.identities.redirects
+            assert not ledger.list_assertions()
+            return
+        # Distinct exact occurrence, one actual provisional binding, no accepted truth.
+        (binding,) = first_graph.identities.redirects
+        assert binding.basis == "contextual_named_reference"
+        assert binding.to_entity_id == prior.provisional_entity_id
+        assert binding.available_by_paragraph_ordinal == 1
+        assert binding.from_entity_id != binding.to_entity_id
+        assert binding.contextual_named_trace_id == decision.trace_id
+        assert binding in first_graph.deltas[1].identity.redirects
+        assert not ledger.list_assertions()
+
+        # A genuine foreign same-runtime response plus edited row digest may
+        # not substitute the original immutable named judgement.
+        real_run = ledger.get_model_run
+        run = real_run(decision.model_run_id)
+        assert run is not None
+        other = next(
+            item
+            for item in ledger.list_model_runs()
+            if item.id != run.id
+            and item.runtime_identity == run.runtime_identity
+            and item.output_digest is not None
+            and item.output_digest != run.output_digest
+        )
+        real_raw = archive.read_model_run_output
+        foreign_raw = real_raw(other.id)
+        rewritten = run.model_copy(update={"output_digest": other.output_digest})
+        target_id = run.id
+
+        def changed_run(record_id: str) -> ModelRun | None:
+            return rewritten if record_id == target_id else real_run(record_id)
+
+        def changed_raw(record_id: str) -> bytes:
+            return foreign_raw if record_id == target_id else real_raw(record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "get_model_run", changed_run)
+            patch.setattr(archive, "read_model_run_output", changed_raw)
+            with pytest.raises(ValueError, match="exact retained execution"):
+                read_committed_graph_prefix(before[0].checkpoint.ingestion_run_id, ledger, archive)
+
+        original_receipts = load_committed_paragraph_receipts(
+            before[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        original_first = original_receipts[0]
+
+    def approve_occurrence(name: str, kind: IdentityOccurrenceKind, proposal_id: str) -> None:
+        member = next(
+            row
+            for row in first_graph.identities.mentions
+            if row.paragraph_ordinal == 0 and row.occurrence.observed_name == name
+        )
+        location = member.occurrence.evidence.location
+        view = next(v for v in original_first.bundle.text_views if v.id == location.text_view_id)
+        choices = ingested_grounding_candidates(
+            text=original_first.source_text,
+            representation_id=location.representation_id,
+            paragraph_node_id=original_first.node.id,
+            stage_outputs={
+                stage.value: output for stage, output in original_first.stage_outputs.items()
+            },
+        )
+        (choice,) = tuple(
+            c
+            for c in choices
+            if (
+                original_first.node.start_char + c.start,
+                original_first.node.start_char + c.end,
+                c.exact_text,
+            )
+            == (location.start_char, location.end_char, name)
+        )
+        now = datetime.now(UTC)
+        proposed = propose_reviewed_identity_occurrence(
+            choice,
+            IdentityOccurrenceProposalInput(
+                identity_kind=kind,
+                decision="new_identity",
+                existing_identity_id=None,
+                identity_name=name,
+                source_id=member.occurrence.evidence.source_id,
+                document_id=member.occurrence.evidence.document_id,
+                representation_id=location.representation_id,
+                text_view_id=location.text_view_id,
+                text_view_digest=view.content_digest,
+                start_char=location.start_char,
+                end_char=location.end_char,
+                exact_text=name,
+                node_id=original_first.node.id,
+            ),
+            node_start_char=original_first.node.start_char,
+            proposal_id=proposal_id,
+            now=now,
+        )
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            ledger.save_proposed_change(proposed)
+            accept_identity_occurrence(proposed, ledger, agent="fixture-reviewer", now=now)
+
+    def repeat() -> list[HybridParagraphProgress]:
+        progress: list[HybridParagraphProgress] = []
+        err = StringIO()
+        assert (
+            ingest_user_file(
+                config_path=config,
+                source_file_path=PDF_FIXTURE,
+                source_url="https://example.test/named-source-context",
+                named_source_context_requested=True,
+                paragraph_progress=progress.append,
+                stdout=StringIO(),
+                stderr=err,
+            )
+            == 0
+        ), err.getvalue()
+        return progress
+
+    # Unrelated identity authority changes the pinned base, but not the exact
+    # eligible named packet. No additional bounded judgment or HP1 execution.
+    approve_occurrence("Northstar", IdentityOccurrenceKind.ORGANIZATION, "pcg_" + "a" * 24)
+    unrelated = repeat()
+    assert all(item.receipt_reused for item in unrelated)
+    assert len(named_calls) == 1
+    # A later authentic review of the earlier full-name occurrence changes
+    # eligible prior authority. New same-static Work misses its old packet;
+    # old pinned Run still replays exactly, no backdated identity change.
+    approve_occurrence("Mira Linden", IdentityOccurrenceKind.ACTOR, "pcg_" + "b" * 24)
+    changed = repeat()
+    assert changed[0].receipt.id == before[0].receipt.id
+    assert not changed[1].receipt_reused
+    assert changed[1].receipt.id != before[1].receipt.id
+    assert changed[1].receipt.input_fingerprint == before[1].receipt.input_fingerprint
+    assert changed[1].receipt.stages[0].output_id == before[1].receipt.stages[0].output_id
+    assert changed[1].receipt.stages[0].output_sha256 == before[1].receipt.stages[0].output_sha256
+    assert len(named_calls) == 1  # an accepted prior identity is not a new provisional judgment
+    changed_stage = changed[1].receipt.stages[1]
+    assert changed_stage.output_id is not None
+    _, changed_hp2 = read_hybrid_stage_output(
+        HybridStageId.HP2_REFERENCES, changed_stage.output_id, archive
+    )
+    assert isinstance(changed_hp2, HybridReferencePreview)
+    assert changed_hp2.named_source_context is not None
+    (changed_target,) = changed_hp2.named_source_context.targets
+    assert changed_target.status == "unsupported"
+    (reviewed_prior,) = changed_target.candidates
+    assert reviewed_prior.authority == "accepted_occurrence"
+    assert reviewed_prior.authority_reference_ids and reviewed_prior.qualified_roles
+    assert reviewed_prior.provisional_entity_id == prior.provisional_entity_id
+    assert reviewed_prior.current_entity_id != prior.current_entity_id
+    assert not changed_hp2.named_source_decisions
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert (
+            read_committed_graph_prefix(before[0].checkpoint.ingestion_run_id, ledger, archive)
+            == first_graph
+        )
+        new_graph = read_committed_graph_prefix(
+            changed[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        assert new_graph.base_sha256 != first_graph.base_sha256
+        assert not any(
+            r.basis == "contextual_named_reference" for r in new_graph.identities.redirects
+        )
+        # Genuine old receipt A with a perfectly valid judgment cannot bind
+        # against the new original pinned prefix after the relevant review.
+        new_validated = load_committed_paragraph_receipts(
+            changed[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        fold = open_committed_graph_fold(changed[0].checkpoint.ingestion_run_id, ledger, archive)
+        fold.enable_named_source_context()
+        source_id = new_graph.deltas[0].source_id
+        cp = changed[0].checkpoint
+        prepared = fold.prepare(cp, new_validated[0], source_id=source_id, ledger=ledger)
+        assert cp.graph_delta_sha256 is not None
+        fold.apply(prepared, cp.graph_delta_sha256)
+        stale = replace(
+            changed[1].checkpoint,
+            receipt_id=before[1].receipt.id,
+            receipt_sha256=before[1].checkpoint.receipt_sha256,
+            graph_delta_sha256=None,
+        )
+        with pytest.raises(ValueError, match="exact committed source prefix"):
+            fold.prepare(stale, original_receipts[1], source_id=source_id, ledger=ledger)
+        assert not ledger.list_assertions()
 
 
 @pytest.mark.parametrize("case", ("prefix", "postposed", "neutral", "nearby", "non_role"))

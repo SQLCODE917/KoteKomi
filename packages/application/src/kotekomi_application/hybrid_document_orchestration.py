@@ -52,8 +52,13 @@ from kotekomi_application.document_entity_reconciliation import (
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    NAMED_SOURCE_CONTEXT_TASK_TYPE,
+    HybridReferencePreview,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
+    named_source_context_task_input,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
@@ -93,6 +98,10 @@ from kotekomi_application.predicate_argument_receipt import (
     validate_predicate_argument_policy,
 )
 from kotekomi_application.semantic_proposition import NATIVE_LITERAL_ROLE_POLICIES
+from kotekomi_application.semantic_reference_validation_model_output import (
+    SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
+    parse_semantic_reference_candidate_validation_output,
+)
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -1082,6 +1091,105 @@ def validate_event_trigger_route_policy(
         raise ValueError("Paragraph Receipt deterministic Event route segment coverage is invalid.")
 
 
+def verify_named_source_decisions(
+    preview: HybridReferencePreview,
+    manifest: HybridPipelinePolicyManifest,
+    bundle: DocumentRepresentationBundle,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> None:
+    """Reopen exact named-source local task, trace and actual bounded verdict."""
+    packet = preview.named_source_context
+    if packet is None or not preview.named_source_decisions:
+        return
+    error = "Named source judgment differs from its exact retained execution."
+    targets = {target.mention_id: target for target in packet.targets}
+    traces = {trace.id: trace for trace in preview.traces}
+    pins = {(pin.kind, pin.identity): pin.sha256 for pin in manifest.pins}
+    contexts: dict[str, ContextManifest] = {}
+    for decision in preview.named_source_decisions:
+        target = targets[decision.target_mention_id]
+        prior = next(
+            entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
+        )
+        local_input = named_source_context_task_input(target, prior)
+        task = ledger.get_extraction_task(decision.extraction_task_id)
+        run = ledger.get_model_run(decision.model_run_id)
+        trace = traces[decision.trace_id]
+        if (
+            task is None
+            or run is None
+            or task.task_type != NAMED_SOURCE_CONTEXT_TASK_TYPE
+            or task.input_candidate_ids != (target.mention_id, prior.mention_id)
+            or task.context_manifest_payload.get("task_local_input_digest")
+            != hashlib.sha256(local_input).hexdigest()
+            or run.extraction_task_id != task.id
+            or run.task_fingerprint != task.task_fingerprint
+            or run.execution_spec_digest != task.execution_spec_digest
+            or run.status != decision.model_status
+            or run.output_digest != decision.raw_output_sha256
+            or trace.stage_id != NAMED_SOURCE_CONTEXT_TASK_TYPE
+            or trace.source_segment_id != target.source_segment_id
+            or trace.source_text_sha256 != target.source_text_sha256
+            or trace.input_record_ids != tuple(sorted(task.input_candidate_ids))
+            or trace.execution_record_ids != (task.id, run.id)
+            or trace.configuration.get("packet_sha256") != packet.semantic_packet_sha256
+            or trace.output.get("raw_output_sha256") != run.output_digest
+            or trace.output.get("model_run_status") != run.status.value
+            or trace.output.get("verdict") != (decision.verdict.value if decision.verdict else None)
+            or trace.output.get("reason") != decision.reason
+            or trace.status
+            != (
+                ExtractionStageStatus.COMPLETED
+                if decision.verdict is not None
+                else ExtractionStageStatus.BLOCKED
+            )
+        ):
+            raise ValueError(error)
+        if task.context_manifest_id not in contexts:
+            contexts[task.context_manifest_id] = load_context_manifest(
+                task.context_manifest_id, ledger, verified_bundle=bundle
+            )
+        context = contexts[task.context_manifest_id]
+        rendered = context.rendered_input + b"\n\n[task]\n" + local_input
+        if (
+            context.analysis_unit_payload.get("focus_node_ids") != [target.span.node_id]
+            or context.prompt_id != NAMED_SOURCE_CONTEXT_PROMPT_ID
+            or task.prompt_id != context.prompt_id
+            or task.schema_id != context.schema_id
+            or context.schema_id != SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID
+            or task.context_manifest_digest != context.manifest_digest
+            or pins.get(("prompt", context.prompt_id)) != context.prompt_digest
+            or pins.get(("schema", context.schema_id)) != context.schema_digest
+            or run.prompt_digest != context.prompt_digest
+            or run.schema_digest != context.schema_digest
+            or any(
+                run.model_identity.get(key) != manifest.model_identity.get(key)
+                for key in ("name", "weights_digest", "runtime", "tokenizer_id")
+            )
+            or run.generation_parameters != manifest.generation_parameters
+            or trace.input.get("model_visible_input") != rendered.decode()
+            or (
+                run.execution_receipt is not None
+                and run.execution_receipt.get("rendered_input_digest")
+                != hashlib.sha256(rendered).hexdigest()
+            )
+        ):
+            raise ValueError(error)
+        if run.output_digest is not None:
+            raw = archive.read_model_run_output(run.id)
+            if hashlib.sha256(raw).hexdigest() != run.output_digest:
+                raise ValueError(error)
+            if run.status is ModelRunStatus.SUCCEEDED:
+                if run.execution_receipt is None:
+                    raise ValueError(error)
+                verdict = parse_semantic_reference_candidate_validation_output(raw)
+                if verdict.verdict != decision.verdict or verdict.reason != decision.reason:
+                    raise ValueError(error)
+        elif run.status is ModelRunStatus.SUCCEEDED:
+            raise ValueError(error)
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -1142,6 +1250,30 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
+    named_pin = tuple(
+        pin for pin in manifest.pins if pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
+    )
+    hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
+    named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
+    if named_pin:
+        if tuple((pin.kind, pin.sha256) for pin in named_pin) != (
+            ("policy", hashlib.sha256(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()).hexdigest()),
+        ):
+            raise ValueError("Named source context policy is invalid.")
+        expected = (
+            HybridParagraphContextPacket(
+                work_input_fingerprint=work.input_fingerprint,
+                semantic_packet_sha256=named.semantic_packet_sha256,
+            )
+            if named is not None
+            else None
+        )
+        if receipt.context_packet != expected:
+            raise ValueError("Named source context receipt differs from its HP2 packet.")
+        if isinstance(hp2, HybridReferencePreview):
+            verify_named_source_decisions(hp2, manifest, bundle, ledger, archive)
+    elif named is not None:
+        raise ValueError("Named source context lacks its pinned policy.")
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     if isinstance(hp4, HybridEventTriggerPreview):

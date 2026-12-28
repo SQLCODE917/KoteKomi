@@ -9,7 +9,7 @@ from collections import defaultdict
 from enum import StrEnum
 from typing import Annotated, Literal, Self, cast
 
-from kotekomi_domain import DocumentNode, DocumentRepresentationBundle, TextView
+from kotekomi_domain import DocumentNode, DocumentRepresentationBundle, ModelRunStatus, TextView
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -35,6 +35,9 @@ from kotekomi_application.hybrid_mention_interpretation import (
     Referentiality,
     hybrid_source_segment_id,
 )
+from kotekomi_application.semantic_reference_validation_model_output import (
+    SemanticReferenceCandidateVerdict,
+)
 from kotekomi_application.semantic_references import (
     SEMANTIC_REFERENCE_MAX_INPUT_TOKENS,
     CoreferenceAntecedentInput,
@@ -50,6 +53,7 @@ from kotekomi_application.semantic_references import (
     SemanticReferenceStatus,
     resolve_semantic_reference,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 HYBRID_REFERENCE_POLICY_ID = "hybrid_document_reference_v6"
 ALIAS_DECLARATION_RULE_ID = "exact_parenthetical_initialism_v1"
@@ -116,6 +120,109 @@ class ReferenceSpan(BaseModel):
         if self.id != expected:
             raise ValueError("ReferenceSpan ID does not match its source range.")
         return self
+
+
+NAMED_SOURCE_CONTEXT_POLICY_ID = "named_source_context_v1"
+NAMED_SOURCE_CONTEXT_PROMPT_ID = "named_source_context_validation_v1"
+NAMED_SOURCE_CONTEXT_TASK_TYPE = "named_source_context_validation"
+
+
+class QualifiedNamedRoleWitness(BaseModel):
+    """Exact already qualified HP10 role evidence; never inferred employment."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    plan_id: str
+    draft_id: str
+    qualification_id: str
+    proposition_decision_id: str
+    assertion_proposal_id: str
+    source_segment_id: str
+    source_text_sha256: str
+    title: SourceRange
+    organization: SourceRange | None
+    description: SourceRange
+    linguistic_trace_id: str
+    predicate_argument_trace_id: str
+
+
+class NamedSourceContextCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    mention_id: str
+    provisional_entity_id: str
+    current_entity_id: str
+    record_type: Literal["Actor", "Organization"]
+    authority: str
+    authority_reference_ids: tuple[str, ...] = ()
+    paragraph_ordinal: int
+    span: ReferenceSpan
+    qualified_roles: tuple[QualifiedNamedRoleWitness, ...] = ()
+
+
+class NamedSourceContextTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    mention_id: str
+    span: ReferenceSpan
+    source_segment_id: str
+    source_text_sha256: str
+    status: Literal[
+        "empty", "unique_role_candidate", "unsupported", "ambiguous", "incompatible", "overflow"
+    ]
+    candidate_count: Annotated[int, Field(ge=0)]
+    candidate_digest: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    candidates: tuple[NamedSourceContextCandidate, ...] = ()
+    selected_prior_mention_id: str | None = None
+
+
+class NamedSourceContextPacket(BaseModel):
+    """Bounded earlier source context, explicitly a hypothesis not a reference decision."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    policy_id: Literal["named_source_context_v1"] = NAMED_SOURCE_CONTEXT_POLICY_ID
+    hp1_preview_id: str
+    hp1_preview_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    paragraph_ordinal: Annotated[int, Field(ge=0)]
+    targets: tuple[NamedSourceContextTarget, ...]
+
+    @property
+    def semantic_packet_sha256(self) -> str:
+        return hashlib.sha256(_canonical_json(self.model_dump(mode="json")).encode()).hexdigest()
+
+
+class NamedSourceContextDecision(BaseModel):
+    """Actual bounded same-referent judgment, not accepted identity authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    target_mention_id: str
+    prior_mention_id: str
+    extraction_task_id: str
+    model_run_id: str
+    model_status: ModelRunStatus
+    verdict: SemanticReferenceCandidateVerdict | None
+    reason: str | None
+    raw_output_sha256: str | None
+    trace_id: str
+
+
+def named_source_context_task_input(
+    target: NamedSourceContextTarget, prior: NamedSourceContextCandidate
+) -> bytes:
+    """Give the existing semantic judge exact bound source evidence, no selectors to generate."""
+    return _canonical_json(
+        {
+            "target_mention_id": target.mention_id,
+            "current_named_actor": target.span.text,
+            "prior_mention_id": prior.mention_id,
+            "prior_named_actor": prior.span.text,
+            "prior_qualified_roles": [
+                {
+                    "title": role.title.text,
+                    "organization": role.organization.text if role.organization else None,
+                    "source_description": role.description.text,
+                }
+                for role in prior.qualified_roles
+            ],
+        }
+    ).encode()
 
 
 class AliasDeclaration(BaseModel):
@@ -250,6 +357,12 @@ class HybridReferencePreview(BaseModel):
     policy_id: Literal["hybrid_document_reference_v5", "hybrid_document_reference_v6"] = (
         HYBRID_REFERENCE_POLICY_ID
     )
+    named_source_context: NamedSourceContextPacket | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    named_source_decisions: tuple[NamedSourceContextDecision, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     alias_declarations: tuple[AliasDeclaration, ...] = ()
     reference_decisions: tuple[ReferenceDecision, ...] = ()
     semantic_antecedent_spans: tuple[ReferenceSpan, ...] = ()
@@ -258,6 +371,10 @@ class HybridReferencePreview(BaseModel):
     traces: tuple[ExtractionStageTrace, ...] = ()
     terminal_status: Literal["complete"] = "complete"
     diagnostics: tuple[Annotated[str, Field(min_length=1)], ...] = ()
+
+    @property
+    def model_run_ids(self) -> tuple[str, ...]:
+        return tuple(item.model_run_id for item in self.named_source_decisions)
 
     def antecedent_spans_by_id(self) -> dict[str, ReferenceSpan]:
         """Return the exact source spans that reference decisions can cite as antecedents."""
@@ -354,6 +471,40 @@ class HybridReferencePreview(BaseModel):
             traces_by_run[trace.trace_run_id].append(trace)
         for trace_run in traces_by_run.values():
             validate_extraction_stage_trace_chain(tuple(trace_run))
+        if self.named_source_context is not None and (
+            self.named_source_context.hp1_preview_id != self.parent_preview_id
+            or self.named_source_context.hp1_preview_sha256 != self.parent_preview_sha256
+            or any(
+                target.span.representation_id != self.representation_id
+                for target in self.named_source_context.targets
+            )
+        ):
+            raise ValueError("Named source context differs from its exact parent HP1 and Source.")
+        targets = (
+            {item.mention_id: item for item in self.named_source_context.targets}
+            if self.named_source_context is not None
+            else {}
+        )
+        if len({item.target_mention_id for item in self.named_source_decisions}) != len(
+            self.named_source_decisions
+        ):
+            raise ValueError("Named source context repeats a target judgment.")
+        for decision in self.named_source_decisions:
+            target = targets.get(decision.target_mention_id)
+            if (
+                target is None
+                or target.status != "unique_role_candidate"
+                or target.selected_prior_mention_id != decision.prior_mention_id
+                or not any(
+                    entry.mention_id == decision.prior_mention_id for entry in target.candidates
+                )
+                or decision.trace_id not in trace_ids
+                or (decision.verdict is not None)
+                != (decision.model_status is ModelRunStatus.SUCCEEDED)
+            ):
+                raise ValueError(
+                    "Named source judgment differs from its exact candidate and trace."
+                )
         if self.id != _preview_id(self.model_dump(mode="json", exclude={"id"})):
             raise ValueError("HybridReferencePreview ID does not match its contents.")
         return self
@@ -367,6 +518,7 @@ def build_hybrid_reference_preview(
     coreference_proposer: CoreferenceProposerPort | None = None,
     coreference_tokenizer: CoreferenceTokenizer | None = None,
     semantic_reference_challenger: SemanticReferenceChallengerPort | None = None,
+    named_source_context: NamedSourceContextPacket | None = None,
 ) -> HybridReferencePreview:
     """Resolve deterministic document aliases from one verified HP-1 Preview."""
     if parent_preview.terminal_status is HybridPreviewStatus.BLOCKED:
@@ -424,7 +576,7 @@ def build_hybrid_reference_preview(
             or source_text[candidate.start : candidate.end] != candidate.text
         ):
             raise ValueError("HP-2 MentionCandidate does not match source characters.")
-        reference_span = _span(
+        reference_span = build_reference_span(
             bundle.representation.id,
             paragraph_node,
             _text_view(bundle, paragraph_node.text_view_id),
@@ -572,6 +724,11 @@ def build_hybrid_reference_preview(
         )
         decision_traces.append(trace)
     return build_hybrid_reference_preview_record(
+        **(
+            {"named_source_context": named_source_context.model_dump(mode="json")}
+            if named_source_context is not None
+            else {}
+        ),
         parent_preview_id=parent_preview.id,
         parent_preview_sha256=parent_preview_sha256,
         representation_id=bundle.representation.id,
@@ -601,14 +758,14 @@ def find_alias_declarations(
         source_text = view.text[node.start_char : node.end_char]
         found = _declaration_ranges(source_text)
         for ordinal, (expanded_start, expanded_end, alias_start, alias_end) in enumerate(found):
-            expanded_span = _span(
+            expanded_span = build_reference_span(
                 bundle.representation.id,
                 node,
                 view,
                 node.start_char + expanded_start,
                 node.start_char + expanded_end,
             )
-            alias_span = _span(
+            alias_span = build_reference_span(
                 bundle.representation.id,
                 node,
                 view,
@@ -784,7 +941,7 @@ def _semantic_antecedent_inputs(
     return tuple(sorted(values, key=lambda item: (item.start, item.end, item.source_candidate_id)))
 
 
-def _span(
+def build_reference_span(
     representation_id: str,
     node: DocumentNode,
     view: TextView,
@@ -940,7 +1097,7 @@ def _semantic_reference_span(
     context_start: int,
     span: CoreferenceSpan,
 ) -> ReferenceSpan:
-    return _span(
+    return build_reference_span(
         bundle.representation.id,
         paragraph_node,
         _text_view(bundle, paragraph_node.text_view_id),

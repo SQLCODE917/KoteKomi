@@ -20,11 +20,21 @@ from kotekomi_application.context_planning import (
     load_context_manifest,
     verify_context_manifest,
 )
+from kotekomi_application.extraction_stage_trace import (
+    ExtractionStageStatus,
+    build_extraction_stage_trace,
+)
 from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    NAMED_SOURCE_CONTEXT_TASK_TYPE,
     HybridReferencePreview,
+    NamedSourceContextDecision,
+    NamedSourceContextPacket,
     build_hybrid_reference_preview,
+    build_hybrid_reference_preview_record,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_sha256,
+    named_source_context_task_input,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     PreviewStore,
@@ -37,6 +47,7 @@ from kotekomi_application.semantic_reference_challenge_model_output import (
     semantic_reference_challenge_schema_bytes,
 )
 from kotekomi_application.semantic_reference_validation_model_output import (
+    SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
     parse_semantic_reference_candidate_validation_output,
     semantic_reference_candidate_validation_schema_bytes,
 )
@@ -68,7 +79,6 @@ from kotekomi_application.staged_model_extraction import (
 SEMANTIC_REFERENCE_CHALLENGE_PROMPT_ID = "semantic_reference_challenge_v4"
 SEMANTIC_REFERENCE_CHALLENGE_SCHEMA_ID = "semantic_reference_challenge_text_v2"
 SEMANTIC_REFERENCE_VALIDATION_PROMPT_ID = "semantic_reference_candidate_validation_v1"
-SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID = "semantic_reference_candidate_validation_text_v1"
 _CANDIDATE_CONTEXT_CHARACTER_LIMIT = 64
 
 
@@ -138,6 +148,8 @@ def run_hybrid_reference_preview(
     model_run_id_factory: ModelRunIdFactory,
     challenge_prompt_bytes: bytes,
     validation_prompt_bytes: bytes,
+    named_source_context: NamedSourceContextPacket | None = None,
+    named_source_prompt_bytes: bytes | None = None,
 ) -> HybridReferencePreviewResult: ...
 
 
@@ -152,6 +164,8 @@ def run_hybrid_reference_preview(
     model_run_id_factory: ModelRunIdFactory | None = None,
     challenge_prompt_bytes: bytes | None = None,
     validation_prompt_bytes: bytes | None = None,
+    named_source_context: NamedSourceContextPacket | None = None,
+    named_source_prompt_bytes: bytes | None = None,
 ) -> HybridReferencePreviewResult:
     """Run deterministic HP-2 resolution and publish one immutable Preview."""
     parent_payload = archive.read_hybrid_extraction_preview(command.parent_preview_id)
@@ -227,7 +241,106 @@ def run_hybrid_reference_preview(
         coreference_proposer=coreference_proposer,
         coreference_tokenizer=coreference_tokenizer,
         semantic_reference_challenger=challenger,
+        named_source_context=named_source_context,
     )
+    if named_source_context is not None:
+        targets = tuple(
+            target
+            for target in named_source_context.targets
+            if target.status == "unique_role_candidate"
+            and not any(
+                ref.candidate_id == target.mention_id for ref in preview.reference_decisions
+            )
+        )
+        if targets:
+            if (
+                not isinstance(challenger, _BoundedReferenceChallenger)
+                or named_source_prompt_bytes is None
+                or command.model_profile is None
+            ):
+                raise ValueError("Named source context requires its bounded validation task.")
+            registry = _SemanticReferenceSchemaRegistry()
+            schema = registry.resolve(SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID)
+            manifest = _reference_manifest(
+                parent.context_manifest_id,
+                bundle,
+                command.model_profile,
+                prompt_id=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                prompt_bytes=named_source_prompt_bytes,
+                schema_id=schema.schema_id,
+                schema_bytes=schema.canonical_schema_bytes,
+                renderer_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                ledger=cast(HybridReferenceLedger, ledger),
+                tokenizer=challenger.runtime,
+            )
+            decisions: list[NamedSourceContextDecision] = []
+            traces = list(preview.traces)
+            for target in targets:
+                prior = next(
+                    entry
+                    for entry in target.candidates
+                    if entry.mention_id == target.selected_prior_mention_id
+                )
+                local_input = named_source_context_task_input(target, prior)
+                outcome, rendered = challenger.run_bounded_reference_task(
+                    manifest=manifest,
+                    prompt_bytes=named_source_prompt_bytes,
+                    schema=schema,
+                    task_input=local_input,
+                    task_type=NAMED_SOURCE_CONTEXT_TASK_TYPE,
+                    validator_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                    input_candidate_ids=(target.mention_id, prior.mention_id),
+                    registry=registry,
+                )
+                run = outcome.model_run
+                judgment = outcome.semantic_reference_candidate_validation
+                verdict = judgment.verdict if judgment is not None else None
+                reason = judgment.reason if judgment is not None else None
+                trace = build_extraction_stage_trace(
+                    trace_run_id="nct_"
+                    + hashlib.sha256((target.mention_id + run.id).encode()).hexdigest()[:24],
+                    ordinal=0,
+                    stage_id=NAMED_SOURCE_CONTEXT_TASK_TYPE,
+                    stage_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                    producer_id=challenger.runtime.configured_identity.name,
+                    source_segment_id=target.source_segment_id,
+                    source_text_sha256=target.source_text_sha256,
+                    input_record_ids=tuple(sorted((target.mention_id, prior.mention_id))),
+                    execution_record_ids=(outcome.extraction_task.id, run.id),
+                    configuration={"packet_sha256": named_source_context.semantic_packet_sha256},
+                    input_payload={"model_visible_input": rendered.decode()},
+                    output_payload={
+                        "verdict": verdict.value if verdict is not None else None,
+                        "reason": reason,
+                        "model_run_status": run.status.value,
+                        "raw_output_sha256": run.output_digest,
+                    },
+                    status=ExtractionStageStatus.COMPLETED
+                    if judgment is not None
+                    else ExtractionStageStatus.BLOCKED,
+                )
+                traces.append(trace)
+                decisions.append(
+                    NamedSourceContextDecision(
+                        target_mention_id=target.mention_id,
+                        prior_mention_id=prior.mention_id,
+                        extraction_task_id=outcome.extraction_task.id,
+                        model_run_id=run.id,
+                        model_status=run.status,
+                        verdict=verdict,
+                        reason=reason,
+                        raw_output_sha256=run.output_digest,
+                        trace_id=trace.id,
+                    )
+                )
+            data = preview.model_dump(mode="json", exclude={"id"})
+            data.update(
+                {
+                    "named_source_decisions": [d.model_dump(mode="json") for d in decisions],
+                    "traces": [t.model_dump(mode="json") for t in traces],
+                }
+            )
+            preview = build_hybrid_reference_preview_record(**data)
     payload = canonical_hybrid_reference_preview_bytes(preview)
     digest = hybrid_reference_preview_sha256(preview)
     stored = archive.put_hybrid_reference_preview(preview, payload, digest)
@@ -278,7 +391,7 @@ class _BoundedReferenceChallenger:
         registry: TaskSchemaRegistry = _SemanticReferenceSchemaRegistry()
         schema = registry.resolve(SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID)
         task_input = semantic_reference_candidate_validation_task_input(request)
-        outcome, rendered = self._run(
+        outcome, rendered = self.run_bounded_reference_task(
             manifest=self.validation_manifest,
             prompt_bytes=self.validation_prompt_bytes,
             schema=schema,
@@ -309,7 +422,7 @@ class _BoundedReferenceChallenger:
             request,
             candidate_label_bindings,
         )
-        outcome, rendered = self._run(
+        outcome, rendered = self.run_bounded_reference_task(
             manifest=self.selection_manifest,
             prompt_bytes=self.selection_prompt_bytes,
             schema=schema,
@@ -331,7 +444,7 @@ class _BoundedReferenceChallenger:
             mode=request.mode,
         )
 
-    def _run(
+    def run_bounded_reference_task(
         self,
         *,
         manifest: ContextManifest,
