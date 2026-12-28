@@ -75,6 +75,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID,
     HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID,
+    HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID,
     HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD,
     HYBRID_EVENT_PRESENTATION_PROMPT_ID,
     HYBRID_EVENT_PRESENTATION_SCHEMA_ID,
@@ -367,6 +368,7 @@ def run_hybrid_event_semantics_preview(
     frame_selection_prompt_bytes: bytes,
     frame_fit_prompt_bytes: bytes,
     role_selection_prompt_bytes: bytes,
+    literal_object_fit_prompt_bytes: bytes | None = None,
     presentation_prompt_bytes: bytes,
     support_prompt_bytes: bytes,
     nli_runtime: NaturalLanguageInferencePort,
@@ -396,6 +398,10 @@ def run_hybrid_event_semantics_preview(
         support_prompt_bytes,
         support_schema,
     )
+    if literal_object_fit_prompt_bytes is not None:
+        common["literal_object_fit_prompt_sha256"] = hashlib.sha256(
+            literal_object_fit_prompt_bytes
+        ).hexdigest()
     if (
         command.predicate_argument_receipts
         and context.parent.terminal_status is HybridEventTriggerStatus.BLOCKED
@@ -523,21 +529,37 @@ def run_hybrid_event_semantics_preview(
                 subject = next(x for x in subjects if x.id == source_event.event_subject_id)
                 if missing_object and receipt_trace is not None:
                     assert local is not None
+                    # The exact contiguous candidate is already source-bound; only
+                    # its role/scope is unresolved. Reuse the binary fit contract.
+                    use_fit = literal_object_fit_prompt_bytes is not None
+                    judgment_prompt = (
+                        literal_object_fit_prompt_bytes if use_fit else role_selection_prompt_bytes
+                    )
+                    assert judgment_prompt is not None
+                    judgment_schema = frame_fit_schema if use_fit else role_selection_schema
                     role_manifest = _build_manifest(
                         unit=unit,
                         profile=command.model_profile,
-                        prompt_id=HYBRID_EVENT_ROLE_SELECTION_PROMPT_ID,
-                        prompt_bytes=role_selection_prompt_bytes,
-                        schema=role_selection_schema,
+                        prompt_id=HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID
+                        if use_fit
+                        else HYBRID_EVENT_ROLE_SELECTION_PROMPT_ID,
+                        prompt_bytes=judgment_prompt,
+                        schema=judgment_schema,
                         ledger=ledger,
                         tokenizer=tokenizer,
                     )
                     if role_manifest.status is not ContextManifestStatus.READY:
                         diagnostics.append(f"direct_object_context_unavailable:{source_event.id}")
                         continue
-                    role_input = _literal_object_selection_input(trigger, segment, local, bound)
+                    role_input = (
+                        _literal_object_fit_input(trigger, segment, bound)
+                        if use_fit
+                        else _literal_object_selection_input(trigger, segment, local, bound)
+                    )
                     role_outcome = _execute_event_judgment(
-                        task_type="hybrid_event_role_selection",
+                        task_type="hybrid_event_literal_object_fit"
+                        if use_fit
+                        else "hybrid_event_role_selection",
                         subject_id=subject.id,
                         context=context,
                         manifest=role_manifest,
@@ -549,33 +571,55 @@ def run_hybrid_event_semantics_preview(
                         model_run_id_factory=model_run_id_factory,
                         tokenizer=tokenizer,
                         registry=registry,
-                        prompt_bytes=role_selection_prompt_bytes,
-                        schema=role_selection_schema,
+                        prompt_bytes=judgment_prompt,
+                        schema=judgment_schema,
                     )
                     task_ids.append(role_outcome.extraction_task.id)
                     run_ids.append(role_outcome.model_run.id)
-                    selection = role_outcome.event_semantic_role_target_proposal
-                    literal_selection_trace = _role_selection_trace(
-                        subject=subject,
-                        frame=None,
-                        role=None,
-                        trigger=trigger,
-                        segment=segment,
-                        task_input=role_input,
-                        prompt_bytes=role_selection_prompt_bytes,
-                        schema=role_selection_schema,
-                        task_id=role_outcome.extraction_task.id,
-                        model_run_id=role_outcome.model_run.id,
-                        model_status=role_outcome.model_run.status,
-                        raw_output_sha256=role_outcome.model_run.output_digest,
-                        proposal=selection,
-                        parent_trace_id=receipt_trace.id,
-                        literal=bound,
-                    )
+                    if use_fit:
+                        fit = role_outcome.event_frame_fit_decision
+                        literal_selection_trace = _frame_fit_trace(
+                            subject=subject,
+                            trigger=trigger,
+                            segment=segment,
+                            frame=None,
+                            task_input=role_input,
+                            prompt_bytes=judgment_prompt,
+                            schema=judgment_schema,
+                            task_id=role_outcome.extraction_task.id,
+                            model_run_id=role_outcome.model_run.id,
+                            model_status=role_outcome.model_run.status,
+                            raw_output_sha256=role_outcome.model_run.output_digest,
+                            decision=fit,
+                            parent_trace_id=receipt_trace.id,
+                            literal=bound,
+                        )
+                        accepted_object = fit is not None and fit.fits
+                    else:
+                        # Legacy standalone callers retain their explicit old contract.
+                        selection = role_outcome.event_semantic_role_target_proposal
+                        literal_selection_trace = _role_selection_trace(
+                            subject=subject,
+                            frame=None,
+                            role=None,
+                            trigger=trigger,
+                            segment=segment,
+                            task_input=role_input,
+                            prompt_bytes=judgment_prompt,
+                            schema=judgment_schema,
+                            task_id=role_outcome.extraction_task.id,
+                            model_run_id=role_outcome.model_run.id,
+                            model_status=role_outcome.model_run.status,
+                            raw_output_sha256=role_outcome.model_run.output_digest,
+                            proposal=selection,
+                            parent_trace_id=receipt_trace.id,
+                            literal=bound,
+                        )
+                        accepted_object = _literal_object_selected(selection, bound, local)
                     traces.append(literal_selection_trace)
                     if (
                         role_outcome.model_run.status is not ModelRunStatus.SUCCEEDED
-                        or not _literal_object_selected(selection, bound, local)
+                        or not accepted_object
                     ):
                         diagnostics.append(f"direct_object_held:{source_event.id}")
                         continue
@@ -2950,6 +2994,21 @@ def _event_presentation_task_input(
     return "\n".join(lines).encode()
 
 
+def _literal_object_fit_input(
+    trigger: EventTriggerDraft, segment: _SegmentContext, literal: DirectSourceEvent
+) -> bytes:
+    return "\n".join(
+        (
+            "task: verify_literal_object_fit",
+            f"source_segment: {segment.segment.exact_text}",
+            f"target_trigger: {trigger.text}",
+            f"candidate_subject: {literal.subject.text}",
+            f"candidate_object: {literal.object.text}",
+            f"candidate_proposition: {literal.statement.text}",
+        )
+    ).encode()
+
+
 def _literal_object_selection_input(
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
@@ -3114,7 +3173,11 @@ def _specialist_literal_candidate(
 
 def _execute_event_judgment(
     *,
-    task_type: Literal["hybrid_event_role_selection", "hybrid_event_presentation"],
+    task_type: Literal[
+        "hybrid_event_role_selection",
+        "hybrid_event_presentation",
+        "hybrid_event_literal_object_fit",
+    ],
     subject_id: str,
     context: _SourceContext,
     manifest: ContextManifest,
@@ -3214,6 +3277,30 @@ def _verify_literal_object_selection(
     archive: HybridEventSemanticsArchive,
 ) -> None:
     error = "Specialist literal object differs from retained exact selection."
+    if preview.literal_object_fit_prompt_sha256 is not None:
+        trace, raw = _replay_literal_judgment(
+            trace_id=assessment.literal_object_selection_trace_id,
+            task_type="hybrid_event_literal_object_fit",
+            prompt_sha256=preview.literal_object_fit_prompt_sha256,
+            schema_sha256=preview.frame_fit_schema_sha256,
+            parent_trace_ids=(receipt_trace.id,),
+            context=context,
+            trigger=trigger,
+            expected=_literal_object_fit_input(trigger, segment, assessment.bound),
+            preview=preview,
+            ledger=ledger,
+            archive=archive,
+            error=error,
+        )
+        parsed_fit = parse_event_frame_fit_output(raw)
+        if (
+            trace.input.get("target_role") != "literal.object"
+            or trace.input.get("literal_candidate") != assessment.bound.model_dump(mode="json")
+            or trace.output.get("parsed_decision") != _model_payload(parsed_fit)
+            or not parsed_fit.fits
+        ):
+            raise ValueError(error)
+        return
     trace, raw = _replay_literal_judgment(
         trace_id=assessment.literal_object_selection_trace_id,
         task_type="hybrid_event_role_selection",
@@ -3662,7 +3749,7 @@ def _frame_fit_trace(
     subject: EventSubjectDraft,
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
-    frame: EventFrameDefinition,
+    frame: EventFrameDefinition | None,
     task_input: bytes,
     prompt_bytes: bytes,
     schema: PinnedTaskSchema,
@@ -3672,12 +3759,15 @@ def _frame_fit_trace(
     raw_output_sha256: str | None,
     decision: EventFrameFitDecision | None,
     parent_trace_id: str,
+    literal: DirectSourceEvent | None = None,
 ) -> ExtractionStageTrace:
+    if (frame is None) == (literal is None):
+        raise ValueError("Fit judgment requires exactly one selected frame or literal candidate.")
     completed = decision is not None and model_status is ModelRunStatus.SUCCEEDED
     return build_extraction_stage_trace(
         trace_run_id=f"hp6:frame-fit:{subject.id}:{model_run_id}",
         ordinal=0,
-        stage_id="hybrid_event_frame_fit",
+        stage_id="hybrid_event_literal_object_fit" if literal else "hybrid_event_frame_fit",
         stage_version="1",
         producer_id="qwen2.5",
         source_segment_id=segment.segment_id,
@@ -3694,7 +3784,15 @@ def _frame_fit_trace(
             {
                 "event_subject": subject.model_dump(mode="json"),
                 "trigger": trigger.model_dump(mode="json"),
-                "selected_frame": frame.model_dump(mode="json"),
+                "selected_frame": frame.model_dump(mode="json") if frame else None,
+                **(
+                    {
+                        "target_role": "literal.object",
+                        "literal_candidate": literal.model_dump(mode="json"),
+                    }
+                    if literal
+                    else {}
+                ),
                 "model_visible_task": task_input.decode(),
             },
         ),

@@ -38,6 +38,7 @@ HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
 HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID = "hybrid_event_frame_selection_text_v1"
 HYBRID_EVENT_FRAME_FIT_PROMPT_ID = "hybrid_event_frame_fit_v1"
 HYBRID_EVENT_FRAME_FIT_SCHEMA_ID = "hybrid_event_frame_fit_text_v1"
+HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID = "hybrid_event_literal_object_fit_v1"
 HYBRID_EVENT_ROLE_SELECTION_PROMPT_ID = "hybrid_event_role_selection_v1"
 HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID = "hybrid_event_role_selection_text_v1"
 HYBRID_EVENT_PRESENTATION_PROMPT_ID = "hybrid_event_presentation_v1"
@@ -629,6 +630,9 @@ class HybridEventSemanticsPreview(BaseModel):
     frame_selection_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     frame_fit_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
     frame_fit_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
+    literal_object_fit_prompt_sha256: Annotated[str, Field(pattern=_SHA256)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     role_selection_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
     role_selection_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     presentation_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
@@ -1544,6 +1548,8 @@ def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanti
         ]
     else:
         payload.pop("direct_assessments", None)
+    if payload.get("literal_object_fit_prompt_sha256") is None:
+        payload.pop("literal_object_fit_prompt_sha256", None)
     normalized = cast(dict[str, JsonValue], _json_copy(payload))
     normalized["id"] = _preview_id(normalized)
     return HybridEventSemanticsPreview.model_validate_json(_canonical_json(normalized))

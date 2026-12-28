@@ -2753,6 +2753,9 @@ def build_hybrid_event_semantics(
             frame_selection_prompt_bytes=frame_selection_prompt,
             frame_fit_prompt_bytes=frame_fit_prompt,
             role_selection_prompt_bytes=role_selection_prompt,
+            literal_object_fit_prompt_bytes=(
+                prompt_root / "hybrid_event_literal_object_fit_v1.md"
+            ).read_bytes(),
             presentation_prompt_bytes=presentation_prompt,
             support_prompt_bytes=support_prompt,
             nli_runtime=DebertaNliAdapter(

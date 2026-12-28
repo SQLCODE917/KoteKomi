@@ -525,3 +525,31 @@ def _bundle(*, include_paragraphs: bool = True) -> DocumentRepresentationBundle:
         nodes=nodes,
         quality_report=quality,
     )
+
+
+def test_literal_object_fit_policy_matches_exact_hp6_and_retains_old_receipts() -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        validate_literal_object_fit_policy,
+    )
+    from kotekomi_application.hybrid_event_semantics import (
+        HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
+        HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID,
+    )
+
+    prompt = HybridPolicyPin(
+        kind="prompt", identity=HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID, sha256="a" * 64
+    )
+    schema = HybridPolicyPin(
+        kind="schema", identity=HYBRID_EVENT_FRAME_FIT_SCHEMA_ID, sha256="b" * 64
+    )
+    validate_literal_object_fit_policy((), None, "b" * 64)
+    validate_literal_object_fit_policy((prompt, schema), "a" * 64, "b" * 64)
+    for pins, expected_prompt, expected_schema in (
+        ((prompt, schema), None, "b" * 64),
+        ((schema,), "a" * 64, "b" * 64),
+        ((prompt,), "a" * 64, "b" * 64),
+        ((prompt, schema), "c" * 64, "b" * 64),
+        ((prompt, schema), "a" * 64, "c" * 64),
+    ):
+        with pytest.raises(ValueError, match="literal-object fit policy"):
+            validate_literal_object_fit_policy(pins, expected_prompt, expected_schema)

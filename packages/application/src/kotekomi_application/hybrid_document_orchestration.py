@@ -49,7 +49,11 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
+    HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
@@ -622,6 +626,21 @@ def read_validated_hybrid_paragraph_receipt(
     return validated, hashlib.sha256(payload).hexdigest()
 
 
+def validate_literal_object_fit_policy(
+    pins: tuple[HybridPolicyPin, ...], prompt_sha256: str | None, schema_sha256: str
+) -> None:
+    prompt = tuple(pin for pin in pins if pin.identity == HYBRID_EVENT_LITERAL_OBJECT_FIT_PROMPT_ID)
+    if prompt_sha256 is None and not prompt:
+        return  # Exact historical receipt has no literal-object fit contract.
+    schema = tuple(pin for pin in pins if pin.identity == HYBRID_EVENT_FRAME_FIT_SCHEMA_ID)
+    if (
+        prompt_sha256 is None
+        or tuple((p.kind, p.sha256) for p in prompt) != (("prompt", prompt_sha256),)
+        or tuple((p.kind, p.sha256) for p in schema) != (("schema", schema_sha256),)
+    ):
+        raise ValueError("Paragraph Receipt literal-object fit policy differs from HP-6 contract.")
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -685,6 +704,9 @@ def validate_hybrid_paragraph_receipt(
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
+        validate_literal_object_fit_policy(
+            manifest.pins, hp6.literal_object_fit_prompt_sha256, hp6.frame_fit_schema_sha256
+        )
         fingerprint = next(
             (
                 pin.sha256

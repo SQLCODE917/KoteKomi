@@ -224,6 +224,8 @@ def _native_receipt(
         "wrong_subject",
         "ambiguous_subject",
         "missing_object",
+        "missing_object_fit",
+        "missing_object_open_quote",
         "gap",
         "passive",
         "negated",
@@ -246,7 +248,7 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
         ("urgent", "urgent", "ADJ", "xcomp", 4),
         ('"', '"', "PUNCT", "punct", 9),
     )
-    if adverse == "open_quote":
+    if adverse in ("open_quote", "missing_object_open_quote"):
         specification = specification[:-1]
     source, tokens = _sentence(specification)
     if adverse == "outside_quote":
@@ -273,7 +275,7 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
         ("ARG2", 4, 6),
         ("ARG2", 7 if adverse == "gap" else 6, 9),
     )
-    if adverse == "missing_object":
+    if adverse in ("missing_object", "missing_object_fit", "missing_object_open_quote"):
         roles = roles[:3]
     receipt = _native_receipt(source, tokens, roles)
     name = SourceRange(start=tokens[1].start, end=tokens[1].end, text=tokens[1].text)
@@ -295,8 +297,9 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
         tokens=tokens,
         trigger_span=(tokens[3].start, tokens[3].end),
         named_subjects=names,
+        missing_object_candidate=adverse in ("missing_object_fit", "missing_object_open_quote"),
     )
-    if adverse is not None:
+    if adverse not in (None, "missing_object_fit"):
         assert result is None
     else:
         assert result is not None and result.subject_name == name

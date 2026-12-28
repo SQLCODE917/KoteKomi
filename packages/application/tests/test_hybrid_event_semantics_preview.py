@@ -550,7 +550,10 @@ class _Runtime:
             output = self._event_route_output(task.task_type, rendered)
         elif b"task: select_one_event_frame" in rendered:
             output = self._frame_selection_output(rendered)
-        elif b"task: challenge_one_event_frame_fit" in rendered:
+        elif (
+            b"task: challenge_one_event_frame_fit" in rendered
+            or b"task: verify_literal_object_fit" in rendered
+        ):
             output = self.frame_fit_output
         elif b"task: select_one_frame_role" in rendered:
             output = self._role_selection_output(rendered)
@@ -2668,6 +2671,7 @@ def _run_source_grounding(
     receipts: tuple[PredicateArgumentReceipt, ...] = (),
     direct: bool = False,
     run_id_prefix: str = "source-grounded",
+    literal_object_fit_prompt: bytes | None = None,
 ):
     result = run_hybrid_event_semantics_preview(
         command=HybridEventSemanticsCommand(
@@ -2686,6 +2690,7 @@ def _run_source_grounding(
         frame_selection_prompt_bytes=b"Optional frame selection.",
         frame_fit_prompt_bytes=b"Optional frame fit.",
         role_selection_prompt_bytes=b"Optional role selection.",
+        literal_object_fit_prompt_bytes=literal_object_fit_prompt,
         presentation_prompt_bytes=b"Optional presentation.",
         support_prompt_bytes=b"Optional support.",
         nli_runtime=_NliRuntime(),
@@ -3052,6 +3057,9 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         (False, True, "o4", None, None),
         (False, True, "o1", None, None),
         (False, True, "absent", None, None),
+        (False, True, "fit_yes", None, None),
+        (False, True, "fit_no", None, None),
+        (False, True, "fit_unknown", None, None),
         (False, False, "known", None, None),
         (False, False, "known_complete", None, None),
         (False, True, None, "has", None),
@@ -3183,6 +3191,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
+    use_fit = gap_selection in ("fit_yes", "fit_no", "fit_unknown")
+    if use_fit:
+        runtime.frame_fit_output = (
+            f"fit: {gap_selection.removeprefix('fit_')}\nreason: Object scope judgment.\n".encode()
+        )
     provider = Provider()
     ledger, archive, hp4 = _run_to_triggers(
         "Events\n" + source,
@@ -3202,7 +3215,14 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
     assert observation.id in selection.parent_trace_ids
     before = len(runtime.requests)
-    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    result = _run_source_grounding(
+        ledger,
+        archive,
+        hp4,
+        runtime,
+        direct=True,
+        literal_object_fit_prompt=b"Verify exact object." if use_fit else None,
+    )
     assert provider.calls == 1
     (trace,) = tuple(t for t in result.preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
     receipt = PredicateArgumentReceipt.model_validate_json(json.dumps(trace.output["receipt"]))
@@ -3215,11 +3235,22 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         not missing_arguments
         and auxiliary is None
         and time_mode in (None, "owned")
-        and gap_selection in (None, "o4", "known", "known_complete")
+        and gap_selection in (None, "o4", "known", "known_complete", "fit_yes")
     )
     assert sum(
         r.task_type == "hybrid_event_role_selection" for r in runtime.requests[before:]
-    ) == int(gap_selection not in (None, "known", "known_complete"))
+    ) == int(not use_fit and gap_selection not in (None, "known", "known_complete"))
+    fit_requests = [
+        r for r in runtime.requests[before:] if r.task_type == "hybrid_event_literal_object_fit"
+    ]
+    assert len(fit_requests) == int(use_fit)
+    if use_fit:
+        assert b"candidate_object: regulation" in fit_requests[0].rendered_input
+        assert b"source_occurrence_catalog:" not in fit_requests[0].rendered_input
+        assert (
+            b"candidate_proposition: Ramos publicly saw regulation"
+            in fit_requests[0].rendered_input
+        )
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
     if auxiliary is not None:
@@ -3286,12 +3317,12 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             r.task_type in {"hybrid_event_role_selection", "hybrid_event_presentation"}
             for r in runtime.requests[before:]
         )
-    if gap_selection in ("o1", "absent"):
+    if gap_selection in ("o1", "absent", "fit_no", "fit_unknown"):
         assert not any(
             r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
             for r in runtime.requests[before:]
         )
-    if gap_selection == "o4":
+    if gap_selection in ("o4", "fit_yes"):
         (assessment,) = result.preview.direct_assessments
         assert assessment.literal_object_selection_trace_id is not None
         gap_trace = next(
@@ -3341,7 +3372,13 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         with pytest.raises(ValueError, match="pinned parent evidence"):
             load_hybrid_proposal_plan(forged_id, ledger, archive)
         repeated = _run_source_grounding(
-            ledger, archive, hp4, runtime, direct=True, run_id_prefix="native-repeat"
+            ledger,
+            archive,
+            hp4,
+            runtime,
+            direct=True,
+            run_id_prefix="native-repeat",
+            literal_object_fit_prompt=b"Verify exact object." if use_fit else None,
         )
         repeated_plan = build_hybrid_proposal_plan(repeated.preview.id, ledger, archive)
         (repeated_assertion,) = [
