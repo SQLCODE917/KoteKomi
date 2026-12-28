@@ -121,7 +121,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("project_working_graph", "_project_local_identity_authority")
     calls("project_local_identities", "_project_local_identity_authority")
     calls("_project_local_identity_authority", "_fold_local_identity_receipts")
-    calls("_project_local_identity_authority", "load_committed_paragraph_receipts")
+    calls("_project_local_identity_authority", "load_committed_paragraph_receipt_bindings")
+    calls("_project_local_identity_authority", "_replay_committed_graph_bindings")
     calls("project_working_graph", "read_current_accepted_graph_base")
     calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
     calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
@@ -134,6 +135,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_hybrid_document_ingestion", "named_source_context_packet")
     calls("_run_paragraph", "run_hybrid_reference_preview")
     calls("run_hybrid_reference_preview", "run_bounded_reference_task")
+    calls("run_hybrid_reference_preview", "named_source_judgment_targets")
+    calls("verify_named_source_decisions", "named_source_judgment_targets")
     calls("validate_hybrid_paragraph_receipt", "verify_named_source_decisions")
     assert len(named_owners) == 1, "Named source context must have one discoverable fold owner."
     named_fold, named_packet = named_owners[0]
@@ -158,8 +161,9 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("bind_committed_graph_delta", "save_ingestion_paragraph_checkpoint")
     calls("bind_committed_graph_delta", "prepare")
     calls("read_committed_graph_prefix", "load_committed_paragraph_receipt_bindings")
-    calls("read_committed_graph_prefix", "prepare")
-    calls("read_committed_graph_prefix", "apply")
+    calls("read_committed_graph_prefix", "_replay_committed_graph_bindings")
+    calls("_replay_committed_graph_bindings", "prepare")
+    calls("_replay_committed_graph_bindings", "apply")
     calls("_qualified_subject_edges", "bind_direct_event_subject")
     calls("_project_qualified_event_subject_links", "bind_direct_event_subject")
 

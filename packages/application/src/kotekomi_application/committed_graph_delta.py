@@ -526,12 +526,25 @@ def read_committed_graph_prefix(
     archive: CommittedGraphArchive,
 ) -> CommittedGraphPrefix:
     """Replay only exact committed chain in one Ledger snapshot; legacy NULL is unavailable."""
+    return _replay_committed_graph_bindings(
+        ingestion_run_id,
+        ledger,
+        archive,
+        load_committed_paragraph_receipt_bindings(ingestion_run_id, ledger, archive),
+    )
+
+
+def _replay_committed_graph_bindings(
+    ingestion_run_id: str,
+    ledger: CommittedGraphLedger,
+    archive: CommittedGraphArchive,
+    bindings: tuple[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt], ...],
+) -> CommittedGraphPrefix:
+    """Shared internal projection from bindings already verified by the receipt reader."""
     fold = open_committed_graph_fold(ingestion_run_id, ledger, archive)
     document_id = None
     source_id = None
-    for checkpoint, validated in load_committed_paragraph_receipt_bindings(
-        ingestion_run_id, ledger, archive
-    ):
+    for checkpoint, validated in bindings:
         digest = checkpoint.graph_delta_sha256
         if digest is None:
             raise ValueError("Committed graph delta is unavailable for this legacy checkpoint.")

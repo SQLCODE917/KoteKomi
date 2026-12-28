@@ -59,6 +59,7 @@ from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
     named_source_context_task_input,
+    named_source_judgment_targets,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
@@ -1100,7 +1101,21 @@ def verify_named_source_decisions(
 ) -> None:
     """Reopen exact named-source local task, trace and actual bounded verdict."""
     packet = preview.named_source_context
-    if packet is None or not preview.named_source_decisions:
+    eligible = named_source_judgment_targets(packet, preview.reference_decisions)
+    expected_targets = {target.mention_id for target in eligible}
+    actual_targets = {decision.target_mention_id for decision in preview.named_source_decisions}
+    expected_traces = {decision.trace_id for decision in preview.named_source_decisions}
+    actual_traces = {
+        trace.id for trace in preview.traces if trace.stage_id == NAMED_SOURCE_CONTEXT_TASK_TYPE
+    }
+    if (
+        expected_targets != actual_targets
+        or len(preview.named_source_decisions) != len(expected_targets)
+        or expected_traces != actual_traces
+        or len(expected_traces) != len(expected_targets)
+    ):
+        raise ValueError("Paragraph Receipt lacks exact named source judgment coverage.")
+    if packet is None or not eligible:
         return
     error = "Named source judgment differs from its exact retained execution."
     targets = {target.mention_id: target for target in packet.targets}

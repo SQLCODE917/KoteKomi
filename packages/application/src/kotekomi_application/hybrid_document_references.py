@@ -203,6 +203,23 @@ class NamedSourceContextDecision(BaseModel):
     trace_id: str
 
 
+def named_source_judgment_targets(
+    packet: NamedSourceContextPacket | None,
+    reference_decisions: tuple[ReferenceDecision, ...],
+) -> tuple[NamedSourceContextTarget, ...]:
+    """One eligibility owner for dispatch and complete cold proof coverage."""
+    existing = {ref.candidate_id for ref in reference_decisions}
+    return (
+        tuple(
+            target
+            for target in packet.targets
+            if target.status == "unique_role_candidate" and target.mention_id not in existing
+        )
+        if packet is not None
+        else ()
+    )
+
+
 def named_source_context_task_input(
     target: NamedSourceContextTarget, prior: NamedSourceContextCandidate
 ) -> bytes:

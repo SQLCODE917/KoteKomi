@@ -192,8 +192,10 @@ its MentionID, accepted graph or the old batch HP-9 identity decision.
 Unrelated prior evidence does not enter the packet; relevant evidence does.
 The original pinned prefix and immutable HP-2 execution are checked on cold
 read. Source-only receipts with no relevant packet use v1 within the opted
-policy. The current/latest legacy identity read does not reinterpret the
-historical named decision; the normative committed graph prefix retains it.
+policy. The pinned working graph reuses the normative committed prefix and preserves
+its named redirects. The current/latest identity API explicitly refuses named-
+enabled runs until a reviewed merge policy exists; legacy source-only runs
+retain their existing current-authority view.
 
 The Application read owner `project_local_identities` folds ordered committed
 paragraph receipts. A provisional handle identifies the exact admitted source

@@ -1108,11 +1108,14 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     )
     from kotekomi_application.hybrid_document_orchestration import (
         HybridStageId,
+        load_hybrid_pipeline_policy_manifest,
         read_hybrid_stage_output,
+        verify_named_source_decisions,
     )
     from kotekomi_application.hybrid_document_references import (
         HybridReferencePreview,
         NamedSourceContextPacket,
+        build_hybrid_reference_preview_record,
     )
     from kotekomi_application.identity_occurrence_acceptance import (
         IdentityOccurrenceProposalInput,
@@ -1122,6 +1125,10 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     )
     from kotekomi_application.ingestion_inspection import HybridParagraphProgress
     from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.local_identity_projection import (
+        project_local_identities,
+        project_working_graph,
+    )
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
     from kotekomi_domain import IdentityOccurrenceKind, ModelRun
     from kotekomi_pipelines.ingestion_workflow import ingest_user_file
@@ -1323,6 +1330,28 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         (decision,) = previews[1].named_source_decisions
         assert decision.verdict is not None and decision.verdict.value == verdict
         assert not previews[3].named_source_decisions
+        working = project_working_graph(before[0].checkpoint.ingestion_run_id, ledger, archive)
+        assert working.identities.mentions == first_graph.identities.mentions
+        assert working.identities.redirects == first_graph.identities.redirects
+        assert working.identities.legacy_candidate_mappings
+        with pytest.raises(ValueError, match="latest-state named source"):
+            project_local_identities(before[0].checkpoint.ingestion_run_id, ledger, archive)
+        original_receipts = load_committed_paragraph_receipts(
+            before[0].checkpoint.ingestion_run_id, ledger, archive
+        )
+        original_first = original_receipts[0]
+        receipt = original_receipts[1]
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.receipt.policy_manifest_id, archive)
+        forged_values = previews[1].model_dump(mode="json", exclude={"id"})
+        forged_values.pop("named_source_decisions")
+        forged_values["traces"] = [
+            trace.model_dump(mode="json")
+            for trace in previews[1].traces
+            if trace.id != decision.trace_id
+        ]
+        forged = build_hybrid_reference_preview_record(**forged_values)
+        with pytest.raises(ValueError, match="exact named source judgment coverage"):
+            verify_named_source_decisions(forged, manifest, receipt.bundle, ledger, archive)
         assert first_graph.identities == replay_graph.identities.model_copy(
             update={"ingestion_run_id": first_graph.identities.ingestion_run_id}
         )
@@ -1369,11 +1398,6 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             patch.setattr(archive, "read_model_run_output", changed_raw)
             with pytest.raises(ValueError, match="exact retained execution"):
                 read_committed_graph_prefix(before[0].checkpoint.ingestion_run_id, ledger, archive)
-
-        original_receipts = load_committed_paragraph_receipts(
-            before[0].checkpoint.ingestion_run_id, ledger, archive
-        )
-        original_first = original_receipts[0]
 
     def approve_occurrence(name: str, kind: IdentityOccurrenceKind, proposal_id: str) -> None:
         member = next(
@@ -1486,6 +1510,14 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             changed[0].checkpoint.ingestion_run_id, ledger, archive
         )
         assert new_graph.base_sha256 != first_graph.base_sha256
+        old_working = project_working_graph(before[0].checkpoint.ingestion_run_id, ledger, archive)
+        new_working = project_working_graph(changed[0].checkpoint.ingestion_run_id, ledger, archive)
+        assert old_working.identities.mentions == first_graph.identities.mentions
+        assert old_working.identities.redirects == first_graph.identities.redirects
+        assert old_working.base_sha256 == first_graph.base_sha256
+        assert old_working.current_head_sha256 == new_working.base_sha256
+        assert new_working.identities.mentions == new_graph.identities.mentions
+        assert new_working.identities.redirects == new_graph.identities.redirects
         assert not any(
             r.basis == "contextual_named_reference" for r in new_graph.identities.redirects
         )

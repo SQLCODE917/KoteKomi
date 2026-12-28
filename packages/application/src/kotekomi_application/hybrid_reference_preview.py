@@ -35,6 +35,7 @@ from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_sha256,
     named_source_context_task_input,
+    named_source_judgment_targets,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     PreviewStore,
@@ -244,14 +245,7 @@ def run_hybrid_reference_preview(
         named_source_context=named_source_context,
     )
     if named_source_context is not None:
-        targets = tuple(
-            target
-            for target in named_source_context.targets
-            if target.status == "unique_role_candidate"
-            and not any(
-                ref.candidate_id == target.mention_id for ref in preview.reference_decisions
-            )
-        )
+        targets = named_source_judgment_targets(named_source_context, preview.reference_decisions)
         if targets:
             if (
                 not isinstance(challenger, _BoundedReferenceChallenger)

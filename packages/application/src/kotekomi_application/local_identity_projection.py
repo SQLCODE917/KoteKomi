@@ -37,8 +37,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     ValidatedHybridParagraphReceipt,
     canonical_hybrid_paragraph_receipt_bytes,
+    load_hybrid_pipeline_policy_manifest,
 )
 from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
     HybridReferencePreview,
     ReferenceDecision,
     ReferenceKind,
@@ -55,7 +57,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
 )
 from kotekomi_application.ingestion_inspection_reader import (
     RunningInspectionLedger,
-    load_committed_paragraph_receipts,
+    load_committed_paragraph_receipt_bindings,
 )
 from kotekomi_application.ingestion_observability import (
     IngestionObservabilityArchive,
@@ -233,8 +235,32 @@ def _project_local_identity_authority(
     identity_ledger: IdentityOccurrenceReadLedger,
     authority_view: Literal["current_ledger_state", "pinned_accepted_base"],
 ) -> LocalIdentityProjection:
-    receipts = load_committed_paragraph_receipts(ingestion_run_id, ledger, archive)
-    projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+    bindings = load_committed_paragraph_receipt_bindings(ingestion_run_id, ledger, archive)
+    receipts = tuple(validated for _, validated in bindings)
+    named = bool(receipts) and any(
+        pin.kind == "policy" and pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
+        for pin in load_hybrid_pipeline_policy_manifest(
+            receipts[0].receipt.policy_manifest_id, archive
+        ).pins
+    )
+    if named:
+        if authority_view != "pinned_accepted_base":
+            raise ValueError("The latest-state named source identity view is not yet supported.")
+        # Same already validated receipt chain; no second cold semantic replay.
+        from kotekomi_application.committed_graph_delta import (
+            CommittedGraphArchive,
+            CommittedGraphLedger,
+            _replay_committed_graph_bindings,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        projection = _replay_committed_graph_bindings(
+            ingestion_run_id,
+            cast(CommittedGraphLedger, ledger),
+            cast(CommittedGraphArchive, archive),
+            bindings,
+        ).identities
+    else:
+        projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
     preview_id, legacy = _read_legacy_candidate_mappings(
         ingestion_run_id, receipts, projection, ledger, archive
     )
