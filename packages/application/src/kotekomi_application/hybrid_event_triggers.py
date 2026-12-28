@@ -489,6 +489,8 @@ def select_event_head_candidates(
     occurrences: tuple[SourceOccurrence, ...],
     analysis: LinguisticAnalysis,
     nominalization_analysis: NominalizationAnalysis,
+    *,
+    native_predicate_token_ids: frozenset[str] = frozenset(),
 ) -> EventHeadCandidateSelection:
     """Map specialist observations to exact source-owned candidate records."""
     source_digest = hashlib.sha256(source_text.encode()).hexdigest()
@@ -502,6 +504,8 @@ def select_event_head_candidates(
     tokens_by_range = {(item.start, item.end): item for item in analysis.tokens}
     if len(tokens_by_range) != len(analysis.tokens):
         raise ValueError("LinguisticAnalysis repeats one exact source range.")
+    if not native_predicate_token_ids.issubset(t.token_id for t in analysis.tokens):
+        raise ValueError("Native predicate candidate references an unknown linguistic token.")
     nominal_by_token = {
         item.linguistic_token_id: item for item in nominalization_analysis.candidates
     }
@@ -550,6 +554,12 @@ def select_event_head_candidates(
                 reason = "qanom_lexical_filter_excluded"
             else:
                 reason = "qanom_probability_below_threshold"
+        if not include and token.token_id in native_predicate_token_ids:
+            if token.part_of_speech in {UniversalPartOfSpeech.VERB, UniversalPartOfSpeech.NOUN}:
+                include = True
+                reason = "specialist_predicate_candidate"
+            else:
+                reason = "specialist_predicate_unsupported_route"
         disposition = (
             EventHeadCandidateDispositionValue.INCLUDED
             if include

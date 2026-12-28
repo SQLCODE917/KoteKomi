@@ -35,6 +35,8 @@ _SHA256 = r"^[a-f0-9]{64}$"
 PREDICATE_ARGUMENT_STAGE = "predicate_argument_candidates"
 PREDICATE_ARGUMENT_VERSION = "predicate_argument_receipt_v1"
 PREDICATE_ARGUMENT_RESOURCE_PIN = "predicate_argument_specialist_v1"
+PREDICATE_ARGUMENT_OBSERVATION_STAGE = "predicate_argument_observation"
+PREDICATE_ARGUMENT_DISCOVERY_PIN = "predicate_argument_discovery_v1"
 
 
 class PredicateRoleInterval(BaseModel):
@@ -139,6 +141,23 @@ def _project_receipt(
     model_fingerprint: str,
     output: PredicateArgumentOutput,
 ) -> PredicateArgumentReceipt:
+    return PredicateArgumentReceipt(
+        parent_preview_id=parent.id,
+        parent_preview_sha256=hybrid_event_trigger_preview_sha256(parent),
+        linguistic_trace_id=trace.id,
+        source_segment_id=trace.source_segment_id,
+        source_text_sha256=window.source_text_sha256,
+        sentence_id=window.tokens[0].sentence_id,
+        model_fingerprint=model_fingerprint,
+        raw_result=output,
+        raw_result_sha256=hashlib.sha256(output.model_dump_json().encode()).hexdigest(),
+        frames=_project_frames(window, output),
+    )
+
+
+def _project_frames(
+    window: SourceTokenWindow, output: PredicateArgumentOutput
+) -> tuple[PredicateArgumentFrame, ...]:
     aligned = window.bind_echo(output.token_echo)
     frames: list[PredicateArgumentFrame] = []
     for frame in output.frames:
@@ -167,59 +186,156 @@ def _project_receipt(
                 hold_reason=reason,
             )
         )
-    return PredicateArgumentReceipt(
-        parent_preview_id=parent.id,
-        parent_preview_sha256=hybrid_event_trigger_preview_sha256(parent),
-        linguistic_trace_id=trace.id,
-        source_segment_id=trace.source_segment_id,
-        source_text_sha256=window.source_text_sha256,
-        sentence_id=window.tokens[0].sentence_id,
-        model_fingerprint=model_fingerprint,
-        raw_result=output,
-        raw_result_sha256=hashlib.sha256(output.model_dump_json().encode()).hexdigest(),
-        frames=tuple(frames),
+    return tuple(frames)
+
+
+class PredicateArgumentWindowObservation(BaseModel):
+    """Provider output for a retained HP-4 sentence, before Event decisions."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    sentence_id: str
+    output: PredicateArgumentOutput
+
+
+def _windows(trace: ExtractionStageTrace, source_text: str) -> tuple[SourceTokenWindow, ...]:
+    linguistic = event_entity_linguistic_evidence_from_trace(trace, source_text=source_text)
+    return source_token_windows(source_text, linguistic.tokens)
+
+
+def _observation_trace(
+    linguistic: ExtractionStageTrace,
+    windows: tuple[SourceTokenWindow, ...],
+    outputs: tuple[PredicateArgumentOutput, ...],
+    fingerprint: str,
+) -> tuple[ExtractionStageTrace, frozenset[str]]:
+    if not windows or len(windows) != len(outputs):
+        raise PredicateArgumentUnavailable(
+            "Native predicate observation does not cover its windows."
+        )
+    observed: list[PredicateArgumentWindowObservation] = []
+    predicates: set[str] = set()
+    held: list[dict[str, JsonValue]] = []
+    for window, output in zip(windows, outputs, strict=True):
+        sentence = window.tokens[0].sentence_id
+        frames = _project_frames(window, output)
+        observed.append(PredicateArgumentWindowObservation(sentence_id=sentence, output=output))
+        for index, frame in enumerate(frames):
+            roles = tuple(r for r in frame.roles if r.label == "PRED")
+            if len(roles) == 1 and len(roles[0].token_ids) == 1:
+                predicates.add(roles[0].token_ids[0])
+            else:
+                held.append(
+                    {
+                        "sentence_id": sentence,
+                        "frame_index": index,
+                        "reason": "multi_token_predicate"
+                        if len(roles) == 1
+                        else "predicate_cardinality",
+                        "token_ids": [token_id for role in roles for token_id in role.token_ids],
+                    }
+                )
+    trace = build_extraction_stage_trace(
+        trace_run_id=linguistic.trace_run_id,
+        ordinal=2,
+        stage_id=PREDICATE_ARGUMENT_OBSERVATION_STAGE,
+        stage_version=PREDICATE_ARGUMENT_DISCOVERY_PIN,
+        producer_id="predicate_argument_proposer",
+        source_segment_id=linguistic.source_segment_id,
+        source_text_sha256=linguistic.source_text_sha256,
+        parent_trace_ids=(linguistic.id,),
+        configuration={"model_fingerprint": fingerprint},
+        input_payload={
+            "windows": [
+                {
+                    "sentence_id": window.tokens[0].sentence_id,
+                    "token_ids": [t.token_id for t in window.tokens],
+                }
+                for window in windows
+            ]
+        },
+        output_payload={
+            "observations": [cast(JsonValue, item.model_dump(mode="json")) for item in observed],
+            "predicate_token_ids": cast(JsonValue, sorted(predicates)),
+            "unroutable_frames": cast(JsonValue, held),
+        },
+        status=ExtractionStageStatus.COMPLETED,
     )
+    return trace, frozenset(predicates)
 
 
-def propose_predicate_argument_receipts(
-    parent: HybridEventTriggerPreview,
-    sources: Mapping[str, str],
+def observe_predicate_arguments(
+    inputs: tuple[tuple[ExtractionStageTrace, str], ...],
     proposer: PredicateArgumentProposer,
-) -> tuple[PredicateArgumentReceipt, ...]:
-    """One provider batch for the retained HP-4 windows; no re-tokenization."""
-    windows: list[tuple[ExtractionStageTrace, SourceTokenWindow]] = []
-    for trace in parent.traces:
-        if (
-            trace.stage_id != "linguistic_analysis"
-            or trace.status is not ExtractionStageStatus.COMPLETED
-        ):
-            continue
-        if trace.source_segment_id not in sources:
-            raise ValueError("Predicate argument linguistic trace references foreign Source.")
-        text = sources[trace.source_segment_id]
-        linguistic = event_entity_linguistic_evidence_from_trace(trace, source_text=text)
-        windows.extend((trace, window) for window in source_token_windows(text, linguistic.tokens))
+) -> dict[str, tuple[ExtractionStageTrace, frozenset[str]]]:
+    """One native batch across all authoritative linguistic windows of a paragraph."""
+    batches = tuple((trace, _windows(trace, source)) for trace, source in inputs)
+    windows = tuple(window.token_texts for _, batch in batches for window in batch)
     if not windows:
-        return ()
-    if len(
-        {(trace.source_segment_id, window.tokens[0].sentence_id) for trace, window in windows}
-    ) != len(windows):
-        raise ValueError("Predicate argument batch repeats Source sentence windows.")
-    outputs = proposer.propose(tuple(window.token_texts for _, window in windows))
+        return {}
+    outputs = proposer.propose(windows)
     if len(outputs) != len(windows):
         raise PredicateArgumentUnavailable(
             "Predicate argument batch returned incomplete window coverage."
         )
-    return tuple(
-        _project_receipt(parent, trace, window, proposer.model_fingerprint, output)
-        for (trace, window), output in zip(windows, outputs, strict=True)
-    )
+    observations: dict[str, tuple[ExtractionStageTrace, frozenset[str]]] = {}
+    offset = 0
+    for trace, batch in batches:
+        end = offset + len(batch)
+        if trace.id in observations:
+            raise ValueError("Native predicate observation repeats linguistic evidence.")
+        observations[trace.id] = _observation_trace(
+            trace, batch, outputs[offset:end], proposer.model_fingerprint
+        )
+        offset = end
+    return observations
+
+
+def receipts_from_predicate_argument_observations(
+    parent: HybridEventTriggerPreview,
+    sources: Mapping[str, str],
+) -> tuple[PredicateArgumentReceipt, ...]:
+    """Cold-project the one earlier native observation onto the retained HP-4 parent."""
+    receipts: list[PredicateArgumentReceipt] = []
+    linguistic_by_id = {t.id: t for t in parent.traces if t.stage_id == "linguistic_analysis"}
+    consumed: set[str] = set()
+    for trace in parent.traces:
+        if trace.stage_id != PREDICATE_ARGUMENT_OBSERVATION_STAGE:
+            continue
+        if len(trace.parent_trace_ids) != 1 or trace.parent_trace_ids[0] not in linguistic_by_id:
+            raise ValueError("Native predicate observation lacks its exact linguistic parent.")
+        linguistic = linguistic_by_id[trace.parent_trace_ids[0]]
+        if linguistic.id in consumed or trace.source_segment_id not in sources:
+            raise ValueError("Native predicate observation repeats or leaves its Source.")
+        consumed.add(linguistic.id)
+        windows = _windows(linguistic, sources[trace.source_segment_id])
+        observations = trace.output.get("observations")
+        fingerprint = trace.configuration.get("model_fingerprint")
+        if not isinstance(observations, list) or not isinstance(fingerprint, str):
+            raise ValueError("Native predicate observation has invalid typed output.")
+        outputs = tuple(
+            PredicateArgumentWindowObservation.model_validate_json(json.dumps(item)).output
+            for item in observations
+        )
+        expected, _ = _observation_trace(linguistic, windows, outputs, fingerprint)
+        if trace != expected:
+            raise ValueError(
+                "Native predicate observation differs from retained Source and geometry."
+            )
+        receipts.extend(
+            _project_receipt(parent, linguistic, window, fingerprint, output)
+            for window, output in zip(windows, outputs, strict=True)
+        )
+    if consumed and consumed != set(linguistic_by_id):
+        raise ValueError("Native predicate observations omit retained linguistic evidence.")
+    return tuple(receipts)
 
 
 def validate_predicate_argument_policy(
     parent: HybridEventTriggerPreview,
     traces: tuple[ExtractionStageTrace, ...],
     expected_fingerprint: str | None,
+    *,
+    native_discovery: bool = False,
 ) -> None:
     """Bind ordinary cold receipt coverage to the actual specialist policy pin.
 
@@ -236,6 +352,27 @@ def validate_predicate_argument_policy(
         if receipts:
             raise ValueError("Ordinary Paragraph Receipt has unconfigured specialist evidence.")
         return
+    if native_discovery:
+        expected_parents = {
+            trace.id
+            for trace in parent.traces
+            if trace.stage_id == "linguistic_analysis"
+            and trace.status is ExtractionStageStatus.COMPLETED
+        }
+        observations = tuple(
+            t for t in parent.traces if t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE
+        )
+        if (
+            len(observations) != len(expected_parents)
+            or {p for t in observations for p in t.parent_trace_ids} != expected_parents
+            or any(
+                t.configuration.get("model_fingerprint") != expected_fingerprint
+                for t in observations
+            )
+        ):
+            raise ValueError(
+                "Native predicate discovery lacks exact specialist observation coverage."
+            )
     expected: set[tuple[str, str]] = set()
     if parent.terminal_status is not HybridEventTriggerStatus.BLOCKED:
         for trace in parent.traces:

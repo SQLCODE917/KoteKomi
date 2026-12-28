@@ -109,8 +109,11 @@ No runtime download, fallback or global installation occurs. The six required
 managed resources retain their existing installation/status workflow; this optional
 resource is validated by its explicit configuration and worker handshake.
 The document policy manifest pins its model, tokenizer, runtime, worker and device
-identity, and the HP-6 Archive contains a versioned candidate receipt for every
-retained HP-4 sentence window. Candidate intervals, including held frames, do not
+identity. HP-4 batches the retained Source sentence windows once, keeps raw typed
+observations, and passes exact native predicate token IDs to the existing bounded
+Event authority. HP-6 reprojects those observations into versioned candidate receipts
+without asking the specialist again. Unsupported, omitted or unreconciled trigger
+roles remain in the source-bound candidate evidence. Candidate intervals, including held frames, do not
 constitute qualified Assertions. A missing or malformed configured worker reports
 an automatic-extraction failure rather than silently reusing a specialist-off
 Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.

@@ -100,7 +100,10 @@ from kotekomi_application.hybrid_reference_preview import (
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentProposer,
+    PredicateArgumentReceipt,
+)
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
@@ -2513,6 +2516,7 @@ def _run_to_triggers(
     short_answer_limit: int = 2,
     linguistic_analyzer: LinguisticAnalyzer | None = None,
     source_key: str = "hsq6-fixture",
+    predicate_argument_proposer: PredicateArgumentProposer | None = None,
 ) -> tuple[_Ledger, _Archive, HybridEventTriggerResult]:
     ledger = _Ledger(text, source_key)
     archive = _Archive()
@@ -2580,6 +2584,7 @@ def _run_to_triggers(
         ),
         linguistic_analyzer=linguistic_analyzer or _LinguisticAnalyzer(),
         nominalization_analyzer=_NominalizationAnalyzer(),
+        predicate_argument_proposer=predicate_argument_proposer,
     )
     return ledger, archive, hp4
 
@@ -2995,3 +3000,107 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         )
         with pytest.raises(ValueError, match="retained exact execution"):
             load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+
+
+@pytest.mark.parametrize("missing_arguments", [False, True])
+def test_native_observations_are_carried_once_and_never_invent_participants(
+    missing_arguments: bool,
+) -> None:
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PREDICATE_ARGUMENT_OBSERVATION_STAGE,
+        PREDICATE_ARGUMENT_STAGE,
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+        predicate_argument_trace,
+    )
+
+    source = (
+        "The council postponed the vote yesterday" if missing_arguments else "Ramos saw regulation"
+    )
+    mentions = () if missing_arguments else (("Ramos", "person"),)
+    runtime = _Runtime(
+        mentions=mentions,
+        trigger_output=b"event: o3 | postpone\n" if missing_arguments else b"event: o2 | see\n",
+        semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+        calls = 0
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            self.calls += 1
+            assert len(windows) == 1
+            (window,) = windows
+            if missing_arguments:
+                roles = (
+                    PredicateRoleInterval(label="PRED", start=2, end=3),
+                    PredicateRoleInterval(label="ARGM-TMP", start=5, end=6),
+                )
+            else:
+                roles = (
+                    PredicateRoleInterval(label="ARG0", start=0, end=1),
+                    PredicateRoleInterval(label="PRED", start=1, end=2),
+                    PredicateRoleInterval(label="ARG1", start=2, end=3),
+                )
+            return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
+
+    provider = Provider()
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
+        if missing_arguments
+        else _EvaluationDependencyLinguisticAnalyzer(),
+        predicate_argument_proposer=provider,
+    )
+    (observation,) = tuple(
+        t for t in hp4.preview.traces if t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE
+    )
+    assert provider.calls == 1
+    (selection,) = tuple(
+        t for t in hp4.preview.traces if t.stage_id == "event_head_candidate_selection"
+    )
+    assert observation.id in selection.parent_trace_ids
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    assert provider.calls == 1
+    (trace,) = tuple(t for t in result.preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
+    receipt = PredicateArgumentReceipt.model_validate_json(json.dumps(trace.output["receipt"]))
+    assert receipt.frames[0].status == "complete"
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    assertions = tuple(
+        p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
+    )
+    assert len(assertions) == int(not missing_arguments)
+    assert len(result.preview.direct_assessments) == int(not missing_arguments)
+    assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
+    assert provider.calls == 1 and not ledger.accepted_state_called
+    if missing_arguments:
+        assert [r.label for r in receipt.frames[0].roles] == ["PRED", "ARGM-TMP"]
+        assert receipt.frames[0].roles[-1].source_range.text == "yesterday"
+        assert len(runtime.requests) == before
+        # Even a correctly rehashed receipt cannot switch the earlier resource or input.
+        changed = receipt.model_copy(update={"model_fingerprint": "b" * 64})
+        forged_trace = predicate_argument_trace(changed, hp4.preview, source)
+        values = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{
+                **values,
+                "traces": tuple(
+                    forged_trace if t.id == trace.id else t for t in result.preview.traces
+                ),
+            }
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="earlier native observations"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)

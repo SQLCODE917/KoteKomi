@@ -742,6 +742,7 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
         UniversalPartOfSpeech,
     )
     from kotekomi_application.predicate_argument_receipt import (
+        PREDICATE_ARGUMENT_OBSERVATION_STAGE,
         PREDICATE_ARGUMENT_RESOURCE_PIN,
         PREDICATE_ARGUMENT_STAGE,
         PredicateArgumentOutput,
@@ -889,7 +890,13 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
                 assert isinstance(parent, HybridEventTriggerPreview)
                 assert isinstance(hp6, HybridEventSemanticsPreview)
                 traces = tuple(t for t in hp6.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
-                validate_predicate_argument_policy(parent, hp6.traces, pin)
+                validate_predicate_argument_policy(
+                    parent, hp6.traces, pin, native_discovery=pin is not None
+                )
+                if traces:
+                    assert any(
+                        t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in parent.traces
+                    )
                 if traces and pin:
                     with pytest.raises(ValueError, match="fingerprint|coverage"):
                         validate_predicate_argument_policy(parent, hp6.traces, "f" * 64)

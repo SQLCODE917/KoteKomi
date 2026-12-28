@@ -74,6 +74,7 @@ from kotekomi_application.ingestion_runs import (
 )
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_DISCOVERY_PIN,
     PREDICATE_ARGUMENT_RESOURCE_PIN,
     validate_predicate_argument_policy,
 )
@@ -691,7 +692,19 @@ def validate_hybrid_paragraph_receipt(
             ),
             None,
         )
-        validate_predicate_argument_policy(hp4, hp6.traces, fingerprint)
+        discovery = next(
+            (pin for pin in manifest.pins if pin.identity == PREDICATE_ARGUMENT_DISCOVERY_PIN), None
+        )
+        if discovery is not None and (
+            discovery.kind != "policy"
+            or discovery.sha256
+            != hashlib.sha256(PREDICATE_ARGUMENT_DISCOVERY_PIN.encode()).hexdigest()
+            or fingerprint is None
+        ):
+            raise ValueError("Paragraph Receipt native predicate discovery policy is invalid.")
+        validate_predicate_argument_policy(
+            hp4, hp6.traces, fingerprint, native_discovery=discovery is not None
+        )
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
     replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):

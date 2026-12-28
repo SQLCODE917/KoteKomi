@@ -165,11 +165,11 @@ from kotekomi_application.hybrid_mention_interpretation import (
 )
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_OBSERVATION_STAGE,
     PREDICATE_ARGUMENT_STAGE,
-    PredicateArgumentProposer,
     PredicateArgumentReceipt,
     predicate_argument_trace,
-    propose_predicate_argument_receipts,
+    receipts_from_predicate_argument_observations,
     replay_predicate_argument_trace,
 )
 from kotekomi_application.semantic_proposition import (
@@ -361,12 +361,9 @@ def run_hybrid_event_semantics_preview(
     presentation_prompt_bytes: bytes,
     support_prompt_bytes: bytes,
     nli_runtime: NaturalLanguageInferencePort,
-    predicate_argument_proposer: PredicateArgumentProposer | None = None,
 ) -> HybridEventSemanticsResult:
     """Build governed semantic drafts and independently verify every statement."""
     context = _load_context(command.parent_preview_id, ledger, archive)
-    if predicate_argument_proposer is not None and command.predicate_argument_receipts:
-        raise ValueError("HP-6 must have one specialist candidate source.")
     registry: TaskSchemaRegistry = _SemanticSchemaRegistry()
     frame_selection_schema = registry.resolve(HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID)
     frame_fit_schema = registry.resolve(HYBRID_EVENT_FRAME_FIT_SCHEMA_ID)
@@ -418,13 +415,13 @@ def run_hybrid_event_semantics_preview(
     evidence_attempts: dict[str, EvidenceValidationAttempt] = {}
     task_ids: list[str] = []
     run_ids: list[str] = []
-    receipts = command.predicate_argument_receipts
-    if predicate_argument_proposer is not None:
-        receipts = propose_predicate_argument_receipts(
-            context.parent,
-            {key: segment.support_target.exact_text for key, segment in context.segments.items()},
-            predicate_argument_proposer,
-        )
+    observations = receipts_from_predicate_argument_observations(
+        context.parent,
+        {key: segment.support_target.exact_text for key, segment in context.segments.items()},
+    )
+    if observations and command.predicate_argument_receipts:
+        raise ValueError("HP-6 must have one specialist candidate source.")
+    receipts = observations or command.predicate_argument_receipts
     traces = list(_predicate_argument_traces(receipts, context))
     diagnostics: list[str] = []
     event_type_assignments: list[EventTypeAssignment] = []
@@ -1403,7 +1400,11 @@ def load_hybrid_event_semantics_with_trigger(
         if not replay.valid:
             raise ValueError(f"HP-6 EvidenceTarget replay failed: {replay.error_message}")
         evidence_by_id[target.id] = target
-    if receipt_traces := tuple(t for t in preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE):
+    receipt_traces = tuple(t for t in preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
+    has_observations = any(
+        t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in parent.traces
+    )
+    if receipt_traces or has_observations:
         context = _load_context(parent.id, ledger, archive)
         receipts: list[PredicateArgumentReceipt] = []
         for trace in receipt_traces:
@@ -1414,6 +1415,22 @@ def load_hybrid_event_semantics_with_trigger(
                 replay_predicate_argument_trace(trace, parent, segment.support_target.exact_text)
             )
         _require_distinct_predicate_windows(tuple(receipts))
+        if has_observations:
+            expected_receipts = receipts_from_predicate_argument_observations(
+                parent,
+                {
+                    key: segment.support_target.exact_text
+                    for key, segment in context.segments.items()
+                },
+            )
+
+            def keyed(
+                items: tuple[PredicateArgumentReceipt, ...],
+            ) -> dict[tuple[str, str], PredicateArgumentReceipt]:
+                return {(r.source_segment_id, r.sentence_id): r for r in items}
+
+            if keyed(tuple(receipts)) != keyed(expected_receipts):
+                raise ValueError("HP-6 predicate receipts differ from earlier native observations.")
     trigger_by_id = {item.id: item for item in parent.triggers}
     for source_event in preview.source_grounded_events:
         trigger = trigger_by_id.get(source_event.trigger_id)

@@ -190,6 +190,7 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationCandidate,
 )
 from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_DISCOVERY_PIN,
     PREDICATE_ARGUMENT_RESOURCE_PIN,
     PredicateArgumentProposer,
     PredicateArgumentReceipt,
@@ -894,6 +895,7 @@ def _run_paragraph(
             ),
             linguistic_analyzer=resources.linguistic_analyzer,
             nominalization_analyzer=resources.nominalization_analyzer,
+            predicate_argument_proposer=resources.predicate_arguments,
         )
     stages.append(_stage(HybridStageId.HP4_EVENT_TRIGGERS, hp4))
     _emit_stage_progress(
@@ -982,7 +984,6 @@ def run_hybrid_paragraph_composition(
             presentation_prompt_bytes=prompts["hybrid_event_presentation_v1.md"],
             support_prompt_bytes=prompts["hybrid_semantic_support_v1.md"],
             nli_runtime=resources.nli,
-            predicate_argument_proposer=resources.predicate_arguments,
         )
     publish_hybrid_event_semantics_preview(hp6, archive)
     emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
@@ -1153,6 +1154,13 @@ def _policy_input(
         )
     )
     if config.hanlp is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=PREDICATE_ARGUMENT_DISCOVERY_PIN,
+                sha256=_sha(PREDICATE_ARGUMENT_DISCOVERY_PIN.encode()),
+            )
+        )
         pins.append(
             HybridPolicyPin(
                 kind="model_resource",
