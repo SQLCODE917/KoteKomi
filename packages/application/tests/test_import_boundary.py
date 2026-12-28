@@ -75,6 +75,18 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for statement in ingest_branches[0].body
         for node in ast.walk(statement)
     ), "Follow ingest dispatch to its real run_ingestion_workflow call."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_ingestion_workflow"
+        and any(
+            kw.arg == "named_source_context_requested"
+            and ast.unparse(kw.value) == "args.named_source_context"
+            for kw in node.keywords
+        )
+        for statement in ingest_branches[0].body
+        for node in ast.walk(statement)
+    ), "Follow the qualification flag through the actual ingest dispatch."
 
     path = (
         "run_ingestion_workflow",

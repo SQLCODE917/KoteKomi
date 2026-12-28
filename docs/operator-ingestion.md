@@ -65,6 +65,16 @@ It prints progress and exits with the ingestion code.
 uv run kotekomi --config <kotekomi.toml> ingest <source-file> --url <source-url>
 ```
 
+For bounded real-source qualification only, add
+`--named-source-context` to the same `ingest` command. This temporarily pins
+the named-source policy and marked-occurrence prompt into static Paragraph Work.
+The first OFF-to-ON ingestion therefore requalifies Work, including HP-1.
+Within the same ON policy, an unchanged packet reuses its exact receipt; a
+changed relevant packet reuses verified HP-1 evidence. Empty relevant context
+remains source-only within that policy. This is not a second model or pipeline;
+normal context-enabled ingestion and removal of the qualification flag require
+actual source verification and adoption.
+
 Interactive or plain live ingestion runs the same workflow and adds presentation.
 
 ```bash

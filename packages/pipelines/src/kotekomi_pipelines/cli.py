@@ -295,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             source_file_path=args.path,
             source_url=args.url,
+            named_source_context_requested=args.named_source_context,
             stdout=sys.stdout,
             stderr=sys.stderr,
         ).ingestion_code
@@ -988,6 +989,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser = subparsers.add_parser("ingest", help="Ingest one deposited file for review.")
     ingest_parser.add_argument("path", type=Path)
     ingest_parser.add_argument("--url", required=True)
+    ingest_parser.add_argument(
+        "--named-source-context",
+        action="store_true",
+        help="Temporarily qualify source-bound named context in the ordinary ingestion workflow.",
+    )
 
     ingestions_parser = subparsers.add_parser("ingestions", help="User ingestion history.")
     ingestions_subparsers = ingestions_parser.add_subparsers(
