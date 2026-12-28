@@ -155,11 +155,27 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             f"Role candidate · {record.data['role_label']} · "
             f"structure {record.data['frame_status']}"
         )
+        morphology = record.data.get("predicate_morphology")
+        native_morphology = (
+            "\n".join(
+                f"{item.get('text')} · XPOS {item.get('xpos', 'unavailable')}"
+                f" · UD {item.get('ud_features', 'unavailable')}"
+                for item in morphology
+                if isinstance(item, dict)
+            )
+            if isinstance(morphology, list)
+            else ""
+        )
         entries["hp6_event_semantics"].append(
             (
                 record.spans[0],
                 label,
-                "Exact specialist role candidate; not a qualified or accepted claim.",
+                "Exact specialist role candidate; not a qualified or accepted claim."
+                + (
+                    f"\nNative parser morphology (annotation only):\n{native_morphology}"
+                    if native_morphology
+                    else ""
+                ),
                 record.spans[1:],
             )
         )

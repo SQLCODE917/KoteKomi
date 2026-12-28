@@ -72,6 +72,7 @@ from kotekomi_application.ingestion_runs import (
     IngestionRunRepository,
     complete_ingestion_run_as_captured,
 )
+from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_DISCOVERY_PIN,
@@ -622,6 +623,25 @@ def read_validated_hybrid_paragraph_receipt(
     return validated, hashlib.sha256(payload).hexdigest()
 
 
+def validate_native_linguistic_metadata_policy(
+    pins: tuple[HybridPolicyPin, ...], hp4: HybridEventTriggerPreview
+) -> None:
+    pin = tuple(x for x in pins if x.identity == NATIVE_TOKEN_METADATA_POLICY_ID)
+    if pin and tuple((x.kind, x.sha256) for x in pin) != (
+        ("policy", hashlib.sha256(NATIVE_TOKEN_METADATA_POLICY_ID.encode()).hexdigest()),
+    ):
+        raise ValueError("Paragraph Receipt linguistic native metadata policy is invalid.")
+    expected = NATIVE_TOKEN_METADATA_POLICY_ID if pin else None
+    if any(
+        t.configuration.get("token_metadata_policy") != expected
+        for t in hp4.traces
+        if t.stage_id == "linguistic_analysis"
+    ):
+        raise ValueError(
+            "Paragraph Receipt linguistic native metadata differs from HP4 trace policy."
+        )
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -684,6 +704,8 @@ def validate_hybrid_paragraph_receipt(
     _validate_stage_lineage(receipt, outputs)
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if isinstance(hp4, HybridEventTriggerPreview):
+        validate_native_linguistic_metadata_policy(manifest.pins, hp4)
     if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
         fingerprint = next(
             (

@@ -258,8 +258,9 @@ class _DirectDependencyLinguisticAnalyzer:
 
 
 class _EvaluationDependencyLinguisticAnalyzer:
-    def __init__(self, *, nested_time: bool = False) -> None:
+    def __init__(self, *, nested_time: bool = False, native_metadata: bool = False) -> None:
         self.nested_time = nested_time
+        self.native_metadata = native_metadata
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
@@ -275,6 +276,9 @@ class _EvaluationDependencyLinguisticAnalyzer:
             model_id="fixture",
             model_version="1",
             resource_identity="f" * 64,
+            native_metadata_policy="linguistic_native_metadata_v1"
+            if self.native_metadata
+            else None,
             tokens=tuple(
                 LinguisticToken(
                     token_id=token_ids[item.text],
@@ -319,6 +323,15 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "1"
                         else "nsubj"
                     ),
+                    xpos={"has": "VBZ", "announced": "VBN"}.get(item.text)
+                    if self.native_metadata
+                    else None,
+                    ud_features={
+                        "has": "Mood=Ind|Tense=Pres|VerbForm=Fin",
+                        "announced": "Tense=Past|VerbForm=Part",
+                    }.get(item.text)
+                    if self.native_metadata
+                    else None,
                     head_token_id=(
                         None
                         if item.text == predicate
@@ -3183,6 +3196,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
+    metadata = auxiliary == "has" and time_mode is None
     provider = Provider()
     ledger, archive, hp4 = _run_to_triggers(
         "Events\n" + source,
@@ -3190,7 +3204,9 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         runtime,
         linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
         if missing_arguments
-        else _EvaluationDependencyLinguisticAnalyzer(nested_time=time_mode == "nested"),
+        else _EvaluationDependencyLinguisticAnalyzer(
+            nested_time=time_mode == "nested", native_metadata=metadata
+        ),
         predicate_argument_proposer=provider,
     )
     (observation,) = tuple(
@@ -3258,6 +3274,48 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             )
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
     assert provider.calls == 1 and not ledger.accepted_state_called
+    if metadata:
+        from kotekomi_application.hybrid_document_orchestration import (
+            HybridPolicyPin,
+            validate_native_linguistic_metadata_policy,
+        )
+        from kotekomi_application.ingestion_inspection import build_profile
+        from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+
+        pin = HybridPolicyPin(
+            kind="policy",
+            identity=NATIVE_TOKEN_METADATA_POLICY_ID,
+            sha256=hashlib.sha256(NATIVE_TOKEN_METADATA_POLICY_ID.encode()).hexdigest(),
+        )
+        validate_native_linguistic_metadata_policy((pin,), hp4.preview)
+        for invalid in ((), (pin.model_copy(update={"sha256": "a" * 64}),)):
+            with pytest.raises(ValueError, match="linguistic native metadata"):
+                validate_native_linguistic_metadata_policy(invalid, hp4.preview)
+        profile = build_profile(
+            text=source,
+            representation_id=hp4.preview.representation_id,
+            paragraph_node_id=hp4.preview.paragraph_node_id,
+            node_start_char=len("Events\n"),
+            stage_outputs={
+                "hp4_event_triggers": hp4.preview,
+                "hp6_event_semantics": result.preview,
+            },
+            bundle=ledger.bundle,
+        )
+        (pred,) = [
+            r
+            for r in profile.records
+            if r.record_type == "PredicateArgumentRoleCandidate" and r.data["role_label"] == "PRED"
+        ]
+        assert pred.data["morphology_authority"] == "parser_annotation_only"
+        native = pred.data["predicate_morphology"]
+        assert isinstance(native, list) and isinstance(native[0], dict)
+        assert native[0]["text"] == "announced" and native[0]["xpos"] == "VBN"
+        context = pred.data["auxiliary_context"]
+        assert isinstance(context, list) and isinstance(context[0], dict)
+        assert context[0]["text"] == "has" and context[0]["xpos"] == "VBZ"
+        assert context[0]["ud_features"] == "Mood=Ind|Tense=Pres|VerbForm=Fin"
+        assert not assertions
     if time_mode == "owned" and auxiliary is None:
         (assessment,) = result.preview.direct_assessments
         changed = {"time_attachment_token_id": "t1"}

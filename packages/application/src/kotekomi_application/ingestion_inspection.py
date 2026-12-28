@@ -877,7 +877,13 @@ def _native_role_records(
     linguistic: dict[str, dict[str, EventEntityLinguisticToken]] = {}
 
     def token_data(t: EventEntityLinguisticToken, offset: int) -> dict[str, JsonValue]:
-        return {"id": t.token_id, "text": t.text, "range": [offset + t.start, offset + t.end]}
+        return {
+            "id": t.token_id,
+            "text": t.text,
+            "range": [offset + t.start, offset + t.end],
+            **({"xpos": t.xpos} if t.xpos is not None else {}),
+            **({"ud_features": t.ud_features} if t.ud_features is not None else {}),
+        }
 
     for trace in semantics.traces:
         if trace.stage_id != PREDICATE_ARGUMENT_STAGE:
@@ -942,6 +948,11 @@ def _native_role_records(
                     if m.data.get("effective_selected") is True
                     and value.start <= m.spans[0].start < m.spans[0].end <= value.end
                 )
+                predicate_morphology = tuple(
+                    t
+                    for t in local_tokens
+                    if role.label == "PRED" and (t.xpos is not None or t.ud_features is not None)
+                )
                 data: dict[str, JsonValue] = {
                     "authority": "source_candidate_only",
                     "frame_id": frame_id,
@@ -965,6 +976,16 @@ def _native_role_records(
                         and t.part_of_speech != "PUNCT"
                     ],
                     "syntax_authority": "parser_dependency_only",
+                    **(
+                        {
+                            "predicate_morphology": [
+                                token_data(t, segment.start) for t in predicate_morphology
+                            ],
+                            "morphology_authority": "parser_annotation_only",
+                        }
+                        if predicate_morphology
+                        else {}
+                    ),
                     **(
                         {
                             "auxiliary_context": [

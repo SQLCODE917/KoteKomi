@@ -172,6 +172,7 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.ingestion_runs import IngestionRunClock
 from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
     LinguisticAnalysis,
     LinguisticAnalysisInput,
     LinguisticAnalyzer,
@@ -1154,6 +1155,14 @@ def _policy_input(
             ),
         )
     )
+    if config.model_execution.adapter != "fixture":
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NATIVE_TOKEN_METADATA_POLICY_ID,
+                sha256=_sha(NATIVE_TOKEN_METADATA_POLICY_ID.encode()),
+            )
+        )
     if config.hanlp is not None:
         pins.append(
             HybridPolicyPin(

@@ -10,6 +10,16 @@ from typing import Protocol
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _LOCAL_TOKEN = re.compile(r"^t[1-9][0-9]*$")
 _LOCAL_SENTENCE = re.compile(r"^s[1-9][0-9]*$")
+NATIVE_TOKEN_METADATA_POLICY_ID = "linguistic_native_metadata_v1"
+
+
+def validate_native_token_metadata(xpos: str | None, ud_features: str | None) -> None:
+    """Preserve native tags literally, without treating them as semantic decisions."""
+    if any(
+        value is not None and (not value or any(c.isspace() for c in value))
+        for value in (xpos, ud_features)
+    ):
+        raise ValueError("Linguistic native metadata must be non-empty single-token annotations.")
 
 
 class UniversalPartOfSpeech(StrEnum):
@@ -58,8 +68,11 @@ class LinguisticToken:
     part_of_speech: UniversalPartOfSpeech
     dependency_relation: str
     head_token_id: str | None
+    xpos: str | None = None
+    ud_features: str | None = None
 
     def __post_init__(self) -> None:
+        validate_native_token_metadata(self.xpos, self.ud_features)
         if _LOCAL_TOKEN.fullmatch(self.token_id) is None:
             raise ValueError("LinguisticToken requires one ordered local ID.")
         if _LOCAL_SENTENCE.fullmatch(self.sentence_id) is None:
@@ -87,8 +100,14 @@ class LinguisticAnalysis:
     model_version: str
     resource_identity: str
     tokens: tuple[LinguisticToken, ...]
+    native_metadata_policy: str | None = None
 
     def __post_init__(self) -> None:
+        if self.native_metadata_policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID) or (
+            self.native_metadata_policy is None
+            and any(t.xpos is not None or t.ud_features is not None for t in self.tokens)
+        ):
+            raise ValueError("Linguistic native metadata requires its explicit evidence policy.")
         if _SHA256.fullmatch(self.source_text_sha256) is None:
             raise ValueError("LinguisticAnalysis requires one source SHA-256 digest.")
         if any(not value for value in (self.producer_id, self.model_id, self.model_version)):

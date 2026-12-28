@@ -44,6 +44,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionObservation,
     Referentiality,
 )
+from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
+    validate_native_token_metadata,
+)
 
 EVENT_ENTITY_CONNECTION_POLICY_ID = "event_entity_connection_contrastive_v6"
 EVENT_ENTITY_INVOLVEMENT_SCHEMA_ID = "event_entity_involvement_vector_text_v1"
@@ -279,9 +283,12 @@ class EventEntityLinguisticToken(BaseModel):
     part_of_speech: Annotated[str, Field(min_length=1)]
     dependency_relation: Annotated[str, Field(min_length=1)]
     head_token_id: Annotated[str, Field(pattern=r"^t[1-9][0-9]*$")] | None = None
+    xpos: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    ud_features: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_token(self) -> Self:
+        validate_native_token_metadata(self.xpos, self.ud_features)
         if self.end - self.start != len(self.text):
             raise ValueError("Event entity linguistic-token range does not match its text.")
         return self
@@ -300,9 +307,16 @@ class EventEntityLinguisticEvidence(BaseModel):
     model_version: Annotated[str, Field(min_length=1)]
     resource_identity: Annotated[str, Field(pattern=_SHA256)]
     tokens: tuple[EventEntityLinguisticToken, ...]
+    native_metadata_policy: Literal["linguistic_native_metadata_v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:
+        if self.native_metadata_policy is None and any(
+            t.xpos is not None or t.ud_features is not None for t in self.tokens
+        ):
+            raise ValueError("Event entity linguistic native metadata lacks its source policy.")
         validate_event_entity_linguistic_tokens(self.tokens)
         return self
 
@@ -1068,6 +1082,25 @@ def event_entity_linguistic_evidence_from_trace(
         isinstance(resource_identity, str) and re.fullmatch(_SHA256, resource_identity)
     ):
         raise ValueError("Event entity linguistic trace model identity is incomplete.")
+    metadata_policy = configuration.get("token_metadata_policy")
+    has_metadata = any(t.xpos is not None or t.ud_features is not None for t in tokens)
+    if (
+        metadata_policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID)
+        or (
+            metadata_policy is None
+            and (
+                has_metadata or trace.stage_version.endswith(":" + NATIVE_TOKEN_METADATA_POLICY_ID)
+            )
+        )
+        or (
+            metadata_policy is not None
+            and trace.stage_version
+            != f"{model_id}:{model_version}:{NATIVE_TOKEN_METADATA_POLICY_ID}"
+        )
+    ):
+        raise ValueError(
+            "Event entity linguistic native metadata policy differs from its retained trace."
+        )
     return EventEntityLinguisticEvidence(
         trace_id=trace.id,
         source_segment_id=trace.source_segment_id,
@@ -1077,6 +1110,9 @@ def event_entity_linguistic_evidence_from_trace(
         model_version=cast(str, model_version),
         resource_identity=resource_identity,
         tokens=tokens,
+        native_metadata_policy=NATIVE_TOKEN_METADATA_POLICY_ID
+        if metadata_policy is not None
+        else None,
     )
 
 

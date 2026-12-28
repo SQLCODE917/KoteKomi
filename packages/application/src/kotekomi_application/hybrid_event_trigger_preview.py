@@ -1570,7 +1570,8 @@ def _linguistic_analysis_trace(
         trace_run_id=trace_run_id,
         ordinal=0,
         stage_id="linguistic_analysis",
-        stage_version=f"{analysis.model_id}:{analysis.model_version}",
+        stage_version=f"{analysis.model_id}:{analysis.model_version}"
+        + (f":{analysis.native_metadata_policy}" if analysis.native_metadata_policy else ""),
         producer_id=analysis.producer_id,
         source_segment_id=source_segment_id,
         source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
@@ -1579,6 +1580,11 @@ def _linguistic_analysis_trace(
             "model_id": analysis.model_id,
             "model_version": analysis.model_version,
             "resource_identity": analysis.resource_identity,
+            **(
+                {"token_metadata_policy": analysis.native_metadata_policy}
+                if analysis.native_metadata_policy
+                else {}
+            ),
         },
         input_payload={"source_copy_text": source_copy.text},
         output_payload={
@@ -1769,6 +1775,8 @@ def _linguistic_token_payload(token: LinguisticToken | None) -> dict[str, JsonVa
         "part_of_speech": token.part_of_speech.value,
         "dependency_relation": token.dependency_relation,
         "head_token_id": token.head_token_id,
+        **({"xpos": token.xpos} if token.xpos is not None else {}),
+        **({"ud_features": token.ud_features} if token.ud_features is not None else {}),
     }
 
 
