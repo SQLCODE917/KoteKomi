@@ -13,6 +13,7 @@ from kotekomi_domain import (
     ArgumentEdge,
     Assertion,
     AssertionEvidenceLink,
+    AssertionStatus,
     Entity,
     Event,
     EvidenceTarget,
@@ -41,6 +42,10 @@ from kotekomi_application.identity_occurrence_acceptance import (
     require_accepted_occurrence_proof,
 )
 from kotekomi_application.ports import AcceptedGraphRecord, ArchivePutOutcome
+from kotekomi_application.proposed_change_review import (
+    require_assertion_evidence_target,
+    require_reviewed_assertion_link_activity,
+)
 from kotekomi_application.record_serialization import canonical_record_json
 
 
@@ -80,6 +85,11 @@ class AcceptedGraphBase(BaseModel):
     @model_validator(mode="after")
     def validate_membership(self) -> Self:
         records = _ordered_records(self.records)
+        if any(
+            isinstance(record, Assertion) and record.status is AssertionStatus.PROPOSED
+            for record in self.records
+        ):
+            raise ValueError("Accepted graph base cannot contain a proposed Assertion.")
         for items in (
             self.identity_occurrences,
             self.evidence_targets,
@@ -126,7 +136,6 @@ class AcceptedGraphBase(BaseModel):
             assertion = records[link.assertion_id]
             if (
                 not isinstance(assertion, Assertion)
-                or target.id not in assertion.evidence_target_ids
                 or link.id
                 != deterministic_assertion_evidence_link_id(
                     assertion_id=link.assertion_id,
@@ -143,6 +152,10 @@ class AcceptedGraphBase(BaseModel):
                 raise ValueError(
                     "Accepted graph base has foreign or unverified Assertion evidence."
                 )
+            require_assertion_evidence_target(assertion, target)
+            require_reviewed_assertion_link_activity(
+                assertion, link, activities[link.provenance_id]
+            )
         return self
 
 

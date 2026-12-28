@@ -992,6 +992,37 @@ def _accepted_source_lineage_relation(
     return SourceLineageRelation.model_validate_json(json.dumps(relation_json))
 
 
+def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarget) -> None:
+    """One source/evidence membership rule for reviewing and preserving accepted links."""
+    if (
+        target.source_id not in assertion.source_ids
+        or target.id not in assertion.evidence_target_ids
+    ):
+        raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
+
+
+def require_reviewed_assertion_link_activity(
+    assertion: Assertion, link: AssertionEvidenceLink, activity: ProvenanceActivity
+) -> None:
+    """Retain exact original review authority, including superseded historical links."""
+    if (
+        activity.id != link.provenance_id
+        or activity.activity_type not in {APPROVED_ACTIVITY_TYPE, EDITED_ACTIVITY_TYPE}
+        or len(activity.input_ids) != 1
+        or not activity.input_ids[0].startswith("pcg_")
+        or activity.id
+        != deterministic_review_provenance_activity_id(
+            proposed_change_id=activity.input_ids[0],
+            activity_type=activity.activity_type,
+            reviewer=activity.agent,
+        )
+        or activity.id not in assertion.provenance_activity_ids
+        or assertion.id not in activity.output_ids
+        or link.id not in activity.output_ids
+    ):
+        raise ValueError("Accepted Assertion evidence link has foreign review provenance.")
+
+
 def _prepared_assertion_evidence_links(
     proposed_change: ProposedChange,
     accepted_record: AcceptedReviewRecord,
@@ -1037,11 +1068,7 @@ def _prepared_assertion_evidence_links(
                 "Assertion evidence link requires a replayable successful "
                 "EvidenceValidationAttempt."
             )
-        if (
-            evidence.source_id not in accepted_record.source_ids
-            or evidence.id not in accepted_record.evidence_target_ids
-        ):
-            raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
+        require_assertion_evidence_target(accepted_record, evidence)
         role = AssertionEvidenceRole(specification.get("role"))
         polarity = EvidencePolarity(specification.get("polarity"))
         necessity = EvidenceNecessity(specification.get("necessity"))

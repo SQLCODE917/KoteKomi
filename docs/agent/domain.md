@@ -177,6 +177,8 @@ pin evidence does not fall back to current state. `project_working_graph`
 uses the same occurrence fold with accepted identity and evidence bodies from
 that base, and overlays its ordered committed source prefix. The current
 accepted head digest is a separate indicator, not a rebase or identity input.
+If current-state validation or storage fails, that indicator is explicitly unavailable;
+a valid pinned historical view remains readable.
 Direct evidence and provenance payloads are pinned; indirect archive inputs
 remain references, not a reconstructed history. This cold read does not yet
 publish deltas, perform context ranking or maintain a working graph store.

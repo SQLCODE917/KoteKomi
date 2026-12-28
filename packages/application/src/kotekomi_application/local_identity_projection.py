@@ -6,19 +6,17 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, Self, cast
 
 from kotekomi_domain import IdentityOccurrenceKind, ProposedChange
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.accepted_graph_base import (
     AcceptedGraphBase,
     AcceptedGraphBaseArchive,
-    AcceptedGraphBaseLedger,
     PinnedIdentityReadLedger,
     accepted_graph_base_sha256,
-    build_accepted_graph_base,
     load_accepted_graph_base,
 )
 from kotekomi_application.document_entity_reconciliation import (
@@ -63,8 +61,10 @@ class LocalIdentityLedger(RunningInspectionLedger, IdentityOccurrenceReadLedger,
     """Existing committed receipt and accepted identity lookups in one Ledger snapshot."""
 
 
-class WorkingGraphLedger(LocalIdentityLedger, AcceptedGraphBaseLedger, Protocol):
+class WorkingGraphLedger(LocalIdentityLedger, Protocol):
     """Existing Ledger in one read transaction, not a new projection store."""
+
+    def read_current_accepted_graph_base(self) -> AcceptedGraphBase: ...
 
 
 class WorkingGraphArchive(IngestionObservabilityArchive, AcceptedGraphBaseArchive, Protocol):
@@ -147,7 +147,16 @@ class WorkingGraphProjection(BaseModel):
     base_sha256: str
     base: AcceptedGraphBase
     identities: LocalIdentityProjection
-    current_head_sha256: str
+    current_head_sha256: str | None
+    current_head_status: Literal["available", "validation_failed", "storage_unavailable"] = (
+        "available"
+    )
+
+    @model_validator(mode="after")
+    def validate_head_status(self) -> Self:
+        if (self.current_head_sha256 is not None) != (self.current_head_status == "available"):
+            raise ValueError("Current graph head revision and availability must agree.")
+        return self
 
 
 def local_provisional_entity_id(representation_id: str, record_type: str, mention_id: str) -> str:
@@ -187,7 +196,7 @@ def project_working_graph(
 ) -> WorkingGraphProjection:
     """Run-pinned accepted base plus exact committed provisional prefix; no rebase."""
     run = ledger.get_ingestion_run(ingestion_run_id)
-    if run is None or run.accepted_graph_base_sha256 is None:
+    if run is None or run.id != ingestion_run_id or run.accepted_graph_base_sha256 is None:
         raise ValueError(
             "IngestionRun has no pinned accepted graph base; historical view unavailable."
         )
@@ -196,12 +205,20 @@ def project_working_graph(
         ingestion_run_id, ledger, archive, PinnedIdentityReadLedger(base), "pinned_accepted_base"
     )
     # Current head is a separate revision indicator, never an identity/body fallback.
-    head = accepted_graph_base_sha256(build_accepted_graph_base(ledger))
+    head = None
+    status: Literal["available", "validation_failed", "storage_unavailable"] = "available"
+    try:
+        head = accepted_graph_base_sha256(ledger.read_current_accepted_graph_base())
+    except ValueError:
+        status = "validation_failed"
+    except OSError:
+        status = "storage_unavailable"
     return WorkingGraphProjection(
         base_sha256=run.accepted_graph_base_sha256,
         base=base,
         identities=identities,
         current_head_sha256=head,
+        current_head_status=status,
     )
 
 

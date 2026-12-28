@@ -20,6 +20,7 @@ from kotekomi_application import (
     LedgerInitResult,
     ProcessingTaskDisposition,
 )
+from kotekomi_application.accepted_graph_base import AcceptedGraphBase, build_accepted_graph_base
 from kotekomi_application.grounded_candidates import GroundedCandidateBatchCommit
 from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
@@ -34,6 +35,7 @@ from kotekomi_domain import (
     ArgumentEdge,
     Assertion,
     AssertionEvidenceLink,
+    AssertionStatus,
     Briefing,
     CaptureDocumentResolution,
     ContextManifestArtifact,
@@ -725,7 +727,24 @@ class SQLiteLedgerRepository:
         records: list[AcceptedGraphRecord] = []
         for spec in ACCEPTED_GRAPH_RECORD_SPECS:
             records.extend(self._list(spec))
-        return tuple(sorted(records, key=lambda record: record.id))
+        return tuple(
+            sorted(
+                (
+                    record
+                    for record in records
+                    if not isinstance(record, Assertion)
+                    or record.status is not AssertionStatus.PROPOSED
+                ),
+                key=lambda record: record.id,
+            )
+        )
+
+    def read_current_accepted_graph_base(self) -> AcceptedGraphBase:
+        """Translate storage read errors; leave the Application's one proof owner intact."""
+        try:
+            return build_accepted_graph_base(self)
+        except sqlite3.Error as error:
+            raise OSError("Current accepted graph storage is unavailable.") from error
 
     def list_accepted_canonical_records(self) -> tuple[AcceptedCanonicalRecord, ...]:
         records: list[AcceptedCanonicalRecord] = []

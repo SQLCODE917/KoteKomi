@@ -1,5 +1,6 @@
 """Ordinary source-disjoint local identity authority, not a name-matching registry."""
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -443,6 +444,28 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             ledger, "get_actor", side_effect=AssertionError("pinned body must not be read live")
         ):
             assert project_working_graph(repeated.ingestion_run_id, ledger, archive) == pinned
+        assert project_working_graph(repeated.ingestion_run_id, ledger, archive) == pinned
+        actual_head_records = ledger.list_accepted_graph_records()
+        corrupt = tuple(
+            row.model_copy(update={"organization_ids": ("org_missing_head_control",)})
+            if row.id == shared.id
+            else row
+            for row in actual_head_records
+        )
+        for status, side_effect in (
+            ("validation_failed", lambda: corrupt),
+            (
+                "storage_unavailable",
+                sqlite3.OperationalError("fixture current graph read unavailable"),
+            ),
+        ):
+            with patch.object(ledger, "list_accepted_graph_records", side_effect=side_effect):
+                historical = project_working_graph(repeated.ingestion_run_id, ledger, archive)
+            assert historical.base == pinned.base and historical.base_sha256 == pinned.base_sha256
+            assert historical.identities == pinned.identities
+            assert (
+                historical.current_head_sha256 is None and historical.current_head_status == status
+            )
         assert project_working_graph(repeated.ingestion_run_id, ledger, archive) == pinned
         assert pin_accepted_graph_base(ledger, archive) == pinned.current_head_sha256
         # A new admission after the review must pin a different exact base.

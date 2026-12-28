@@ -110,6 +110,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("project_local_identities", "_project_local_identity_authority")
     calls("_project_local_identity_authority", "_fold_local_identity_receipts")
     calls("_project_local_identity_authority", "load_committed_paragraph_receipts")
+    calls("project_working_graph", "read_current_accepted_graph_base")
+    calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {
