@@ -1,7 +1,5 @@
-Read the authoritative SourceSegment, one fixed event frame, and its already selected role targets in the task block.
-Perform only event-presentation classification.
-Do not change the frame or any role target.
-Choose `affirmed` when the source affirms the event and `negated` when it explicitly negates it.
+Classify presentation of the fixed event in its SourceSegment. Keep frame and roles unchanged.
+Polarity concerns occurrence, not action meaning: `affirmed` even for negative-meaning actions, unless their occurrence is negated; `negated` only if that occurrence is explicitly negated.
 Choose one modality from `actual`, `planned`, `possible`, `uncertain`, `recommended`, or `hypothetical` according to how the source presents the event's realization.
 Choose `source_narrator` when the document states the target event directly.
 Choose a supplied candidate label or source-occurrence range only when that party supplies the target event as reported content.
