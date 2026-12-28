@@ -44,6 +44,7 @@ from kotekomi_application.pdf_ingest import STANDARD_LATIN_WITHOUT_MAP, PdfPageP
 from kotekomi_domain import (
     DocumentNode,
     DocumentVersionKind,
+    PdfExtractionPath,
     PdfPageQualityStatus,
     SourceType,
     TextViewKind,
@@ -178,6 +179,72 @@ def test_short_embedded_sentence_remains_reviewable_without_flattening_headings(
     assert _preserve_standalone_paragraph((sentence,), (ordinary,)) == (sentence,)
     second = PdfPagePreflight(2, 612, 792, 0, 0)
     assert _preserve_standalone_paragraph((sentence,), (page, second)) == (sentence,)
+
+
+def test_native_furniture_requires_exact_occurrence_and_independent_body() -> None:
+    region = _LayoutRegion(1, 612, 792, 54, 60, 300, 76, 0)
+    pages = tuple(_PageGeometry(page, 612, 792, 0) for page in range(1, 10))
+    # Repeated real body text alone supplies no native furniture authority.
+    first = _LayoutItem("The council met again.", "paragraph", (region,))
+    second = replace(first, regions=(replace(region, page_number=2),))
+    native = _LayoutItem(
+        "Shared notice.",
+        "furniture",
+        (replace(region, page_number=3),),
+        source_page_header=True,
+    )
+    native_repeat = replace(native, regions=(replace(region, page_number=4),))
+    # Identical native furniture text at another position is unrelated body.
+    different_position = _LayoutItem(
+        native.text, "paragraph", (replace(region, page_number=5, top=300, bottom=316),)
+    )
+    # Even an exact native match cannot remove a page's only body occurrence.
+    sole_body = _LayoutItem(native.text, "paragraph", (replace(region, page_number=6),))
+    # Exact other-page native geometry and independent body can corroborate
+    # the embedded Docling item with the missing furniture label.
+    candidate = replace(sole_body, regions=(replace(region, page_number=7),))
+    body = _LayoutItem(
+        "The agenda follows.", "paragraph", (replace(region, page_number=7, top=160, bottom=180),)
+    )
+    # The same geometry in OCR text is not a missing embedded layout label.
+    ocr_body = replace(
+        candidate, regions=(replace(region, page_number=8),), extraction_path=PdfExtractionPath.OCR
+    )
+    other_ocr = replace(body, regions=(replace(body.regions[0], page_number=8),))
+    # Differently placed same-text body remains body even with other content.
+    shifted = replace(different_position, regions=(replace(region, page_number=9, right=301),))
+    other_shifted = replace(body, regions=(replace(body.regions[0], page_number=9),))
+    output = _finalize_layout_items(
+        (
+            first,
+            second,
+            native,
+            native_repeat,
+            different_position,
+            sole_body,
+            candidate,
+            body,
+            ocr_body,
+            other_ocr,
+            shifted,
+            other_shifted,
+        ),
+        pages,
+    )
+    assert [(item.text, item.node_type, item.regions[0].page_number) for item in output] == [
+        (first.text, "paragraph", 1),
+        (first.text, "paragraph", 2),
+        (native.text, "furniture", 3),
+        (native.text, "furniture", 4),
+        (native.text, "paragraph", 5),
+        (native.text, "paragraph", 6),
+        (native.text, "furniture", 7),
+        (body.text, "paragraph", 7),
+        (native.text, "paragraph", 8),
+        (body.text, "paragraph", 8),
+        (native.text, "paragraph", 9),
+        (body.text, "paragraph", 9),
+    ]
 
 
 def test_corroborated_page_heading_respects_recurrence_and_ambiguous_furniture() -> None:
