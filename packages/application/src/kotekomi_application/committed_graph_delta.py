@@ -1,0 +1,473 @@
+"""Run-specific immutable provisional changes bound to a committed paragraph."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from typing import Annotated, Literal, Protocol, cast
+
+from kotekomi_domain import Event, EventMention
+from kotekomi_domain.models import JsonValue
+from pydantic import BaseModel, ConfigDict, Field
+
+from kotekomi_application.accepted_graph_base import (
+    AcceptedGraphBase,
+    AcceptedGraphBaseArchive,
+    PinnedIdentityReadLedger,
+    load_accepted_graph_base,
+)
+from kotekomi_application.document_entity_reconciliation import bind_direct_event_subject
+from kotekomi_application.hybrid_document_orchestration import (
+    HybridParagraphStageRecord,
+    HybridParagraphStatus,
+    HybridStageId,
+    IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+)
+from kotekomi_application.hybrid_document_references import HybridReferencePreview
+from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
+from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
+from kotekomi_application.hybrid_proposed_changes import HybridProposalPlan
+from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.ingestion_inspection_reader import (
+    RunningInspectionLedger,
+    load_committed_paragraph_receipt_bindings,
+)
+from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
+from kotekomi_application.local_identity_projection import (
+    LocalIdentityAppend,
+    LocalIdentityFold,
+    LocalIdentityProjection,
+)
+from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.record_serialization import canonical_record_json
+
+_SHA256 = r"^[a-f0-9]{64}$"
+
+
+class GraphDeltaStageReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    stage: HybridParagraphStageRecord
+    trace_ids: tuple[str, ...]
+
+
+class GraphDraftRecordReference(BaseModel):
+    """Exact typed plan reference; the receipt remains the original record authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    proposal_id: str
+    record_type: str
+    record_id: str
+
+
+class ProvisionalEventDraft(BaseModel):
+    """Source-grounded current planned Event node, never an accepted Event."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    proposal_id: str
+    event_id: str
+    source_grounded_event_id: str
+    mentions: tuple[EventMention, ...]
+    status: Literal["candidate"] = "candidate"
+
+
+class ProvisionalQualifiedSubjectEdge(BaseModel):
+    """Exact source-bound qualified subject before HP9 or human review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    id: str
+    event_id: str
+    event_mention_id: str
+    source_grounded_event_id: str
+    complete_proposition_id: str
+    subject_mention_id: str
+    subject_provisional_entity_id: str
+    relation_label: str
+    subject_proposal_id: str
+    event_proposal_id: str
+    assertion_proposal_id: str
+    support_evidence_target_id: str
+    support_validation_attempt_id: str
+    role_reference_decision_ids: tuple[str, ...]
+    source_citation_reference_ids: tuple[str, ...]
+    status: Literal["qualified_pending"] = "qualified_pending"
+
+
+class CommittedGraphDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    schema_version: Literal["committed_graph_delta_v1"] = "committed_graph_delta_v1"
+    ingestion_run_id: str
+    base_sha256: Annotated[str, Field(pattern=_SHA256)]
+    previous_delta_sha256: Annotated[str, Field(pattern=_SHA256)] | None
+    source_id: str
+    document_id: str
+    identity: LocalIdentityAppend
+    receipt_status: HybridParagraphStatus
+    gap_reasons: tuple[str, ...]
+    stages: tuple[GraphDeltaStageReference, ...]
+    proposal_plan_id: str | None
+    proposal_plan_stage: HybridStageId | None
+    planned_records: tuple[GraphDraftRecordReference, ...]
+    event_drafts: tuple[ProvisionalEventDraft, ...]
+    qualified_subject_edges: tuple[ProvisionalQualifiedSubjectEdge, ...]
+
+
+class CommittedGraphPrefix(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+    base_sha256: str
+    base: AcceptedGraphBase
+    delta_sha256s: tuple[str, ...]
+    deltas: tuple[CommittedGraphDelta, ...]
+    identities: LocalIdentityProjection
+
+
+class CommittedGraphArchive(AcceptedGraphBaseArchive, IngestionObservabilityArchive, Protocol):
+    def put_committed_graph_delta(
+        self, delta: CommittedGraphDelta, payload: bytes, expected_sha256: str
+    ) -> ArchivePutOutcome: ...
+    def read_committed_graph_delta(self, sha256: str) -> bytes: ...
+
+
+class CommittedGraphLedger(RunningInspectionLedger, Protocol):
+    def save_ingestion_paragraph_checkpoint(
+        self, checkpoint: IngestionParagraphCheckpoint, *, representation_id: str
+    ) -> None: ...
+
+
+def canonical_committed_graph_delta_bytes(delta: CommittedGraphDelta) -> bytes:
+    return canonical_record_json(delta).encode()
+
+
+def committed_graph_delta_from_bytes(payload: bytes) -> CommittedGraphDelta:
+    delta = CommittedGraphDelta.model_validate_json(payload)
+    if canonical_committed_graph_delta_bytes(delta) != payload:
+        raise ValueError("Committed graph delta is not its exact canonical encoding.")
+    return delta
+
+
+class CommittedGraphFold:
+    """Single run-owned provisional cursor and indexed identity fold."""
+
+    def __init__(
+        self,
+        ingestion_run_id: str,
+        base_sha256: str,
+        base: AcceptedGraphBase,
+        *,
+        expected_source_id: str | None = None,
+        expected_document_id: str | None = None,
+        expected_representation_id: str | None = None,
+    ) -> None:
+        self._run_id = ingestion_run_id
+        self._base_sha256 = base_sha256
+        self._base = base
+        self._identities = LocalIdentityFold(ingestion_run_id, PinnedIdentityReadLedger(base))
+        self._digests: list[str] = []
+        self._deltas: list[CommittedGraphDelta] = []
+        self._document_scope: tuple[str, str] | None = None
+        self._expected_scope = (
+            expected_source_id,
+            expected_document_id,
+            expected_representation_id,
+        )
+
+    def prepare(
+        self,
+        checkpoint: IngestionParagraphCheckpoint,
+        validated: ValidatedHybridParagraphReceipt,
+        *,
+        source_id: str,
+        ledger: CommittedGraphLedger,
+    ) -> CommittedGraphDelta:
+        receipt = validated.receipt
+        if (
+            checkpoint.ingestion_run_id != self._run_id
+            or checkpoint.receipt_id != receipt.id
+            or checkpoint.paragraph_node_id != validated.node.id
+        ):
+            raise ValueError(
+                "Graph delta requires the exact Run and validated paragraph checkpoint."
+            )
+        document_id = validated.bundle.representation.document_id
+        actual_scope = (source_id, document_id, receipt.representation_id)
+        if any(
+            expected is not None and expected != actual
+            for expected, actual in zip(self._expected_scope, actual_scope, strict=True)
+        ):
+            raise ValueError("Graph delta Source differs from its terminal IngestionRun.")
+        if self._document_scope is not None and self._document_scope != (source_id, document_id):
+            raise ValueError("Graph delta cannot mix foreign source scopes.")
+        if self._document_scope is None:
+            document = ledger.get_document(document_id)
+            if document is None or (document.id, document.source_id) != (document_id, source_id):
+                raise ValueError("Graph delta source differs from the validated Document.")
+        identity = self._identities.prepare(
+            validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
+        )
+        if checkpoint.ordinal < len(self._deltas):
+            prior = self._deltas[checkpoint.ordinal]
+            if prior.identity != identity:
+                raise ValueError("Repeated committed graph delta differs from its exact receipt.")
+            return prior
+        if checkpoint.ordinal != len(self._deltas):
+            raise ValueError("Graph delta requires the next contiguous paragraph.")
+        stages = tuple(
+            GraphDeltaStageReference(
+                stage=stage,
+                trace_ids=_stage_trace_ids(validated.stage_outputs.get(stage.stage_id)),
+            )
+            for stage in receipt.stages
+        )
+        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+        plan_stage = HybridStageId.HP10_STANDING_FACTS
+        if not isinstance(plan, StandingFactPlan):
+            plan = validated.stage_outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
+            plan_stage = HybridStageId.HP7_PROPOSAL_PLAN
+        planned, events = _draft_record_references(plan)
+        edges = _qualified_subject_edges(plan, identity, ledger)
+        return CommittedGraphDelta(
+            ingestion_run_id=self._run_id,
+            base_sha256=self._base_sha256,
+            previous_delta_sha256=self._digests[-1] if self._digests else None,
+            source_id=source_id,
+            document_id=document_id,
+            identity=identity,
+            receipt_status=receipt.status,
+            gap_reasons=receipt.gap_reasons,
+            stages=stages,
+            proposal_plan_id=plan.id
+            if isinstance(plan, (HybridProposalPlan, StandingFactPlan))
+            else None,
+            proposal_plan_stage=plan_stage
+            if isinstance(plan, (HybridProposalPlan, StandingFactPlan))
+            else None,
+            planned_records=planned,
+            event_drafts=events,
+            qualified_subject_edges=edges,
+        )
+
+    def apply(self, delta: CommittedGraphDelta, sha256: str) -> None:
+        ordinal = delta.identity.ordinal
+        if hashlib.sha256(canonical_committed_graph_delta_bytes(delta)).hexdigest() != sha256:
+            raise ValueError("Graph delta digest differs from its exact bytes.")
+        if delta.ingestion_run_id != self._run_id or delta.base_sha256 != self._base_sha256:
+            raise ValueError("Graph delta belongs to a foreign Run or accepted base.")
+        if ordinal < len(self._deltas):
+            if delta != self._deltas[ordinal] or sha256 != self._digests[ordinal]:
+                raise ValueError("Repeated committed graph delta differs from its exact bytes.")
+            return
+        if (
+            ordinal != len(self._deltas)
+            or delta.previous_delta_sha256 != (self._digests[-1] if self._digests else None)
+            or (
+                self._document_scope is not None
+                and self._document_scope != (delta.source_id, delta.document_id)
+            )
+        ):
+            raise ValueError("Graph delta must extend the exact committed source cursor.")
+        self._identities.apply(delta.identity)
+        self._document_scope = (delta.source_id, delta.document_id)
+        self._digests.append(sha256)
+        self._deltas.append(delta)
+
+    def snapshot(self) -> CommittedGraphPrefix:
+        identities = self._identities.snapshot().model_copy(
+            update={"authority_view": "pinned_accepted_base"}
+        )
+        return CommittedGraphPrefix(
+            ingestion_run_id=self._run_id,
+            base_sha256=self._base_sha256,
+            base=self._base,
+            delta_sha256s=tuple(self._digests),
+            deltas=tuple(self._deltas),
+            identities=identities,
+        )
+
+
+def _stage_trace_ids(output: object) -> tuple[str, ...]:
+    if isinstance(
+        output,
+        (
+            HybridExtractionPreview,
+            HybridReferencePreview,
+            HybridEntityGroundingPreview,
+            HybridEventTriggerPreview,
+            HybridEventSemanticsPreview,
+            HybridProposalPlan,
+            StandingFactPlan,
+        ),
+    ):
+        return tuple(trace.id for trace in output.traces)
+    return ()
+
+
+def _draft_record_references(
+    plan: object,
+) -> tuple[tuple[GraphDraftRecordReference, ...], tuple[ProvisionalEventDraft, ...]]:
+    if not isinstance(plan, (HybridProposalPlan, StandingFactPlan)):
+        return (), ()
+    references: list[GraphDraftRecordReference] = []
+    events: list[ProvisionalEventDraft] = []
+    for change in plan.proposed_changes:
+        body = change.proposed_json
+        record_id, record_type = body.get("stable_label"), body.get("record_type")
+        if not isinstance(record_id, str) or not isinstance(record_type, str):
+            raise ValueError("Graph draft must identify its existing typed planned record.")
+        references.append(
+            GraphDraftRecordReference(
+                proposal_id=change.id,
+                record_type=record_type,
+                record_id=record_id,
+            )
+        )
+        if record_type != "Event":
+            continue
+        lineage = body.get("hybrid_lineage")
+        source_event = (
+            lineage.get("source_grounded_event_id") if isinstance(lineage, dict) else None
+        )
+        record = body.get("record")
+        if not isinstance(source_event, str) or not isinstance(record, dict):
+            raise ValueError("Event draft lacks exact source-grounded planned proof.")
+        event = Event.model_validate_json(json.dumps(cast(dict[str, JsonValue], record)))
+        if event.id != record_id or not event.mentions:
+            raise ValueError("Event draft differs from its exact planned source mentions.")
+        events.append(
+            ProvisionalEventDraft(
+                proposal_id=change.id,
+                event_id=event.id,
+                source_grounded_event_id=source_event,
+                mentions=event.mentions,
+            )
+        )
+    return tuple(references), tuple(events)
+
+
+def _qualified_subject_edges(
+    plan: object,
+    identity: LocalIdentityAppend,
+    ledger: CommittedGraphLedger,
+) -> tuple[ProvisionalQualifiedSubjectEdge, ...]:
+    if not isinstance(plan, StandingFactPlan):
+        return ()
+    # The same already validated HP10 member occurrences as the identity fold;
+    # no new name or selector task and no canonical HP9 mapping yet.
+    members = {row.occurrence.proposed_change_id: row for row in identity.mentions}
+    occurrences = {key: row.occurrence for key, row in members.items()}
+    edges: list[ProvisionalQualifiedSubjectEdge] = []
+    for parent in plan.proposed_changes:
+        lineage = parent.proposed_json.get("hybrid_lineage")
+        if (
+            parent.proposed_json.get("record_type") != "Assertion"
+            or not isinstance(lineage, dict)
+            or "direct_event_complete_proposition_id" not in lineage
+        ):
+            continue
+        binding = bind_direct_event_subject(plan, parent, occurrences, ledger)
+        subject = members[binding.subject.proposed_change_id]
+        mention = binding.event.mentions[0]
+        key = "\x1f".join((mention.id, binding.complete_proposition_id, subject.mention_id))
+        edges.append(
+            ProvisionalQualifiedSubjectEdge(
+                id="pge_" + hashlib.sha256(key.encode()).hexdigest()[:24],
+                event_id=binding.event.id,
+                event_mention_id=mention.id,
+                source_grounded_event_id=binding.source_grounded_event_id,
+                complete_proposition_id=binding.complete_proposition_id,
+                subject_mention_id=subject.mention_id,
+                subject_provisional_entity_id=subject.provisional_entity_id,
+                relation_label=binding.assertion.relation_label,
+                subject_proposal_id=binding.subject.proposed_change_id,
+                event_proposal_id=binding.event_change.id,
+                assertion_proposal_id=parent.id,
+                support_evidence_target_id=binding.support.id,
+                support_validation_attempt_id=binding.support_validation_attempt_id,
+                role_reference_decision_ids=binding.role_reference_decision_ids,
+                source_citation_reference_ids=binding.source_citation_reference_ids,
+            )
+        )
+    return tuple(edges)
+
+
+def open_committed_graph_fold(
+    ingestion_run_id: str, ledger: RunningInspectionLedger, archive: AcceptedGraphBaseArchive
+) -> CommittedGraphFold:
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None or run.id != ingestion_run_id or run.accepted_graph_base_sha256 is None:
+        raise ValueError(
+            "IngestionRun has no pinned accepted graph base; graph deltas unavailable."
+        )
+    base = load_accepted_graph_base(run.accepted_graph_base_sha256, archive)
+    return CommittedGraphFold(
+        run.id,
+        run.accepted_graph_base_sha256,
+        base,
+        expected_source_id=run.source_id,
+        expected_document_id=run.document_id,
+        expected_representation_id=run.representation_id,
+    )
+
+
+def bind_committed_graph_delta(
+    *,
+    fold: CommittedGraphFold,
+    checkpoint: IngestionParagraphCheckpoint,
+    validated: ValidatedHybridParagraphReceipt,
+    source_id: str,
+    ledger: CommittedGraphLedger,
+    archive: CommittedGraphArchive,
+) -> tuple[IngestionParagraphCheckpoint, CommittedGraphDelta]:
+    """Stage exact delta then bind it in the caller's checkpoint transaction."""
+    delta = fold.prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+    payload = canonical_committed_graph_delta_bytes(delta)
+    digest = hashlib.sha256(payload).hexdigest()
+    if checkpoint.graph_delta_sha256 is not None and checkpoint.graph_delta_sha256 != digest:
+        raise ValueError("Supplied graph delta digest disagrees with exact prepared proof.")
+    archive.put_committed_graph_delta(delta, payload, digest)
+    if archive.read_committed_graph_delta(digest) != payload:
+        raise ValueError("Committed graph delta could not be verified before checkpoint binding.")
+    bound = replace(checkpoint, graph_delta_sha256=digest)
+    ledger.save_ingestion_paragraph_checkpoint(
+        bound, representation_id=validated.receipt.representation_id
+    )
+    return bound, delta
+
+
+def read_committed_graph_prefix(
+    ingestion_run_id: str,
+    ledger: CommittedGraphLedger,
+    archive: CommittedGraphArchive,
+) -> CommittedGraphPrefix:
+    """Replay only exact committed chain in one Ledger snapshot; legacy NULL is unavailable."""
+    fold = open_committed_graph_fold(ingestion_run_id, ledger, archive)
+    document_id = None
+    source_id = None
+    for checkpoint, validated in load_committed_paragraph_receipt_bindings(
+        ingestion_run_id, ledger, archive
+    ):
+        digest = checkpoint.graph_delta_sha256
+        if digest is None:
+            raise ValueError("Committed graph delta is unavailable for this legacy checkpoint.")
+        if document_id is None:
+            document_id = validated.bundle.representation.document_id
+            document = ledger.get_document(document_id)
+            if document is None or document.id != document_id:
+                raise ValueError("Committed graph delta lacks its exact Source Document.")
+            source_id = document.source_id
+        if document_id != validated.bundle.representation.document_id or source_id is None:
+            raise ValueError("Committed graph delta has foreign source scope.")
+        expected = fold.prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+        payload = archive.read_committed_graph_delta(digest)
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError("Committed graph delta digest differs from its checkpoint.")
+        delta = committed_graph_delta_from_bytes(payload)
+        if delta != expected:
+            raise ValueError(
+                "Committed graph delta differs from its exact validated paragraph proof."
+            )
+        fold.apply(delta, digest)
+    return fold.snapshot()

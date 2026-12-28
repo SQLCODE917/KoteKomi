@@ -37,6 +37,10 @@ from kotekomi_application.candidate_wiki import (
     wiki_build_manifest_from_bytes,
     wiki_citation_registry_from_bytes,
 )
+from kotekomi_application.committed_graph_delta import (
+    CommittedGraphDelta,
+    committed_graph_delta_from_bytes,
+)
 from kotekomi_application.document_entity_reconciliation import (
     DocumentEntityReconciliationPreview,
     ReconciledDocumentProposalPlan,
@@ -103,6 +107,7 @@ HYBRID_DOCUMENT_COVERAGE_DIR = Path("extraction/document-coverage")
 DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR = Path("extraction/entity-reconciliation-previews")
 RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR = Path("extraction/document-proposal-plans")
 ACCEPTED_GRAPH_BASES_DIR = Path("graph/accepted-bases")
+COMMITTED_GRAPH_DELTAS_DIR = Path("graph/committed-deltas")
 PDF_TRANSFORMATIONS_DIR = Path("transformations")
 REVIEW_DIR = Path("review")
 WIKI_BUILDS_DIR = REVIEW_DIR / "wiki-builds"
@@ -132,6 +137,7 @@ class LocalArchiveStore:
             DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR,
             RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR,
             ACCEPTED_GRAPH_BASES_DIR,
+            COMMITTED_GRAPH_DELTAS_DIR,
             PDF_TRANSFORMATIONS_DIR,
             WIKI_BUILDS_DIR,
         ):
@@ -584,6 +590,24 @@ class LocalArchiveStore:
         if hashlib.sha256(payload).hexdigest() != sha256:
             raise ValueError("Stored accepted graph base content digest differs from its identity.")
         return payload
+
+    def put_committed_graph_delta(
+        self, delta: CommittedGraphDelta, payload: bytes, expected_sha256: str
+    ) -> ArchivePutOutcome:
+        if committed_graph_delta_from_bytes(payload) != delta:
+            raise ValueError("Graph delta payload differs from its typed identity.")
+        return self._put_hybrid_evidence(
+            COMMITTED_GRAPH_DELTAS_DIR,
+            "pgd_" + expected_sha256,
+            payload,
+            expected_sha256,
+            "Committed graph delta",
+        )
+
+    def read_committed_graph_delta(self, sha256: str) -> bytes:
+        if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise ValueError("Committed graph delta digest must be SHA-256.")
+        return self._absolute_path(COMMITTED_GRAPH_DELTAS_DIR / f"pgd_{sha256}.json").read_bytes()
 
     def put_document_entity_reconciliation_preview(
         self,

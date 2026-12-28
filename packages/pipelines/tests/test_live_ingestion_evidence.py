@@ -306,6 +306,7 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                         run.model_copy(
                             update={
                                 "id": other_id,
+                                "accepted_graph_base_sha256": None,
                                 "started_at": run.started_at + timedelta(seconds=1),
                             }
                         )
@@ -435,8 +436,13 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
                         run_id, ordinal=1, paragraph_node_id=second.profile.paragraph_node_id
                     )
                     assert second_link is not None
+                    with pytest.raises(ValueError, match="Cannot bind"):
+                        repository.save_ingestion_paragraph_checkpoint(
+                            replace(second_link, ingestion_run_id=other_id),
+                            representation_id=second.profile.representation_id,
+                        )
                     repository.save_ingestion_paragraph_checkpoint(
-                        replace(second_link, ingestion_run_id=other_id),
+                        replace(second_link, ingestion_run_id=other_id, graph_delta_sha256=None),
                         representation_id=second.profile.representation_id,
                     )
                 active_ledger_bytes = ledger.read_bytes()

@@ -87,9 +87,10 @@ def _install_apposition_source(
     names: tuple[str, ...],
     *,
     kinds: dict[str, str] | None = None,
+    paragraph_texts: tuple[str, ...] | None = None,
 ) -> None:
     def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
-        return QuotationPdfParser(source)
+        return QuotationPdfParser(source, paragraph_texts)
 
     def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
         return MentionProposalBatch(
@@ -611,11 +612,30 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
     config = write_fixture_ingestion_config(tmp_path)
     err = StringIO()
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphPrefix,
+        read_committed_graph_prefix,
+    )
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+
+    visible: list[CommittedGraphPrefix] = []
+
+    def paragraph_committed(progress: HybridParagraphProgress) -> None:
+        with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+            run = ledger.get_ingestion_run(progress.checkpoint.ingestion_run_id)
+            assert run is not None and run.ingestion_change_set_id is None
+            visible.append(
+                read_committed_graph_prefix(
+                    run.id, ledger, LocalArchiveStore(tmp_path / "state/archive")
+                )
+            )
+
     outcome = run_ingestion_workflow(
         config_path=config,
         source_file_path=PDF_FIXTURE,
         analyzer=analyzer,
         source_url="https://example.test/direct-event",
+        paragraph_progress=paragraph_committed,
         stdout=StringIO(),
         stderr=err,
     )
@@ -641,6 +661,11 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert links == project_qualified_event_subject_links(document_plan.stem, ledger, archive)
         assert tuple(ledger.list_proposed_changes()) == initial
         assert not ledger.list_assertions() and not ledger.list_events()
+    (first_prefix,) = visible
+    (first_delta,) = first_prefix.deltas
+    assert first_delta.event_drafts
+    assert first_delta.stages and first_delta.planned_records
+    assert len(first_delta.qualified_subject_edges) == (1 if supported and not wrong_kind else 0)
     if supported and not wrong_kind:
         (link,) = links
         assert link.status.value == "pending"
@@ -654,6 +679,30 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             link.source_grounded_event_id == preview.direct_assessments[0].source_grounded_event_id
         )
         assert link.complete_proposition_id == preview.direct_assessments[0].proposition.id
+        (early_edge,) = first_delta.qualified_subject_edges
+        stable_edge_key = "\x1f".join(
+            (
+                early_edge.event_mention_id,
+                early_edge.complete_proposition_id,
+                early_edge.subject_mention_id,
+            )
+        )
+        assert early_edge.id == "pge_" + sha256(stable_edge_key.encode()).hexdigest()[:24]
+        assert early_edge.complete_proposition_id == link.complete_proposition_id
+        assert early_edge.event_mention_id == link.event_mention.id
+        assert early_edge.source_grounded_event_id == link.source_grounded_event_id
+        assert early_edge.support_evidence_target_id == link.support.id
+        assert early_edge.support_validation_attempt_id == link.support_validation_attempt_id
+        assert early_edge.role_reference_decision_ids == link.role_reference_decision_ids
+        assert early_edge.source_citation_reference_ids == link.source_citation_reference_ids
+        assert (
+            early_edge.subject_mention_id
+            == link.subject_occurrence.hybrid_lineage["mention_candidate_id"]
+        )
+        assert early_edge.subject_provisional_entity_id in {
+            row.provisional_entity_id for row in first_prefix.identities.mentions
+        }
+
     else:
         assert not links
     if wrong_kind:

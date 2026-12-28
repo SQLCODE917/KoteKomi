@@ -77,6 +77,15 @@ from kotekomi_application.centralized_identity_resolution import (
     mention_from_reification,
     resolve_identity,
 )
+from kotekomi_application.committed_graph_delta import (
+    CommittedGraphDelta,
+    CommittedGraphPrefix,
+    GraphDeltaStageReference,
+    GraphDraftRecordReference,
+    ProvisionalEventDraft,
+    ProvisionalQualifiedSubjectEdge,
+    read_committed_graph_prefix,
+)
 from kotekomi_application.competitive_event_attachment import (
     COMPETITIVE_ATTACHMENT_TASK_RENDERER_ID,
     CompetitiveAttachmentCandidate,
@@ -1456,6 +1465,13 @@ __all__ = [
     "LegacyLocalCandidateMapping",
     "LocalIdentityAuthority",
     "LocalIdentityMention",
+    "CommittedGraphDelta",
+    "CommittedGraphPrefix",
+    "GraphDeltaStageReference",
+    "GraphDraftRecordReference",
+    "ProvisionalEventDraft",
+    "ProvisionalQualifiedSubjectEdge",
+    "read_committed_graph_prefix",
     "AcceptedGraphBase",
     "load_accepted_graph_base",
     "pin_accepted_graph_base",

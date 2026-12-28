@@ -150,9 +150,10 @@ class QuotationAnalyzer(ChosenAnalyzer):
 class QuotationPdfParser(FixturePdfParser):
     """Supply the captured paragraph at the PDF adapter port."""
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, paragraph_texts: tuple[str, ...] | None = None) -> None:
         super().__init__()
         self.source = source
+        self.paragraph_texts = paragraph_texts
 
     def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
         return replace(
@@ -162,6 +163,7 @@ class QuotationPdfParser(FixturePdfParser):
                 analyzability=RepresentationAnalyzability.ACCEPTABLE,
                 document_id=parse_input.document.id,
                 text=self.source,
+                paragraph_texts=self.paragraph_texts,
             ),
         )
 

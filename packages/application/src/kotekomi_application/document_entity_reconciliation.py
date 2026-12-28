@@ -19,11 +19,13 @@ from kotekomi_domain import (
     Event,
     EventMention,
     EvidenceTarget,
+    EvidenceValidationAttemptStatus,
     Organization,
     ProposedAssertion,
     ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
+    canonical_evidence_target_digest,
 )
 from kotekomi_domain.models import (
     AssertionStatus,
@@ -961,6 +963,137 @@ def project_qualified_event_subject_links(
     )
 
 
+@dataclass(frozen=True)
+class DirectEventSubjectBinding:
+    """Exact original paragraph proof, without HP9 canonical/review authority."""
+
+    source_grounded_event_id: str
+    complete_proposition_id: str
+    assertion: ProposedAssertion
+    event: Event
+    event_change: PlannedProposedChange
+    subject: EntityMentionEvidence
+    support: EvidenceTarget
+    support_validation_attempt_id: str
+    role_reference_decision_ids: tuple[str, ...]
+    source_citation_reference_ids: tuple[str, ...]
+
+
+def bind_direct_event_subject(
+    parent_plan: ParagraphProposalPlan,
+    parent: PlannedProposedChange,
+    original_occurrences: Mapping[str, EntityMentionEvidence],
+    ledger: HybridProposalLedger,
+) -> DirectEventSubjectBinding:
+    """One exact source proof used by the live draft and final qualified Event read."""
+    lineage = parent.proposed_json.get("hybrid_lineage")
+    if (
+        parent.proposed_json.get("record_type") != "Assertion"
+        or not isinstance(lineage, dict)
+        or not isinstance(
+            proposition_id := lineage.get("direct_event_complete_proposition_id"), str
+        )
+    ):
+        raise ValueError("Qualified Event subject requires a direct source proposition.")
+    claim = ProposedAssertion.model_validate_json(_canonical_json(parent.proposed_json["record"]))
+    source_event = lineage.get("source_grounded_event_id")
+    candidate = lineage.get("subject_candidate_id")
+    if (
+        not isinstance(source_event, str)
+        or not isinstance(candidate, str)
+        or claim.subject_entity_id is None
+        or claim.object_entity_id is not None
+        or not isinstance(claim.object_value, str)
+        or claim.assertion_type is not AssertionType.SOURCE_CLAIM
+        or claim.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+        or claim.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+        or claim.qualifiers.get("modality") != "actual"
+        or claim.qualifiers.get("polarity") != "affirmed"
+    ):
+        raise ValueError(
+            "Qualified Event subject requires its exact actual source-report proposition."
+        )
+    parent_events = tuple(
+        change
+        for change in parent_plan.proposed_changes
+        if change.proposed_json.get("record_type") == "Event"
+        and isinstance(event_lineage := change.proposed_json.get("hybrid_lineage"), dict)
+        and event_lineage.get("source_grounded_event_id") == source_event
+    )
+    subject_members = tuple(
+        original_occurrences[change.id]
+        for change in parent_plan.proposed_changes
+        if change.id in original_occurrences
+        and original_occurrences[change.id].original_record_id == claim.subject_entity_id
+        and original_occurrences[change.id].hybrid_lineage.get("mention_candidate_id") == candidate
+    )
+    if len(parent_events) != 1 or len(subject_members) != 1:
+        raise ValueError("Qualified Event subject lacks a unique exact source occurrence.")
+    event_change, subject = parent_events[0], subject_members[0]
+    if (event_change.source_id, event_change.document_id) != (parent.source_id, parent.document_id):
+        raise ValueError("Qualified Event subject belongs to a foreign source plan.")
+    event = Event.model_validate_json(_canonical_json(event_change.proposed_json["record"]))
+    if len(event.mentions) != 1 or claim.evidence_target_ids != (
+        event.mentions[0].support_evidence_target_id,
+    ):
+        raise ValueError("Qualified Event subject lacks the exact sibling EventMention support.")
+    mention = event.mentions[0]
+    support = ledger.get_evidence_target(mention.support_evidence_target_id)
+    selector = subject.evidence
+    if (
+        support is None
+        or (support.source_id, support.document_id, support.representation_id, support.text_view_id)
+        != (
+            selector.source_id,
+            selector.document_id,
+            selector.location.representation_id,
+            selector.location.text_view_id,
+        )
+        or (support.source_id, support.document_id) != (parent.source_id, parent.document_id)
+        or support.representation_id != parent_plan.representation_id
+        or not (
+            support.start_char
+            <= selector.location.start_char
+            < selector.location.end_char
+            <= support.end_char
+        )
+    ):
+        raise ValueError("Qualified Event subject differs from its exact source support.")
+    evidence_links = parent.proposed_json.get("evidence_links")
+    if (
+        not isinstance(evidence_links, list)
+        or len(evidence_links) != 1
+        or not isinstance(direct_support := evidence_links[0], dict)
+        or direct_support.get("evidence_target_id") != support.id
+        or direct_support.get("role") != "direct_support"
+        or direct_support.get("polarity") != "supports"
+        or direct_support.get("necessity") != "required"
+        or not isinstance(attempt_id := direct_support.get("validation_attempt_id"), str)
+    ):
+        raise ValueError("Qualified Event subject lacks its validated direct support.")
+    attempt = ledger.get_evidence_validation_attempt(attempt_id)
+    if (
+        attempt is None
+        or attempt.id != attempt_id
+        or attempt.evidence_target_id != support.id
+        or attempt.target_digest != canonical_evidence_target_digest(support)
+        or attempt.status is not EvidenceValidationAttemptStatus.SUCCEEDED
+    ):
+        raise ValueError("Qualified Event subject lacks its exact retained validation attempt.")
+    return DirectEventSubjectBinding(
+        source_grounded_event_id=source_event,
+        complete_proposition_id=proposition_id,
+        assertion=claim,
+        event=event,
+        event_change=event_change,
+        subject=subject,
+        support=support,
+        support_validation_attempt_id=attempt_id,
+        role_reference_decision_ids=_lineage_ids(lineage, "role_reference_decision_ids"),
+        source_citation_reference_ids=_lineage_ids(lineage, "source_citation_reference_ids"),
+    )
+
+
 def _project_qualified_event_subject_links(
     proof: _ReplayedDocumentPlan,
     ledger: QualifiedEventSubjectLedger,
@@ -1017,48 +1150,17 @@ def _project_qualified_event_subject_links(
         claim = ProposedAssertion.model_validate_json(
             _canonical_json(planned.proposed_json["record"])
         )
-        original = ProposedAssertion.model_validate_json(
-            _canonical_json(parent.proposed_json["record"])
+        binding = bind_direct_event_subject(
+            parent_by_change[parent.id], parent, original_occurrences, ledger
         )
-        source_event = lineage.get("source_grounded_event_id")
-        candidate = lineage.get("subject_candidate_id")
-        if (
-            not isinstance(source_event, str)
-            or not isinstance(candidate, str)
-            or claim.subject_entity_id is None
-            or claim.object_entity_id is not None
-            or not isinstance(claim.object_value, str)
-            or claim.assertion_type is not AssertionType.SOURCE_CLAIM
-            or claim.epistemic_scope is not EpistemicScope.SOURCE_REPORT
-            or claim.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
-            or claim.qualifiers.get("modality") != "actual"
-            or claim.qualifiers.get("polarity") != "affirmed"
-        ):
-            raise ValueError(
-                "Qualified Event subject requires its exact actual source-report proposition."
-            )
-        parent_plan = parent_by_change[parent.id]
-        parent_events = tuple(
-            change
-            for change in parent_plan.proposed_changes
-            if change.proposed_json.get("record_type") == "Event"
-            and isinstance(event_lineage := change.proposed_json.get("hybrid_lineage"), dict)
-            and event_lineage.get("source_grounded_event_id") == source_event
-        )
-        subject_members = tuple(
-            original_occurrences[change.id]
-            for change in parent_plan.proposed_changes
-            if change.id in original_occurrences
-            and original_occurrences[change.id].original_record_id == original.subject_entity_id
-            and original_occurrences[change.id].hybrid_lineage.get("mention_candidate_id")
-            == candidate
-        )
-        if len(parent_events) != 1 or len(subject_members) != 1:
-            raise ValueError("Qualified Event subject lacks a unique exact source occurrence.")
-        subject = subject_members[0]
+        subject = binding.subject
         identity = identities[subject.proposed_change_id]
-        event_change = events_by_parent.get(parent_events[0].id)
-        subject_change = changes_by_record.get(claim.subject_entity_id)
+        event_change = events_by_parent.get(binding.event_change.id)
+        subject_change = (
+            changes_by_record.get(claim.subject_entity_id)
+            if claim.subject_entity_id is not None
+            else None
+        )
         if (
             identity.reconciled_record_id != claim.subject_entity_id
             or event_change is None
@@ -1073,50 +1175,21 @@ def _project_qualified_event_subject_links(
         event_row = _committed_change(event_change, ledger)
         subject_row = _committed_change(subject_change, ledger)
         event = Event.model_validate_json(_canonical_json(event_change.proposed_json["record"]))
-        if len(event.mentions) != 1 or claim.evidence_target_ids != (
-            event.mentions[0].support_evidence_target_id,
+        if (
+            event.mentions != binding.event.mentions
+            or claim.evidence_target_ids != binding.assertion.evidence_target_ids
+            or claim.model_copy(
+                update={
+                    "id": binding.assertion.id,
+                    "subject_entity_id": binding.assertion.subject_entity_id,
+                }
+            )
+            != binding.assertion
         ):
             raise ValueError(
-                "Qualified Event subject lacks the exact sibling EventMention support."
+                "Qualified Event subject differs from its exact canonical source proposition."
             )
         mention = event.mentions[0]
-        support = ledger.get_evidence_target(mention.support_evidence_target_id)
-        selector = subject.evidence
-        if (
-            support is None
-            or (
-                support.source_id,
-                support.document_id,
-                support.representation_id,
-                support.text_view_id,
-            )
-            != (
-                selector.source_id,
-                selector.document_id,
-                selector.location.representation_id,
-                selector.location.text_view_id,
-            )
-            or support.representation_id != plan.representation_id
-            or not (
-                support.start_char
-                <= selector.location.start_char
-                < selector.location.end_char
-                <= support.end_char
-            )
-        ):
-            raise ValueError("Qualified Event subject differs from its exact source support.")
-        evidence_links = planned.proposed_json.get("evidence_links")
-        if (
-            not isinstance(evidence_links, list)
-            or len(evidence_links) != 1
-            or not isinstance(direct_support := evidence_links[0], dict)
-            or direct_support.get("evidence_target_id") != support.id
-            or direct_support.get("role") != "direct_support"
-            or direct_support.get("polarity") != "supports"
-            or direct_support.get("necessity") != "required"
-            or not isinstance(attempt_id := direct_support.get("validation_attempt_id"), str)
-        ):
-            raise ValueError("Qualified Event subject lacks its validated direct support.")
         if event_row.proposed_json != event_change.proposed_json:
             # _committed_change admitted only the already authenticated human
             # participant delta. Preserve it, but do not extend the older proof.
@@ -1132,17 +1205,15 @@ def _project_qualified_event_subject_links(
             QualifiedEventSubjectLink(
                 event_id=event.id,
                 event_mention=mention,
-                source_grounded_event_id=source_event,
-                complete_proposition_id=cast(str, lineage["direct_event_complete_proposition_id"]),
+                source_grounded_event_id=binding.source_grounded_event_id,
+                complete_proposition_id=binding.complete_proposition_id,
                 assertion=claim,
                 subject_occurrence=subject,
                 subject_identity=identity,
-                support=support,
-                support_validation_attempt_id=attempt_id,
-                role_reference_decision_ids=_lineage_ids(lineage, "role_reference_decision_ids"),
-                source_citation_reference_ids=_lineage_ids(
-                    lineage, "source_citation_reference_ids"
-                ),
+                support=binding.support,
+                support_validation_attempt_id=binding.support_validation_attempt_id,
+                role_reference_decision_ids=binding.role_reference_decision_ids,
+                source_citation_reference_ids=binding.source_citation_reference_ids,
                 event_proposal_id=event_row.id,
                 assertion_proposal_id=assertion_row.id,
                 subject_proposal_id=subject_row.id,

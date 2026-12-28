@@ -450,11 +450,24 @@ def load_committed_paragraph_receipts(
     ledger: RunningInspectionLedger,
     archive: IngestionObservabilityArchive,
 ) -> tuple[ValidatedHybridParagraphReceipt, ...]:
+    return tuple(
+        validated
+        for _, validated in load_committed_paragraph_receipt_bindings(
+            ingestion_run_id, ledger, archive
+        )
+    )
+
+
+def load_committed_paragraph_receipt_bindings(
+    ingestion_run_id: str,
+    ledger: RunningInspectionLedger,
+    archive: IngestionObservabilityArchive,
+) -> tuple[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt], ...]:
     """Read each ordered committed prefix receipt exactly once in one Ledger snapshot."""
     run = _require_inspection_run(ingestion_run_id, ledger)
     manifest: HybridPipelinePolicyManifest | None = None
     bundle: DocumentRepresentationBundle | None = None
-    receipts: list[ValidatedHybridParagraphReceipt] = []
+    receipts: list[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt]] = []
     for ordinal, checkpoint in enumerate(ledger.list_ingestion_paragraph_checkpoints(run.id)):
         if checkpoint.ordinal != ordinal:
             raise ValueError("Committed paragraph checkpoints must form one ordered prefix.")
@@ -466,7 +479,7 @@ def load_committed_paragraph_receipts(
             run.representation_id is not None and run.representation_id != bundle.representation.id
         ) or (run.document_id is not None and run.document_id != bundle.representation.document_id):
             raise ValueError("Committed receipt source differs from its IngestionRun.")
-        receipts.append(validated)
+        receipts.append((checkpoint, validated))
     return tuple(receipts)
 
 

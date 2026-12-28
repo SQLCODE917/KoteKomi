@@ -401,6 +401,7 @@ def _representation_bundle(
     analyzability: RepresentationAnalyzability,
     document_id: str,
     text: str = "PDF production-path text",
+    paragraph_texts: tuple[str, ...] | None = None,
 ) -> DocumentRepresentationBundle:
     representation_id = deterministic_representation_id(parse_input.processing_task_fingerprint_id)
     representation_key = representation_id.removeprefix("rep_")
@@ -465,6 +466,45 @@ def _representation_bundle(
         provenance_kind=DocumentEdgeProvenanceKind.DETERMINISTIC,
         provenance_id="fixture_pdf_v1",
     )
+    paragraphs = (paragraph,)
+    contains_edges = (edge,)
+    if paragraph_texts is not None:
+        assert "\n\n".join(paragraph_texts) == text
+        cursor = 0
+        nodes: list[DocumentNode] = []
+        edges: list[DocumentEdge] = []
+        for index, exact_text in enumerate(paragraph_texts, 1):
+            node = paragraph.model_copy(
+                update={
+                    "id": f"nod_{representation_key}_paragraph_{index}",
+                    "order_index": index,
+                    "start_char": cursor,
+                    "end_char": cursor + len(exact_text),
+                    "source_text_digest": hashlib.sha256(exact_text.encode()).hexdigest(),
+                }
+            )
+            nodes.append(node)
+            edges.append(
+                edge.model_copy(
+                    update={
+                        "id": f"deg_{representation_key}_contains_{index}",
+                        "to_node_id": node.id,
+                    }
+                )
+            )
+            cursor += len(exact_text) + 2
+        for index, (previous, following) in enumerate(zip(nodes[:-1], nodes[1:], strict=True), 1):
+            edges.append(
+                edge.model_copy(
+                    update={
+                        "id": f"deg_{representation_key}_reading_{index}",
+                        "from_node_id": previous.id,
+                        "to_node_id": following.id,
+                        "edge_type": "reading_order",
+                    }
+                )
+            )
+        paragraphs, contains_edges = tuple(nodes), tuple(edges)
     quality_report = ParseQualityReport(
         id=f"pqr_{representation_key}_quality_v1",
         representation_id=representation_id,
@@ -488,8 +528,8 @@ def _representation_bundle(
             "canonical_output_digest": canonical_representation_digest(
                 template,
                 text_views=(text_view, display_view),
-                nodes=(root, paragraph),
-                edges=(edge,),
+                nodes=(root, *paragraphs),
+                edges=contains_edges,
                 source_regions=(region,),
                 quality_report=quality_report,
             )
@@ -498,8 +538,8 @@ def _representation_bundle(
     return DocumentRepresentationBundle(
         representation=representation,
         text_views=(text_view, display_view),
-        nodes=(root, paragraph),
-        edges=(edge,),
+        nodes=(root, *paragraphs),
+        edges=contains_edges,
         source_regions=(region,),
         quality_report=quality_report,
     )

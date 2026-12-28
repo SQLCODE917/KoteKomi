@@ -580,6 +580,7 @@ def sqlite_ledger_transaction(
 class SQLiteLedgerRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
+        self._has_graph_delta_column: bool | None = None
 
     def _save(self, spec: RecordSpec[DomainRecord], record: DomainRecord) -> None:
         if spec.table_name in IMMUTABLE_TABLES:
@@ -777,23 +778,60 @@ class SQLiteLedgerRepository:
         cursor = self._connection.execute(
             """
             INSERT INTO ingestion_paragraph_checkpoints (
-              ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256
+              ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256,
+              graph_delta_sha256
             )
-            SELECT run.id, ?, node.id, ?, ?
+            SELECT run.id, ?, node.id, ?, ?, ?
             FROM ingestion_runs AS run, document_nodes AS node
             WHERE run.id = ? AND run.status = 'running'
               AND node.id = ? AND node.representation_id = ?
+              AND (
+                (? IS NULL AND
+                 json_extract(run.payload_json, '$.accepted_graph_base_sha256') IS NULL)
+                OR (
+                  ? IS NOT NULL AND
+                  json_extract(run.payload_json, '$.accepted_graph_base_sha256') IS NOT NULL
+                  AND ? = (
+                    SELECT COALESCE(MAX(previous.ordinal) + 1, 0)
+                    FROM ingestion_paragraph_checkpoints AS previous
+                    WHERE previous.ingestion_run_id = run.id
+                  )
+                  AND (? = 0 OR EXISTS (
+                    SELECT 1 FROM ingestion_paragraph_checkpoints AS previous
+                    WHERE previous.ingestion_run_id = run.id AND previous.ordinal = ? - 1
+                      AND previous.graph_delta_sha256 IS NOT NULL
+                  ))
+                )
+              )
+            ON CONFLICT (ingestion_run_id, ordinal) DO NOTHING
             """,
             (
                 checkpoint.ordinal,
                 checkpoint.receipt_id,
                 checkpoint.receipt_sha256,
+                checkpoint.graph_delta_sha256,
                 checkpoint.ingestion_run_id,
                 checkpoint.paragraph_node_id,
                 representation_id,
+                checkpoint.graph_delta_sha256,
+                checkpoint.graph_delta_sha256,
+                checkpoint.ordinal,
+                checkpoint.ordinal,
+                checkpoint.ordinal,
             ),
         )
         if cursor.rowcount != 1:
+            existing = self.get_ingestion_paragraph_checkpoint(
+                checkpoint.ingestion_run_id, ordinal=checkpoint.ordinal, paragraph_node_id=None
+            )
+            node = self.get_document_node(checkpoint.paragraph_node_id)
+            if (
+                checkpoint.graph_delta_sha256 is not None
+                and existing == checkpoint
+                and node is not None
+                and node.representation_id == representation_id
+            ):
+                return
             raise ValueError("Cannot bind a paragraph receipt without its running Run and Source.")
 
     def get_ingestion_paragraph_checkpoint(
@@ -811,9 +849,18 @@ class SQLiteLedgerRepository:
         ordinal: int | None = None,
         paragraph_node_id: str | None = None,
     ) -> tuple[IngestionParagraphCheckpoint, ...]:
+        if self._has_graph_delta_column is None:
+            self._has_graph_delta_column = any(
+                row[1] == "graph_delta_sha256"
+                for row in self._connection.execute(
+                    "PRAGMA table_info(ingestion_paragraph_checkpoints)"
+                )
+            )
+        delta_column = "graph_delta_sha256" if self._has_graph_delta_column else "NULL"
         rows = self._connection.execute(
-            """
-            SELECT ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256
+            f"""
+            SELECT ingestion_run_id, ordinal, paragraph_node_id, receipt_id, receipt_sha256,
+                   {delta_column}
             FROM ingestion_paragraph_checkpoints
             WHERE ingestion_run_id = ? AND (? IS NULL OR ordinal = ?)
               AND (? IS NULL OR paragraph_node_id = ?)

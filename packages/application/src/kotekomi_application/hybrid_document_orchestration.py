@@ -270,6 +270,7 @@ class IngestionParagraphCheckpoint:
     paragraph_node_id: str
     receipt_id: str
     receipt_sha256: str
+    graph_delta_sha256: str | None = None
 
 
 class HybridDocumentCoverageRecord(BaseModel):

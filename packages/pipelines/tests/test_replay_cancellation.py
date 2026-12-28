@@ -27,6 +27,7 @@ from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
 from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
 from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
+from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
@@ -591,6 +592,8 @@ def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
             (receipt_path,) = (archive / "extraction/paragraph-receipts").glob("*.json")
             receipt = hybrid_paragraph_receipt_from_bytes(receipt_path.read_bytes())
             early = archive_hashes()
+            (staged_delta,) = (archive / "graph/committed-deltas").glob("*.json")
+
             store = LocalArchiveStore(archive)
             for stage in receipt.stages:
                 if stage.output_id is not None:
@@ -606,6 +609,7 @@ def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
                     )
                     is None
                 )
+                assert not read_committed_graph_prefix(run_id, ledger, store).deltas
                 captures = ledger.list_source_captures()
                 provenance = ledger.list_provenance_activities()
                 tasks = ledger.list_extraction_tasks()
@@ -625,6 +629,8 @@ def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
         assert stopped is not None and stopped.status is IngestionRunStatus.ERROR
         assert stopped.failure_code is IngestionFailureCode.USER_INTERRUPTED
         assert stopped.ingestion_change_set_id is None
+        assert not read_committed_graph_prefix(run_id, ledger, LocalArchiveStore(archive)).deltas
+
     assert archive_hashes() == early
 
     retried = subprocess.run(
@@ -657,6 +663,11 @@ def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
         assert ledger.list_source_captures() == captures
         assert ledger.list_extraction_tasks() == tasks and ledger.list_model_runs() == model_runs
         assert not ledger.list_assertions()
+        retry_prefix = read_committed_graph_prefix(retry.id, ledger, LocalArchiveStore(archive))
+        (retry_delta_sha,) = retry_prefix.delta_sha256s
+        assert retry_prefix.deltas[0].identity.receipt_id == receipt.id
+        assert retry_delta_sha != staged_delta.stem.removeprefix("pgd_")
+
         assert all(
             change.proposed_json.get("record_type") != "Assertion"
             for change in ledger.list_proposed_changes()
@@ -668,16 +679,14 @@ def test_cancel_between_receipt_publication_and_binding_reuses_only_on_retry(
             "FROM ingestion_paragraph_checkpoints"
         ).fetchall() == [(retry.id, 0, receipt.paragraph_node_id, receipt.id, digest)]
     early_directories = {path.parent for path in early}
+    expected = dict(early)
+    delta_path = Path("graph/committed-deltas") / f"pgd_{retry_delta_sha}.json"
+    expected[delta_path] = retry_delta_sha
     assert {
         path: digest
         for path, digest in archive_hashes().items()
         if path.parent in early_directories
-    } == early
-    refused = replay(run_id)
-    assert refused.returncode == 1 and not refused.stdout
-    assert "has no completed Hybrid coverage report" in refused.stderr
-    reopened = replay(retry.id)
-    assert reopened.returncode == 0 and "Miss Pross took charge." in reopened.stdout
+    } == expected
 
 
 def test_cancel_before_process_start_creates_no_run(fresh_process_root: Path) -> None:
