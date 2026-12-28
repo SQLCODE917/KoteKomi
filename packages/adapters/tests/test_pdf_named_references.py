@@ -1,0 +1,231 @@
+# pyright: reportPrivateUsage=false
+"""Native authored citation fixture: QPDF and PDFium, not guessed citation text."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from typing import cast
+
+import pytest
+from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
+from kotekomi_application import PdfParseInput
+from kotekomi_domain import Document, DocumentRepresentationBundle
+from kotekomi_domain.models import JsonValue
+
+from .fixtures.pdf.generate_project_fixtures import _pdf_string, _serialize_pdf, _stream
+from .pdf_subprocess import run_pdf_test_in_subprocess
+
+SOURCE_LINES = (
+    ("Council adopted the rule [1].", 720),
+    ("Ordinary count [9] remains.", 665),
+    ("Wrong destination [2].", 610),
+    ("Duplicate entry [3].", 555),
+    ("Repeated marker [4] and [4].", 500),
+    ("Overlaid link [5].", 445),
+)
+BIBLIOGRAPHY_LINES = (
+    ("References", 720),
+    ("1. Published source evidence.", 665),
+    ("2. Wrong-page source.", 610),
+    ("3. First repeated label.", 555),
+    ("3. Second repeated label.", 500),
+    ("4. Marker ambiguity source.", 445),
+    ("5. Overlaid link source.", 390),
+)
+
+
+def _citation_pdf() -> bytes:
+    lines = SOURCE_LINES
+    bibliography = BIBLIOGRAPHY_LINES
+
+    def stream(items: tuple[tuple[str, int], ...]) -> bytes:
+        return _stream(
+            b"\n".join(
+                f"BT /F1 {20 if line == 'References' else 12} Tf 72 {baseline} Td ".encode()
+                + _pdf_string(line)
+                + b" Tj ET"
+                for line, baseline in items
+            )
+        )
+
+    annotations: list[bytes] = []
+    for ordinal, (line, baseline) in enumerate(lines):
+        if ordinal == 1:
+            continue
+        marker = line[line.index("[") : line.index("]") + 1]
+        start = 72 + line.index(marker) * 7.2
+        number = marker[1:-1]
+        rect = f"[{start:.2f} {baseline - 1} {start + len(marker) * 7.2 - 0.15:.2f} {baseline + 8}]"
+        annotation = (
+            f"<< /Type /Annot /Subtype /Link /Rect {rect} "
+            f"/Dest /cite_note-{number} /StructParent {ordinal} >>"
+        ).encode()
+        annotations.append(annotation)
+        if ordinal == 5:
+            annotations.append(annotation)
+    annots = b" ".join(f"{index} 0 R".encode() for index in range(9, 9 + len(annotations)))
+    pages = (
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R /Annots [" + annots + b"] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+    )
+    return _serialize_pdf(
+        (
+            b"<< /Type /Catalog /Pages 2 0 R /Dests 8 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            *pages,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+            stream(lines),
+            stream(bibliography),
+            b"<< /cite_note-1 [4 0 R /XYZ 72 670 0] /cite_note-2 [3 0 R /XYZ 72 615 0] "
+            b"/cite_note-3 [4 0 R /XYZ 72 560 0] /cite_note-4 [4 0 R /XYZ 72 450 0] "
+            b"/cite_note-5 [4 0 R /XYZ 72 395 0] >>",
+            *annotations,
+        )
+    )
+
+
+def test_actual_untyped_pdf_named_citations_are_held() -> None:
+    if run_pdf_test_in_subprocess(__file__, test_actual_untyped_pdf_named_citations_are_held):
+        return
+    raw = _citation_pdf()
+    document = Document(
+        id="doc_native_citation_fixture",
+        source_id="src_native_citation_fixture",
+        content_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    result = DoclingPdfParser(DoclingPdfParserConfig()).parse(
+        PdfParseInput(
+            document,
+            raw,
+            "pdf_policy_v1",
+            "ptf_native_citation_fixture",
+            datetime(2026, 7, 11, tzinfo=UTC),
+        )
+    )
+    assert result.representation_bundle is not None
+    bundle = result.representation_bundle
+    # This deliberately untagged fixture is not recognized as a typed
+    # bibliography by the current layout model. Native evidence alone must
+    # never fabricate the missing source structure.
+    assert not any(ref.kind.value == "citation" for ref in bundle.references)
+    metric = bundle.quality_report.metric_values["pdf_native_named_links"]
+    assert isinstance(metric, dict) and metric["named_link_count"] == 6
+    assert metric["resolved_citation_count"] == 0
+    view = next(v for v in bundle.text_views if v.kind.value == "logical")
+    assert "Ordinary count [9]" in view.text
+
+
+def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> None:
+    """Real native annotations + the fixture's authored canonical source layout."""
+    from kotekomi_adapters import docling_pdf_parser as parser
+    from kotekomi_adapters.pdf_named_references import (
+        capture_pdf_named_links,
+        resolve_pdf_named_references,
+    )
+
+    raw = _citation_pdf()
+    document = Document(
+        id="doc_native_citation_fixture",
+        source_id="src_native_citation_fixture",
+        content_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    parse_input = PdfParseInput(
+        document,
+        raw,
+        "pdf_policy_v1",
+        "ptf_native_citation_fixture",
+        datetime(2026, 7, 11, tzinfo=UTC),
+    )
+
+    def item(page: int, text: str, baseline: int, kind: str) -> parser._LayoutItem:
+        # Exact fixture-authored page, line, and role. The actual captured
+        # PDFium rectangle must still lie wholly inside this source region.
+        region = parser._LayoutRegion(
+            page,
+            612,
+            792,
+            72,
+            792 - baseline - 10,
+            72 + len(text) * (12 if kind == "heading" else 7.2),
+            792 - baseline + 3,
+            0,
+        )
+        return parser._LayoutItem(
+            text, kind, (region,), heading_level=1 if kind == "heading" else None
+        )
+
+    items = tuple(item(1, line, y, "paragraph") for line, y in SOURCE_LINES) + tuple(
+        item(2, line, y, "heading" if line == "References" else "list_item")
+        for line, y in BIBLIOGRAPHY_LINES
+    )
+    geometry = (parser._PageGeometry(1, 612, 792, 0), parser._PageGeometry(2, 612, 792, 0))
+    baseline = parser.build_docling_representation_bundle(
+        parse_input=parse_input,
+        page_geometry=geometry,
+        layout_items=items,
+        parser_version="fixture",
+        config=DoclingPdfParserConfig(),
+    )
+    assert not baseline.references
+    capture = capture_pdf_named_links(raw, "qpdf")
+    assert not capture.unavailable and len(capture.links) == 6 and not capture.held
+    # Independent exact projection against the actual source DTO (no parser rerun).
+    refs, metrics = resolve_pdf_named_references(
+        capture,
+        representation_id=baseline.representation.id,
+        representation_key=baseline.representation.id.removeprefix("rep_"),
+        nodes=baseline.nodes,
+        text_views=baseline.text_views,
+        source_regions=baseline.source_regions,
+        existing_reference_count=0,
+    )
+    assert len(refs) == 1
+    (ref,) = refs
+    native = ref.pdf_native_evidence
+    assert native is not None
+    assert (
+        ref.marker_text == "[1]"
+        and native.source_page_number == 1
+        and native.destination_page_number == 2
+    )
+    assert native.annotation_object == "9 0 R" and native.struct_parent == 0
+    assert native.target_label_text == "1." and native.destination_name == "/cite_note-1"
+    held = metrics["held_named_links"]
+    assert isinstance(held, list)
+    assert [cast(dict[str, JsonValue], x)["reason"] for x in held] == [
+        "destination_page_bibliography_label_not_unique",
+        "destination_page_bibliography_label_not_unique",
+        "marker_source_geometry_not_unique",
+        "duplicate_native_marker_binding",
+        "duplicate_native_marker_binding",
+    ]
+    bundle = parser.build_docling_representation_bundle(
+        parse_input=parse_input,
+        page_geometry=geometry,
+        layout_items=items,
+        parser_version="fixture",
+        config=DoclingPdfParserConfig(),
+        native_named_links=capture,
+    )
+    assert bundle.references == refs and baseline.text_views == bundle.text_views
+    assert baseline.nodes == bundle.nodes and baseline.source_regions == bundle.source_regions
+    assert DocumentRepresentationBundle.model_validate_json(bundle.model_dump_json()) == bundle
+    for field, value in (
+        ("source_sha256", "f" * 64),
+        ("destination_page_number", 1),
+        ("destination_name", "/cite_note-2"),
+        (
+            "marker_region_id",
+            next(n.source_region_ids[0] for n in baseline.nodes if n.id == ref.target_node_id),
+        ),
+        ("native_rectangle", [1.0, 1.0, 3.0, 3.0]),
+        ("target_label_text", "2."),
+    ):
+        payload = bundle.model_dump(mode="json")
+        payload["references"][0]["pdf_native_evidence"][field] = value
+        with pytest.raises(ValueError, match="PDF native citation"):
+            DocumentRepresentationBundle.model_validate_json(json.dumps(payload))

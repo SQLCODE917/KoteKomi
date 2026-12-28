@@ -80,6 +80,12 @@ from kotekomi_domain import (
     canonical_representation_digest,
 )
 
+from kotekomi_adapters.pdf_named_references import (
+    NativeNamedLinkCapture,
+    capture_pdf_named_links,
+    resolve_pdf_named_references,
+)
+
 HASH_ID_LENGTH = 24
 # pdfinfo -box rounds to hundredths of a point. Allow half one display unit.
 PAGE_GEOMETRY_TOLERANCE_POINTS = 0.005
@@ -552,6 +558,14 @@ class DoclingPdfParser(PdfDocumentParser):
             table_fragments=table_fragments,
             reference_table_groups=reference_table_groups,
             tagged_scope_pages=tagged_scope_pages,
+            native_named_links=(
+                capture_pdf_named_links(
+                    prepared.working_bytes,
+                    _configured_qpdf_executable(self._config.qpdf_executable),
+                )
+                if prepared.transformation is None and not source_encrypted
+                else None
+            ),
         )
         if prepared.warning == "source_repaired_with_versioned_transformation":
             bundle = _mark_repaired_bundle_degraded(bundle)
@@ -1143,6 +1157,10 @@ def _parser_configuration(
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
         "layout_contract_version": "canonical_pdf_layout_v18",
+        "native_named_citation_contract": {
+            "version": "pdf_named_citation_v1",
+            "pdfium_version": version("pypdfium2"),
+        },
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",
         "docling_execution": {
             "accelerator_device": "cpu",
@@ -3104,6 +3122,7 @@ def build_docling_representation_bundle(
     tagged_scope_pages: tuple[
         tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
     ] = (),
+    native_named_links: NativeNamedLinkCapture | None = None,
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -3180,6 +3199,21 @@ def build_docling_representation_bundle(
         reference_table_groups, layout_items, nodes[1:], representation_id, representation_key
     )
     source_regions = (*source_regions, *table_source_regions, *reference_regions)
+    native_link_metrics = None
+    if native_named_links is not None:
+        if native_named_links.source_sha256 != input_digest:
+            raise ValueError("Native PDF link evidence belongs to a different source.")
+        native_references, native_link_metrics = resolve_pdf_named_references(
+            native_named_links,
+            representation_id=representation_id,
+            representation_key=representation_key,
+            nodes=nodes,
+            text_views=(logical_view, display_view),
+            source_regions=source_regions,
+            existing_reference_count=len(references),
+        )
+        references = (*references, *native_references)
+
     contains_edges = tuple(
         DocumentEdge(
             id=f"deg_{representation_key}_contains_{node.order_index:04d}",
@@ -3229,6 +3263,18 @@ def build_docling_representation_bundle(
         table_fragments=canonical_fragments,
         unavailable_table_grids=unavailable_grids,
     )
+    if native_link_metrics is not None and (
+        native_named_links is not None
+        and (native_named_links.links or native_named_links.held or native_named_links.unavailable)
+    ):
+        quality_report = quality_report.model_copy(
+            update={
+                "metric_values": {
+                    **quality_report.metric_values,
+                    "pdf_native_named_links": native_link_metrics,
+                }
+            }
+        )
     template = DocumentRepresentation(
         id=representation_id,
         document_id=parse_input.document.id,
