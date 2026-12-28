@@ -25,7 +25,6 @@ from kotekomi_application.extraction_stage_trace import (
     build_extraction_stage_trace,
 )
 from kotekomi_application.hybrid_document_references import (
-    NAMED_SOURCE_CONTEXT_PROMPT_ID,
     NAMED_SOURCE_CONTEXT_TASK_TYPE,
     HybridReferencePreview,
     NamedSourceContextDecision,
@@ -36,6 +35,8 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_sha256,
     named_source_context_task_input,
     named_source_judgment_targets,
+    named_source_prompt_id,
+    reference_trace_key,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     PreviewStore,
@@ -245,7 +246,10 @@ def run_hybrid_reference_preview(
         named_source_context=named_source_context,
     )
     if named_source_context is not None:
-        targets = named_source_judgment_targets(named_source_context, preview.reference_decisions)
+        targets, overflow = named_source_judgment_targets(
+            named_source_context, preview.reference_decisions
+        )
+        prompt_id = named_source_prompt_id(named_source_context.policy_id)
         if targets:
             if (
                 not isinstance(challenger, _BoundedReferenceChallenger)
@@ -259,11 +263,11 @@ def run_hybrid_reference_preview(
                 parent.context_manifest_id,
                 bundle,
                 command.model_profile,
-                prompt_id=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                prompt_id=prompt_id,
                 prompt_bytes=named_source_prompt_bytes,
                 schema_id=schema.schema_id,
                 schema_bytes=schema.canonical_schema_bytes,
-                renderer_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                renderer_version=prompt_id,
                 ledger=cast(HybridReferenceLedger, ledger),
                 tokenizer=challenger.runtime,
             )
@@ -275,14 +279,16 @@ def run_hybrid_reference_preview(
                     for entry in target.candidates
                     if entry.mention_id == target.selected_prior_mention_id
                 )
-                local_input = named_source_context_task_input(target, prior)
+                local_input = named_source_context_task_input(
+                    target, prior, policy_id=named_source_context.policy_id, bundle=bundle
+                )
                 outcome, rendered = challenger.run_bounded_reference_task(
                     manifest=manifest,
                     prompt_bytes=named_source_prompt_bytes,
                     schema=schema,
                     task_input=local_input,
                     task_type=NAMED_SOURCE_CONTEXT_TASK_TYPE,
-                    validator_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                    validator_version=prompt_id,
                     input_candidate_ids=(target.mention_id, prior.mention_id),
                     registry=registry,
                 )
@@ -295,7 +301,7 @@ def run_hybrid_reference_preview(
                     + hashlib.sha256((target.mention_id + run.id).encode()).hexdigest()[:24],
                     ordinal=0,
                     stage_id=NAMED_SOURCE_CONTEXT_TASK_TYPE,
-                    stage_version=NAMED_SOURCE_CONTEXT_PROMPT_ID,
+                    stage_version=prompt_id,
                     producer_id=challenger.runtime.configured_identity.name,
                     source_segment_id=target.source_segment_id,
                     source_text_sha256=target.source_text_sha256,
@@ -331,9 +337,13 @@ def run_hybrid_reference_preview(
             data.update(
                 {
                     "named_source_decisions": [d.model_dump(mode="json") for d in decisions],
-                    "traces": [t.model_dump(mode="json") for t in traces],
+                    "traces": [
+                        t.model_dump(mode="json") for t in sorted(traces, key=reference_trace_key)
+                    ],
                 }
             )
+            if overflow:
+                data["named_source_overflow_mention_ids"] = list(overflow)
             preview = build_hybrid_reference_preview_record(**data)
     payload = canonical_hybrid_reference_preview_bytes(preview)
     digest = hybrid_reference_preview_sha256(preview)

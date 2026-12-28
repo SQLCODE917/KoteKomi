@@ -75,6 +75,18 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for statement in ingest_branches[0].body
         for node in ast.walk(statement)
     ), "Follow ingest dispatch to its real run_ingestion_workflow call."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_ingestion_workflow"
+        and any(
+            kw.arg == "named_source_context_requested"
+            and ast.unparse(kw.value) == "args.named_source_context"
+            for kw in node.keywords
+        )
+        for statement in ingest_branches[0].body
+        for node in ast.walk(statement)
+    ), "Follow the qualification flag through the actual ingest dispatch."
 
     path = (
         "run_ingestion_workflow",
@@ -137,6 +149,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_hybrid_reference_preview", "run_bounded_reference_task")
     calls("run_hybrid_reference_preview", "named_source_judgment_targets")
     calls("verify_named_source_decisions", "named_source_judgment_targets")
+    calls("run_hybrid_reference_preview", "named_source_context_task_input")
+    calls("verify_named_source_decisions", "named_source_context_task_input")
     calls("validate_hybrid_paragraph_receipt", "verify_named_source_decisions")
     assert len(named_owners) == 1, "Named source context must have one discoverable fold owner."
     named_fold, named_packet = named_owners[0]

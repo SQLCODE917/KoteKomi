@@ -183,6 +183,12 @@ position, authority and any qualified HP-10 organizational role proof.
 Only a selected `SPECIFIC_ENTITY` person with a longer earlier name match
 and one admitted prior identity with qualified role evidence is eligible for
 the bounded same-referent judgment. Spelling alone is not a binding.
+The bounded scheduler orders eligible target occurrences by exact source
+start/end and MentionID after existing HP-2 reference decisions. It invokes
+at most four judgments per paragraph and records later eligible targets as
+explicit dispatch overflow while retaining their original candidate evidence.
+The versioned judgment input visibly separates verbatim source text before,
+at and after the selected occurrence in its exact SourceSegment.
 Ambiguous, incompatible, overflowing or unsupported candidates remain held
 without another model call; a reviewed prior occurrence can be carried as
 evidence but is not by itself approval of the new occurrence. Earlier exact

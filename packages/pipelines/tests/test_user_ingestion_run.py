@@ -1610,6 +1610,74 @@ def test_user_ingest_persists_a_completed_model_run_after_clock_rollback(
     assert raw_path.read_bytes() == response.raw_output
 
 
+def test_cli_named_source_context_qualification_pins_work_and_reuses_retry(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        ValidatedHybridParagraphReceipt,
+        load_hybrid_pipeline_policy_manifest,
+        named_source_policy,
+    )
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+
+    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    ledger_path = state / "kotekomi.db"
+    command = ["--config", str(config), "ingest", str(PDF_FIXTURE_PATH), "--url", PDF_SOURCE_URL]
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (initial,) = ledger.list_ingestion_runs()
+        original = load_committed_paragraph_receipts(initial.id, ledger, archive)
+        baseline_models = len(ledger.list_model_runs())
+        original_bytes = tuple(
+            archive.read_hybrid_paragraph_receipt(v.receipt.id) for v in original
+        )
+        assert (
+            named_source_policy(
+                load_hybrid_pipeline_policy_manifest(
+                    original[0].receipt.policy_manifest_id, archive
+                )
+            )
+            is None
+        )
+
+    runs: list[tuple[ValidatedHybridParagraphReceipt, ...]] = []
+    counts: list[int] = []
+    for flags in (["--named-source-context"], ["--named-source-context"], []):
+        assert main([*command, *flags]) == 0
+        output = capsys.readouterr()
+        assert not output.err
+        run_id = output.out.splitlines()[0].removeprefix("Ingestion run: ")
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            runs.append(load_committed_paragraph_receipts(run_id, ledger, archive))
+            counts.append(len(ledger.list_model_runs()))
+    first, retry, off = runs
+    assert counts[0] > baseline_models and counts[1] == counts[2] == counts[0]
+    assert len(first) == len(retry) == len(off) == len(original)
+    assert [v.receipt for v in first] == [v.receipt for v in retry]
+    assert [v.receipt for v in original] == [v.receipt for v in off]
+    assert all(
+        v.receipt.input_fingerprint != old.receipt.input_fingerprint
+        for old, v in zip(original, first, strict=True)
+    )
+    assert (
+        named_source_policy(
+            load_hybrid_pipeline_policy_manifest(first[0].receipt.policy_manifest_id, archive)
+        )
+        == "named_source_context_v2"
+    )
+    assert (
+        tuple(archive.read_hybrid_paragraph_receipt(v.receipt.id) for v in original)
+        == original_bytes
+    )
+    with pytest.raises(SystemExit) as help_exit:
+        main(["ingest", "--help"])
+    assert help_exit.value.code == 0
+    assert "--named-source-context" in capsys.readouterr().out
+
+
 def test_user_ingestion_selects_contextual_receipts_without_changing_static_work(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
