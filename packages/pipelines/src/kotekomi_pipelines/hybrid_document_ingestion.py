@@ -25,6 +25,7 @@ from kotekomi_adapters.gliner_organization_mention_proposer import (
     GLINER_PACKAGE_VERSION,
     GLINER_THRESHOLD,
 )
+from kotekomi_adapters.hanlp_predicate_arguments import HanlpPredicateArgumentAdapter
 from kotekomi_adapters.model_resources import (
     fcoref_expected_resource_identity,
     fcoref_model_path,
@@ -188,7 +189,12 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationAnalyzer,
     NominalizationCandidate,
 )
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_RESOURCE_PIN,
+    PredicateArgumentProposer,
+    PredicateArgumentReceipt,
+    PredicateArgumentUnavailable,
+)
 from kotekomi_application.semantic_proposition import (
     NaturalLanguageInferenceExecution,
     NaturalLanguageInferenceInput,
@@ -442,6 +448,7 @@ class _RuntimeResources:
         self._refined: RefinedEntityLinkingAdapter | None = None
         self._linguistic_analyzer: LinguisticAnalyzer | None = None
         self._nominalization_analyzer: NominalizationAnalyzer | None = None
+        self._predicate_arguments: HanlpPredicateArgumentAdapter | None = None
 
     @property
     def proposer(self) -> MentionProposer:
@@ -529,7 +536,20 @@ class _RuntimeResources:
                 )
         return self._nominalization_analyzer
 
+    @property
+    def predicate_arguments(self) -> PredicateArgumentProposer | None:
+        if self._config.hanlp is not None and self._predicate_arguments is None:
+            try:
+                self._predicate_arguments = HanlpPredicateArgumentAdapter(self._config.hanlp)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise PredicateArgumentUnavailable(
+                    "Configured specialist is unavailable."
+                ) from error
+        return self._predicate_arguments
+
     def close(self) -> None:
+        if self._predicate_arguments is not None:
+            self._predicate_arguments.close()
         if self._refined is not None:
             self._refined.close()
         if self._fcoref is not None:
@@ -962,6 +982,7 @@ def run_hybrid_paragraph_composition(
             presentation_prompt_bytes=prompts["hybrid_event_presentation_v1.md"],
             support_prompt_bytes=prompts["hybrid_semantic_support_v1.md"],
             nli_runtime=resources.nli,
+            predicate_argument_proposer=resources.predicate_arguments,
         )
     publish_hybrid_event_semantics_preview(hp6, archive)
     emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
@@ -1131,6 +1152,14 @@ def _policy_input(
             ),
         )
     )
+    if config.hanlp is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="model_resource",
+                identity=PREDICATE_ARGUMENT_RESOURCE_PIN,
+                sha256=config.hanlp.model_fingerprint,
+            )
+        )
     for policy_id in (
         EVENT_SINGLE_TARGET_CONTEXT_VERSION,
         MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,

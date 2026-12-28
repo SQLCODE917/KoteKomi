@@ -89,6 +89,34 @@ Normal QANom analysis uses its managed classifier and lexical files with local-o
 
 Do not add runtime model downloads to an Adapter or Pipeline.
 
+### Optional predicate and argument specialist
+
+Ordinary ingestion may use an already installed HanLP 2.1.9 English ModernBERT
+SRL checkpoint through its isolated Python environment. Set the following local
+configuration explicitly; absence of the table disables the specialist.
+
+```toml
+[hanlp]
+python_executable = "/path/to/isolated/python"
+model_directory = "/path/to/local/hanlp-checkpoint"
+hf_home = "/path/to/isolated/transformer-cache"
+device = "cpu" # or cuda:0 on a suitable local GPU
+timeout_seconds = 120
+```
+
+The configured worker must have the pinned HanLP, torch and transformers versions.
+No runtime download, fallback or global installation occurs. The six required
+managed resources retain their existing installation/status workflow; this optional
+resource is validated by its explicit configuration and worker handshake.
+The document policy manifest pins its model, tokenizer, runtime, worker and device
+identity, and the HP-6 Archive contains a versioned candidate receipt for every
+retained HP-4 sentence window. Candidate intervals, including held frames, do not
+constitute qualified Assertions. A missing or malformed configured worker reports
+an automatic-extraction failure rather than silently reusing a specialist-off
+Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.
+
+
+
 The [Model Resource readiness TDD](../2026-09-04-specialized-model-resource-readiness.md)
 defines the complete contract.
 

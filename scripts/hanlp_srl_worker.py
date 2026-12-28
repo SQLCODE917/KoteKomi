@@ -51,8 +51,25 @@ def process_request(request: dict[str, Any]) -> dict[str, object]:
         raise ValueError("Expected nonempty windows of Source tokens.")
     identity = (str(model_path), str(cache), device, fingerprint)
     if _model is None:
-        _verify_resources(model_path, request["resource_manifest"]["model"])
-        _verify_resources(cache, request["resource_manifest"]["cache"])
+        manifest = request["resource_manifest"]
+        _verify_resources(model_path, manifest["model"])
+        _verify_resources(cache, manifest["cache"])
+        worker = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        expected = hashlib.sha256(
+            json.dumps(
+                {
+                    "resources": manifest,
+                    "hanlp": "2.1.9",
+                    "torch": "2.13.0+cu130",
+                    "transformers": "5.8.1",
+                    "device": device,
+                    "worker": worker,
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        if expected != fingerprint:
+            raise ValueError("HanLP resource manifest does not match the pinned model fingerprint.")
         os.environ.update(
             HF_HOME=str(cache),
             HF_HUB_CACHE=str(cache / "hub"),

@@ -157,7 +157,10 @@ def _run_plain_live(root: Path) -> int:
 
 
 def _run_worker(
-    root: Path, monkeypatch: pytest.MonkeyPatch, *, run_id: str = "igr_isc01_worker"
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_id: str = "igr_isc01_worker",
 ) -> _RecordingConnection:
     state = root / "state"
     # Session setup belongs to the spawned worker; in-process it is a no-op shim.
@@ -715,3 +718,231 @@ def test_composition_inspection_reopens_a_failed_run_without_writes(
         (event_id, (paragraph,), "missing") for event_id, paragraph in expected
     }
     assert _state_snapshot(worker) == before
+
+
+def test_specialist_policy_pins_ordinary_paragraph_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from kotekomi_adapters import LocalArchiveStore
+    from kotekomi_adapters.hanlp_predicate_arguments import HanlpConfig
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridStageId,
+        hybrid_paragraph_receipt_from_bytes,
+        hybrid_pipeline_policy_manifest_from_bytes,
+    )
+    from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+    from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+    from kotekomi_application.ingestion_execution import AssignedIngestionRunIdFactory
+    from kotekomi_application.linguistic_analysis import (
+        LinguisticAnalysis,
+        LinguisticAnalysisInput,
+        LinguisticToken,
+        UniversalPartOfSpeech,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PREDICATE_ARGUMENT_RESOURCE_PIN,
+        PREDICATE_ARGUMENT_STAGE,
+        PredicateArgumentOutput,
+        PredicateArgumentUnavailable,
+        PredicateRoleInterval,
+        validate_predicate_argument_policy,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import VERB
+
+    class FullCoverageAnalyzer(_ChosenAnalyzer):
+        """Fixture annotation includes all nonspace Source characters."""
+
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            base = super().analyze(request)
+            source = request.source_text
+            covered = {i for token in base.tokens for i in range(token.start, token.end)}
+            root = next((t.token_id for t in base.tokens if t.head_token_id is None), None)
+            extra: list[LinguisticToken] = []
+            for index, character in enumerate(source):
+                if index in covered or character.isspace():
+                    continue
+                token_id = f"t{len(base.tokens) + len(extra) + 1}"
+                extra.append(
+                    LinguisticToken(
+                        token_id=token_id,
+                        sentence_id="s1",
+                        text=character,
+                        start=index,
+                        end=index + 1,
+                        lemma=character,
+                        part_of_speech=UniversalPartOfSpeech.PUNCTUATION,
+                        dependency_relation="punct" if root else "root",
+                        head_token_id=root,
+                    )
+                )
+                root = root or token_id
+            tokens = sorted((*base.tokens, *extra), key=lambda t: t.start)
+            ids = {t.token_id: f"t{index}" for index, t in enumerate(tokens, 1)}
+            return replace(
+                base,
+                tokens=tuple(
+                    replace(
+                        t,
+                        token_id=ids[t.token_id],
+                        head_token_id=ids[t.head_token_id] if t.head_token_id else None,
+                    )
+                    for t in tokens
+                ),
+            )
+
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=FullCoverageAnalyzer())
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    model, cache = tmp_path / "model", tmp_path / "hf"
+    model.mkdir()
+    cache.mkdir()
+    for item in ("model.pt", "config.json", "srl_vocabs.json"):
+        (model / item).write_bytes(b"fixture")
+    (cache / "tokenizer.json").write_bytes(b"fixture")
+
+    class Specialist:
+        batches = 0
+        fail = False
+
+        def __init__(self, config: HanlpConfig) -> None:
+            self.model_fingerprint = config.model_fingerprint
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            Specialist.batches += 1
+            if Specialist.fail:
+                raise PredicateArgumentUnavailable("fixture worker unavailable")
+            return tuple(
+                PredicateArgumentOutput(
+                    token_echo=window,
+                    frames=(
+                        (
+                            PredicateRoleInterval(
+                                label="PRED", start=window.index(VERB), end=window.index(VERB) + 1
+                            ),
+                        ),
+                    )
+                    if VERB in window
+                    else (),
+                )
+                for window in windows
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(hybrid_document_ingestion, "HanlpPredicateArgumentAdapter", Specialist)
+
+    def config_on() -> Path:
+        path = write_fixture_ingestion_config(tmp_path)
+        with path.open("a") as stream:
+            stream.write(
+                "[hanlp]\n"
+                f'python_executable = "{(tmp_path / "python").as_posix()}"\n'
+                f'model_directory = "{model.as_posix()}"\n'
+                f'hf_home = "{cache.as_posix()}"\n'
+            )
+        return path
+
+    def saved(run_id: str) -> tuple[tuple[str, str | None, int], ...]:
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            checkpoints = ledger.list_ingestion_paragraph_checkpoints(run_id)
+            assert checkpoints
+            rows: list[tuple[str, str | None, int]] = []
+            for checkpoint in checkpoints:
+                receipt = hybrid_paragraph_receipt_from_bytes(
+                    archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+                )
+                manifest = hybrid_pipeline_policy_manifest_from_bytes(
+                    archive.read_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id)
+                )
+                pin = next(
+                    (
+                        p.sha256
+                        for p in manifest.pins
+                        if p.identity == PREDICATE_ARGUMENT_RESOURCE_PIN
+                    ),
+                    None,
+                )
+                outputs = {
+                    stage.stage_id: stage.output_id
+                    for stage in receipt.stages
+                    if stage.output_id is not None
+                }
+                if (
+                    HybridStageId.HP4_EVENT_TRIGGERS not in outputs
+                    or HybridStageId.HP6_EVENT_SEMANTICS not in outputs
+                ):
+                    rows.append((receipt.id, pin, 0))
+                    continue
+                _, parent = archive.read_hybrid_event_trigger_preview(
+                    outputs[HybridStageId.HP4_EVENT_TRIGGERS]
+                )
+                _, hp6 = archive.read_hybrid_event_semantics_preview(
+                    outputs[HybridStageId.HP6_EVENT_SEMANTICS]
+                )
+                assert isinstance(parent, HybridEventTriggerPreview)
+                assert isinstance(hp6, HybridEventSemanticsPreview)
+                traces = tuple(t for t in hp6.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
+                validate_predicate_argument_policy(parent, hp6.traces, pin)
+                if traces and pin:
+                    with pytest.raises(ValueError, match="fingerprint|coverage"):
+                        validate_predicate_argument_policy(parent, hp6.traces, "f" * 64)
+                    with pytest.raises(ValueError, match="fingerprint|coverage"):
+                        validate_predicate_argument_policy(parent, (), pin)
+                    with pytest.raises(ValueError, match="unconfigured"):
+                        validate_predicate_argument_policy(parent, hp6.traces, None)
+                rows.append((receipt.id, pin, len(traces)))
+            return tuple(rows)
+
+    def ordinary(run_id: str, config: Path) -> None:
+        output, errors = io.StringIO(), io.StringIO()
+        result = ingestion_workflow.run_user_ingestion(
+            config_path=config,
+            source_file_path=PDF_FIXTURE,
+            source_url=SOURCE_URL,
+            stdout=output,
+            stderr=errors,
+            ingestion_run_id_factory=AssignedIngestionRunIdFactory(run_id),
+        )
+        assert result.code == 0, errors.getvalue()
+        assert not errors.getvalue(), errors.getvalue()
+
+    ordinary("igr_specialist_off", write_fixture_ingestion_config(tmp_path))
+    original = saved("igr_specialist_off")
+    assert all(pin is None and count == 0 for _, pin, count in original)
+    assert Specialist.batches == 0
+    ordinary("igr_specialist_on", config_on())
+    current = saved("igr_specialist_on")
+    assert all(pin for _, pin, _ in current) and sum(count for _, _, count in current) > 0
+    assert {key for key, _, _ in current}.isdisjoint(key for key, _, _ in original)
+    sent = Specialist.batches
+    ordinary("igr_specialist_repeat", config_on())
+    assert Specialist.batches == sent and saved("igr_specialist_repeat") == current
+    (model / "model.pt").write_bytes(b"changed fixture")
+    ordinary("igr_specialist_changed", config_on())
+    assert Specialist.batches > sent
+    newer = saved("igr_specialist_changed")
+    assert {key for key, _, _ in newer}.isdisjoint(key for key, _, _ in current)
+    assert saved("igr_specialist_on") == current and saved("igr_specialist_off") == original
+
+    # A genuinely changed configured resource cannot silently reuse the earlier plan.
+    (model / "model.pt").write_bytes(b"unavailable fixture")
+    Specialist.fail = True
+    output, errors = io.StringIO(), io.StringIO()
+    result = ingestion_workflow.run_user_ingestion(
+        config_path=config_on(),
+        source_file_path=PDF_FIXTURE,
+        source_url=SOURCE_URL,
+        stdout=output,
+        stderr=errors,
+        ingestion_run_id_factory=AssignedIngestionRunIdFactory("igr_specialist_failed"),
+    )
+    assert result.code != 0
+    assert "Configured predicate-argument specialist could not complete." in errors.getvalue()
+    assert saved("igr_specialist_changed") == newer

@@ -47,6 +47,7 @@ from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
 )
+from kotekomi_application.predicate_argument_receipt import PredicateArgumentUnavailable
 from kotekomi_domain import (
     IngestionFailureCode,
     IngestionFailureStage,
@@ -448,8 +449,16 @@ def run_user_ingestion(
             model_run_id_factory=Uuid4ModelRunIdFactory(),
         )
         captured = extraction.closure.ingestion_run
-    except (ModelRuntimeError, OSError, sqlite3.Error, ValueError) as error:
+    except (
+        ModelRuntimeError,
+        PredicateArgumentUnavailable,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+    ) as error:
         diagnostic = error.safe_failure_message if isinstance(error, ModelRuntimeError) else None
+        if isinstance(error, PredicateArgumentUnavailable):
+            diagnostic = "Configured predicate-argument specialist could not complete."
         return _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,

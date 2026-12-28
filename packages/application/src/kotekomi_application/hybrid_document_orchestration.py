@@ -49,6 +49,8 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
+from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
@@ -71,6 +73,10 @@ from kotekomi_application.ingestion_runs import (
     complete_ingestion_run_as_captured,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_RESOURCE_PIN,
+    validate_predicate_argument_policy,
+)
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -674,6 +680,18 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
+    hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
+        fingerprint = next(
+            (
+                pin.sha256
+                for pin in manifest.pins
+                if pin.kind == "model_resource" and pin.identity == PREDICATE_ARGUMENT_RESOURCE_PIN
+            ),
+            None,
+        )
+        validate_predicate_argument_policy(hp4, hp6.traces, fingerprint)
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
     replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):

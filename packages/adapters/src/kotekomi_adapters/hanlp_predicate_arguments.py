@@ -49,7 +49,13 @@ class HanlpConfig:
     device: Literal["cpu", "cuda:0"] = "cpu"
     timeout_seconds: float = 120.0
     model_fingerprint: str = field(init=False)
-    resource_manifest: dict[str, dict[str, str]] = field(init=False, repr=False)
+    _resource_manifest: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = field(
+        init=False, repr=False
+    )
+
+    @property
+    def resource_manifest(self) -> dict[str, dict[str, str]]:
+        return {key: dict(entries) for key, entries in self._resource_manifest}
 
     def __post_init__(self) -> None:
         if not self.python_executable.is_absolute():
@@ -63,7 +69,11 @@ class HanlpConfig:
                 "HanLP requires the complete local SRL checkpoint and tokenizer cache."
             )
         manifest = {"model": model, "cache": cache}
-        object.__setattr__(self, "resource_manifest", manifest)
+        object.__setattr__(
+            self,
+            "_resource_manifest",
+            tuple((key, tuple(sorted(entries.items()))) for key, entries in manifest.items()),
+        )
         fingerprint = {
             "resources": manifest,
             "hanlp": HANLP_PACKAGE_VERSION,

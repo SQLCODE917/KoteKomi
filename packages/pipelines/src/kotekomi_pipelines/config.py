@@ -8,8 +8,9 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+from kotekomi_adapters.hanlp_predicate_arguments import HanlpConfig
 from kotekomi_adapters.llama_server_model_runtime import LlamaServerNativeConfig
 from kotekomi_adapters.openai_model_runtime import OPENAI_ENDPOINT, OPENAI_MODEL
 from kotekomi_application import BuildIdentity, EmbeddingProfile
@@ -66,6 +67,7 @@ class PipelineConfig:
     model_resource_root: Path = field(
         default_factory=lambda: (default_user_data_path() / "model-resources").resolve()
     )
+    hanlp: HanlpConfig | None = None
     entity_linking: EntityLinkingConfig = field(
         default_factory=lambda: EntityLinkingConfig(
             adapter="refined",
@@ -459,6 +461,37 @@ def _pipeline_config(
         ),
         model_resource_root=_model_resource_root(raw_config, config_base),
         entity_linking=_entity_linking_config(raw_config, config_base),
+        hanlp=_hanlp_config(raw_config, config_base),
+    )
+
+
+def _hanlp_config(raw_config: dict[str, object], config_base: Path) -> HanlpConfig | None:
+    """Explicitly select the already installed local specialist; absent means off."""
+    value = raw_config.get("hanlp")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TypeError("Config hanlp must be a table.")
+    fields = cast(dict[str, object], value)
+    required = {"python_executable", "model_directory", "hf_home"}
+    if required - fields.keys() or fields.keys() - required - {"device", "timeout_seconds"}:
+        raise ValueError("HanLP config requires local Python, model_directory and hf_home.")
+    device = fields.get("device", "cpu")
+    if device != "cpu" and device != "cuda:0":
+        raise ValueError("HanLP device must be cpu or cuda:0.")
+
+    def path(key: str) -> Path:
+        configured = Path(_string_value(fields, key)).expanduser()
+        return configured if configured.is_absolute() else config_base / configured
+
+    return HanlpConfig(
+        python_executable=path("python_executable"),
+        model_directory=path("model_directory"),
+        hf_home=path("hf_home"),
+        device=cast(Literal["cpu", "cuda:0"], device),
+        timeout_seconds=_positive_float(fields, "timeout_seconds")
+        if "timeout_seconds" in fields
+        else 120.0,
     )
 
 

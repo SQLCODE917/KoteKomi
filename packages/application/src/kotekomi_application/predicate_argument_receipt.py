@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Annotated, Literal, Protocol, cast
 
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field
 
 from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticToken,
     event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.extraction_stage_trace import (
@@ -23,14 +25,16 @@ from kotekomi_application.extraction_stage_trace import (
 )
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
+    HybridEventTriggerStatus,
     hybrid_event_trigger_preview_sha256,
 )
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.source_token_windows import source_token_windows
+from kotekomi_application.source_token_windows import SourceTokenWindow, source_token_windows
 
 _SHA256 = r"^[a-f0-9]{64}$"
 PREDICATE_ARGUMENT_STAGE = "predicate_argument_candidates"
 PREDICATE_ARGUMENT_VERSION = "predicate_argument_receipt_v1"
+PREDICATE_ARGUMENT_RESOURCE_PIN = "predicate_argument_specialist_v1"
 
 
 class PredicateRoleInterval(BaseModel):
@@ -125,7 +129,17 @@ def build_predicate_argument_receipt(
     )
     if len(windows) != 1:
         raise ValueError("Predicate argument receipt requires one exact sentence window.")
-    aligned = windows[0].bind_echo(output.token_echo)
+    return _project_receipt(parent, trace, windows[0], model_fingerprint, output)
+
+
+def _project_receipt(
+    parent: HybridEventTriggerPreview,
+    trace: ExtractionStageTrace,
+    window: SourceTokenWindow,
+    model_fingerprint: str,
+    output: PredicateArgumentOutput,
+) -> PredicateArgumentReceipt:
+    aligned = window.bind_echo(output.token_echo)
     frames: list[PredicateArgumentFrame] = []
     for frame in output.frames:
         roles: list[PredicateArgumentRole] = []
@@ -157,14 +171,98 @@ def build_predicate_argument_receipt(
         parent_preview_id=parent.id,
         parent_preview_sha256=hybrid_event_trigger_preview_sha256(parent),
         linguistic_trace_id=trace.id,
-        source_segment_id=source_segment_id,
-        source_text_sha256=linguistic.source_text_sha256,
-        sentence_id=sentence_id,
+        source_segment_id=trace.source_segment_id,
+        source_text_sha256=window.source_text_sha256,
+        sentence_id=window.tokens[0].sentence_id,
         model_fingerprint=model_fingerprint,
         raw_result=output,
         raw_result_sha256=hashlib.sha256(output.model_dump_json().encode()).hexdigest(),
         frames=tuple(frames),
     )
+
+
+def propose_predicate_argument_receipts(
+    parent: HybridEventTriggerPreview,
+    sources: Mapping[str, str],
+    proposer: PredicateArgumentProposer,
+) -> tuple[PredicateArgumentReceipt, ...]:
+    """One provider batch for the retained HP-4 windows; no re-tokenization."""
+    windows: list[tuple[ExtractionStageTrace, SourceTokenWindow]] = []
+    for trace in parent.traces:
+        if (
+            trace.stage_id != "linguistic_analysis"
+            or trace.status is not ExtractionStageStatus.COMPLETED
+        ):
+            continue
+        if trace.source_segment_id not in sources:
+            raise ValueError("Predicate argument linguistic trace references foreign Source.")
+        text = sources[trace.source_segment_id]
+        linguistic = event_entity_linguistic_evidence_from_trace(trace, source_text=text)
+        windows.extend((trace, window) for window in source_token_windows(text, linguistic.tokens))
+    if not windows:
+        return ()
+    if len(
+        {(trace.source_segment_id, window.tokens[0].sentence_id) for trace, window in windows}
+    ) != len(windows):
+        raise ValueError("Predicate argument batch repeats Source sentence windows.")
+    outputs = proposer.propose(tuple(window.token_texts for _, window in windows))
+    if len(outputs) != len(windows):
+        raise PredicateArgumentUnavailable(
+            "Predicate argument batch returned incomplete window coverage."
+        )
+    return tuple(
+        _project_receipt(parent, trace, window, proposer.model_fingerprint, output)
+        for (trace, window), output in zip(windows, outputs, strict=True)
+    )
+
+
+def validate_predicate_argument_policy(
+    parent: HybridEventTriggerPreview,
+    traces: tuple[ExtractionStageTrace, ...],
+    expected_fingerprint: str | None,
+) -> None:
+    """Bind ordinary cold receipt coverage to the actual specialist policy pin.
+
+    Exact Source/role replay remains in replay_predicate_argument_trace. Here
+    the retained HP-4 sentence membership detects omitted, foreign, or stale
+    specialist receipts before a Paragraph Receipt is reused.
+    """
+    receipts = tuple(
+        PredicateArgumentReceipt.model_validate_json(json.dumps(t.output.get("receipt")))
+        for t in traces
+        if t.stage_id == PREDICATE_ARGUMENT_STAGE
+    )
+    if expected_fingerprint is None:
+        if receipts:
+            raise ValueError("Ordinary Paragraph Receipt has unconfigured specialist evidence.")
+        return
+    expected: set[tuple[str, str]] = set()
+    if parent.terminal_status is not HybridEventTriggerStatus.BLOCKED:
+        for trace in parent.traces:
+            if (
+                trace.stage_id != "linguistic_analysis"
+                or trace.status is not ExtractionStageStatus.COMPLETED
+            ):
+                continue
+            tokens = trace.output.get("tokens")
+            if not isinstance(tokens, list):
+                raise ValueError("Predicate argument policy requires a retained token list.")
+            expected.update(
+                (
+                    trace.source_segment_id,
+                    EventEntityLinguisticToken.model_validate(item).sentence_id,
+                )
+                for item in tokens
+            )
+    actual = {(r.source_segment_id, r.sentence_id) for r in receipts}
+    if (
+        actual != expected
+        or len(actual) != len(receipts)
+        or any(r.model_fingerprint != expected_fingerprint for r in receipts)
+    ):
+        raise ValueError(
+            "Paragraph Receipt specialist fingerprint or Source window coverage is stale."
+        )
 
 
 def predicate_argument_trace(

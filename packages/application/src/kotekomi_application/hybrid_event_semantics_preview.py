@@ -166,8 +166,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentProposer,
     PredicateArgumentReceipt,
     predicate_argument_trace,
+    propose_predicate_argument_receipts,
     replay_predicate_argument_trace,
 )
 from kotekomi_application.semantic_proposition import (
@@ -359,9 +361,12 @@ def run_hybrid_event_semantics_preview(
     presentation_prompt_bytes: bytes,
     support_prompt_bytes: bytes,
     nli_runtime: NaturalLanguageInferencePort,
+    predicate_argument_proposer: PredicateArgumentProposer | None = None,
 ) -> HybridEventSemanticsResult:
     """Build governed semantic drafts and independently verify every statement."""
     context = _load_context(command.parent_preview_id, ledger, archive)
+    if predicate_argument_proposer is not None and command.predicate_argument_receipts:
+        raise ValueError("HP-6 must have one specialist candidate source.")
     registry: TaskSchemaRegistry = _SemanticSchemaRegistry()
     frame_selection_schema = registry.resolve(HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID)
     frame_fit_schema = registry.resolve(HYBRID_EVENT_FRAME_FIT_SCHEMA_ID)
@@ -413,7 +418,14 @@ def run_hybrid_event_semantics_preview(
     evidence_attempts: dict[str, EvidenceValidationAttempt] = {}
     task_ids: list[str] = []
     run_ids: list[str] = []
-    traces = list(_predicate_argument_traces(command.predicate_argument_receipts, context))
+    receipts = command.predicate_argument_receipts
+    if predicate_argument_proposer is not None:
+        receipts = propose_predicate_argument_receipts(
+            context.parent,
+            {key: segment.support_target.exact_text for key, segment in context.segments.items()},
+            predicate_argument_proposer,
+        )
+    traces = list(_predicate_argument_traces(receipts, context))
     diagnostics: list[str] = []
     event_type_assignments: list[EventTypeAssignment] = []
     manifest_cache: dict[

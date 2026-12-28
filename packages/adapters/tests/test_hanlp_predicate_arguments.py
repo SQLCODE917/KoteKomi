@@ -124,3 +124,40 @@ def test_real_worker_channel_returns_canonical_typed_failure() -> None:
         }
     finally:
         transport.close()
+
+
+def test_resource_manifest_cannot_mutate_configured_identity(config: HanlpConfig) -> None:
+    copied = config.resource_manifest
+    original = copied["model"]["model.pt"]
+    copied["model"]["model.pt"] = "f" * 64
+    assert config.resource_manifest["model"]["model.pt"] == original
+
+
+def test_real_worker_rejects_changed_manifest_fingerprint_before_model_load(
+    config: HanlpConfig,
+) -> None:
+    worker = Path(__file__).resolve().parents[3] / "scripts" / "hanlp_srl_worker.py"
+    transport = SubprocessCorrelatedWorkerTransport(
+        python_executable=Path(sys.executable),
+        worker_script=worker,
+        timeout_seconds=5,
+    )
+    try:
+        response = transport.request(
+            {
+                "schema_version": "hanlp_srl_request_v1",
+                "model_directory": str(config.model_directory),
+                "hf_home": str(config.hf_home),
+                "device": config.device,
+                "model_fingerprint": "f" * 64,
+                "resource_manifest": config.resource_manifest,
+                "windows": [["One"]],
+            }
+        ).payload
+        assert response["schema_version"] == "hanlp_srl_failure_v1"
+        assert (
+            response["failure"]
+            == "HanLP resource manifest does not match the pinned model fingerprint."
+        )
+    finally:
+        transport.close()
