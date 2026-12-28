@@ -90,13 +90,14 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_replay_document_plan", "_replay_document_preview")
     calls("_validate_reconciled_assertion_parent", "_replay_document_preview")
     calls("_replay_document_preview", "build_reconciled_document_proposal_plan")
-    calls("load_committed_paragraph_receipts", "_validate_linked_checkpoint")
+    calls("load_committed_paragraph_receipts", "load_committed_paragraph_receipt_bindings")
+    calls("load_committed_paragraph_receipt_bindings", "_validate_linked_checkpoint")
     calls("_load_linked_checkpoint", "_validate_linked_checkpoint")
     calls("_validate_linked_checkpoint", "validate_hybrid_paragraph_receipt")
-    calls("_fold_local_identity_receipts", "entity_mention_evidence")
+    calls("_fold_local_identity_receipts", "prepare")
+    calls("_fold_local_identity_receipts", "apply")
     calls("build_document_entity_reconciliation_preview", "entity_mention_evidence")
-    calls("_fold_local_identity_receipts", "local_provisional_entity_id")
-    calls("_fold_local_identity_receipts", "build_identity_occurrence_evidence_target")
+
     calls("accept_identity_occurrence", "build_identity_occurrence_evidence_target")
     calls("_read_legacy_candidate_mappings", "require_committed_document_activity")
     calls("_project_qualified_event_subject_links", "require_committed_document_activity")
@@ -112,6 +113,40 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_project_local_identity_authority", "load_committed_paragraph_receipts")
     calls("project_working_graph", "read_current_accepted_graph_base")
     calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
+    calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
+    calls("run_hybrid_document_ingestion", "bind_committed_graph_delta")
+    calls("bind_committed_graph_delta", "save_ingestion_paragraph_checkpoint")
+    calls("bind_committed_graph_delta", "prepare")
+    calls("read_committed_graph_prefix", "load_committed_paragraph_receipt_bindings")
+    calls("read_committed_graph_prefix", "prepare")
+    calls("read_committed_graph_prefix", "apply")
+    calls("_qualified_subject_edges", "bind_direct_event_subject")
+    calls("_project_qualified_event_subject_links", "bind_direct_event_subject")
+
+    local_fold_path = roots[0] / "local_identity_projection.py"
+    (fold_owner,) = [
+        node
+        for node in ast.parse(local_fold_path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "LocalIdentityFold"
+    ]
+    (prepare_owner,) = [
+        node
+        for node in fold_owner.body
+        if isinstance(node, ast.FunctionDef) and node.name == "prepare"
+    ]
+    for callee in (
+        "entity_mention_evidence",
+        "local_provisional_entity_id",
+        "build_identity_occurrence_evidence_target",
+        "_explicit_alias_redirect",
+    ):
+        owner(callee)
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+            for node in ast.walk(prepare_owner)
+        )
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

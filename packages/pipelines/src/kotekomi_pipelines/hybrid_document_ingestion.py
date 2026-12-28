@@ -53,6 +53,10 @@ from kotekomi_adapters.refined_entity_linking import (
     RefinedEntityLinkingConfig,
 )
 from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
+from kotekomi_application.committed_graph_delta import (
+    bind_committed_graph_delta,
+    open_committed_graph_fold,
+)
 from kotekomi_application.context_planning import ContextModelProfile
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
@@ -619,6 +623,7 @@ def run_hybrid_document_ingestion(
     resources = _RuntimeResources(config, runtime)
     try:
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
+            graph_fold = open_committed_graph_fold(input.ingestion_run_id, ledger, archive)
             plan = plan_hybrid_document(
                 _policy_input(
                     input.representation_id,
@@ -677,10 +682,19 @@ def run_hybrid_document_ingestion(
                     receipt.id,
                     receipt_digest,
                 )
-                ledger.save_ingestion_paragraph_checkpoint(
-                    checkpoint,
-                    representation_id=input.representation_id,
+                checkpoint, delta = bind_committed_graph_delta(
+                    fold=graph_fold,
+                    checkpoint=checkpoint,
+                    validated=validated,
+                    source_id=input.source_id,
+                    ledger=ledger,
+                    archive=archive,
                 )
+            # The immutable checkpoint and delta become visible together. No
+            # in-memory prefix change until the SQLite transaction committed.
+            if checkpoint.graph_delta_sha256 is None:
+                raise ValueError("New committed paragraph requires its graph delta.")
+            graph_fold.apply(delta, checkpoint.graph_delta_sha256)
             if reused:
                 reused_count += 1
                 _emit_stage_progress(

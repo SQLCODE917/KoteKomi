@@ -1,5 +1,6 @@
 """Ordinary source-disjoint local identity authority, not a name-matching registry."""
 
+import hashlib
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from kotekomi_adapters import LocalArchiveStore, sqlite_ledger_transaction
+from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 from kotekomi_application import (
     LinguisticAnalysis,
     LinguisticAnalysisInput,
@@ -17,6 +19,19 @@ from kotekomi_application import (
     pin_accepted_graph_base,
 )
 from kotekomi_application.accepted_graph_base import PinnedIdentityReadLedger
+from kotekomi_application.committed_graph_delta import (
+    CommittedGraphDelta,
+    CommittedGraphFold,
+    CommittedGraphLedger,
+    CommittedGraphPrefix,
+    canonical_committed_graph_delta_bytes,
+    open_committed_graph_fold,
+    read_committed_graph_prefix,
+)
+from kotekomi_application.hybrid_document_orchestration import (
+    IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+)
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceHold,
     IdentityOccurrenceProposalInput,
@@ -26,6 +41,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.ingestion_execution import AssignedIngestionRunIdFactory
+from kotekomi_application.ingestion_inspection import HybridParagraphProgress
 from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
 from kotekomi_application.local_identity_projection import (
     _fold_local_identity_receipts,  # pyright: ignore[reportPrivateUsage]
@@ -65,6 +81,16 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         "Mira announced a plan. Mira announced a report. Mira announced a draft."
     )
 
+    source_file = PDF_FIXTURE
+    paragraph_texts = None
+    if person:
+        paragraph_texts = (
+            "National Health Council (NHC) announced a plan. Mira announced a plan.",
+            "NHC announced a report. Mira announced a report.",
+            "Mira announced a draft.",
+        )
+        source = "\n\n".join(paragraph_texts)
+
     class Analyzer(ChosenAnalyzer):
         def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
             text = request.source_text.strip()
@@ -103,7 +129,11 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         monkeypatch, analyzer=analyzer, event_verb="announced", subjects=names
     )
     _install_apposition_source(
-        monkeypatch, source, names, kinds={"Mira": "person"} if person else None
+        monkeypatch,
+        source,
+        names,
+        kinds={"Mira": "person"} if person else None,
+        paragraph_texts=paragraph_texts,
     )
     if person:
         previous = FixtureModelTaskRuntime.run_model_task
@@ -128,15 +158,102 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", person_response)
     config = write_fixture_ingestion_config(tmp_path)
     error = StringIO()
-    run = run_ingestion_workflow(
-        config_path=config,
-        source_file_path=PDF_FIXTURE,
-        analyzer=analyzer,
-        source_url="https://example.test/local-identity",
-        stdout=StringIO(),
-        stderr=error,
-    )
+    live_deltas: list[CommittedGraphPrefix] = []
+
+    def committed_progress(event: HybridParagraphProgress) -> None:
+        with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+            row = ledger.get_ingestion_paragraph_checkpoint(
+                event.checkpoint.ingestion_run_id,
+                ordinal=event.checkpoint.ordinal,
+                paragraph_node_id=None,
+            )
+            assert (
+                row is not None and row == event.checkpoint and row.graph_delta_sha256 is not None
+            )
+            live_run = ledger.get_ingestion_run(event.checkpoint.ingestion_run_id)
+            assert live_run is not None and live_run.ingestion_change_set_id is None
+
+            prefix = read_committed_graph_prefix(
+                row.ingestion_run_id, ledger, LocalArchiveStore(tmp_path / "state/archive")
+            )
+            assert len(prefix.deltas) == row.ordinal + 1
+            assert prefix.deltas[-1].identity.receipt_id == row.receipt_id
+            if live_deltas:
+                previous = live_deltas[-1]
+                assert prefix.deltas[:-1] == previous.deltas
+                assert prefix.delta_sha256s[:-1] == previous.delta_sha256s
+                assert (
+                    prefix.identities.mentions[: len(previous.identities.mentions)]
+                    == previous.identities.mentions
+                )
+            live_deltas.append(prefix)
+
+    live_fold_counts: list[tuple[CommittedGraphFold, list[int]]] = []
+
+    def track_live_fold(
+        run_id: str, ledger: SQLiteLedgerRepository, archive: LocalArchiveStore
+    ) -> CommittedGraphFold:
+        fold = open_committed_graph_fold(run_id, ledger, archive)
+        counts = [0, 0]
+        prepare = fold.prepare
+        apply = fold.apply
+
+        def counted_prepare(
+            checkpoint: IngestionParagraphCheckpoint,
+            validated: ValidatedHybridParagraphReceipt,
+            *,
+            source_id: str,
+            ledger: CommittedGraphLedger,
+        ) -> CommittedGraphDelta:
+            counts[0] += 1
+            return prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+
+        def counted_apply(delta: CommittedGraphDelta, digest: str) -> None:
+            counts[1] += 1
+            apply(delta, digest)
+
+        monkeypatch.setattr(fold, "prepare", counted_prepare)
+        monkeypatch.setattr(fold, "apply", counted_apply)
+        live_fold_counts.append((fold, counts))
+        return fold
+
+    with monkeypatch.context() as instrument:
+        instrument.setattr(
+            "kotekomi_pipelines.hybrid_document_ingestion.open_committed_graph_fold",
+            track_live_fold,
+        )
+        run = run_ingestion_workflow(
+            config_path=config,
+            source_file_path=source_file,
+            analyzer=analyzer,
+            source_url="https://example.test/local-identity",
+            paragraph_progress=committed_progress,
+            stdout=StringIO(),
+            stderr=error,
+        )
     assert run.ingestion_code == 0, error.getvalue()
+    assert live_deltas and live_deltas[-1].identities.mentions
+    assert len(live_fold_counts) == 1
+    assert live_fold_counts[0][1] == [len(live_deltas), len(live_deltas)]
+    assert live_fold_counts[0][0].snapshot() == live_deltas[-1]
+    if person:
+        assert len(live_deltas) == 3
+        assert (
+            len(
+                {
+                    row.provisional_entity_id
+                    for row in live_deltas[-1].identities.mentions
+                    if row.occurrence.evidence.exact_text == "Mira"
+                }
+            )
+            == 3
+        )
+        assert any(
+            row.occurrence.evidence.exact_text == "NHC"
+            and row.paragraph_ordinal == 1
+            and row.authority.value == "explicit_source_alias"
+            for row in live_deltas[-1].identities.mentions
+        )
     assert run.ingestion_run_id is not None
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
@@ -350,16 +467,22 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         assert rejected.authority.value == "held"
         assert rejected.current_entity_id == same_name[0].provisional_entity_id
 
+        first_task_ids = tuple(item.id for item in ledger.list_extraction_tasks())
+        first_model_ids = tuple(item.id for item in ledger.list_model_runs())
+        first_durable = read_committed_graph_prefix(run.ingestion_run_id, ledger, archive)
+
     if not person:
         return
 
     # A normal second ingestion reuses the exact representation/receipts, but
     # its accepted working graph base must be pinned at its own admission.
+    reused_progress: list[HybridParagraphProgress] = []
     repeated = run_ingestion_workflow(
         config_path=config,
-        source_file_path=PDF_FIXTURE,
+        source_file_path=source_file,
         analyzer=analyzer,
         source_url="https://example.test/local-identity",
+        paragraph_progress=reused_progress.append,
         stdout=StringIO(),
         stderr=error,
     )
@@ -369,6 +492,82 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         (run_record,) = tuple(
             r for r in ledger.list_ingestion_runs() if r.id == repeated.ingestion_run_id
         )
+        assert len(reused_progress) == len(first_durable.deltas) and all(
+            event.receipt_reused for event in reused_progress
+        )
+        assert tuple(item.id for item in ledger.list_extraction_tasks()) == first_task_ids
+        assert tuple(item.id for item in ledger.list_model_runs()) == first_model_ids
+        replayed = read_committed_graph_prefix(repeated.ingestion_run_id, ledger, archive)
+        assert replayed.base_sha256 != first_durable.base_sha256
+        assert replayed.identities.receipt_ids == first_durable.identities.receipt_ids
+        assert all(
+            new.identity.receipt_sha256 == old.identity.receipt_sha256
+            and new.stages == old.stages
+            and new.planned_records == old.planned_records
+            for old, new in zip(first_durable.deltas, replayed.deltas, strict=True)
+        )
+        assert not set(first_durable.delta_sha256s).intersection(replayed.delta_sha256s)
+        assert read_committed_graph_prefix(run.ingestion_run_id, ledger, archive) == first_durable
+        # Exact repeat is a no-op; wrong digest and foreign run chain cannot be rebound.
+        first_checkpoint = ledger.list_ingestion_paragraph_checkpoints(run.ingestion_run_id)[0]
+        original_checkpoint_rows = ledger.list_ingestion_paragraph_checkpoints(run.ingestion_run_id)
+        ledger.save_ingestion_paragraph_checkpoint(
+            first_checkpoint, representation_id=first_durable.deltas[0].identity.representation_id
+        )
+        with pytest.raises(ValueError, match="Cannot bind"):
+            ledger.save_ingestion_paragraph_checkpoint(
+                replace(first_checkpoint, graph_delta_sha256="a" * 64),
+                representation_id=first_durable.deltas[0].identity.representation_id,
+            )
+        assert (
+            ledger.list_ingestion_paragraph_checkpoints(run.ingestion_run_id)
+            == original_checkpoint_rows
+        )
+
+        # Authentic other-run delta bytes have valid content identity but must not
+        # qualify as this run's committed evidence, even for the same receipt.
+        for changed, message in (
+            (
+                replace(first_checkpoint, graph_delta_sha256=replayed.delta_sha256s[0]),
+                "exact validated paragraph proof",
+            ),
+            (replace(first_checkpoint, graph_delta_sha256=None), "legacy checkpoint"),
+            (replace(first_checkpoint, ordinal=1), "ordered prefix"),
+        ):
+            with (
+                patch.object(
+                    ledger,
+                    "list_ingestion_paragraph_checkpoints",
+                    return_value=(changed, *original_checkpoint_rows[1:]),
+                ),
+                pytest.raises(ValueError, match=message),
+            ):
+                read_committed_graph_prefix(run.ingestion_run_id, ledger, archive)
+        real_delta_read = archive.read_committed_graph_delta
+
+        def damaged_delta(digest: str) -> bytes:
+            return real_delta_read(digest) + b" "
+
+        with (
+            patch.object(archive, "read_committed_graph_delta", side_effect=damaged_delta),
+            pytest.raises(ValueError, match="digest"),
+        ):
+            read_committed_graph_prefix(run.ingestion_run_id, ledger, archive)
+
+        # In-memory replay also refuses a skipped ordinal or changed repeat.
+        fold = open_committed_graph_fold(run.ingestion_run_id, ledger, archive)
+        with pytest.raises(ValueError, match="cursor"):
+            fold.apply(first_durable.deltas[1], first_durable.delta_sha256s[1])
+        fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        snapshot = fold.snapshot()
+        fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        assert fold.snapshot() == snapshot
+        forged = first_durable.deltas[0].model_copy(update={"source_id": "src_foreign_control"})
+        with pytest.raises(ValueError, match="Repeated committed graph delta"):
+            fold.apply(
+                forged, hashlib.sha256(canonical_committed_graph_delta_bytes(forged)).hexdigest()
+            )
+        assert fold.snapshot() == snapshot
         assert isinstance(shared, Actor)
         old_accepted = ledger.get_actor(shared.id)
         assert old_accepted == shared
@@ -501,7 +700,7 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
 
     third = run_ingestion_workflow(
         config_path=config,
-        source_file_path=PDF_FIXTURE,
+        source_file_path=source_file,
         analyzer=analyzer,
         source_url="https://example.test/local-identity",
         stdout=StringIO(),
@@ -555,7 +754,7 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
     ):
         refused = run_user_ingestion(
             config_path=admission_config,
-            source_file_path=PDF_FIXTURE,
+            source_file_path=source_file,
             source_url="https://example.test/local-identity",
             stdout=StringIO(),
             stderr=StringIO(),
@@ -565,3 +764,89 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
             assert len(ledger.list_ingestion_runs()) == run_count
             assert project_working_graph(third.ingestion_run_id, ledger, archive) == new
+
+    # Real SQLite transaction failure after staging AND inserting ordinal 1.
+    # A second connection sees only the earlier committed prefix while the
+    # failed ordinal's immutable Archive bytes already exist.
+    original_save = SQLiteLedgerRepository.save_ingestion_paragraph_checkpoint
+    uncommitted: list[tuple[CommittedGraphPrefix, str]] = []
+
+    def fail_second_checkpoint(
+        repository: SQLiteLedgerRepository,
+        checkpoint: IngestionParagraphCheckpoint,
+        *,
+        representation_id: str,
+    ) -> None:
+        original_save(repository, checkpoint, representation_id=representation_id)
+        if checkpoint.ordinal != 1:
+            return
+        digest = checkpoint.graph_delta_sha256
+        assert digest is not None
+        assert archive.read_committed_graph_delta(digest)
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as cold:
+            before = read_committed_graph_prefix(checkpoint.ingestion_run_id, cold, archive)
+            assert len(before.deltas) == 1 and digest not in before.delta_sha256s
+            assert (
+                cold.get_ingestion_paragraph_checkpoint(
+                    checkpoint.ingestion_run_id, ordinal=1, paragraph_node_id=None
+                )
+                is None
+            )
+            uncommitted.append((before, digest))
+        raise ValueError("fixture failure after graph delta checkpoint insert")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            SQLiteLedgerRepository, "save_ingestion_paragraph_checkpoint", fail_second_checkpoint
+        )
+        failed = run_user_ingestion(
+            config_path=config,
+            source_file_path=source_file,
+            source_url="https://example.test/local-identity",
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+    assert failed.code != 0 and failed.run is not None
+    assert (
+        failed.run.status is IngestionRunStatus.ERROR and failed.run.ingestion_change_set_id is None
+    )
+    ((prior_prefix, orphan_digest),) = uncommitted
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert read_committed_graph_prefix(failed.run.id, ledger, archive) == prior_prefix
+        assert len(ledger.list_ingestion_paragraph_checkpoints(failed.run.id)) == 1
+        assert archive.read_committed_graph_delta(orphan_digest)
+        assert tuple(item.id for item in ledger.list_extraction_tasks()) == first_task_ids
+        assert tuple(item.id for item in ledger.list_model_runs()) == first_model_ids
+        assert not ledger.list_assertions()
+
+    # All three deltas already committed when the existing closure transaction
+    # fails. It must not leak a new canonical proposal/terminal Run binding.
+    # Use the real SQLite closure write failure rather than a parallel writer.
+    with sqlite3.connect(state / "kotekomi.db") as connection:
+        connection.execute("""
+            CREATE TRIGGER force_delta_closure_failure BEFORE INSERT ON ingestion_change_sets
+            BEGIN SELECT RAISE(ABORT, 'fixture closure write failure'); END
+        """)
+    try:
+        closure = run_user_ingestion(
+            config_path=config,
+            source_file_path=source_file,
+            source_url="https://example.test/local-identity",
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        assert closure.code != 0 and closure.run is not None
+        assert (
+            closure.run.status is IngestionRunStatus.ERROR
+            and closure.run.ingestion_change_set_id is None
+        )
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            complete_prefix = read_committed_graph_prefix(closure.run.id, ledger, archive)
+            assert len(complete_prefix.deltas) == 3
+            assert all(delta.identity.receipt_id for delta in complete_prefix.deltas)
+            assert tuple(item.id for item in ledger.list_extraction_tasks()) == first_task_ids
+            assert tuple(item.id for item in ledger.list_model_runs()) == first_model_ids
+            assert not ledger.list_assertions()
+    finally:
+        with sqlite3.connect(state / "kotekomi.db") as connection:
+            connection.execute("DROP TRIGGER force_delta_closure_failure")

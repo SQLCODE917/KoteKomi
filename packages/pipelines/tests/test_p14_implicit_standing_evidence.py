@@ -87,9 +87,10 @@ def _install_apposition_source(
     names: tuple[str, ...],
     *,
     kinds: dict[str, str] | None = None,
+    paragraph_texts: tuple[str, ...] | None = None,
 ) -> None:
     def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
-        return QuotationPdfParser(source)
+        return QuotationPdfParser(source, paragraph_texts)
 
     def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
         return MentionProposalBatch(
@@ -611,11 +612,30 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
     config = write_fixture_ingestion_config(tmp_path)
     err = StringIO()
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphPrefix,
+        read_committed_graph_prefix,
+    )
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+
+    visible: list[CommittedGraphPrefix] = []
+
+    def paragraph_committed(progress: HybridParagraphProgress) -> None:
+        with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+            run = ledger.get_ingestion_run(progress.checkpoint.ingestion_run_id)
+            assert run is not None and run.ingestion_change_set_id is None
+            visible.append(
+                read_committed_graph_prefix(
+                    run.id, ledger, LocalArchiveStore(tmp_path / "state/archive")
+                )
+            )
+
     outcome = run_ingestion_workflow(
         config_path=config,
         source_file_path=PDF_FIXTURE,
         analyzer=analyzer,
         source_url="https://example.test/direct-event",
+        paragraph_progress=paragraph_committed,
         stdout=StringIO(),
         stderr=err,
     )
@@ -641,6 +661,11 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert links == project_qualified_event_subject_links(document_plan.stem, ledger, archive)
         assert tuple(ledger.list_proposed_changes()) == initial
         assert not ledger.list_assertions() and not ledger.list_events()
+    (first_prefix,) = visible
+    (first_delta,) = first_prefix.deltas
+    assert first_delta.event_drafts
+    assert first_delta.stages and first_delta.planned_records
+    assert len(first_delta.qualified_subject_edges) == (1 if supported and not wrong_kind else 0)
     if supported and not wrong_kind:
         (link,) = links
         assert link.status.value == "pending"
@@ -654,6 +679,30 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
             link.source_grounded_event_id == preview.direct_assessments[0].source_grounded_event_id
         )
         assert link.complete_proposition_id == preview.direct_assessments[0].proposition.id
+        (early_edge,) = first_delta.qualified_subject_edges
+        stable_edge_key = "\x1f".join(
+            (
+                early_edge.event_mention_id,
+                early_edge.complete_proposition_id,
+                early_edge.subject_mention_id,
+            )
+        )
+        assert early_edge.id == "pge_" + sha256(stable_edge_key.encode()).hexdigest()[:24]
+        assert early_edge.complete_proposition_id == link.complete_proposition_id
+        assert early_edge.event_mention_id == link.event_mention.id
+        assert early_edge.source_grounded_event_id == link.source_grounded_event_id
+        assert early_edge.support_evidence_target_id == link.support.id
+        assert early_edge.support_validation_attempt_id == link.support_validation_attempt_id
+        assert early_edge.role_reference_decision_ids == link.role_reference_decision_ids
+        assert early_edge.source_citation_reference_ids == link.source_citation_reference_ids
+        assert (
+            early_edge.subject_mention_id
+            == link.subject_occurrence.hybrid_lineage["mention_candidate_id"]
+        )
+        assert early_edge.subject_provisional_entity_id in {
+            row.provisional_entity_id for row in first_prefix.identities.mentions
+        }
+
     else:
         assert not links
     if wrong_kind:
@@ -687,6 +736,67 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         if not supported:
             assert not direct
             return
+        # HP10 rewraps the independently qualified HP7 bodies; rehashing a
+        # copied plan and its receipt cannot change or omit those facts.
+        from kotekomi_application.hybrid_standing_facts import (
+            _planned_change,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        hp10 = next(item for item in receipt.stages if item.stage_id.value == "hp10_standing_facts")
+        assert hp10.output_id is not None
+        original_plan = load_standing_fact_plan(hp10.output_id, ledger, archive)
+        (original_direct,) = (
+            item
+            for item in original_plan.proposed_changes
+            if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in lineage
+        )
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        (work,) = manifest.work_items
+        for tamper in ("change", "omit", "duplicate"):
+            body = json.loads(json.dumps(original_direct.proposed_json))
+            body["record"]["relation_label"] = "misreported"
+            forged_change = _planned_change(
+                original_plan.provenance_activity_id,
+                original_direct.source_id,
+                original_direct.document_id,
+                body,
+            )
+            changes = [
+                item
+                for item in original_plan.proposed_changes
+                if tamper == "duplicate" or item.id != original_direct.id
+            ]
+            if tamper != "omit":
+                changes.append(forged_change)
+            payload = original_plan.model_dump(mode="json", exclude={"id"})
+            payload["proposed_changes"] = [
+                item.model_dump(mode="json") for item in sorted(changes, key=lambda item: item.id)
+            ]
+            forged_plan = StandingFactPlan.model_validate_json(
+                json.dumps({"id": _content_id("sfp", payload), **payload})
+            )
+            forged_bytes = canonical_standing_fact_plan_bytes(forged_plan)
+            forged_sha = sha256(forged_bytes).hexdigest()
+            archive.put_standing_fact_plan(forged_plan, forged_bytes, forged_sha)
+            forged_receipt = receipt.model_copy(
+                update={
+                    "stages": tuple(
+                        item.model_copy(
+                            update={"output_id": forged_plan.id, "output_sha256": forged_sha}
+                        )
+                        if item == hp10
+                        else item
+                        for item in receipt.stages
+                    ),
+                    "proposed_change_ids": tuple(sorted(item.id for item in changes)),
+                }
+            )
+            with pytest.raises(
+                ValueError, match="HP-10 (carried parent proposal|repeats one record identity)"
+            ):
+                validate_hybrid_paragraph_receipt(forged_receipt, manifest, work, ledger, archive)
+        assert load_standing_fact_plan(original_plan.id, ledger, archive) == original_plan
         (proposal,) = direct
         claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
         assert proposal.review_status is ReviewStatus.PENDING

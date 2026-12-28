@@ -180,8 +180,26 @@ accepted head digest is a separate indicator, not a rebase or identity input.
 If current-state validation or storage fails, that indicator is explicitly unavailable;
 a valid pinned historical view remains readable.
 Direct evidence and provenance payloads are pinned; indirect archive inputs
-remain references, not a reconstructed history. This cold read does not yet
-publish deltas, perform context ranking or maintain a working graph store.
+remain references, not a reconstructed history. Ordinary paragraph admission uses `bind_committed_graph_delta` to prepare
+only the current indexed occurrence changes and persist their content-addressed
+Archive delta before the immutable SQLite checkpoint is committed. The running
+fold applies the exact changes only after the transaction commits; an orphan
+Archive artifact from an interrupted or failed transaction is not graph
+membership. Each delta binds the Run, pinned base, exact receipt SHA, source,
+ordinal, previous delta SHA, typed stage/trace/plan references and current
+identity changes. Source-grounded Event draft nodes and already-qualified
+direct Event-subject edges retain original occurrence/proposition/support
+authority before HP9; they are provisional, never accepted records or new
+semantic judgments. The final HP9 mapping retains its existing review authority
+and does not rewrite earlier deltas.
+
+`read_committed_graph_prefix` is the normative cold read of the ordered
+committed delta chain from one Ledger snapshot. It uses the same indexed fold
+once, verifies exact receipt and delta proof, and refuses missing, foreign or
+legacy NULL delta membership. The older source receipt/current identity
+projections remain compatible reads, not reconstructed historical delta
+records. No subscription, context ranking, automatic rebase or graph editor
+is introduced.
 
 ## Confidence Dimensions
 

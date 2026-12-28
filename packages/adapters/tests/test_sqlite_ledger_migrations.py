@@ -25,6 +25,7 @@ def test_initialize_empty_ledger_creates_required_tables(tmp_path: Path) -> None
         "012",
         "013",
         "014",
+        "015",
     )
     with sqlite3.connect(ledger_path) as connection:
         tables = {
@@ -56,13 +57,14 @@ def test_initialize_existing_ledger_is_idempotent(tmp_path: Path) -> None:
         "012",
         "013",
         "014",
+        "015",
     )
     assert second.applied_migrations == ()
     with sqlite3.connect(ledger_path) as connection:
         row = connection.execute("SELECT count(*) FROM ledger_migrations").fetchone()
     assert row is not None
     migration_count = row[0]
-    assert migration_count == 14
+    assert migration_count == 15
 
 
 def test_analysis_coverage_scope_queries_use_targeted_indexes(tmp_path: Path) -> None:

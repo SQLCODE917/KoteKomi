@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections import ChainMap
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal, Protocol, Self, cast
+from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import IdentityOccurrenceKind, ProposedChange
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.accepted_graph_base import (
     AcceptedGraphBase,
@@ -30,6 +31,7 @@ from kotekomi_application.document_entity_reconciliation import (
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     ValidatedHybridParagraphReceipt,
+    canonical_hybrid_paragraph_receipt_bytes,
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
@@ -169,13 +171,6 @@ def local_provisional_entity_id(representation_id: str, record_type: str, mentio
             "\x1f".join((representation_id, record_type, mention_id)).encode()
         ).hexdigest()[:24]
     )
-
-
-@dataclass(frozen=True)
-class _ReceiptEvidence:
-    ordinal: int
-    references: HybridReferencePreview | None
-    plan: StandingFactPlan
 
 
 def project_local_identities(
@@ -352,49 +347,85 @@ def _read_legacy_candidate_mappings(
     )
 
 
-def _fold_local_identity_receipts(
-    ingestion_run_id: str,
-    receipts: tuple[ValidatedHybridParagraphReceipt, ...],
-    ledger: IdentityOccurrenceReadLedger,
-) -> LocalIdentityProjection:
-    accepted = IdentityOccurrenceReader(ledger)
-    mentions: dict[str, LocalIdentityMention] = {}
-    receipt_ids: list[str] = []
-    seen: dict[str, ValidatedHybridParagraphReceipt] = {}
-    node_ordinals: dict[str, int] = {}
-    evidence_by_node: dict[str, _ReceiptEvidence] = {}
-    redirects: dict[str, LocalIdentityRedirect] = {}
-    scope: tuple[str, str, str] | None = None
-    for validated in receipts:
+class LocalIdentityAppend(BaseModel):
+    """One source-ordered prepared identity addition, not a whole-prefix copy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ordinal: Annotated[int, Field(ge=0)]
+    receipt_id: str
+    receipt_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    representation_id: str
+    policy_manifest_id: str
+    policy_manifest_sha256: str
+    paragraph_node_id: str
+    mentions: tuple[LocalIdentityMention, ...] = ()
+    redirects: tuple[LocalIdentityRedirect, ...] = ()
+    role_reference_witnesses: tuple[LocalRoleReferenceWitness, ...] = ()
+
+
+type _SpanKey = tuple[str, str, str, int, int, str]
+
+
+class LocalIdentityFold:
+    """One indexed source-prefix fold; prepare current changes, then commit/apply."""
+
+    def __init__(self, ingestion_run_id: str, ledger: IdentityOccurrenceReadLedger) -> None:
+        self._run_id = ingestion_run_id
+        self._accepted = IdentityOccurrenceReader(ledger)
+        self._mentions: dict[str, LocalIdentityMention] = {}
+        self._by_span: dict[_SpanKey, list[LocalIdentityMention]] = {}
+        self._by_handle: dict[str, LocalIdentityMention] = {}
+        self._redirects: dict[str, LocalIdentityRedirect] = {}
+        self._node_ordinals: dict[str, int] = {}
+        self._witnesses: list[LocalRoleReferenceWitness] = []
+        self._applied: list[LocalIdentityAppend] = []
+        self._seen: dict[str, LocalIdentityAppend] = {}
+        self._scope: tuple[str, str, str] | None = None
+
+    def prepare(
+        self,
+        validated: ValidatedHybridParagraphReceipt,
+        receipt_digest: str,
+        *,
+        ordinal: int | None = None,
+    ) -> LocalIdentityAppend:
         receipt = validated.receipt
-        prior = seen.get(receipt.id)
+        prior = self._seen.get(receipt.id)
         if prior is not None:
-            if prior != validated:
+            if prior.receipt_sha256 != receipt_digest or (
+                ordinal is not None and ordinal != prior.ordinal
+            ):
                 raise ValueError("Repeated local identity receipt differs from its exact evidence.")
-            continue
+            return prior
+        ordinal = len(self._applied) if ordinal is None else ordinal
+        if ordinal != len(self._applied):
+            raise ValueError("Local identity fold requires the next contiguous paragraph.")
         current_scope = (
             receipt.representation_id,
             receipt.policy_manifest_id,
             receipt.policy_manifest_sha256,
         )
-        if scope is not None and current_scope != scope:
+        if self._scope is not None and current_scope != self._scope:
             raise ValueError("Local identity fold cannot mix foreign receipt scopes.")
-        scope = current_scope
-        if validated.node.id in node_ordinals:
+        if validated.node.id in self._node_ordinals:
             raise ValueError(
                 "Local identity fold repeats a paragraph with different receipt evidence."
             )
-        ordinal = len(receipt_ids)
-        receipt_ids.append(receipt.id)
-        seen[receipt.id] = validated
-        node_ordinals[validated.node.id] = ordinal
+        header = LocalIdentityAppend(
+            ordinal=ordinal,
+            receipt_id=receipt.id,
+            receipt_sha256=receipt_digest,
+            representation_id=receipt.representation_id,
+            policy_manifest_id=receipt.policy_manifest_id,
+            policy_manifest_sha256=receipt.policy_manifest_sha256,
+            paragraph_node_id=validated.node.id,
+        )
         plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
         if not isinstance(plan, StandingFactPlan):
-            continue
+            return header
         references = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
-        evidence_by_node[validated.node.id] = _ReceiptEvidence(
-            ordinal, references if isinstance(references, HybridReferencePreview) else None, plan
-        )
+        mentions: dict[str, LocalIdentityMention] = {}
+        redirects: dict[str, LocalIdentityRedirect] = {}
         views = {view.id: view for view in validated.bundle.text_views}
         members = sorted(
             entity_mention_evidence(plan.proposed_changes, validated.bundle),
@@ -406,7 +437,7 @@ def _fold_local_identity_receipts(
         )
         for member in members:
             mention_id = cast(str, member.hybrid_lineage["mention_candidate_id"])
-            if mention_id in mentions:
+            if mention_id in self._mentions or mention_id in mentions:
                 raise ValueError("Local identity fold repeats one admitted MentionID.")
             selector = member.evidence
             location = selector.location
@@ -440,7 +471,7 @@ def _fold_local_identity_receipts(
             identity_id = handle
             display_name = member.observed_name
             try:
-                proof = accepted.read(target, kind)
+                proof = self._accepted.read(target, kind)
             except IdentityOccurrenceHold as error:
                 proof = None
                 authority = LocalIdentityAuthority.HELD
@@ -470,109 +501,166 @@ def _fold_local_identity_receipts(
                 hold_reason=hold,
             )
 
-    # Source-position index, not a name/KB cluster. Only exact already committed
-    # earlier admitted antecedents may enter the explicit alias branch.
-    by_span: dict[tuple[str, str, str, int, int, str], list[LocalIdentityMention]] = {}
-    for row in mentions.values():
-        selector = row.occurrence.evidence
-        loc = selector.location
-        key = (
-            loc.representation_id,
-            loc.node_ids[0],
-            loc.text_view_id,
-            loc.start_char,
-            loc.end_char,
-            selector.exact_text,
+        # The same exact source-position identity rule, restricted to this
+        # committed prefix and current paragraph, never future observations.
+        new_spans: dict[_SpanKey, list[LocalIdentityMention]] = {}
+        for row in mentions.values():
+            new_spans.setdefault(_mention_span_key(row), []).append(row)
+        by_span = ChainMap(new_spans, self._by_span)
+        node_ordinals = ChainMap({validated.node.id: ordinal}, self._node_ordinals)
+        all_mentions = ChainMap(mentions, self._mentions)
+        all_redirects = ChainMap(redirects, self._redirects)
+        by_handle = ChainMap(
+            {row.provisional_entity_id: row for row in mentions.values()}, self._by_handle
         )
-        by_span.setdefault(key, []).append(row)
-    by_handle = {row.provisional_entity_id: row for row in mentions.values()}
-    for mention_id, row in tuple(mentions.items()):
-        if row.authority is not LocalIdentityAuthority.PROVISIONAL:
-            continue
-        refs = evidence_by_node[row.occurrence.evidence.location.node_ids[0]].references
-        if refs is None:
-            continue
-        decisions = tuple(d for d in refs.reference_decisions if d.candidate_id == mention_id)
-        if not decisions:
-            continue
-        alias = _explicit_alias_redirect(
-            row, decisions, refs, by_span, node_ordinals, mentions, redirects
-        )
-        if alias is None:
-            mentions[mention_id] = row.model_copy(
-                update={
-                    "authority": LocalIdentityAuthority.HELD,
-                    "hold_reason": "reference_not_independently_bound",
-                }
-            )
-        else:
-            redirects[row.provisional_entity_id] = alias
-            target = by_handle[alias.to_entity_id]
-            current_target = mentions[target.mention_id]
-            mentions[mention_id] = row.model_copy(
-                update={
-                    "authority": LocalIdentityAuthority.EXPLICIT_SOURCE_ALIAS,
-                    "current_entity_id": current_target.current_entity_id,
-                    "display_name": current_target.display_name,
-                }
-            )
-
-    # Carry the already qualified outer proposition's exact source-context
-    # reference evidence, not a new named participant or a coreference decision.
-    witnesses: list[LocalRoleReferenceWitness] = []
-    for evidence in evidence_by_node.values():
-        refs = evidence.references
-        if refs is None:
-            continue
-        decision_by_id = {d.id: d for d in refs.reference_decisions}
-        antecedents = refs.antecedent_spans_by_id()
-        for change in evidence.plan.proposed_changes:
-            lineage = change.proposed_json.get("hybrid_lineage")
-            if (
-                not isinstance(lineage, dict)
-                or change.proposed_json.get("record_type") != "Assertion"
-            ):
-                continue
-            proposition_id = lineage.get("direct_event_complete_proposition_id")
-            subject_id = lineage.get("subject_candidate_id")
-            ref_ids = lineage.get("role_reference_decision_ids")
-            if (
-                not isinstance(proposition_id, str)
-                or not isinstance(subject_id, str)
-                or not isinstance(ref_ids, list)
-            ):
-                continue
-            subject = mentions.get(subject_id)
-            if subject is None:
-                continue
-            for decision_id in ref_ids:
-                decision = decision_by_id.get(cast(str, decision_id))
-                if (
-                    decision is None
-                    or decision.status is not ReferenceStatus.RESOLVED
-                    or len(decision.antecedent_span_ids) != 1
-                ):
+        witnesses: list[LocalRoleReferenceWitness] = []
+        if isinstance(references, HybridReferencePreview):
+            decisions_by_candidate: dict[str, list[ReferenceDecision]] = {}
+            for decision in references.reference_decisions:
+                decisions_by_candidate.setdefault(decision.candidate_id, []).append(decision)
+            for mention_id, row in tuple(mentions.items()):
+                if row.authority is not LocalIdentityAuthority.PROVISIONAL:
                     continue
-                target = antecedents[decision.antecedent_span_ids[0]]
-                if not any(
-                    match.mention_id == subject_id for match in by_span.get(_span_key(target), ())
-                ):
+                decisions = tuple(decisions_by_candidate.get(mention_id, ()))
+                if not decisions:
                     continue
-                witnesses.append(
-                    LocalRoleReferenceWitness(
-                        reference_decision=decision,
-                        antecedent=target,
-                        subject_provisional_entity_id=subject.provisional_entity_id,
-                        complete_proposition_id=proposition_id,
-                    )
+                alias = _explicit_alias_redirect(
+                    row, decisions, references, by_span, node_ordinals, all_mentions, all_redirects
                 )
+                if alias is None:
+                    mentions[mention_id] = row.model_copy(
+                        update={
+                            "authority": LocalIdentityAuthority.HELD,
+                            "hold_reason": "reference_not_independently_bound",
+                        }
+                    )
+                else:
+                    redirects[row.provisional_entity_id] = alias
+                    target = all_mentions[by_handle[alias.to_entity_id].mention_id]
+                    mentions[mention_id] = row.model_copy(
+                        update={
+                            "authority": LocalIdentityAuthority.EXPLICIT_SOURCE_ALIAS,
+                            "current_entity_id": target.current_entity_id,
+                            "display_name": target.display_name,
+                        }
+                    )
+            # Existing exact qualified outer proposition context, never a new
+            # named participant, coreference guess or inner action.
+            decision_by_id = {d.id: d for d in references.reference_decisions}
+            antecedents = references.antecedent_spans_by_id()
+            for change in plan.proposed_changes:
+                lineage = change.proposed_json.get("hybrid_lineage")
+                if (
+                    not isinstance(lineage, dict)
+                    or change.proposed_json.get("record_type") != "Assertion"
+                ):
+                    continue
+                proposition_id = lineage.get("direct_event_complete_proposition_id")
+                subject_id = lineage.get("subject_candidate_id")
+                ref_ids = lineage.get("role_reference_decision_ids")
+                if (
+                    not isinstance(proposition_id, str)
+                    or not isinstance(subject_id, str)
+                    or not isinstance(ref_ids, list)
+                ):
+                    continue
+                subject = all_mentions.get(subject_id)
+                if subject is None:
+                    continue
+                for decision_id in ref_ids:
+                    decision = decision_by_id.get(cast(str, decision_id))
+                    if (
+                        decision is None
+                        or decision.status is not ReferenceStatus.RESOLVED
+                        or len(decision.antecedent_span_ids) != 1
+                    ):
+                        continue
+                    target = antecedents[decision.antecedent_span_ids[0]]
+                    if not any(
+                        match.mention_id == subject_id
+                        for match in by_span.get(_span_key(target), ())
+                    ):
+                        continue
+                    witnesses.append(
+                        LocalRoleReferenceWitness(
+                            reference_decision=decision,
+                            antecedent=target,
+                            subject_provisional_entity_id=subject.provisional_entity_id,
+                            complete_proposition_id=proposition_id,
+                        )
+                    )
 
-    return LocalIdentityProjection(
-        ingestion_run_id=ingestion_run_id,
-        receipt_ids=tuple(receipt_ids),
-        mentions=tuple(mentions.values()),
-        redirects=tuple(redirects.values()),
-        role_reference_witnesses=tuple(witnesses),
+        return header.model_copy(
+            update={
+                "mentions": tuple(mentions.values()),
+                "redirects": tuple(redirects.values()),
+                "role_reference_witnesses": tuple(witnesses),
+            }
+        )
+
+    def apply(self, append: LocalIdentityAppend) -> None:
+        prior = self._seen.get(append.receipt_id)
+        if prior is not None:
+            if prior != append:
+                raise ValueError("Repeated local identity receipt differs from its exact evidence.")
+            return
+        if append.ordinal != len(self._applied) or append.paragraph_node_id in self._node_ordinals:
+            raise ValueError("Local identity fold requires the next contiguous paragraph.")
+        scope = (append.representation_id, append.policy_manifest_id, append.policy_manifest_sha256)
+        if self._scope is not None and scope != self._scope:
+            raise ValueError("Local identity fold cannot mix foreign receipt scopes.")
+        if any(row.mention_id in self._mentions for row in append.mentions) or any(
+            redirect.from_entity_id in self._redirects for redirect in append.redirects
+        ):
+            raise ValueError("Local identity append cannot replace an earlier occurrence.")
+        for row in append.mentions:
+            self._mentions[row.mention_id] = row
+            self._by_handle[row.provisional_entity_id] = row
+            self._by_span.setdefault(_mention_span_key(row), []).append(row)
+        self._redirects.update((redirect.from_entity_id, redirect) for redirect in append.redirects)
+        self._witnesses.extend(append.role_reference_witnesses)
+        self._scope = scope
+        self._node_ordinals[append.paragraph_node_id] = append.ordinal
+        self._seen[append.receipt_id] = append
+        self._applied.append(append)
+
+    def snapshot(self) -> LocalIdentityProjection:
+        # Preserve the historical read contract's accepted-then-alias order.
+        redirects = tuple(self._redirects.values())
+        return LocalIdentityProjection(
+            ingestion_run_id=self._run_id,
+            receipt_ids=tuple(item.receipt_id for item in self._applied),
+            mentions=tuple(self._mentions.values()),
+            redirects=tuple(r for r in redirects if r.basis == "accepted_occurrence")
+            + tuple(r for r in redirects if r.basis == "explicit_source_alias"),
+            role_reference_witnesses=tuple(self._witnesses),
+        )
+
+
+def _fold_local_identity_receipts(
+    ingestion_run_id: str,
+    receipts: tuple[ValidatedHybridParagraphReceipt, ...],
+    ledger: IdentityOccurrenceReadLedger,
+) -> LocalIdentityProjection:
+    fold = LocalIdentityFold(ingestion_run_id, ledger)
+    for validated in receipts:
+        digest = hashlib.sha256(
+            canonical_hybrid_paragraph_receipt_bytes(validated.receipt)
+        ).hexdigest()
+        fold.apply(fold.prepare(validated, digest))
+    return fold.snapshot()
+
+
+def _mention_span_key(row: LocalIdentityMention) -> _SpanKey:
+    selector = row.occurrence.evidence
+    loc = selector.location
+    return (
+        loc.representation_id,
+        loc.node_ids[0],
+        loc.text_view_id,
+        loc.start_char,
+        loc.end_char,
+        selector.exact_text,
     )
 
 
@@ -591,10 +679,10 @@ def _explicit_alias_redirect(
     row: LocalIdentityMention,
     decisions: tuple[ReferenceDecision, ...],
     refs: HybridReferencePreview,
-    by_span: dict[tuple[str, str, str, int, int, str], list[LocalIdentityMention]],
-    node_ordinals: dict[str, int],
-    current_mentions: dict[str, LocalIdentityMention],
-    redirects: dict[str, LocalIdentityRedirect],
+    by_span: Mapping[_SpanKey, list[LocalIdentityMention]],
+    node_ordinals: Mapping[str, int],
+    current_mentions: Mapping[str, LocalIdentityMention],
+    redirects: Mapping[str, LocalIdentityRedirect],
 ) -> LocalIdentityRedirect | None:
     if len(decisions) != 1:
         return None
