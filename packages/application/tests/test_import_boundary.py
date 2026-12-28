@@ -20,7 +20,7 @@ def test_application_layer_imports_no_adapter_or_sqlite_packages() -> None:
 
 
 def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> None:
-    """Trace the actual ingest command to the sole deterministic Event decision."""
+    """Trace ingest to its route owner and the committed-plan qualified link read owner."""
     packages = Path(__file__).resolve().parents[2]
     roots = (
         packages / "application" / "src" / "kotekomi_application",
@@ -80,6 +80,15 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     owner(path[-1])
     calls("_replay_deterministic_event_routes", "deterministic_event_route_evidence")
     calls("_source_route_review_proof", "deterministic_event_route_evidence")
+    calls("run_hybrid_document_ingestion", "close_hybrid_document_ingestion")
+    calls("close_hybrid_document_ingestion", "build_reconciled_document_proposal_plan")
+    calls("close_hybrid_document_ingestion", "submit_reconciled_document_proposal_plan")
+    calls("project_qualified_event_subject_links", "_replay_document_plan")
+    calls("project_qualified_event_subject_links", "_validate_reconciled_assertion_parent")
+    calls("validate_reconciled_direct_event_assertion", "_validate_reconciled_assertion_parent")
+    calls("_replay_document_plan", "_replay_document_preview")
+    calls("_validate_reconciled_assertion_parent", "_replay_document_preview")
+    calls("_replay_document_preview", "build_reconciled_document_proposal_plan")
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

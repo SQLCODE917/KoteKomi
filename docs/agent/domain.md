@@ -141,6 +141,18 @@ Each review action creates a ProvenanceActivity.
 An equivalent replacement after explicit Event review renewal may supersede a pending ProposedChange.
 The supersession preserves its historical payload and links the proposals through provenance.
 
+A qualified Event-subject link is a read projection from one committed HP-9 Plan,
+not a new Relationship, Assertion, or Event participant write. It carries the
+exact validated source-report proposition, sibling EventMention, original
+subject occurrence, canonical identity decision, support and reference lineage.
+Pending links are review candidates, not accepted graph edges. This projection
+marks a link accepted only when the unchanged approved Assertion (including its
+exact qualified relation label), Event, and subject exist as matching accepted
+Ledger records. Rejected, superseded, edited, missing or changed review evidence
+remains held; independent validation of edited bindings is a separate concern.
+The Application owner is `project_qualified_event_subject_links`; it reuses one
+cold Plan replay for all links.
+
 ## Confidence Dimensions
 
 Use separate confidence dimensions.

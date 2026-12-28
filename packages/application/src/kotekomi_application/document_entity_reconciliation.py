@@ -7,19 +7,30 @@ import json
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
+    Assertion,
     DocumentRepresentationBundle,
     Event,
+    EventMention,
+    EvidenceTarget,
     Organization,
     ProposedAssertion,
     ProposedChange,
+    ReviewStatus,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import (
+    AssertionStatus,
+    AssertionType,
+    AttributionBasis,
+    EpistemicScope,
+    JsonValue,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.document_proposal_replay import (
@@ -54,6 +65,7 @@ from kotekomi_application.hybrid_standing_facts import (
     load_standing_fact_plan,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.proposed_change_review import APPROVED_ACTIVITY_TYPE
 
 DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID = "document_entity_reconciliation_v2"
 DOCUMENT_PROPOSAL_PLAN_POLICY_ID = "reconciled_document_proposal_plan_v2"
@@ -408,6 +420,48 @@ class ReconciledDocumentProposalPlan(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class _ReplayedDocumentPlan:
+    preview: DocumentEntityReconciliationPreview
+    parents: tuple[ParagraphProposalPlan, ...]
+    plan: ReconciledDocumentProposalPlan
+
+
+class QualifiedEventSubjectLinkStatus(StrEnum):
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    HELD = "held"
+
+
+class QualifiedEventSubjectLink(BaseModel):
+    """A read projection of one existing qualified source-report subject, never a new fact."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    event_id: str
+    event_mention: EventMention
+    source_grounded_event_id: str
+    complete_proposition_id: str
+    assertion: ProposedAssertion
+    subject_occurrence: EntityMentionEvidence
+    subject_identity: EntityIdentityDecision
+    support: EvidenceTarget
+    support_validation_attempt_id: str
+    role_reference_decision_ids: tuple[str, ...]
+    source_citation_reference_ids: tuple[str, ...]
+    event_proposal_id: str
+    assertion_proposal_id: str
+    subject_proposal_id: str
+    event_review_status: ReviewStatus
+    assertion_review_status: ReviewStatus
+    subject_review_status: ReviewStatus
+    status: QualifiedEventSubjectLinkStatus
+    held_reason: str | None = None
+
+
+class QualifiedEventSubjectLedger(HybridStandingFactLedger, Protocol):
+    def get_assertion(self, record_id: str) -> Assertion | None: ...
+
+
 class DocumentEntityReconciliationArchive(HybridStandingFactArchive, Protocol):
     def put_document_entity_reconciliation_preview(
         self,
@@ -748,29 +802,28 @@ def validate_reconciled_direct_event_assertion(
             raise ValueError(error)
         return
 
-    def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
-        parent_lineage = change.proposed_json.get("hybrid_lineage")
-        return (
-            isinstance(parent_lineage, dict)
-            and "direct_event_complete_proposition_id" in parent_lineage
-        )
-
     _validate_reconciled_assertion_parent(
         proposal,
         ledger,
         archive,
-        eligible,
+        _direct_event_parent,
         error="The direct Event Assertion differs from its exact published source proposition.",
     )
+
+
+def _direct_event_parent(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
+    lineage = change.proposed_json.get("hybrid_lineage")
+    return isinstance(lineage, dict) and "direct_event_complete_proposition_id" in lineage
 
 
 def _validate_reconciled_assertion_parent(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
-    archive: StandingFactPublicationArchive,
+    archive: StandingFactPublicationArchive | DocumentEntityReconciliationArchive,
     eligible: Callable[[ParagraphProposalPlan, PlannedProposedChange], bool],
     *,
     error: str,
+    replayed: _ReplayedDocumentPlan | None = None,
 ) -> PlannedProposedChange:
     reconciliation = proposal.proposed_json.get("identity_reconciliation")
     if not isinstance(reconciliation, dict):
@@ -791,15 +844,12 @@ def _validate_reconciled_assertion_parent(
         or proposal.id not in activity.output_ids
     ):
         raise ValueError(error)
-    preview = document_entity_reconciliation_preview_from_bytes(
-        archive.read_document_entity_reconciliation_preview(preview_id)
-    )
-    if preview.id != preview_id:
+    proof = replayed or _replay_document_preview(preview_id, ledger, archive)
+    if proof.preview.id != preview_id:
         raise ValueError(error)
-    plans = tuple(_load_parent_plan(item.plan_id, ledger, archive) for item in preview.parent_plans)
     parents = [
         change
-        for plan in plans
+        for plan in proof.parents
         for change in plan.proposed_changes
         if change.id == parent_change_id
         and change.proposed_json.get("record_type") == "Assertion"
@@ -810,7 +860,7 @@ def _validate_reconciled_assertion_parent(
         != proposal.proposed_json.get("hybrid_lineage")
     ):
         raise ValueError(error)
-    rebuilt = build_reconciled_document_proposal_plan(preview, plans, ledger)
+    rebuilt = proof.plan
     matches = [item for item in rebuilt.proposed_changes if item.id == proposal.id]
     if (
         rebuilt.provenance_activity_id != activity.id
@@ -846,15 +896,316 @@ def load_reconciled_document_proposal_plan(
     ledger: HybridProposalLedger,
     archive: DocumentEntityReconciliationArchive,
 ) -> ReconciledDocumentProposalPlan:
-    payload = archive.read_reconciled_document_proposal_plan(plan_id)
-    plan = reconciled_document_proposal_plan_from_bytes(payload)
-    preview = load_document_entity_reconciliation_preview(
-        plan.parent_preview_id, ledger=ledger, archive=archive
+    return _replay_document_plan(plan_id, ledger, archive).plan
+
+
+def _replay_document_preview(
+    preview_id: str,
+    ledger: HybridProposalLedger,
+    archive: StandingFactPublicationArchive | DocumentEntityReconciliationArchive,
+) -> _ReplayedDocumentPlan:
+    preview = document_entity_reconciliation_preview_from_bytes(
+        archive.read_document_entity_reconciliation_preview(preview_id)
     )
-    plans = tuple(_load_parent_plan(item.plan_id, ledger, archive) for item in plan.parent_plans)
-    if plan != build_reconciled_document_proposal_plan(preview, plans, ledger):
+    if preview.id != preview_id:
+        raise ValueError("Stored HP-9 Preview identity does not match its path.")
+    parents = tuple(
+        _load_parent_plan(item.plan_id, ledger, archive) for item in preview.parent_plans
+    )
+    return _ReplayedDocumentPlan(
+        preview, parents, build_reconciled_document_proposal_plan(preview, parents, ledger)
+    )
+
+
+def _replay_document_plan(
+    plan_id: str, ledger: HybridProposalLedger, archive: DocumentEntityReconciliationArchive
+) -> _ReplayedDocumentPlan:
+    plan = reconciled_document_proposal_plan_from_bytes(
+        archive.read_reconciled_document_proposal_plan(plan_id)
+    )
+    proof = _replay_document_preview(plan.parent_preview_id, ledger, archive)
+    if plan.id != plan_id or plan != proof.plan:
         raise ValueError("Stored HP-9 Document Plan no longer matches its parent evidence.")
-    return plan
+    return proof
+
+
+def project_qualified_event_subject_links(
+    plan_id: str,
+    ledger: QualifiedEventSubjectLedger,
+    archive: DocumentEntityReconciliationArchive,
+) -> tuple[QualifiedEventSubjectLink, ...]:
+    """Read one committed Plan's exact direct Event subjects; never change its review records."""
+    proof = _replay_document_plan(plan_id, ledger, archive)
+    plan = proof.plan
+    activity = ledger.get_provenance_activity(plan.provenance_activity_id)
+    if (
+        activity is None
+        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+        or activity.input_ids != (plan.parent_preview_id,)
+        or activity.output_ids != tuple(change.id for change in plan.proposed_changes)
+    ):
+        raise ValueError("Qualified Event links require the exact committed HP-9 Plan.")
+    parent_by_change = {
+        change.id: parent for parent in proof.parents for change in parent.proposed_changes
+    }
+    original_occurrences = {
+        item.proposed_change_id: item
+        for justification in proof.preview.justifications
+        for item in justification.evidence
+    }
+    identities = {item.proposed_change_id: item for item in proof.preview.decisions}
+    changes_by_record = {
+        cast(str, change.proposed_json["stable_label"]): change for change in plan.proposed_changes
+    }
+    events_by_parent = {
+        cast(
+            str,
+            cast(dict[str, JsonValue], change.proposed_json["identity_reconciliation"])[
+                "parent_proposed_change_id"
+            ],
+        ): change
+        for change in plan.proposed_changes
+        if change.proposed_json.get("record_type") == "Event"
+    }
+
+    result: list[QualifiedEventSubjectLink] = []
+    for planned in plan.proposed_changes:
+        lineage = planned.proposed_json.get("hybrid_lineage")
+        if (
+            planned.proposed_json.get("record_type") != "Assertion"
+            or not isinstance(lineage, dict)
+            or "direct_event_complete_proposition_id" not in lineage
+        ):
+            continue
+        assertion_row = _committed_change(planned, ledger)
+        parent = _validate_reconciled_assertion_parent(
+            assertion_row,
+            ledger,
+            archive,
+            _direct_event_parent,
+            error="The direct Event Assertion differs from its exact published source proposition.",
+            replayed=proof,
+        )
+        claim = ProposedAssertion.model_validate_json(
+            _canonical_json(planned.proposed_json["record"])
+        )
+        original = ProposedAssertion.model_validate_json(
+            _canonical_json(parent.proposed_json["record"])
+        )
+        source_event = lineage.get("source_grounded_event_id")
+        candidate = lineage.get("subject_candidate_id")
+        if (
+            not isinstance(source_event, str)
+            or not isinstance(candidate, str)
+            or claim.subject_entity_id is None
+            or claim.object_entity_id is not None
+            or not isinstance(claim.object_value, str)
+            or claim.assertion_type is not AssertionType.SOURCE_CLAIM
+            or claim.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+            or claim.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+            or claim.qualifiers.get("modality") != "actual"
+            or claim.qualifiers.get("polarity") != "affirmed"
+        ):
+            raise ValueError(
+                "Qualified Event subject requires its exact actual source-report proposition."
+            )
+        parent_plan = parent_by_change[parent.id]
+        parent_events = tuple(
+            change
+            for change in parent_plan.proposed_changes
+            if change.proposed_json.get("record_type") == "Event"
+            and isinstance(event_lineage := change.proposed_json.get("hybrid_lineage"), dict)
+            and event_lineage.get("source_grounded_event_id") == source_event
+        )
+        subject_members = tuple(
+            original_occurrences[change.id]
+            for change in parent_plan.proposed_changes
+            if change.id in original_occurrences
+            and original_occurrences[change.id].original_record_id == original.subject_entity_id
+            and original_occurrences[change.id].hybrid_lineage.get("mention_candidate_id")
+            == candidate
+        )
+        if len(parent_events) != 1 or len(subject_members) != 1:
+            raise ValueError("Qualified Event subject lacks a unique exact source occurrence.")
+        subject = subject_members[0]
+        identity = identities[subject.proposed_change_id]
+        event_change = events_by_parent.get(parent_events[0].id)
+        subject_change = changes_by_record.get(claim.subject_entity_id)
+        if (
+            identity.reconciled_record_id != claim.subject_entity_id
+            or event_change is None
+            or subject_change is None
+            or subject_change.proposed_json.get("record_type") != subject.record_type
+            or any(
+                (change.source_id, change.document_id) != (planned.source_id, planned.document_id)
+                for change in (event_change, subject_change)
+            )
+        ):
+            raise ValueError("Qualified Event subject differs from its canonical Plan binding.")
+        event_row = _committed_change(event_change, ledger)
+        subject_row = _committed_change(subject_change, ledger)
+        event = Event.model_validate_json(_canonical_json(event_change.proposed_json["record"]))
+        if len(event.mentions) != 1 or claim.evidence_target_ids != (
+            event.mentions[0].support_evidence_target_id,
+        ):
+            raise ValueError(
+                "Qualified Event subject lacks the exact sibling EventMention support."
+            )
+        mention = event.mentions[0]
+        support = ledger.get_evidence_target(mention.support_evidence_target_id)
+        selector = subject.evidence
+        if (
+            support is None
+            or (
+                support.source_id,
+                support.document_id,
+                support.representation_id,
+                support.text_view_id,
+            )
+            != (
+                selector.source_id,
+                selector.document_id,
+                selector.location.representation_id,
+                selector.location.text_view_id,
+            )
+            or support.representation_id != plan.representation_id
+            or not (
+                support.start_char
+                <= selector.location.start_char
+                < selector.location.end_char
+                <= support.end_char
+            )
+        ):
+            raise ValueError("Qualified Event subject differs from its exact source support.")
+        evidence_links = planned.proposed_json.get("evidence_links")
+        if (
+            not isinstance(evidence_links, list)
+            or len(evidence_links) != 1
+            or not isinstance(direct_support := evidence_links[0], dict)
+            or direct_support.get("evidence_target_id") != support.id
+            or direct_support.get("role") != "direct_support"
+            or direct_support.get("polarity") != "supports"
+            or direct_support.get("necessity") != "required"
+            or not isinstance(attempt_id := direct_support.get("validation_attempt_id"), str)
+        ):
+            raise ValueError("Qualified Event subject lacks its validated direct support.")
+        status, reason = _qualified_event_link_status(
+            claim, event, assertion_row, event_row, subject_row, ledger
+        )
+        result.append(
+            QualifiedEventSubjectLink(
+                event_id=event.id,
+                event_mention=mention,
+                source_grounded_event_id=source_event,
+                complete_proposition_id=cast(str, lineage["direct_event_complete_proposition_id"]),
+                assertion=claim,
+                subject_occurrence=subject,
+                subject_identity=identity,
+                support=support,
+                support_validation_attempt_id=attempt_id,
+                role_reference_decision_ids=_lineage_ids(lineage, "role_reference_decision_ids"),
+                source_citation_reference_ids=_lineage_ids(
+                    lineage, "source_citation_reference_ids"
+                ),
+                event_proposal_id=event_row.id,
+                assertion_proposal_id=assertion_row.id,
+                subject_proposal_id=subject_row.id,
+                event_review_status=event_row.review_status,
+                assertion_review_status=assertion_row.review_status,
+                subject_review_status=subject_row.review_status,
+                status=status,
+                held_reason=reason,
+            )
+        )
+    return tuple(result)
+
+
+def _lineage_ids(lineage: dict[str, JsonValue], key: str) -> tuple[str, ...]:
+    values = lineage.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ValueError("Qualified Event subject has malformed reference lineage.")
+    return tuple(cast(list[str], values))
+
+
+def _committed_change(
+    planned: PlannedProposedChange, ledger: QualifiedEventSubjectLedger
+) -> ProposedChange:
+    row = ledger.get_proposed_change(planned.id)
+    if row is None or (
+        row.id,
+        row.source_id,
+        row.document_id,
+        row.provenance_activity_id,
+        row.proposed_json,
+    ) != (
+        planned.id,
+        planned.source_id,
+        planned.document_id,
+        planned.provenance_activity_id,
+        planned.proposed_json,
+    ):
+        raise ValueError("Qualified Event link differs from the committed Plan proposal.")
+    return row
+
+
+def _qualified_event_link_status(
+    claim: ProposedAssertion,
+    event: Event,
+    assertion_row: ProposedChange,
+    event_row: ProposedChange,
+    subject_row: ProposedChange,
+    ledger: QualifiedEventSubjectLedger,
+) -> tuple[QualifiedEventSubjectLinkStatus, str | None]:
+    rows = (assertion_row, event_row, subject_row)
+    if any(row.review_status not in {ReviewStatus.PENDING, ReviewStatus.APPROVED} for row in rows):
+        return QualifiedEventSubjectLinkStatus.HELD, "review_not_unchanged_or_active"
+    subject_id = cast(str, claim.subject_entity_id)
+    accepted_subject = (
+        ledger.get_actor(subject_id)
+        if subject_row.proposed_json["record_type"] == "Actor"
+        else ledger.get_organization(subject_id)
+    )
+    accepted_claim = ledger.get_assertion(claim.id)
+    for row, accepted in (
+        (assertion_row, accepted_claim),
+        (event_row, ledger.get_event(event.id)),
+        (subject_row, accepted_subject),
+    ):
+        if row.review_status is ReviewStatus.PENDING:
+            if row.accepted_json is not None:
+                return QualifiedEventSubjectLinkStatus.HELD, "pending_row_has_accepted_snapshot"
+            continue
+        snapshot = row.accepted_json
+        if snapshot is None or accepted is None or snapshot != accepted.model_dump(mode="json"):
+            return QualifiedEventSubjectLinkStatus.HELD, "accepted_record_missing_or_changed"
+        if isinstance(accepted, Assertion):
+            # Canonical predicate assignment is a separate human act; in this
+            # projection only the identical literal label is independently proved.
+            expected = claim.model_dump(mode="json", exclude={"relation_label"})
+            actual = accepted.model_dump(mode="json")
+            if (
+                accepted.status is not AssertionStatus.REPORTED
+                or accepted.predicate != claim.relation_label
+                or any(actual.get(key) != value for key, value in expected.items())
+                or not any(
+                    (activity := ledger.get_provenance_activity(activity_id)) is not None
+                    and activity.activity_type == APPROVED_ACTIVITY_TYPE
+                    and activity.input_ids == (row.id,)
+                    and accepted.id in activity.output_ids
+                    for activity_id in accepted.provenance_activity_ids
+                )
+            ):
+                return (
+                    QualifiedEventSubjectLinkStatus.HELD,
+                    "accepted_assertion_differs_from_source_proof",
+                )
+        else:
+            proposed_record = cast(dict[str, JsonValue], row.proposed_json["record"])
+            if any(snapshot.get(key) != value for key, value in proposed_record.items()):
+                return QualifiedEventSubjectLinkStatus.HELD, "accepted_endpoint_differs_from_plan"
+    if all(row.review_status is ReviewStatus.APPROVED for row in rows):
+        return QualifiedEventSubjectLinkStatus.ACCEPTED, None
+    return QualifiedEventSubjectLinkStatus.PENDING, None
 
 
 def canonical_document_entity_reconciliation_preview_bytes(

@@ -630,6 +630,32 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     stage = next(item for item in receipt.stages if item.stage_id.value == "hp6_event_semantics")
     assert stage.output_id is not None
     _, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+    from kotekomi_application.document_entity_reconciliation import (
+        project_qualified_event_subject_links,
+    )
+
+    (document_plan,) = (state / "archive" / "extraction" / "document-proposal-plans").glob("*.json")
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        initial = tuple(ledger.list_proposed_changes())
+        links = project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert links == project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert tuple(ledger.list_proposed_changes()) == initial
+        assert not ledger.list_assertions() and not ledger.list_events()
+    if supported and not wrong_kind:
+        (link,) = links
+        assert link.status.value == "pending"
+        assert link.assertion.relation_label == "announce"
+        assert link.assertion.object_value == "Beacon, an AI service for local clinics"
+        assert link.subject_occurrence.evidence.exact_text == "Mira"
+        assert link.subject_identity.reconciled_record_id == link.assertion.subject_entity_id
+        assert link.event_mention.support_evidence_target_id == link.support.id
+        assert link.assertion.evidence_target_ids == (link.support.id,)
+        assert (
+            link.source_grounded_event_id == preview.direct_assessments[0].source_grounded_event_id
+        )
+        assert link.complete_proposition_id == preview.direct_assessments[0].proposition.id
+    else:
+        assert not links
     if wrong_kind:
         assert not preview.direct_assessments
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
@@ -747,6 +773,122 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     annotations = {a.key: a for a in profile_annotations(profile)}
     assert "awaiting review" in annotations[witness.key].details
     assert planned.evidence_spans[0] in annotations[witness.key].related_spans
+
+    # The new read projection does not manufacture immutable review authority.
+    # Reuse the ordinary captured Ledger for independent disposable review paths.
+    from datetime import UTC, datetime
+    from shutil import copy2
+
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        approve_proposed_change,
+        edit_proposed_change,
+        reject_proposed_change,
+    )
+    from kotekomi_domain import Actor
+
+    (link,) = links  # Earlier adverse cases have returned.
+    now = datetime.now(UTC)
+    original_db = state / "kotekomi.db"
+    approved_db = tmp_path / "qualified-approved.db"
+    copy2(original_db, approved_db)
+    with sqlite_ledger_transaction(approved_db, create=False) as ledger:
+        validator = validate_event_proposal_acceptance(approved_db, state / "archive", ledger)
+        for record_id in (link.event_proposal_id, link.subject_proposal_id):
+            approve_proposed_change(
+                ReviewProposedChangeInput(record_id, "fixture", now, validate_acceptance=validator),
+                ledger,
+            )
+        (still_pending,) = project_qualified_event_subject_links(
+            document_plan.stem, ledger, archive
+        )
+        assert still_pending.status.value == "pending"
+        approve_proposed_change(
+            ReviewProposedChangeInput(
+                link.assertion_proposal_id,
+                "fixture",
+                now,
+                canonical_predicate=link.assertion.relation_label,
+                validate_acceptance=validator,
+            ),
+            ledger,
+        )
+        (accepted,) = project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert accepted.status.value == "accepted"
+        assert accepted.event_id == link.event_id and accepted.assertion == link.assertion
+        assert accepted.subject_identity == link.subject_identity
+        actual_claim = ledger.get_assertion(claim.id)
+        assert actual_claim is not None
+        edited_body = actual_claim.model_dump(mode="json")
+        edited_body.pop("provenance_activity_ids")
+        event_record = ledger.get_event(link.event_id)
+        assert event_record is not None
+        assert (
+            not event_record.participant_actor_ids and not event_record.participant_organization_ids
+        )
+        ledger.save_event(event_record.model_copy(update={"name": "source-proof no longer exact"}))
+        (stale,) = project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert stale.status.value == "held"
+        assert stale.held_reason == "accepted_record_missing_or_changed"
+
+    rejected_db = tmp_path / "qualified-rejected.db"
+    copy2(original_db, rejected_db)
+    with sqlite_ledger_transaction(rejected_db, create=False) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(link.event_proposal_id, "fixture", now, reason="wrong Event"),
+            ledger,
+        )
+        (rejected,) = project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert rejected.status.value == "held"
+        assert rejected.event_review_status is ReviewStatus.REJECTED
+        assert not ledger.list_assertions()
+
+    edited_db = tmp_path / "qualified-edited.db"
+    copy2(original_db, edited_db)
+    with sqlite_ledger_transaction(edited_db, create=False) as ledger:
+        validator = validate_event_proposal_acceptance(edited_db, state / "archive", ledger)
+        other = Actor(id="act_" + "a" * 24, name="Other established person")
+        ledger.save_actor(other)
+        for record_id in (link.event_proposal_id, link.subject_proposal_id):
+            approve_proposed_change(
+                ReviewProposedChangeInput(record_id, "fixture", now, validate_acceptance=validator),
+                ledger,
+            )
+        edited_body["subject_entity_id"] = other.id
+        edit_proposed_change(
+            ReviewProposedChangeInput(
+                link.assertion_proposal_id,
+                "fixture",
+                now,
+                canonical_predicate=link.assertion.relation_label,
+                accepted_record_json=edited_body,
+                validate_acceptance=validator,
+            ),
+            ledger,
+        )
+        (edited,) = project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert edited.status.value == "held"
+        assert edited.assertion_review_status is ReviewStatus.EDITED
+        assert edited.assertion.subject_entity_id == link.assertion.subject_entity_id
+        edited_claim = ledger.get_assertion(claim.id)
+        assert edited_claim is not None and edited_claim.subject_entity_id == other.id
+
+    # The plan's immutable source identity cannot be replaced with an extant foreign row.
+    with sqlite_ledger_transaction(original_db, create=False) as ledger:
+        original_lookup = ledger.get_proposed_change
+        committed = original_lookup(link.assertion_proposal_id)
+        assert committed is not None
+        changed = committed.model_copy(update={"source_id": "src_foreign"})
+
+        def foreign_lookup(record_id: str) -> ProposedChange | None:
+            return changed if record_id == changed.id else original_lookup(record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "get_proposed_change", foreign_lookup)
+            with pytest.raises(ValueError, match="committed Plan proposal"):
+                project_qualified_event_subject_links(document_plan.stem, ledger, archive)
+        assert not ledger.list_assertions()
+        assert project_qualified_event_subject_links(document_plan.stem, ledger, archive) == links
 
 
 @pytest.mark.parametrize("case", ("prefix", "postposed", "neutral", "nearby", "non_role"))
