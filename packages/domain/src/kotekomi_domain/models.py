@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -1276,7 +1277,7 @@ class DocumentTableAnnotation(DomainModel):
 def supported_pdf_uri(uri: str) -> bool:
     """Validate an authored web URI as inert evidence; never normalize or fetch it."""
     if not uri or any(
-        character.isspace() or ord(character) < 32 or ord(character) == 127 for character in uri
+        character.isspace() or unicodedata.category(character) == "Cc" for character in uri
     ):
         return False
     try:

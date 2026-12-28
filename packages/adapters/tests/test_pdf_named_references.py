@@ -417,6 +417,7 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
     # authored link evidence. Rehashed/mutated coordinates are not selectors.
     for field, value in (
         ("uri", "mailto:forged@example.invalid"),
+        ("uri", "https://example.invalid/\u009b"),
         ("source_start_char", 0),
         ("source_end_char", 1),
         ("source_region_id", marker_node.source_region_ids[0]),
