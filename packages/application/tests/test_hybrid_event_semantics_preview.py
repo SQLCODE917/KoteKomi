@@ -1295,57 +1295,59 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event(
         with pytest.raises(ValueError, match="differs from its Source"):
             validate_event_trigger_route_policy(pins, hp4.preview, "Others held discussions.")
 
-        forged_evidence = trigger.deterministic_evidence.model_copy(
-            update={"linguistic_trace_id": "xst_" + "a" * 24}
-        )
-        forged_decisions = [
-            {**row, "deterministic_evidence": forged_evidence.model_dump(mode="json")}
-            if row["occurrence_id"] == "o3"
-            else row
-            for row in decisions
-        ]
-        forged_trace = build_extraction_stage_trace(
-            trace_run_id=reconciliation.trace_run_id,
-            ordinal=reconciliation.ordinal,
-            stage_id=reconciliation.stage_id,
-            stage_version=reconciliation.stage_version,
-            producer_id=reconciliation.producer_id,
-            source_segment_id=reconciliation.source_segment_id,
-            source_text_sha256=reconciliation.source_text_sha256,
-            configuration=reconciliation.configuration,
-            input_payload=reconciliation.input,
-            output_payload={
-                **reconciliation.output,
-                "event_decisions": cast(JsonValue, forged_decisions),
-            },
-            status=reconciliation.status,
-            parent_trace_ids=reconciliation.parent_trace_ids,
-        )
-        # Rebuild both identities, so this fails exact source proof rather than
-        # merely a stale content hash or trace ID.
-        fields = {
-            name: getattr(trigger, name) for name in type(trigger).model_fields if name != "id"
-        }
-        fields.update(trace_id=forged_trace.id, deterministic_evidence=forged_evidence)
-        forged_id = event_trigger_id(**fields)
-        forged_trigger = trigger.model_copy(update={**fields, "id": forged_id})
-        preview_values = {
-            name: getattr(hp4.preview, name) for name in type(hp4.preview).model_fields
-        }
-        forged_preview = build_hybrid_event_trigger_preview(
-            **{
-                **preview_values,
-                "traces": tuple(
-                    forged_trace if item.id == reconciliation.id else item
-                    for item in hp4.preview.traces
-                ),
-                "triggers": (forged_trigger,),
-            }
-        )
-        with pytest.raises(ValueError, match="differs from its source decision"):
-            hybrid_event_trigger_preview_from_bytes(
-                canonical_hybrid_event_trigger_preview_bytes(forged_preview)
+        for field, value in (
+            ("linguistic_trace_id", "xst_" + "a" * 24),
+            ("source_proof_sha256", "0" * 64),
+        ):
+            forged_evidence = trigger.deterministic_evidence.model_copy(update={field: value})
+            forged_decisions = [
+                {**row, "deterministic_evidence": forged_evidence.model_dump(mode="json")}
+                if row["occurrence_id"] == "o3"
+                else row
+                for row in decisions
+            ]
+            forged_trace = build_extraction_stage_trace(
+                trace_run_id=reconciliation.trace_run_id,
+                ordinal=reconciliation.ordinal,
+                stage_id=reconciliation.stage_id,
+                stage_version=reconciliation.stage_version,
+                producer_id=reconciliation.producer_id,
+                source_segment_id=reconciliation.source_segment_id,
+                source_text_sha256=reconciliation.source_text_sha256,
+                configuration=reconciliation.configuration,
+                input_payload=reconciliation.input,
+                output_payload={
+                    **reconciliation.output,
+                    "event_decisions": cast(JsonValue, forged_decisions),
+                },
+                status=reconciliation.status,
+                parent_trace_ids=reconciliation.parent_trace_ids,
             )
+            # Rebuild both identities, so this fails exact source proof rather than
+            # merely a stale content hash or trace ID.
+            fields = {
+                name: getattr(trigger, name) for name in type(trigger).model_fields if name != "id"
+            }
+            fields.update(trace_id=forged_trace.id, deterministic_evidence=forged_evidence)
+            forged_id = event_trigger_id(**fields)
+            forged_trigger = trigger.model_copy(update={**fields, "id": forged_id})
+            preview_values = {
+                name: getattr(hp4.preview, name) for name in type(hp4.preview).model_fields
+            }
+            forged_preview = build_hybrid_event_trigger_preview(
+                **{
+                    **preview_values,
+                    "traces": tuple(
+                        forged_trace if item.id == reconciliation.id else item
+                        for item in hp4.preview.traces
+                    ),
+                    "triggers": (forged_trigger,),
+                }
+            )
+            with pytest.raises(ValueError, match="differs from its source decision"):
+                hybrid_event_trigger_preview_from_bytes(
+                    canonical_hybrid_event_trigger_preview_bytes(forged_preview)
+                )
 
 
 @pytest.mark.parametrize(

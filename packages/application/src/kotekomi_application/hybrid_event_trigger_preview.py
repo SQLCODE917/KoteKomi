@@ -65,7 +65,6 @@ from kotekomi_application.hybrid_event_triggers import (
     EVENT_SUPPORT_VERBS,
     HYBRID_EVENT_TRIGGER_POLICY_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
-    DeterministicEventRouteEvidence,
     EventHeadCandidate,
     EventHeadCandidateSelection,
     EventRoutingAnswerValue,
@@ -79,7 +78,7 @@ from kotekomi_application.hybrid_event_triggers import (
     TriggerDecisionDispositionValue,
     build_hybrid_event_trigger_preview,
     canonical_hybrid_event_trigger_preview_bytes,
-    deterministic_event_trigger_reason,
+    deterministic_event_route_evidence,
     event_trigger_expression_range,
     event_trigger_id,
     hybrid_event_trigger_preview_sha256,
@@ -565,7 +564,7 @@ def run_hybrid_event_trigger_preview(
         )
         for candidate in noun_candidates:
             decision = _deterministic_event_trigger_decision(
-                candidate, token_by_id, candidate_trace.id, linguistic_trace.id
+                candidate, token_by_id, candidate_trace, linguistic_trace
             ) or _route_noun_candidate(
                 candidate,
                 source_copy.text,
@@ -587,7 +586,7 @@ def run_hybrid_event_trigger_preview(
         )
         for candidate in verb_candidates:
             decision = _deterministic_event_trigger_decision(
-                candidate, token_by_id, candidate_trace.id, linguistic_trace.id
+                candidate, token_by_id, candidate_trace, linguistic_trace
             ) or _route_verb_candidate(
                 candidate,
                 candidate_by_id,
@@ -732,22 +731,18 @@ def _run_and_record_route(
 def _deterministic_event_trigger_decision(
     candidate: EventHeadCandidate,
     token_by_id: dict[str, LinguisticToken],
-    candidate_trace_id: str,
-    linguistic_trace_id: str,
+    candidate_trace: ExtractionStageTrace,
+    linguistic_trace: ExtractionStageTrace,
 ) -> EventTriggerDecision | None:
-    reason = deterministic_event_trigger_reason(candidate, token_by_id)
-    if reason is None:
-        return None
-    evidence = DeterministicEventRouteEvidence(
-        occurrence_id=candidate.occurrence_id,
-        candidate_trace_id=candidate_trace_id,
-        linguistic_trace_id=linguistic_trace_id,
-        reason_code=reason,
+    evidence = deterministic_event_route_evidence(
+        candidate, token_by_id, candidate_trace, linguistic_trace
     )
+    if evidence is None:
+        return None
     return EventTriggerDecision(
         occurrence_id=candidate.occurrence_id,
         answer=evidence.answer,
-        reason_code=reason,
+        reason_code=evidence.reason_code,
         deterministic_evidence=evidence,
     )
 

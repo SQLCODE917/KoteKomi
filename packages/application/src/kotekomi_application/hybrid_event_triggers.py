@@ -221,6 +221,7 @@ class DeterministicEventRouteEvidence(BaseModel):
     candidate_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
     linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
     reason_code: DeterministicEventRouteReason
+    source_proof_sha256: Annotated[str, Field(pattern=_SHA256)]
 
     @property
     def answer(self) -> EventHeadAnswerValue:
@@ -263,6 +264,39 @@ def deterministic_event_trigger_reason(
     ):
         return "bare_have_proform_or_state"
     return None
+
+
+def deterministic_event_route_evidence(
+    candidate: EventHeadCandidate,
+    token_by_id: Mapping[str, LinguisticToken | EventEntityLinguisticToken],
+    candidate_trace: ExtractionStageTrace,
+    linguistic_trace: ExtractionStageTrace,
+) -> DeterministicEventRouteEvidence | None:
+    """The single deterministic route proof carried from source to review."""
+    reason = deterministic_event_trigger_reason(candidate, token_by_id)
+    if reason is None:
+        return None
+    if (
+        linguistic_trace.id not in candidate_trace.parent_trace_ids
+        or linguistic_trace.source_segment_id != candidate_trace.source_segment_id
+        or linguistic_trace.source_text_sha256 != candidate_trace.source_text_sha256
+    ):
+        raise ValueError("Deterministic Event route source trace differs from its candidate.")
+    proof = {
+        "source_segment_id": linguistic_trace.source_segment_id,
+        "source_text_sha256": linguistic_trace.source_text_sha256,
+        "candidate": candidate.model_dump(mode="json"),
+        "linguistic_configuration": linguistic_trace.configuration,
+        "linguistic_output": linguistic_trace.output,
+        "reason_code": reason,
+    }
+    return DeterministicEventRouteEvidence(
+        occurrence_id=candidate.occurrence_id,
+        candidate_trace_id=candidate_trace.id,
+        linguistic_trace_id=linguistic_trace.id,
+        reason_code=reason,
+        source_proof_sha256=hashlib.sha256(_canonical_json(proof).encode()).hexdigest(),
+    )
 
 
 def _validate_event_route_origin(
@@ -829,14 +863,25 @@ def _event_route_source(
         or nominalization_trace.parent_trace_ids != (linguistic_trace.id,)
     ):
         raise ValueError("Deterministic Event route lacks its exact Source parent.")
-    linguistic = event_entity_linguistic_evidence_from_trace(linguistic_trace, source_text=source)
     source_copy = derive_source_copy_view(source)
-    tokens = {token.token_id: token for token in linguistic.tokens}
-    occurrences = {item.occurrence_id: item for item in source_occurrences(source_copy.text)}
     candidates = tuple(
         EventHeadCandidate.model_validate_json(json.dumps(item))
         for item in _trace_rows(candidate_trace, "candidates")
     )
+    if not candidates:
+        if (
+            source_copy.authoritative_text_sha256 != linguistic_trace.source_text_sha256
+            or linguistic_trace.input.get("source_copy_text") != source_copy.text
+            or linguistic_trace.output.get("source_text_sha256")
+            != hashlib.sha256(source_copy.text.encode()).hexdigest()
+            or not isinstance(linguistic_trace.output.get("tokens"), list)
+            or _trace_rows(reconciliation, "event_head_candidates", input_rows=True)
+        ):
+            raise ValueError("Empty Event candidate trace differs from its retained Source.")
+        return _EventRouteSource(source, candidate_trace, linguistic_trace, (), {})
+    linguistic = event_entity_linguistic_evidence_from_trace(linguistic_trace, source_text=source)
+    tokens = {token.token_id: token for token in linguistic.tokens}
+    occurrences = {item.occurrence_id: item for item in source_occurrences(source_copy.text)}
     if len({item.occurrence_id for item in candidates}) != len(candidates):
         raise ValueError("Event route repeats a Source candidate.")
     if _trace_rows(reconciliation, "event_head_candidates", input_rows=True) != _trace_rows(
@@ -923,20 +968,24 @@ def _replay_deterministic_event_routes(preview: HybridEventTriggerPreview) -> No
                 ):
                     raise ValueError("Current Event route execution lacks its source occurrence.")
                 model_occurrences.add(occurrence_id)
+        if model_occurrences - {c.occurrence_id for c in candidates} or (
+            not candidates
+            and (
+                _trace_rows(reconciliation, "dispositions")
+                or any(trigger.trace_id == reconciliation.id for trigger in preview.triggers)
+            )
+        ):
+            raise ValueError("Empty or foreign Event route cannot carry decisions or model work.")
         for candidate in candidates:
             token = tokens[candidate.linguistic_token_id]
-            reason = deterministic_event_trigger_reason(candidate, tokens)
+            expected = deterministic_event_route_evidence(
+                candidate, tokens, candidate_trace, linguistic_trace
+            )
             decision = by_occurrence.get(candidate.occurrence_id)
-            if reason is None:
+            if expected is None:
                 if decision is not None and decision.deterministic_evidence is not None:
                     raise ValueError("Unproved Event route claims deterministic authority.")
                 continue
-            expected = DeterministicEventRouteEvidence(
-                occurrence_id=candidate.occurrence_id,
-                candidate_trace_id=candidate_trace.id,
-                linguistic_trace_id=linguistic_trace.id,
-                reason_code=reason,
-            )
             if (
                 decision is None
                 or decision.deterministic_evidence != expected
@@ -975,6 +1024,12 @@ def verified_deterministic_event_trigger_review_proofs(
     execution. Only exact matching source-owned positive decisions may share
     review authority with today's source-only route.
     """
+    if preview.policy_id == HYBRID_EVENT_TRIGGER_POLICY_ID:
+        return {
+            trigger.id: trigger.deterministic_evidence.source_proof_sha256
+            for trigger in preview.triggers
+            if trigger.deterministic_evidence is not None
+        }
     traces = {trace.id: trace for trace in preview.traces}
     by_reconciliation: dict[str, list[EventTriggerDraft]] = defaultdict(list)
     for trigger in preview.triggers:
@@ -1032,65 +1087,46 @@ def _source_route_review_proof(
     if len(candidates) != 1 or event_trigger_grounding_error(trigger, source.source) is not None:
         raise ValueError("Event review trigger differs from exact source occurrence.")
     (candidate,) = candidates
-    reason = deterministic_event_trigger_reason(candidate, source.tokens)
-    if reason is None:
-        return None
-    evidence = DeterministicEventRouteEvidence(
-        occurrence_id=candidate.occurrence_id,
-        candidate_trace_id=source.candidate_trace.id,
-        linguistic_trace_id=source.linguistic_trace.id,
-        reason_code=reason,
+    evidence = deterministic_event_route_evidence(
+        candidate, source.tokens, source.candidate_trace, source.linguistic_trace
     )
+    if evidence is None:
+        return None
     matching = tuple(d for d in decisions if d.occurrence_id == candidate.occurrence_id)
     if len(matching) != 1:
         raise ValueError("Event review route lacks its exact retained decision.")
     (decision,) = matching
     if (
-        decision.reason_code != reason
+        decision.reason_code != evidence.reason_code
         or decision.answer is not EventHeadAnswerValue.EVENT
         or evidence.answer is not EventHeadAnswerValue.EVENT
     ):
         return None
-    if trigger.deterministic_evidence is None:
-        if (
-            preview.policy_id != "hybrid_event_trigger_v18"
-            or reconciliation.stage_version != "routed_event_judgment_v4"
-        ):
-            return None
-        actual = tuple(j for j in judgments if j.occurrence_id == candidate.occurrence_id)
-        if (
-            len(actual) != 1
-            or actual[0].route is not EventSemanticRoute.NOUN_INVENTORY
-            or decision.model_run_id != trigger.model_run_id
-            or decision.extraction_task_id != trigger.extraction_task_id
-            or (actual[0].extraction_task_id, actual[0].model_run_id)
-            != (trigger.extraction_task_id, trigger.model_run_id)
-            or not any(
-                set(t.execution_record_ids) == {trigger.extraction_task_id, trigger.model_run_id}
-                and t.trace_run_id == reconciliation.trace_run_id
-                and source.candidate_trace.id in t.parent_trace_ids
-                for t in preview.traces
-            )
-        ):
-            raise ValueError(
-                "Historical deterministic Event decision lacks its actual unused execution."
-            )
-    elif trigger.deterministic_evidence != evidence or decision.deterministic_evidence != evidence:
-        raise ValueError("Current deterministic Event review differs from its source proof.")
-    # Retain exact linguistic output, resource identity, source occurrence,
-    # expression and reason. Only earlier execution/parent wrapper IDs differ.
-    value = {
-        "source_segment_id": trigger.source_segment_id,
-        "source_text_sha256": trigger.source_text_sha256,
-        "candidate": candidate.model_dump(mode="json"),
-        "linguistic_configuration": source.linguistic_trace.configuration,
-        "linguistic_output": source.linguistic_trace.output,
-        "reason_code": reason,
-        "expression": [trigger.start, trigger.end, trigger.text],
-        "head": [trigger.head_start, trigger.head_end, trigger.head_text],
-        "event_type_label": trigger.event_type_label,
-    }
-    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
+    if (
+        preview.policy_id != "hybrid_event_trigger_v18"
+        or reconciliation.stage_version != "routed_event_judgment_v4"
+        or trigger.deterministic_evidence is not None
+    ):
+        return None
+    actual = tuple(j for j in judgments if j.occurrence_id == candidate.occurrence_id)
+    if (
+        len(actual) != 1
+        or actual[0].route is not EventSemanticRoute.NOUN_INVENTORY
+        or decision.model_run_id != trigger.model_run_id
+        or decision.extraction_task_id != trigger.extraction_task_id
+        or (actual[0].extraction_task_id, actual[0].model_run_id)
+        != (trigger.extraction_task_id, trigger.model_run_id)
+        or not any(
+            set(t.execution_record_ids) == {trigger.extraction_task_id, trigger.model_run_id}
+            and t.trace_run_id == reconciliation.trace_run_id
+            and source.candidate_trace.id in t.parent_trace_ids
+            for t in preview.traces
+        )
+    ):
+        raise ValueError(
+            "Historical deterministic Event decision lacks its actual unused execution."
+        )
+    return evidence.source_proof_sha256
 
 
 def hybrid_event_trigger_preview_from_bytes(payload: bytes) -> HybridEventTriggerPreview:
