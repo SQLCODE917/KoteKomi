@@ -88,7 +88,6 @@ from kotekomi_application.hybrid_entity_grounding_preview import (
     run_hybrid_entity_grounding_preview,
 )
 from kotekomi_application.hybrid_event_semantics import (
-    HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID,
     HYBRID_EVENT_PRESENTATION_SCHEMA_ID,
     HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID,
@@ -99,7 +98,6 @@ from kotekomi_application.hybrid_event_semantics_model_output import (
     event_frame_selection_schema_bytes,
     event_presentation_schema_bytes,
     event_semantic_role_target_schema_bytes,
-    fixed_event_presentation_schema_bytes,
     semantic_support_schema_bytes,
 )
 from kotekomi_application.hybrid_event_semantics_preview import (
@@ -258,7 +256,6 @@ _PROMPT_NAMES = (
     "hybrid_event_frame_fit_v1.md",
     "hybrid_event_role_selection_v1.md",
     "hybrid_event_presentation_v1.md",
-    "hybrid_event_fixed_presentation_v1.md",
     "hybrid_semantic_support_v1.md",
     "hybrid_standing_fact_task_v3.md",
     "hybrid_standing_fact_qualification_v1.md",
@@ -986,7 +983,6 @@ def run_hybrid_paragraph_composition(
             frame_fit_prompt_bytes=prompts["hybrid_event_frame_fit_v1.md"],
             role_selection_prompt_bytes=prompts["hybrid_event_role_selection_v1.md"],
             presentation_prompt_bytes=prompts["hybrid_event_presentation_v1.md"],
-            fixed_presentation_prompt_bytes=prompts["hybrid_event_fixed_presentation_v1.md"],
             support_prompt_bytes=prompts["hybrid_semantic_support_v1.md"],
             nli_runtime=resources.nli,
         )
@@ -1116,7 +1112,6 @@ def _policy_input(
         HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID: event_frame_selection_schema_bytes(),
         HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID: event_semantic_role_target_schema_bytes(),
         HYBRID_EVENT_PRESENTATION_SCHEMA_ID: event_presentation_schema_bytes(),
-        HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID: fixed_event_presentation_schema_bytes(),
         HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID: semantic_support_schema_bytes(),
         HYBRID_STANDING_FACT_SCHEMA_ID: standing_fact_schema_bytes(),
         HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID: (standing_fact_qualification_schema_bytes()),

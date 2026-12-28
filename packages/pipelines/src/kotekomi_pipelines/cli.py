@@ -2754,9 +2754,6 @@ def build_hybrid_event_semantics(
             frame_fit_prompt_bytes=frame_fit_prompt,
             role_selection_prompt_bytes=role_selection_prompt,
             presentation_prompt_bytes=presentation_prompt,
-            fixed_presentation_prompt_bytes=(
-                prompt_root / "hybrid_event_fixed_presentation_v1.md"
-            ).read_bytes(),
             support_prompt_bytes=support_prompt,
             nli_runtime=DebertaNliAdapter(
                 model_directory=nli_model_path(config.model_resource_root).resolve(),

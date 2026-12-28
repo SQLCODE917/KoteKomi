@@ -1382,7 +1382,7 @@ def run_bounded_extraction(
                 output_digest=output_digest,
                 execution_receipt=response.execution_receipt,
                 outcome_metadata={
-                    "contract": extraction_input.execution_spec.schema_id,
+                    "contract": "hybrid_event_presentation_text_v1",
                     "polarity": parsed.selection.polarity,
                     "modality": parsed.selection.modality,
                     "rejected_line_count": len(parsed.rejections),

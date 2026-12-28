@@ -49,11 +49,7 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
-from kotekomi_application.hybrid_event_semantics import (
-    HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID,
-    HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID,
-    HybridEventSemanticsPreview,
-)
+from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
@@ -626,23 +622,6 @@ def read_validated_hybrid_paragraph_receipt(
     return validated, hashlib.sha256(payload).hexdigest()
 
 
-def validate_fixed_presentation_policy(
-    pins: tuple[HybridPolicyPin, ...],
-    prompt_sha256: str | None,
-    schema_sha256: str | None,
-) -> None:
-    expected = {
-        ("prompt", HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID): prompt_sha256,
-        ("schema", HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID): schema_sha256,
-    }
-    fixed = tuple(pin for pin in pins if pin.identity in {key[1] for key in expected})
-    actual = {(pin.kind, pin.identity): pin.sha256 for pin in fixed}
-    if prompt_sha256 is None and schema_sha256 is None and not actual:
-        return  # Legacy receipts omit both pins.
-    if prompt_sha256 is None or schema_sha256 is None or len(fixed) != 2 or actual != expected:
-        raise ValueError("Paragraph Receipt fixed presentation policy differs from HP-6 contract.")
-
-
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -706,11 +685,6 @@ def validate_hybrid_paragraph_receipt(
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
-        validate_fixed_presentation_policy(
-            manifest.pins,
-            hp6.fixed_presentation_prompt_sha256,
-            hp6.fixed_presentation_schema_sha256,
-        )
         fingerprint = next(
             (
                 pin.sha256
