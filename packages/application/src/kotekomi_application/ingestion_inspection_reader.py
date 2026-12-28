@@ -397,6 +397,31 @@ def _load_linked_checkpoint(
     manifest: HybridPipelinePolicyManifest | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
 ) -> tuple[ParagraphInput, HybridPipelinePolicyManifest]:
+    validated, manifest = _validate_linked_checkpoint(
+        checkpoint,
+        ingestion_run_id,
+        ledger,
+        archive,
+        manifest=manifest,
+        source_bundle=source_bundle,
+    )
+    receipt = validated.receipt
+    work = manifest.work_items[checkpoint.ordinal]
+    context = InspectionContext(
+        ingestion_run_id, state_root, receipt.id, manifest.id, archive_root=archive_root
+    )
+    return _paragraph_input(validated, context, work.ordinal, archive), manifest
+
+
+def _validate_linked_checkpoint(
+    checkpoint: IngestionParagraphCheckpoint,
+    ingestion_run_id: str,
+    ledger: InspectionLedger,
+    archive: IngestionObservabilityArchive,
+    *,
+    manifest: HybridPipelinePolicyManifest | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
+) -> tuple[ValidatedHybridParagraphReceipt, HybridPipelinePolicyManifest]:
     if checkpoint.ingestion_run_id != ingestion_run_id:
         raise ValueError(
             "Paragraph checkpoint does not match the selected IngestionRun and paragraph."
@@ -417,10 +442,32 @@ def _load_linked_checkpoint(
     validated = validate_hybrid_paragraph_receipt(
         receipt, manifest, work, ledger, archive, source_bundle=source_bundle
     )
-    context = InspectionContext(
-        ingestion_run_id, state_root, receipt.id, manifest.id, archive_root=archive_root
-    )
-    return _paragraph_input(validated, context, work.ordinal, archive), manifest
+    return validated, manifest
+
+
+def load_committed_paragraph_receipts(
+    ingestion_run_id: str,
+    ledger: RunningInspectionLedger,
+    archive: IngestionObservabilityArchive,
+) -> tuple[ValidatedHybridParagraphReceipt, ...]:
+    """Read each ordered committed prefix receipt exactly once in one Ledger snapshot."""
+    run = _require_inspection_run(ingestion_run_id, ledger)
+    manifest: HybridPipelinePolicyManifest | None = None
+    bundle: DocumentRepresentationBundle | None = None
+    receipts: list[ValidatedHybridParagraphReceipt] = []
+    for ordinal, checkpoint in enumerate(ledger.list_ingestion_paragraph_checkpoints(run.id)):
+        if checkpoint.ordinal != ordinal:
+            raise ValueError("Committed paragraph checkpoints must form one ordered prefix.")
+        validated, manifest = _validate_linked_checkpoint(
+            checkpoint, run.id, ledger, archive, manifest=manifest, source_bundle=bundle
+        )
+        bundle = validated.bundle
+        if (
+            run.representation_id is not None and run.representation_id != bundle.representation.id
+        ) or (run.document_id is not None and run.document_id != bundle.representation.document_id):
+            raise ValueError("Committed receipt source differs from its IngestionRun.")
+        receipts.append(validated)
+    return tuple(receipts)
 
 
 def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> IngestionRun:

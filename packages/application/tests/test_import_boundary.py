@@ -20,7 +20,7 @@ def test_application_layer_imports_no_adapter_or_sqlite_packages() -> None:
 
 
 def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> None:
-    """Trace ingest to its route owner and the committed-plan qualified link read owner."""
+    """Trace ingest to its route and committed identity and graph read owners."""
     packages = Path(__file__).resolve().parents[2]
     roots = (
         packages / "application" / "src" / "kotekomi_application",
@@ -90,6 +90,20 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_replay_document_plan", "_replay_document_preview")
     calls("_validate_reconciled_assertion_parent", "_replay_document_preview")
     calls("_replay_document_preview", "build_reconciled_document_proposal_plan")
+    calls("project_local_identities", "load_committed_paragraph_receipts")
+    calls("load_committed_paragraph_receipts", "_validate_linked_checkpoint")
+    calls("_load_linked_checkpoint", "_validate_linked_checkpoint")
+    calls("_validate_linked_checkpoint", "validate_hybrid_paragraph_receipt")
+    calls("project_local_identities", "_fold_local_identity_receipts")
+    calls("_fold_local_identity_receipts", "entity_mention_evidence")
+    calls("build_document_entity_reconciliation_preview", "entity_mention_evidence")
+    calls("_fold_local_identity_receipts", "local_provisional_entity_id")
+    calls("_fold_local_identity_receipts", "build_identity_occurrence_evidence_target")
+    calls("accept_identity_occurrence", "build_identity_occurrence_evidence_target")
+    calls("_read_legacy_candidate_mappings", "require_committed_document_activity")
+    calls("_project_qualified_event_subject_links", "require_committed_document_activity")
+    calls("_read_legacy_candidate_mappings", "document_proposed_change_id")
+    calls("_document_planned_change", "document_proposed_change_id")
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

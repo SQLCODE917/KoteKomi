@@ -28,6 +28,7 @@ from kotekomi_domain import (
     ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
+    canonical_evidence_target_digest,
 )
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -47,6 +48,7 @@ from kotekomi_application.source_ranges import SourceRange
 
 _RECORD_TYPE = "IdentityOccurrence"
 _SOURCE_LOCAL_ACTOR = "operator_source_local_actor"
+IDENTITY_OCCURRENCE_NORMALIZATION_POLICY = "utf8_identity_v1"
 
 
 class IdentityOccurrenceHoldReason(StrEnum):
@@ -67,15 +69,23 @@ class IdentityOccurrenceHold(ValueError):
         self.reason = reason
 
 
-class IdentityOccurrenceAcceptanceLedger(EvidenceTargetStore, Protocol):
-    """The Ledger capabilities the acceptance path reads and writes."""
+class IdentityOccurrenceReadLedger(Protocol):
+    """The current accepted identity and exact source authority, without writes."""
 
+    def get_evidence_target(self, record_id: str) -> EvidenceTarget | None: ...
     def get_actor(self, record_id: str) -> Actor | None: ...
     def get_organization(self, record_id: str) -> Organization | None: ...
     def list_identity_occurrences_for_evidence(
         self, evidence_target_id: str
     ) -> tuple[IdentityOccurrence, ...]: ...
     def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None: ...
+
+
+class IdentityOccurrenceAcceptanceLedger(
+    EvidenceTargetStore, IdentityOccurrenceReadLedger, Protocol
+):
+    """The Ledger capabilities the acceptance path reads and writes."""
+
     def save_actor(self, record: Actor) -> None: ...
     def save_organization(self, record: Organization) -> None: ...
     def save_identity_occurrence(self, record: IdentityOccurrence) -> None: ...
@@ -215,7 +225,7 @@ class IdentityOccurrenceProposalInput:
     end_char: int
     exact_text: str
     node_id: str
-    normalization_policy: str = "utf8_identity_v1"
+    normalization_policy: str = IDENTITY_OCCURRENCE_NORMALIZATION_POLICY
 
 
 @dataclass(frozen=True)
@@ -376,7 +386,7 @@ def accept_identity_occurrence(
             IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
             "The proposal occurrence payload is malformed.",
         )
-    evidence_target = _build_evidence_target(occurrence_json)
+    evidence_target = build_identity_occurrence_evidence_target(occurrence_json)
     bindings = repository.list_identity_occurrences_for_evidence(evidence_target.id)
     if len(bindings) > 1:
         raise IdentityOccurrenceHold(
@@ -393,25 +403,13 @@ def accept_identity_occurrence(
 
     kind = IdentityOccurrenceKind(str(proposed["identity_kind"]))
     identity_id = _resolve_identity(proposed, kind, repository, now, evidence_target, existing)
-    occurrence_id = "ioc_" + _digest(identity_id, evidence_target.id)[:24]
-    provenance_id = "prv_" + _digest("accept_identity_occurrence", occurrence_id)[:24]
+    occurrence_id, provenance_id = _occurrence_proof_ids(identity_id, evidence_target.id)
     outputs = (identity_id, evidence_target.id, occurrence_id)
     activity = repository.get_provenance_activity(provenance_id)
     if existing is not None:
-        if (
-            existing.id != occurrence_id
-            or existing.evidence_target_id != evidence_target.id
-            or existing.provenance_activity_id != provenance_id
-            or activity is None
-            or activity.id != provenance_id
-            or activity.activity_type != "accept_identity_occurrence"
-            or activity.output_ids != outputs
-            or activity.input_ids
-        ):
-            raise IdentityOccurrenceHold(
-                IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
-                "Stored occurrence or acceptance provenance does not match this evidence.",
-            )
+        _require_accepted_occurrence_proof(
+            existing, evidence_target.id, identity_id, kind, activity
+        )
         occurrence = existing
     else:
         if activity is not None:
@@ -452,7 +450,10 @@ def accept_identity_occurrence(
     return occurrence
 
 
-def _build_evidence_target(occurrence: Mapping[str, JsonValue]) -> EvidenceTarget:
+def build_identity_occurrence_evidence_target(
+    occurrence: Mapping[str, JsonValue],
+) -> EvidenceTarget:
+    """Derive the exact review target without saving or accepting it."""
     start_char = int(occurrence["start_char"])  # type: ignore[arg-type]
     end_char = int(occurrence["end_char"])  # type: ignore[arg-type]
     exact_text = str(occurrence["exact_text"])
@@ -483,6 +484,122 @@ def _build_evidence_target(occurrence: Mapping[str, JsonValue]) -> EvidenceTarge
         normalization_policy=str(occurrence["normalization_policy"]),
         node_ids=(str(occurrence["node_id"]),),
     )
+
+
+def _occurrence_proof_ids(identity_id: str, evidence_target_id: str) -> tuple[str, str]:
+    occurrence_id = "ioc_" + _digest(identity_id, evidence_target_id)[:24]
+    return occurrence_id, "prv_" + _digest("accept_identity_occurrence", occurrence_id)[:24]
+
+
+def _require_accepted_occurrence_proof(
+    occurrence: IdentityOccurrence,
+    target_id: str,
+    identity_id: str,
+    kind: IdentityOccurrenceKind,
+    activity: ProvenanceActivity | None,
+) -> ProvenanceActivity:
+    occurrence_id, provenance_id = _occurrence_proof_ids(identity_id, target_id)
+    if (
+        occurrence.id != occurrence_id
+        or occurrence.identity_id != identity_id
+        or occurrence.identity_kind is not kind
+        or occurrence.evidence_target_id != target_id
+        or occurrence.provenance_activity_id != provenance_id
+        or activity is None
+        or activity.id != provenance_id
+        or activity.activity_type != "accept_identity_occurrence"
+        or activity.output_ids != (identity_id, target_id, occurrence_id)
+        or activity.input_ids
+    ):
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+            "Stored occurrence or acceptance provenance does not match this evidence.",
+        )
+    return activity
+
+
+@dataclass(frozen=True)
+class AcceptedIdentityOccurrenceProof:
+    occurrence: IdentityOccurrence
+    identity: Actor | Organization
+    activity: ProvenanceActivity
+
+
+class CurrentIdentityOccurrenceReader:
+    """Read latest-state authority once per exact target/kind in one Ledger snapshot."""
+
+    def __init__(self, ledger: IdentityOccurrenceReadLedger) -> None:
+        self._ledger = ledger
+        self._identities: dict[tuple[IdentityOccurrenceKind, str], Actor | Organization | None] = {}
+        self._bindings: dict[
+            tuple[str, str, IdentityOccurrenceKind],
+            AcceptedIdentityOccurrenceProof | None | IdentityOccurrenceHold,
+        ] = {}
+
+    def read(
+        self, target: EvidenceTarget, kind: IdentityOccurrenceKind
+    ) -> AcceptedIdentityOccurrenceProof | None:
+        key = (target.id, canonical_evidence_target_digest(target), kind)
+        if key not in self._bindings:
+            try:
+                self._bindings[key] = self._read(target, kind)
+            except IdentityOccurrenceHold as error:
+                self._bindings[key] = error
+        outcome = self._bindings[key]
+        if isinstance(outcome, IdentityOccurrenceHold):
+            raise outcome
+        return outcome
+
+    def _read(
+        self, target: EvidenceTarget, kind: IdentityOccurrenceKind
+    ) -> AcceptedIdentityOccurrenceProof | None:
+        bindings = self._ledger.list_identity_occurrences_for_evidence(target.id)
+        if not bindings:
+            return None
+        if len(bindings) != 1:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.OCCURRENCE_CONFLICT,
+                "Multiple accepted occurrences reference this evidence.",
+            )
+        occurrence = bindings[0]
+        if occurrence.identity_kind is not kind:
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.IDENTITY_KIND_MISMATCH,
+                "The accepted occurrence has a different identity kind.",
+            )
+        stored = self._ledger.get_evidence_target(target.id)
+        if stored is None or canonical_evidence_target_digest(
+            stored
+        ) != canonical_evidence_target_digest(target):
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
+                "Stored EvidenceTarget selectors differ from the reviewed evidence.",
+            )
+        activity = _require_accepted_occurrence_proof(
+            occurrence,
+            target.id,
+            occurrence.identity_id,
+            kind,
+            self._ledger.get_provenance_activity(occurrence.provenance_activity_id),
+        )
+        key = (kind, occurrence.identity_id)
+        if key not in self._identities:
+            self._identities[key] = (
+                self._ledger.get_actor(occurrence.identity_id)
+                if kind is IdentityOccurrenceKind.ACTOR
+                else self._ledger.get_organization(occurrence.identity_id)
+            )
+        identity = self._identities[key]
+        if (
+            identity is None
+            or identity.id != occurrence.identity_id
+            or ((kind is IdentityOccurrenceKind.ACTOR) != isinstance(identity, Actor))
+        ):
+            raise IdentityOccurrenceHold(
+                IdentityOccurrenceHoldReason.INVALID_EXISTING_IDENTITY,
+                "The accepted occurrence has no matching accepted identity.",
+            )
+        return AcceptedIdentityOccurrenceProof(occurrence, identity, activity)
 
 
 def source_local_actor_id(evidence_target_id: str) -> str:

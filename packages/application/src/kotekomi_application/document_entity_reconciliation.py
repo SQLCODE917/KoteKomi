@@ -22,6 +22,7 @@ from kotekomi_domain import (
     Organization,
     ProposedAssertion,
     ProposedChange,
+    ProvenanceActivity,
     ReviewStatus,
 )
 from kotekomi_domain.models import (
@@ -505,7 +506,7 @@ def build_document_entity_reconciliation_preview(
         raise ValueError("HP-9 parent Plan contains a foreign Document proposal.")
     if len({item.source_id for item in raw_changes.values()}) > 1:
         raise ValueError("HP-9 parent Plans contain proposals from multiple Sources.")
-    occurrences = _entity_occurrences(raw_changes.values(), bundle)
+    occurrences = entity_mention_evidence(raw_changes.values(), bundle)
     canonical_keys = _document_local_name_keys(occurrences)
     grouped: dict[tuple[ReconciledRecordType, str], list[EntityMentionEvidence]] = defaultdict(list)
     for occurrence in occurrences:
@@ -655,7 +656,7 @@ def build_reconciled_document_proposal_plan(
             decision_ids=decision_ids_by_cluster[cluster.id],
             record_mapping=record_mapping,
         )
-        final_changes.append(_planned_change(provenance_id, members[0], proposed_json))
+        final_changes.append(_document_planned_change(provenance_id, members[0], proposed_json))
     for change in raw_changes.values():
         record_type = change.proposed_json.get("record_type")
         if record_type in {"Actor", "Organization"}:
@@ -663,7 +664,7 @@ def build_reconciled_document_proposal_plan(
                 raise ValueError("HP-9 lost one named-entity proposal during reconciliation.")
             continue
         proposed_json = _rewrite_non_entity_proposal(change, record_mapping, preview.id)
-        final_changes.append(_planned_change(provenance_id, change, proposed_json))
+        final_changes.append(_document_planned_change(provenance_id, change, proposed_json))
     planned = tuple(sorted(final_changes, key=lambda item: item.id))
     validate_planned_proposed_changes(planned, ledger, error_label="HP-9 Document Plan")
     preview_bytes = canonical_document_entity_reconciliation_preview_bytes(preview)
@@ -930,6 +931,25 @@ def _replay_document_plan(
     return proof
 
 
+def require_committed_document_activity(
+    activity: ProvenanceActivity | None,
+    expected_output_ids: tuple[str, ...],
+    *,
+    expected_preview_id: str | None = None,
+) -> ProvenanceActivity:
+    """One HP9 commitment authority for cold qualified and candidate projections."""
+    if (
+        activity is None
+        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+        or activity.agent != HYBRID_PROPOSAL_AGENT
+        or len(activity.input_ids) != 1
+        or (expected_preview_id is not None and activity.input_ids != (expected_preview_id,))
+        or activity.output_ids != expected_output_ids
+    ):
+        raise ValueError("Read projection requires the exact committed HP-9 Plan.")
+    return activity
+
+
 def project_qualified_event_subject_links(
     plan_id: str,
     ledger: QualifiedEventSubjectLedger,
@@ -948,15 +968,11 @@ def _project_qualified_event_subject_links(
 ) -> tuple[QualifiedEventSubjectLink, ...]:
     """Project already verified Plan evidence at its committed Ledger boundary."""
     plan = proof.plan
-    activity = ledger.get_provenance_activity(plan.provenance_activity_id)
-    if (
-        activity is None
-        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
-        or activity.agent != HYBRID_PROPOSAL_AGENT
-        or activity.input_ids != (plan.parent_preview_id,)
-        or activity.output_ids != tuple(change.id for change in plan.proposed_changes)
-    ):
-        raise ValueError("Qualified Event links require the exact committed HP-9 Plan.")
+    require_committed_document_activity(
+        ledger.get_provenance_activity(plan.provenance_activity_id),
+        tuple(change.id for change in plan.proposed_changes),
+        expected_preview_id=plan.parent_preview_id,
+    )
     parent_by_change = {
         change.id: parent for parent in proof.parents for change in parent.proposed_changes
     }
@@ -1316,7 +1332,7 @@ def _unique_raw_changes(
     return dict(sorted(changes.items()))
 
 
-def _entity_occurrences(
+def entity_mention_evidence(
     changes: Iterable[PlannedProposedChange],
     bundle: DocumentRepresentationBundle,
 ) -> tuple[EntityMentionEvidence, ...]:
@@ -1652,13 +1668,20 @@ def _rewrite_non_entity_proposal(
     return proposed
 
 
-def _planned_change(
+def document_proposed_change_id(
+    provenance_activity_id: str, proposed_json: dict[str, JsonValue]
+) -> str:
+    """Derive the immutable HP9 content ID from its original body and Activity."""
+    return _id("pcg", provenance_activity_id, _canonical_json(proposed_json))
+
+
+def _document_planned_change(
     provenance_activity_id: str,
     parent: PlannedProposedChange,
     proposed_json: dict[str, JsonValue],
 ) -> PlannedProposedChange:
     return PlannedProposedChange(
-        id=_id("pcg", provenance_activity_id, _canonical_json(proposed_json)),
+        id=document_proposed_change_id(provenance_activity_id, proposed_json),
         proposed_json=proposed_json,
         source_id=parent.source_id,
         document_id=parent.document_id,
