@@ -1094,7 +1094,7 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert project_qualified_event_subject_links(document_plan.stem, ledger, archive) == links
 
 
-@pytest.mark.parametrize("verdict", ("supported", "unsupported", "unclear"))
+@pytest.mark.parametrize("verdict", ("supported", "unsupported", "unclear", "scheduled"))
 def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1140,28 +1140,49 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     first = "Northstar director Mira Linden announced a plan."
     later = "Linden announced a plan."
     competing = "Northstar director Leona Linden announced a plan."
-    paragraphs = (first, later, competing, later)
+    alternate_prior = "Northstar director Nadia Holt announced a plan."
+    later_clauses = (
+        "HOLT announced a plan.",
+        *(
+            f"Linden announced a {value}."
+            for value in ("plan", "draft", "report", "policy", "schedule", "proposal")
+        ),
+    )
+    scheduled = verdict == "scheduled"
+    paragraphs = (
+        (first, alternate_prior, " ".join(later_clauses), competing, later)
+        if scheduled
+        else (first, later, competing, later)
+    )
+    names_by_segment: dict[str, tuple[str, ...]] = {
+        first: ("Northstar", "Mira Linden"),
+        competing: ("Northstar", "Leona Linden"),
+        alternate_prior: ("Northstar", "Nadia Holt"),
+        **{clause: (clause.split()[0],) for clause in later_clauses},
+    }
+    names = tuple(dict.fromkeys(name for values in names_by_segment.values() for name in values))
 
     class NamedAnalyzer(ChosenAnalyzer):
         def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-            if request.source_text in (first, competing):
-                given = "Mira" if request.source_text == first else "Leona"
+            if request.source_text in (first, competing, alternate_prior):
+                given, surname = names_by_segment[request.source_text][1].split()
                 rows = [
                     ("Northstar", "PROPN", "compound", 2),
                     ("director", "NOUN", "nmod:desc", 4),
                     (given, "PROPN", "flat", 4),
-                    ("Linden", "PROPN", "nsubj", 5),
+                    (surname, "PROPN", "nsubj", 5),
                     ("announced", "VERB", "root", 0),
                     ("a", "DET", "det", 7),
                     ("plan", "NOUN", "obj", 5),
                     (".", "PUNCT", "punct", 5),
                 ]
-            elif request.source_text == later:
+            elif request.source_text.rstrip() in later_clauses:
+                surname, _, _, noun = request.source_text.strip().rstrip(".").split()
                 rows = [
-                    ("Linden", "PROPN", "nsubj", 2),
+                    (surname, "PROPN", "nsubj", 2),
                     ("announced", "VERB", "root", 0),
                     ("a", "DET", "det", 4),
-                    ("plan", "NOUN", "obj", 2),
+                    (noun, "NOUN", "obj", 2),
                     (".", "PUNCT", "punct", 2),
                 ]
             else:
@@ -1172,7 +1193,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         monkeypatch,
         analyzer=NamedAnalyzer(),
         event_verb="announced",
-        subjects=("Northstar", "Mira Linden", "Leona Linden", "Linden"),
+        subjects=names,
     )
 
     def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
@@ -1181,16 +1202,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
         proposals: list[MentionProposal] = []
         for segment in request.source_segments:
-            names = (
-                ("Northstar", "Mira Linden")
-                if segment.exact_text == first
-                else ("Northstar", "Leona Linden")
-                if segment.exact_text == competing
-                else ("Linden",)
-                if segment.exact_text == later
-                else ()
-            )
-            for name in names:
+            for name in names_by_segment.get(segment.exact_text.rstrip(), ()):
                 start = segment.exact_text.index(name)
                 proposals.append(
                     MentionProposal(
@@ -1214,7 +1226,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
         if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
-            for name in ("Northstar", "Mira Linden", "Leona Linden", "Linden"):
+            for name in names:
                 if f"candidate_text: {name}\n".encode() in task.rendered_input:
                     kind = "organization" if name == "Northstar" else "person"
                     return replace(
@@ -1229,7 +1241,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             named_calls.append(task)
             return replace(
                 reply,
-                raw_output=f"verdict: {verdict}\nreason: Fixture bounded source judgment.".encode(),
+                raw_output=f"verdict: {'supported' if scheduled else verdict}\nreason: Fixture bounded source judgment.".encode(),
             )
         if task.task_type == "hybrid_standing_fact_proposal":
             return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
@@ -1272,9 +1284,82 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             )
             == 0
         ), err.getvalue()
-        assert len(progress) == 4
+        assert len(progress) == len(paragraphs)
         runs.append(progress)
     before, retry = runs
+    if scheduled:
+        assert all(item.receipt_reused for item in retry)
+        assert len(named_calls) == 4, (
+            "Only first four individually eligible source targets must dispatch."
+        )
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            first_graph = read_committed_graph_prefix(
+                before[0].checkpoint.ingestion_run_id, ledger, archive
+            )
+            completed = load_committed_paragraph_receipts(
+                before[0].checkpoint.ingestion_run_id, ledger, archive
+            )
+            hp2 = completed[2].stage_outputs[HybridStageId.HP2_REFERENCES]
+            assert isinstance(hp2, HybridReferencePreview) and hp2.named_source_context is not None
+            eligible = sorted(
+                (t for t in hp2.named_source_context.targets if t.span.text == "Linden"),
+                key=lambda t: t.span.start_char,
+            )
+            assert len(eligible) == 6
+            excluded = next(t for t in hp2.named_source_context.targets if t.span.text == "HOLT")
+            assert any(ref.candidate_id == excluded.mention_id for ref in hp2.reference_decisions)
+            assert [d.target_mention_id for d in hp2.named_source_decisions] == [
+                t.mention_id for t in eligible[:4]
+            ]
+            assert excluded.status == "unique_role_candidate"
+            assert hp2.named_source_overflow_mention_ids == tuple(
+                t.mention_id for t in eligible[4:]
+            )
+            assert all(t.candidate_count == 1 and t.candidate_digest for t in eligible)
+            marked = [
+                json.loads(call.rendered_input.rsplit(b"\n\n[task]\n", 1)[1])
+                for call in named_calls
+            ]
+            assert [item["target_mention_id"] for item in marked] == [
+                t.mention_id for t in eligible[:4]
+            ]
+            assert all(
+                item["source_context_before_target"] == "" and item["target_reference"] == "Linden"
+                for item in marked
+            )
+            assert [item["source_context_after_target"].strip() for item in marked] == [
+                "announced a plan.",
+                "announced a draft.",
+                "announced a report.",
+                "announced a policy.",
+            ]
+            assert len({item["source_segment_ordinal"] for item in marked}) == 4
+            # Coverage includes the explicit overflow from the same shared scheduler.
+            receipt = completed[2]
+            manifest = load_hybrid_pipeline_policy_manifest(
+                receipt.receipt.policy_manifest_id, archive
+            )
+            values = hp2.model_dump(mode="json", exclude={"id"})
+            values.pop("named_source_overflow_mention_ids")
+            forged = build_hybrid_reference_preview_record(**values)
+            with pytest.raises(ValueError, match="exact named source judgment coverage"):
+                verify_named_source_decisions(forged, manifest, receipt.bundle, ledger, archive)
+            final_hp2 = completed[4].stage_outputs[HybridStageId.HP2_REFERENCES]
+            assert isinstance(final_hp2, HybridReferencePreview)
+            assert final_hp2.named_source_context is not None
+            assert not final_hp2.named_source_decisions
+            assert (
+                len(
+                    [
+                        r
+                        for r in first_graph.identities.redirects
+                        if r.basis == "contextual_named_reference"
+                    ]
+                )
+                == 4
+            )
+            assert not ledger.list_assertions()
+        return
     assert all(item.receipt_reused for item in retry)
     assert len(named_calls) == 1
     assert before[0].receipt.context_packet is None and before[2].receipt.context_packet is None

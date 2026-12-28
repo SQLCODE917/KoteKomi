@@ -53,13 +53,15 @@ from kotekomi_application.document_entity_reconciliation import (
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
     NAMED_SOURCE_CONTEXT_POLICY_ID,
-    NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NamedSourceContextPolicyId,
     NAMED_SOURCE_CONTEXT_TASK_TYPE,
     HybridReferencePreview,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
     named_source_context_task_input,
     named_source_judgment_targets,
+    named_source_prompt_id,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
@@ -1092,6 +1094,26 @@ def validate_event_trigger_route_policy(
         raise ValueError("Paragraph Receipt deterministic Event route segment coverage is invalid.")
 
 
+def named_source_policy(
+    manifest: HybridPipelinePolicyManifest,
+) -> NamedSourceContextPolicyId | None:
+    pins = tuple(
+        pin
+        for pin in manifest.pins
+        if pin.identity in (LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID, NAMED_SOURCE_CONTEXT_POLICY_ID)
+    )
+    if not pins:
+        return None
+    (pin,) = pins
+    if pin.kind != "policy" or pin.sha256 != hashlib.sha256(pin.identity.encode()).hexdigest():
+        raise ValueError("Named source context policy is invalid.")
+    return (
+        LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID
+        if pin.identity == LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID
+        else NAMED_SOURCE_CONTEXT_POLICY_ID
+    )
+
+
 def verify_named_source_decisions(
     preview: HybridReferencePreview,
     manifest: HybridPipelinePolicyManifest,
@@ -1101,7 +1123,7 @@ def verify_named_source_decisions(
 ) -> None:
     """Reopen exact named-source local task, trace and actual bounded verdict."""
     packet = preview.named_source_context
-    eligible = named_source_judgment_targets(packet, preview.reference_decisions)
+    eligible, overflow = named_source_judgment_targets(packet, preview.reference_decisions)
     expected_targets = {target.mention_id for target in eligible}
     actual_targets = {decision.target_mention_id for decision in preview.named_source_decisions}
     expected_traces = {decision.trace_id for decision in preview.named_source_decisions}
@@ -1110,6 +1132,9 @@ def verify_named_source_decisions(
     }
     if (
         expected_targets != actual_targets
+        or tuple(d.target_mention_id for d in preview.named_source_decisions)
+        != tuple(t.mention_id for t in eligible)
+        or preview.named_source_overflow_mention_ids != overflow
         or len(preview.named_source_decisions) != len(expected_targets)
         or expected_traces != actual_traces
         or len(expected_traces) != len(expected_targets)
@@ -1117,6 +1142,7 @@ def verify_named_source_decisions(
         raise ValueError("Paragraph Receipt lacks exact named source judgment coverage.")
     if packet is None or not eligible:
         return
+    prompt_id = named_source_prompt_id(packet.policy_id)
     error = "Named source judgment differs from its exact retained execution."
     targets = {target.mention_id: target for target in packet.targets}
     traces = {trace.id: trace for trace in preview.traces}
@@ -1127,7 +1153,9 @@ def verify_named_source_decisions(
         prior = next(
             entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
         )
-        local_input = named_source_context_task_input(target, prior)
+        local_input = named_source_context_task_input(
+            target, prior, policy_id=packet.policy_id, bundle=bundle
+        )
         task = ledger.get_extraction_task(decision.extraction_task_id)
         run = ledger.get_model_run(decision.model_run_id)
         trace = traces[decision.trace_id]
@@ -1144,6 +1172,7 @@ def verify_named_source_decisions(
             or run.status != decision.model_status
             or run.output_digest != decision.raw_output_sha256
             or trace.stage_id != NAMED_SOURCE_CONTEXT_TASK_TYPE
+            or trace.stage_version != prompt_id
             or trace.source_segment_id != target.source_segment_id
             or trace.source_text_sha256 != target.source_text_sha256
             or trace.input_record_ids != tuple(sorted(task.input_candidate_ids))
@@ -1169,7 +1198,7 @@ def verify_named_source_decisions(
         rendered = context.rendered_input + b"\n\n[task]\n" + local_input
         if (
             context.analysis_unit_payload.get("focus_node_ids") != [target.span.node_id]
-            or context.prompt_id != NAMED_SOURCE_CONTEXT_PROMPT_ID
+            or context.prompt_id != prompt_id
             or task.prompt_id != context.prompt_id
             or task.schema_id != context.schema_id
             or context.schema_id != SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID
@@ -1265,16 +1294,12 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
-    named_pin = tuple(
-        pin for pin in manifest.pins if pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
-    )
+    named_policy = named_source_policy(manifest)
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
     named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
-    if named_pin:
-        if tuple((pin.kind, pin.sha256) for pin in named_pin) != (
-            ("policy", hashlib.sha256(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()).hexdigest()),
-        ):
-            raise ValueError("Named source context policy is invalid.")
+    if named_policy is not None:
+        if named is not None and named.policy_id != named_policy:
+            raise ValueError("Named source context packet differs from its pinned policy.")
         expected = (
             HybridParagraphContextPacket(
                 work_input_fingerprint=work.input_fingerprint,

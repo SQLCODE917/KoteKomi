@@ -26,9 +26,11 @@ from kotekomi_application.hybrid_document_orchestration import (
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
     load_hybrid_pipeline_policy_manifest,
+    named_source_policy,
 )
 from kotekomi_application.hybrid_document_references import (
     NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NamedSourceContextPolicyId,
     HybridReferencePreview,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
@@ -187,10 +189,12 @@ class CommittedGraphFold:
             expected_representation_id,
         )
 
-    def enable_named_source_context(self) -> None:
+    def enable_named_source_context(
+        self, policy_id: NamedSourceContextPolicyId = NAMED_SOURCE_CONTEXT_POLICY_ID
+    ) -> None:
         if self._deltas:
             raise ValueError("Named context mode must be pinned before the first paragraph.")
-        self._named_context = NamedSourceContextIndex()
+        self._named_context = NamedSourceContextIndex(policy_id)
 
     def named_source_context_packet(
         self,
@@ -552,11 +556,9 @@ def _replay_committed_graph_bindings(
             manifest = load_hybrid_pipeline_policy_manifest(
                 validated.receipt.policy_manifest_id, archive
             )
-            if any(
-                pin.kind == "policy" and pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
-                for pin in manifest.pins
-            ):
-                fold.enable_named_source_context()
+            policy = named_source_policy(manifest)
+            if policy is not None:
+                fold.enable_named_source_context(policy)
             document_id = validated.bundle.representation.document_id
             document = ledger.get_document(document_id)
             if document is None or document.id != document_id:

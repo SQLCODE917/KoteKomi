@@ -38,9 +38,9 @@ from kotekomi_application.hybrid_document_orchestration import (
     ValidatedHybridParagraphReceipt,
     canonical_hybrid_paragraph_receipt_bytes,
     load_hybrid_pipeline_policy_manifest,
+    named_source_policy,
 )
 from kotekomi_application.hybrid_document_references import (
-    NAMED_SOURCE_CONTEXT_POLICY_ID,
     HybridReferencePreview,
     ReferenceDecision,
     ReferenceKind,
@@ -237,11 +237,12 @@ def _project_local_identity_authority(
 ) -> LocalIdentityProjection:
     bindings = load_committed_paragraph_receipt_bindings(ingestion_run_id, ledger, archive)
     receipts = tuple(validated for _, validated in bindings)
-    named = bool(receipts) and any(
-        pin.kind == "policy" and pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
-        for pin in load_hybrid_pipeline_policy_manifest(
-            receipts[0].receipt.policy_manifest_id, archive
-        ).pins
+    named = (
+        bool(receipts)
+        and named_source_policy(
+            load_hybrid_pipeline_policy_manifest(receipts[0].receipt.policy_manifest_id, archive)
+        )
+        is not None
     )
     if named:
         if authority_view != "pinned_accepted_base":

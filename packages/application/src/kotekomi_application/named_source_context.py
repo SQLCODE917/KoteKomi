@@ -19,6 +19,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     ValidatedHybridParagraphReceipt,
 )
 from kotekomi_application.hybrid_document_references import (
+    LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
+    MAX_NAMED_SOURCE_JUDGMENTS,
+    NamedSourceContextPolicyId,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
     NamedSourceContextTarget,
@@ -44,7 +48,10 @@ _MAX_CANDIDATES = 4
 class NamedSourceContextIndex:
     """Only postcommit current changes enter this indexed source prefix."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, policy_id: NamedSourceContextPolicyId = NAMED_SOURCE_CONTEXT_POLICY_ID
+    ) -> None:
+        self._policy_id: NamedSourceContextPolicyId = policy_id
         self._by_terminal: dict[str, list[NamedSourceContextCandidate]] = defaultdict(list)
 
     def prepare(
@@ -249,7 +256,11 @@ class NamedSourceContextIndex:
             )
         if not targets:
             return None
-        if sum(target.status == "unique_role_candidate" for target in targets) > _MAX_CANDIDATES:
+        if (
+            self._policy_id == LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID
+            and sum(target.status == "unique_role_candidate" for target in targets)
+            > MAX_NAMED_SOURCE_JUDGMENTS
+        ):
             targets = [
                 target.model_copy(update={"status": "overflow", "selected_prior_mention_id": None})
                 if target.status == "unique_role_candidate"
@@ -257,6 +268,7 @@ class NamedSourceContextIndex:
                 for target in targets
             ]
         return NamedSourceContextPacket(
+            policy_id=self._policy_id,
             hp1_preview_id=preview.id,
             hp1_preview_sha256=preview_sha256,
             paragraph_ordinal=ordinal,

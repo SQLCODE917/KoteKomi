@@ -137,6 +137,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_hybrid_reference_preview", "run_bounded_reference_task")
     calls("run_hybrid_reference_preview", "named_source_judgment_targets")
     calls("verify_named_source_decisions", "named_source_judgment_targets")
+    calls("run_hybrid_reference_preview", "named_source_context_task_input")
+    calls("verify_named_source_decisions", "named_source_context_task_input")
     calls("validate_hybrid_paragraph_receipt", "verify_named_source_decisions")
     assert len(named_owners) == 1, "Named source context must have one discoverable fold owner."
     named_fold, named_packet = named_owners[0]

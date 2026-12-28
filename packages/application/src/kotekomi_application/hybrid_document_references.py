@@ -122,8 +122,21 @@ class ReferenceSpan(BaseModel):
         return self
 
 
-NAMED_SOURCE_CONTEXT_POLICY_ID = "named_source_context_v1"
-NAMED_SOURCE_CONTEXT_PROMPT_ID = "named_source_context_validation_v1"
+LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID = "named_source_context_v1"
+NAMED_SOURCE_CONTEXT_POLICY_ID = "named_source_context_v2"
+NAMED_SOURCE_CONTEXT_PROMPT_ID = "named_source_context_validation_v2"
+NamedSourceContextPolicyId = Literal["named_source_context_v1", "named_source_context_v2"]
+MAX_NAMED_SOURCE_JUDGMENTS = 4
+
+
+def named_source_prompt_id(policy_id: NamedSourceContextPolicyId) -> str:
+    return (
+        "named_source_context_validation_v1"
+        if policy_id == LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID
+        else NAMED_SOURCE_CONTEXT_PROMPT_ID
+    )
+
+
 NAMED_SOURCE_CONTEXT_TASK_TYPE = "named_source_context_validation"
 
 
@@ -177,7 +190,7 @@ class NamedSourceContextPacket(BaseModel):
     """Bounded earlier source context, explicitly a hypothesis not a reference decision."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    policy_id: Literal["named_source_context_v1"] = NAMED_SOURCE_CONTEXT_POLICY_ID
+    policy_id: NamedSourceContextPolicyId = LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID
     hp1_preview_id: str
     hp1_preview_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     paragraph_ordinal: Annotated[int, Field(ge=0)]
@@ -206,40 +219,89 @@ class NamedSourceContextDecision(BaseModel):
 def named_source_judgment_targets(
     packet: NamedSourceContextPacket | None,
     reference_decisions: tuple[ReferenceDecision, ...],
-) -> tuple[NamedSourceContextTarget, ...]:
-    """One eligibility owner for dispatch and complete cold proof coverage."""
+) -> tuple[tuple[NamedSourceContextTarget, ...], tuple[str, ...]]:
+    """One exact dispatch and overflow owner, after existing HP2 reference exclusions."""
+    if packet is None:
+        return (), ()
     existing = {ref.candidate_id for ref in reference_decisions}
-    return (
-        tuple(
-            target
-            for target in packet.targets
-            if target.status == "unique_role_candidate" and target.mention_id not in existing
+    eligible = tuple(
+        target
+        for target in packet.targets
+        if target.status == "unique_role_candidate" and target.mention_id not in existing
+    )
+    if packet.policy_id == LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID:
+        return eligible, ()  # legacy packet already applied its original all-or-none cap
+    ordered = tuple(
+        sorted(
+            eligible,
+            key=lambda target: (target.span.start_char, target.span.end_char, target.mention_id),
         )
-        if packet is not None
-        else ()
+    )
+    return (
+        ordered[:MAX_NAMED_SOURCE_JUDGMENTS],
+        tuple(target.mention_id for target in ordered[MAX_NAMED_SOURCE_JUDGMENTS:]),
     )
 
 
 def named_source_context_task_input(
-    target: NamedSourceContextTarget, prior: NamedSourceContextCandidate
+    target: NamedSourceContextTarget,
+    prior: NamedSourceContextCandidate,
+    *,
+    policy_id: NamedSourceContextPolicyId,
+    bundle: DocumentRepresentationBundle,
 ) -> bytes:
-    """Give the existing semantic judge exact bound source evidence, no selectors to generate."""
-    return _canonical_json(
-        {
-            "target_mention_id": target.mention_id,
-            "current_named_actor": target.span.text,
-            "prior_mention_id": prior.mention_id,
-            "prior_named_actor": prior.span.text,
-            "prior_qualified_roles": [
-                {
-                    "title": role.title.text,
-                    "organization": role.organization.text if role.organization else None,
-                    "source_description": role.description.text,
-                }
-                for role in prior.qualified_roles
-            ],
-        }
-    ).encode()
+    """Give the existing judge a visibly marked exact occurrence, never ask for selectors."""
+    payload: dict[str, JsonValue] = {
+        "target_mention_id": target.mention_id,
+        "current_named_actor": target.span.text,
+        "prior_mention_id": prior.mention_id,
+        "prior_named_actor": prior.span.text,
+        "prior_qualified_roles": [
+            {
+                "title": role.title.text,
+                "organization": role.organization.text if role.organization else None,
+                "source_description": role.description.text,
+            }
+            for role in prior.qualified_roles
+        ],
+    }
+    if policy_id == NAMED_SOURCE_CONTEXT_POLICY_ID:
+        node = _node(bundle, target.span.node_id)
+        view = _text_view(bundle, node.text_view_id)
+        paragraph = view.text[node.start_char : node.end_char]
+        segments = paragraph_source_segments(paragraph, PARAGRAPH_SEGMENT_V2)
+        located = next(
+            (
+                (ordinal, segment)
+                for ordinal, segment in enumerate(segments)
+                if hybrid_source_segment_id(bundle.representation.id, node.id, segment)
+                == target.source_segment_id
+            ),
+            None,
+        )
+        if located is None:
+            raise ValueError("Named source target lacks its exact SourceSegment.")
+        ordinal, segment = located
+        source = segment.exact_text
+        start = target.span.start_char - node.start_char - segment.start_char
+        end = target.span.end_char - node.start_char - segment.start_char
+        if (
+            target.span.representation_id != bundle.representation.id
+            or target.span.text_view_id != node.text_view_id
+            or not 0 <= start < end <= len(source)
+            or source[start:end] != target.span.text
+            or hashlib.sha256(source.encode()).hexdigest() != target.source_text_sha256
+        ):
+            raise ValueError("Named source target does not match its exact source occurrence.")
+        payload.update(
+            {
+                "source_segment_ordinal": ordinal,
+                "source_context_before_target": source[:start],
+                "target_reference": source[start:end],
+                "source_context_after_target": source[end:],
+            }
+        )
+    return _canonical_json(payload).encode()
 
 
 class AliasDeclaration(BaseModel):
@@ -380,6 +442,9 @@ class HybridReferencePreview(BaseModel):
     named_source_decisions: tuple[NamedSourceContextDecision, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    named_source_overflow_mention_ids: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     alias_declarations: tuple[AliasDeclaration, ...] = ()
     reference_decisions: tuple[ReferenceDecision, ...] = ()
     semantic_antecedent_spans: tuple[ReferenceSpan, ...] = ()
@@ -436,7 +501,7 @@ class HybridReferencePreview(BaseModel):
             self.semantic_antecedent_spans
         ):
             raise ValueError("HybridReferencePreview semantic spans must use source order.")
-        if tuple(sorted(self.traces, key=_trace_key)) != self.traces:
+        if tuple(sorted(self.traces, key=reference_trace_key)) != self.traces:
             raise ValueError("HybridReferencePreview traces must be ordered.")
         declaration_by_id = {item.id: item for item in self.alias_declarations}
         if len(declaration_by_id) != len(self.alias_declarations):
@@ -757,7 +822,7 @@ def build_hybrid_reference_preview(
         ),
         coreference_observations=tuple(coreference_observations),
         semantic_reference_decisions=tuple(semantic_decisions),
-        traces=tuple(sorted((*declaration_traces, *decision_traces), key=_trace_key)),
+        traces=tuple(sorted((*declaration_traces, *decision_traces), key=reference_trace_key)),
         diagnostics=tuple(sorted(set(diagnostics))),
     )
 
@@ -816,7 +881,9 @@ def find_alias_declarations(
                 )
             )
             traces.append(trace)
-    return tuple(sorted(declarations, key=_declaration_key)), tuple(sorted(traces, key=_trace_key))
+    return tuple(sorted(declarations, key=_declaration_key)), tuple(
+        sorted(traces, key=reference_trace_key)
+    )
 
 
 def canonical_hybrid_reference_preview_bytes(preview: HybridReferencePreview) -> bytes:
@@ -1145,5 +1212,5 @@ def _semantic_reference_outcome(
     return ReferenceStatus.UNRESOLVED, ReferenceReason.SEMANTIC_ANTECEDENT_MISSING
 
 
-def _trace_key(item: ExtractionStageTrace) -> tuple[str, int, str]:
+def reference_trace_key(item: ExtractionStageTrace) -> tuple[str, int, str]:
     return item.trace_run_id, item.ordinal, item.id
