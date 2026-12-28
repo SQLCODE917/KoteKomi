@@ -113,7 +113,7 @@ from kotekomi_application.hybrid_standing_fact_qualification_model_output import
     standing_fact_qualification_schema_bytes,
 )
 from kotekomi_application.ports import ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import PredicateArgumentCandidate
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     NaturalLanguageInferenceInput,
@@ -379,20 +379,8 @@ class StandingFactDraft(BaseModel):
         return self
 
 
-class StandingFactRelationSpan(BaseModel):
-    """One deterministic standing relation reconstructed from source occurrences."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    start: Annotated[int, Field(ge=0)]
-    end: Annotated[int, Field(gt=0)]
-    text: Annotated[str, Field(min_length=1)]
-
-    @model_validator(mode="after")
-    def validate_range(self) -> Self:
-        if self.end <= self.start or self.end - self.start != len(self.text):
-            raise ValueError("StandingFactRelationSpan range does not match its text.")
-        return self
+# Compatibility name; selectors return the canonical exact source range.
+StandingFactRelationSpan = SourceRange
 
 
 class StandingFactCandidateProposition(BaseModel):
@@ -735,7 +723,7 @@ class _SourceContext:
     event_trigger_ranges: dict[str, tuple[tuple[int, int, str], ...]]
     event_alternatives_by_trigger: dict[str, StandingFactEventAlternative]
     source_linguistic_traces: tuple[ExtractionStageTrace, ...]
-    native_role_candidates: tuple[tuple[str, PredicateArgumentReceipt], ...]
+    native_role_candidates: tuple[PredicateArgumentCandidate, ...]
     selected_mention_ids: frozenset[str]
     text_view_id: str
     text_view_digest: str
@@ -1766,6 +1754,7 @@ def _task_input(
     candidates: tuple[_EligibleMention, ...],
     occurrences: tuple[SourceOccurrence, ...],
 ) -> bytes:
+    source_copy, _, _ = _validated_source_occurrence_catalog(segment.exact_text, occurrences)
     lines = [
         "task: propose_standing_facts",
         f"target_source_segment: {segment.label}",
@@ -1784,11 +1773,7 @@ def _task_input(
         " | ".join(
             (
                 item.label,
-                standing_fact_candidate_occurrence_selector(
-                    item.candidate,
-                    segment.exact_text,
-                    occurrences,
-                ),
+                _candidate_occurrence_selector(item.candidate, source_copy, occurrences),
                 json.dumps(item.candidate.text, ensure_ascii=False),
                 json.dumps(item.display_name, ensure_ascii=False),
                 item.interpretation.contextual_kind.value,
@@ -1809,6 +1794,14 @@ def standing_fact_candidate_occurrence_selector(
 ) -> str:
     """Locate one exact MentionCandidate in the model-visible occurrence catalog."""
     source_copy, _, _ = _validated_source_occurrence_catalog(source_text, occurrences)
+    return _candidate_occurrence_selector(candidate, source_copy, occurrences)
+
+
+def _candidate_occurrence_selector(
+    candidate: MentionCandidate,
+    source_copy: SourceCopyView,
+    occurrences: tuple[SourceOccurrence, ...],
+) -> str:
     overlapping = tuple(
         item
         for item in occurrences
@@ -1857,11 +1850,12 @@ def build_standing_fact_draft(
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> StandingFactDraft:
     """Map one fallible local-label proposal to exact authoritative source spans."""
+    catalog = _validated_source_occurrence_catalog(source_text, occurrences)
     subject = candidates_by_label.get(proposal.subject_label)
     subject_span = (
         _resolve_standing_fact_source_span(
             source_text,
-            occurrences,
+            catalog,
             proposal.subject_label,
         )
         if subject is None and proposal.subject_label.startswith("o")
@@ -1872,11 +1866,7 @@ def build_standing_fact_draft(
         if proposal.object_kind is StandingFactObjectKind.ENTITY
         else None
     )
-    relation = resolve_standing_fact_relation(
-        source_text,
-        occurrences,
-        proposal.relation_selector,
-    )
+    relation = _resolve_standing_fact_source_span(source_text, catalog, proposal.relation_selector)
     original_selector = None
     if (
         linguistic_evidence is not None
@@ -1898,13 +1888,13 @@ def build_standing_fact_draft(
             source_text,
             linguistic_evidence.tokens,
             SourceRange(start=subject.start, end=subject.end, text=subject.text),
-            SourceRange(start=relation.start, end=relation.end, text=relation.text),
+            relation,
             SourceRange(
                 start=object_candidate.start, end=object_candidate.end, text=object_candidate.text
             ),
         )
         if bound is not None and "-" in proposal.relation_selector:
-            relation = StandingFactRelationSpan(start=bound.start, end=bound.end, text=bound.text)
+            relation = bound
             original_selector = proposal.relation_selector
     object_span = None
     if proposal.object_kind is StandingFactObjectKind.LITERAL:
@@ -1912,7 +1902,7 @@ def build_standing_fact_draft(
         explicit_quote = selector.startswith('"') and selector.endswith('"')
         object_span = _resolve_standing_fact_source_span(
             source_text,
-            occurrences,
+            catalog,
             selector[1:-1] if explicit_quote else selector,
         )
         if explicit_quote:
@@ -1921,9 +1911,7 @@ def build_standing_fact_draft(
                 match.span() == (start, end) for match in _DOUBLE_QUOTATION.finditer(source_text)
             ):
                 raise ValueError("unmatched_explicit_quotation_boundary")
-            object_span = StandingFactRelationSpan(
-                start=start, end=end, text=source_text[start:end]
-            )
+            object_span = SourceRange(start=start, end=end, text=source_text[start:end])
             object_mapping = StandingFactObjectMapping.EXACT_SELECTOR
         else:
             object_span, object_mapping = _complete_post_relation_literal_object_span(
@@ -2010,9 +1998,13 @@ def resolve_standing_fact_relation(
     source_text: str,
     occurrences: tuple[SourceOccurrence, ...],
     relation_selector: str,
-) -> StandingFactRelationSpan:
+) -> SourceRange:
     """Map one supplied occurrence selector back to exact authoritative characters."""
-    return _resolve_standing_fact_source_span(source_text, occurrences, relation_selector)
+    return _resolve_standing_fact_source_span(
+        source_text,
+        _validated_source_occurrence_catalog(source_text, occurrences),
+        relation_selector,
+    )
 
 
 def _validated_source_occurrence_catalog(
@@ -2032,13 +2024,10 @@ def _validated_source_occurrence_catalog(
 
 def _resolve_standing_fact_source_span(
     source_text: str,
-    occurrences: tuple[SourceOccurrence, ...],
+    catalog: tuple[SourceCopyView, dict[str, SourceOccurrence], dict[str, int]],
     selector: str,
-) -> StandingFactRelationSpan:
-    source_copy, occurrence_by_id, occurrence_order = _validated_source_occurrence_catalog(
-        source_text,
-        occurrences,
-    )
+) -> SourceRange:
+    source_copy, occurrence_by_id, occurrence_order = catalog
     start_id, separator, end_id = selector.partition("-")
     end_id = end_id if separator else start_id
     start_occurrence = occurrence_by_id.get(start_id)
@@ -2051,14 +2040,14 @@ def _resolve_standing_fact_source_span(
         start_occurrence.start,
         end_occurrence.end,
     )
-    return StandingFactRelationSpan(start=start, end=end, text=source_text[start:end])
+    return SourceRange(start=start, end=end, text=source_text[start:end])
 
 
 def _complete_post_relation_literal_object_span(
     source_text: str,
-    relation: StandingFactRelationSpan,
-    selected_object: StandingFactRelationSpan,
-) -> tuple[StandingFactRelationSpan, StandingFactObjectMapping]:
+    relation: SourceRange,
+    selected_object: SourceRange,
+) -> tuple[SourceRange, StandingFactObjectMapping]:
     """Complete a post-relation literal through its model-selected right boundary."""
     if selected_object.start <= relation.end:
         return selected_object, StandingFactObjectMapping.EXACT_SELECTOR
@@ -2069,7 +2058,7 @@ def _complete_post_relation_literal_object_span(
     if not omitted_prefix or any(mark in omitted_prefix for mark in ';.!?"“”'):
         return selected_object, StandingFactObjectMapping.EXACT_SELECTOR
     return (
-        StandingFactRelationSpan(
+        SourceRange(
             start=start,
             end=selected_object.end,
             text=source_text[start : selected_object.end],

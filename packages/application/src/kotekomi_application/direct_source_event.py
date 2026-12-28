@@ -15,7 +15,10 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    CORE_PREDICATE_ROLES,
+    PredicateArgumentReceipt,
+)
 from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
     has_quotation_delimiter,
@@ -141,23 +144,52 @@ def derive_direct_source_event(
         return None
     if completion is not None:
         object_range = completion.completed_range
-    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     time = args.time.exact_range if args.time is not None else None
     name = name_after_subject_title(subject, tokens) or subject
-    if not (subject.end <= predicate.start < predicate.end <= object_range.start):
-        return None
+    return _assemble_literal_event(source_text, tokens, head, subject, name, object_range, time)
+
+
+def _uncovered_tokens(
+    tokens: tuple[EventEntityLinguisticToken, ...], parts: tuple[SourceRange, ...]
+) -> tuple[EventEntityLinguisticToken, ...]:
+    return tuple(
+        token
+        for token in tokens
+        if token.part_of_speech != "PUNCT"
+        and not any(part.start <= token.start < token.end <= part.end for part in parts)
+    )
+
+
+def _assemble_literal_event(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    subject: SourceRange,
+    name: SourceRange,
+    object_range: SourceRange,
+    time: SourceRange | None,
+    *,
+    manner: SourceRange | None = None,
+    single_line: bool = False,
+) -> DirectSourceEvent | None:
+    """One exact coverage/order invariant for both parser and specialist role sources."""
+    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     parts = tuple(
         sorted(
-            (subject, predicate, object_range, *((time,) if time is not None else ())),
-            key=lambda r: r.start,
+            (
+                subject,
+                predicate,
+                object_range,
+                *((time,) if time else ()),
+                *((manner,) if manner else ()),
+            ),
+            key=lambda span: span.start,
         )
     )
-    if any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False)):
-        return None
-    if any(
-        token.part_of_speech != "PUNCT"
-        and not any(part.start <= token.start < token.end <= part.end for part in parts)
-        for token in tokens
+    if (
+        not subject.end <= predicate.start < predicate.end <= object_range.start
+        or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
+        or _uncovered_tokens(tokens, parts)
     ):
         return None
     statement = SourceRange(
@@ -165,6 +197,8 @@ def derive_direct_source_event(
         end=parts[-1].end,
         text=source_text[parts[0].start : parts[-1].end],
     )
+    if single_line and ("\n" in statement.text or "\r" in statement.text):
+        return None
     return DirectSourceEvent(
         subject=subject,
         subject_name=name,
@@ -172,6 +206,7 @@ def derive_direct_source_event(
         predicate_label=head.lemma.casefold(),
         object=object_range,
         time=time,
+        manner=manner,
         statement=statement,
     )
 
@@ -249,9 +284,9 @@ def bind_complete_predicate_arguments(
     if len(matches) != 1:
         return None
     roles = matches[0].roles
-    core = {"ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5"}
+    core = CORE_PREDICATE_ROLES
     labels = {role.label for role in roles}
-    allowed = core | {"PRED", "ARGM-TMP"}
+    allowed = set(core) | {"PRED", "ARGM-TMP"}
     if current:
         allowed.add("ARGM-MNR")
     if not labels <= allowed:
@@ -316,9 +351,7 @@ def bind_complete_predicate_arguments(
         # that these words really fill the role until the bounded selector says so.
         objects = tuple(
             SourceRange(start=t.start, end=t.end, text=t.text)
-            for t in sentence
-            if t.part_of_speech != "PUNCT"
-            and not any(span.start <= t.start < t.end <= span.end for span in known)
+            for t in _uncovered_tokens(sentence, known)
         )
     object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
     if object_range is None:
@@ -327,38 +360,17 @@ def bind_complete_predicate_arguments(
         object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
-    parts = sorted(
-        (
-            subject,
-            predicate,
-            object_range,
-            *((time,) if time else ()),
-            *((manner,) if manner else ()),
-        ),
-        key=lambda span: span.start,
-    )
-    if (
-        not subject.end <= predicate.start < predicate.end <= object_range.start
-        or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
-        or any(
-            token.part_of_speech != "PUNCT"
-            and not any(span.start <= token.start < token.end <= span.end for span in parts)
-            for token in sentence
-        )
-    ):
+    # A projected native singleton supplies the same exact retained head.
+    if (predicate.start, predicate.end) != (head.start, head.end):
         return None
-    statement = SourceRange(
-        start=parts[0].start, end=parts[-1].end, text=source_text[parts[0].start : parts[-1].end]
-    )
-    if "\n" in statement.text or "\r" in statement.text:
-        return None
-    return DirectSourceEvent(
-        subject=subject,
-        subject_name=subject_name,
-        predicate=predicate,
-        predicate_label=head.lemma.casefold(),
-        object=object_range,
-        time=time,
+    return _assemble_literal_event(
+        source_text,
+        sentence,
+        head,
+        subject,
+        subject_name,
+        object_range,
+        time,
         manner=manner,
-        statement=statement,
+        single_line=True,
     )

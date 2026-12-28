@@ -167,6 +167,7 @@ from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_OBSERVATION_STAGE,
     PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentCandidate,
     PredicateArgumentReceipt,
     predicate_argument_trace,
     receipts_from_predicate_argument_observations,
@@ -424,7 +425,8 @@ def run_hybrid_event_semantics_preview(
     if observations and command.predicate_argument_receipts:
         raise ValueError("HP-6 must have one specialist candidate source.")
     receipts = observations or command.predicate_argument_receipts
-    traces = list(_predicate_argument_traces(receipts, context))
+    verified_candidates = _predicate_argument_candidates(receipts, context)
+    traces = [trace for trace, _ in verified_candidates]
     diagnostics: list[str] = []
     event_type_assignments: list[EventTypeAssignment] = []
     manifest_cache: dict[
@@ -477,7 +479,7 @@ def run_hybrid_event_semantics_preview(
                         source_event,
                         trigger,
                         segment,
-                        traces,
+                        verified_candidates,
                         binding_policy=binding_policy,
                     )
                     if specialist is None and binding_policy:
@@ -486,7 +488,7 @@ def run_hybrid_event_semantics_preview(
                             source_event,
                             trigger,
                             segment,
-                            traces,
+                            verified_candidates,
                             binding_policy=binding_policy,
                             missing_object_candidate=True,
                         )
@@ -505,7 +507,10 @@ def run_hybrid_event_semantics_preview(
                     ),
                     ledger,
                 )
+                local = _local_inputs(context, segment) if receipt_trace is not None else None
+                subject = next(x for x in subjects if x.id == source_event.event_subject_id)
                 if missing_object and receipt_trace is not None:
+                    assert local is not None
                     role_manifest = _build_manifest(
                         unit=unit,
                         profile=command.model_profile,
@@ -518,8 +523,6 @@ def run_hybrid_event_semantics_preview(
                     if role_manifest.status is not ContextManifestStatus.READY:
                         diagnostics.append(f"direct_object_context_unavailable:{source_event.id}")
                         continue
-                    local = _local_inputs(context, segment)
-                    subject = next(x for x in subjects if x.id == source_event.event_subject_id)
                     role_input = _literal_object_selection_input(trigger, segment, local, bound)
                     role_outcome = _execute_event_judgment(
                         task_type="hybrid_event_role_selection",
@@ -571,6 +574,7 @@ def run_hybrid_event_semantics_preview(
                     evidence_target_id=segment.support_target.id,
                 )
                 if receipt_trace is not None:
+                    assert local is not None
                     presentation_manifest = _build_manifest(
                         unit=unit,
                         profile=command.model_profile,
@@ -585,8 +589,6 @@ def run_hybrid_event_semantics_preview(
                             f"direct_presentation_context_unavailable:{source_event.id}"
                         )
                         continue
-                    local = _local_inputs(context, segment)
-                    subject = next(x for x in subjects if x.id == source_event.event_subject_id)
                     presentation_input = _literal_presentation_input(trigger, segment, local, bound)
                     presentation_outcome = _execute_event_judgment(
                         task_type="hybrid_event_presentation",
@@ -1495,17 +1497,24 @@ def load_hybrid_event_semantics_with_trigger(
     has_observations = any(
         t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in parent.traces
     )
+    context: _SourceContext | None = None
+    verified_candidates: list[PredicateArgumentCandidate] = []
     if receipt_traces or has_observations:
         context = _load_context(parent.id, ledger, archive)
-        receipts: list[PredicateArgumentReceipt] = []
         for trace in receipt_traces:
             segment = context.segments.get(trace.source_segment_id)
             if segment is None:
                 raise ValueError("Predicate argument trace references a foreign Source segment.")
-            receipts.append(
-                replay_predicate_argument_trace(trace, parent, segment.support_target.exact_text)
+            verified_candidates.append(
+                (
+                    trace,
+                    replay_predicate_argument_trace(
+                        trace, parent, segment.support_target.exact_text
+                    ),
+                )
             )
-        _require_distinct_predicate_windows(tuple(receipts))
+        receipts = tuple(receipt for _, receipt in verified_candidates)
+        _require_distinct_predicate_windows(receipts)
         if has_observations:
             expected_receipts = receipts_from_predicate_argument_observations(
                 parent,
@@ -1520,7 +1529,7 @@ def load_hybrid_event_semantics_with_trigger(
             ) -> dict[tuple[str, str], PredicateArgumentReceipt]:
                 return {(r.source_segment_id, r.sentence_id): r for r in items}
 
-            if keyed(tuple(receipts)) != keyed(expected_receipts):
+            if keyed(receipts) != keyed(expected_receipts):
                 raise ValueError("HP-6 predicate receipts differ from earlier native observations.")
     trigger_by_id = {item.id: item for item in parent.triggers}
     for source_event in preview.source_grounded_events:
@@ -1551,14 +1560,15 @@ def load_hybrid_event_semantics_with_trigger(
         trigger = trigger_by_id[source_event.trigger_id]
         text = evidence_by_id[assessment.proposition.evidence_target_id].exact_text
         if assessment.predicate_argument_trace_id is not None:
-            context = _load_context(parent.id, ledger, archive)
+            if context is None:
+                raise ValueError("Specialist direct assessment lacks its source receipt context.")
             segment = context.segments[trigger.source_segment_id]
             specialist = _specialist_literal_candidate(
                 context,
                 source_event,
                 trigger,
                 segment,
-                preview.traces,
+                tuple(verified_candidates),
                 binding_policy=assessment.specialist_binding_policy,
                 missing_object_candidate=assessment.literal_object_selection_trace_id is not None,
             )
@@ -1576,12 +1586,29 @@ def load_hybrid_event_semantics_with_trigger(
                 or reference_ids != assessment.role_reference_decision_ids
             ):
                 raise ValueError("Specialist direct assessment differs from retained source roles.")
+            local = _local_inputs(context, segment)
             if assessment.literal_object_selection_trace_id is not None:
                 _verify_literal_object_selection(
-                    assessment, receipt_trace, context, trigger, segment, preview, ledger, archive
+                    assessment,
+                    receipt_trace,
+                    context,
+                    trigger,
+                    segment,
+                    local,
+                    preview,
+                    ledger,
+                    archive,
                 )
             _verify_literal_presentation(
-                assessment, receipt_trace, context, trigger, segment, preview, ledger, archive
+                assessment,
+                receipt_trace,
+                context,
+                trigger,
+                segment,
+                local,
+                preview,
+                ledger,
+                archive,
             )
             replayed = (direct[0], direct[2])
         else:
@@ -1697,20 +1724,25 @@ def _require_distinct_predicate_windows(receipts: tuple[PredicateArgumentReceipt
         raise ValueError("Predicate argument receipts repeat a Source sentence window.")
 
 
-def _predicate_argument_traces(
+def _predicate_argument_candidates(
     receipts: tuple[PredicateArgumentReceipt, ...],
     context: _SourceContext,
-) -> tuple[ExtractionStageTrace, ...]:
+) -> tuple[PredicateArgumentCandidate, ...]:
     _require_distinct_predicate_windows(receipts)
-    traces: list[ExtractionStageTrace] = []
+    candidates: list[PredicateArgumentCandidate] = []
     for receipt in receipts:
         segment = context.segments.get(receipt.source_segment_id)
         if segment is None:
             raise ValueError("Predicate argument receipt references a foreign Source segment.")
-        traces.append(
-            predicate_argument_trace(receipt, context.parent, segment.support_target.exact_text)
+        candidates.append(
+            (
+                predicate_argument_trace(
+                    receipt, context.parent, segment.support_target.exact_text
+                ),
+                receipt,
+            )
         )
-    return tuple(traces)
+    return tuple(candidates)
 
 
 def _load_context(
@@ -2824,15 +2856,28 @@ def _role_selection_task_input(
             f"source_segment: {segment.segment.exact_text}",
             f"source_before_target_trigger: {segment.segment.exact_text[: trigger.start]}",
             f"source_after_target_trigger: {segment.segment.exact_text[trigger.end :]}",
-            "mention_candidate_catalog:",
         ]
     )
     lines.extend(
-        f"{label} | {candidate.text}"
-        for label, candidate in local_inputs.candidates.items()
-        if role is not None
-        and SemanticArgumentTargetKind.MENTION_CANDIDATE in role.allowed_target_kinds
+        _role_source_catalog(
+            local_inputs,
+            include_mentions=role is not None
+            and SemanticArgumentTargetKind.MENTION_CANDIDATE in role.allowed_target_kinds,
+        )
     )
+    if rejected_target is not None:
+        lines.append(f"rejected_previous_target: {rejected_target}")
+    lines.append(f"select_only_frame_role: {role.id if role is not None else 'literal.object'}")
+    return "\n".join(lines).encode()
+
+
+def _role_source_catalog(local_inputs: _LocalInputs, *, include_mentions: bool) -> list[str]:
+    """One existing compact source-target catalog for both bounded judgments."""
+    lines = ["mention_candidate_catalog:"]
+    if include_mentions:
+        lines.extend(
+            f"{label} | {candidate.text}" for label, candidate in local_inputs.candidates.items()
+        )
     lines.append("reference_metadata:")
     lines.extend(
         " | ".join(
@@ -2843,16 +2888,12 @@ def _role_selection_task_input(
             )
         )
         for label, (decision, antecedents) in local_inputs.reference_metadata.items()
-        if label in local_inputs.candidates
     )
     lines.append("source_occurrence_catalog:")
     lines.extend(
         f"{item.occurrence_id} | {item.text}" for item in local_inputs.occurrences.values()
     )
-    if rejected_target is not None:
-        lines.append(f"rejected_previous_target: {rejected_target}")
-    lines.append(f"select_only_frame_role: {role.id if role is not None else 'literal.object'}")
-    return "\n".join(lines).encode()
+    return lines
 
 
 def _event_presentation_task_input(
@@ -2890,25 +2931,7 @@ def _event_presentation_task_input(
             lines.append(f"manner | {literal.manner.text}")
     else:
         raise ValueError("Event presentation requires fixed source-bound roles.")
-    lines.append("mention_candidate_catalog:")
-    lines.extend(
-        f"{label} | {candidate.text}" for label, candidate in local_inputs.candidates.items()
-    )
-    lines.append("reference_metadata:")
-    lines.extend(
-        " | ".join(
-            (
-                label,
-                decision.status.value,
-                ", ".join(span.text for span in antecedents) or "none",
-            )
-        )
-        for label, (decision, antecedents) in local_inputs.reference_metadata.items()
-    )
-    lines.append("source_occurrence_catalog:")
-    lines.extend(
-        f"{item.occurrence_id} | {item.text}" for item in local_inputs.occurrences.values()
-    )
+    lines.extend(_role_source_catalog(local_inputs, include_mentions=True))
     lines.append(f"classify_only_presentation_for: {trigger.text}")
     return "\n".join(lines).encode()
 
@@ -2979,15 +3002,10 @@ def _literal_presentation_supported(
     qualifier = presentation.qualifiers[0]
     if qualifier.kind != "time":
         return False
-    endpoints = qualifier.source_selector.split("-", maxsplit=1)
-    first, last = local.occurrences.get(endpoints[0]), local.occurrences.get(endpoints[-1])
-    return (
-        first is not None
-        and last is not None
-        and first.start <= last.start
-        and local.source_copy.authoritative_range(first.start, last.end)
-        == (bound.time.start, bound.time.end)
-    )
+    try:
+        return _source_selector_range(qualifier.source_selector, local) == bound.time
+    except ValueError:
+        return False
 
 
 def _specialist_literal_candidate(
@@ -2995,7 +3013,7 @@ def _specialist_literal_candidate(
     source_event: SourceGroundedEventDraft,
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
-    traces: list[ExtractionStageTrace] | tuple[ExtractionStageTrace, ...],
+    candidates: tuple[PredicateArgumentCandidate, ...],
     *,
     binding_policy: str | None = None,
     missing_object_candidate: bool = False,
@@ -3014,13 +3032,9 @@ def _specialist_literal_candidate(
     matches: list[
         tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]]
     ] = []
-    for trace in traces:
-        if (
-            trace.stage_id != PREDICATE_ARGUMENT_STAGE
-            or trace.source_segment_id != segment.segment_id
-        ):
+    for trace, receipt in candidates:
+        if receipt.source_segment_id != segment.segment_id:
             continue
-        receipt = replay_predicate_argument_trace(trace, context.parent, text)
         (linguistic_trace,) = [
             t for t in context.parent.traces if t.id == receipt.linguistic_trace_id
         ]
@@ -3175,12 +3189,12 @@ def _verify_literal_object_selection(
     context: _SourceContext,
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
+    local: _LocalInputs,
     preview: HybridEventSemanticsPreview,
     ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
 ) -> None:
     error = "Specialist literal object differs from retained exact selection."
-    local = _local_inputs(context, segment)
     trace, raw = _replay_literal_judgment(
         trace_id=assessment.literal_object_selection_trace_id,
         task_type="hybrid_event_role_selection",
@@ -3211,12 +3225,12 @@ def _verify_literal_presentation(
     context: _SourceContext,
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
+    local: _LocalInputs,
     preview: HybridEventSemanticsPreview,
     ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
 ) -> None:
     error = "Specialist Event presentation differs from retained exact execution."
-    local = _local_inputs(context, segment)
     trace, raw = _replay_literal_judgment(
         trace_id=assessment.presentation_trace_id,
         task_type="hybrid_event_presentation",

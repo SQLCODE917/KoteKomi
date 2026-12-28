@@ -32,6 +32,7 @@ from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.source_token_windows import SourceTokenWindow, source_token_windows
 
 _SHA256 = r"^[a-f0-9]{64}$"
+CORE_PREDICATE_ROLES = frozenset({"ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5"})
 PREDICATE_ARGUMENT_STAGE = "predicate_argument_candidates"
 PREDICATE_ARGUMENT_VERSION = "predicate_argument_receipt_v1"
 PREDICATE_ARGUMENT_RESOURCE_PIN = "predicate_argument_specialist_v1"
@@ -103,6 +104,10 @@ class PredicateArgumentReceipt(BaseModel):
     raw_result: PredicateArgumentOutput
     raw_result_sha256: Annotated[str, Field(pattern=_SHA256)]
     frames: tuple[PredicateArgumentFrame, ...]
+
+
+# The exact trace/receipt pair is passed forward only after the existing source replay.
+type PredicateArgumentCandidate = tuple[ExtractionStageTrace, PredicateArgumentReceipt]
 
 
 def build_predicate_argument_receipt(

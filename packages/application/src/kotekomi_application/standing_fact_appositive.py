@@ -3,6 +3,7 @@
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.quoted_reporting import has_quotation_delimiter
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.subject_names import exact_named_occurrence, named_descriptor_heads
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
@@ -127,14 +128,12 @@ def organization_class_range(
         or len({token.sentence_id for token in tokens}) != 1
     ):
         return None
-    name = tuple(t for t in tokens if focus.start <= t.start < t.end <= focus.end)
+    binding = exact_named_occurrence(source, focus, tokens)
+    if binding is None:
+        return None
+    head, name_ids = binding
     by_id = {t.token_id: t for t in tokens}
     graph = children_by_head(tokens)
-    name_ids = {t.token_id for t in name}
-    heads = tuple(t for t in name if t.head_token_id not in name_ids)
-    if len(heads) != 1 or source_exact_range(source, name, tokens) != focus:
-        return None
-    (head,) = heads
     root = by_id.get(head.head_token_id or "")
     if (
         head.part_of_speech != "PROPN"
@@ -148,7 +147,7 @@ def organization_class_range(
         )
     ):
         return None
-    appos = tuple(t for t in graph.get(head.token_id, ()) if t.dependency_relation == "appos")
+    appos = named_descriptor_heads(head, graph.get(head.token_id, ()), relation="appos")
     if len(appos) != 1 or any(
         t not in appos and t.token_id not in name_ids for t in graph.get(head.token_id, ())
     ):

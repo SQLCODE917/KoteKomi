@@ -7,7 +7,10 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticEvidence
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    CORE_PREDICATE_ROLES,
+    PredicateArgumentCandidate,
+)
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import named_descriptor_range
 
@@ -78,7 +81,7 @@ def _contains(outer: SourceRange, inner: SourceRange) -> bool:
 def source_role_assignment_candidate(
     source: str,
     syntax: EventEntityLinguisticEvidence,
-    candidates: tuple[tuple[str, PredicateArgumentReceipt], ...],
+    candidates: tuple[PredicateArgumentCandidate, ...],
     name: SourceRange,
     organizations: tuple[SourceRange, ...],
 ) -> RoleAssignmentEvidence | None:
@@ -87,15 +90,15 @@ def source_role_assignment_candidate(
     if description is None:
         return None
     matches = [
-        (trace_id, receipt, role.source_range)
-        for trace_id, receipt in candidates
+        (trace.id, receipt, role.source_range)
+        for trace, receipt in candidates
         if receipt.source_segment_id == syntax.source_segment_id
         and receipt.source_text_sha256 == syntax.source_text_sha256
         and receipt.linguistic_trace_id == syntax.trace_id
         for frame in receipt.frames
         if frame.status == "complete"
         for role in frame.roles
-        if role.label in {"ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5"}
+        if role.label in CORE_PREDICATE_ROLES
         and _contains(role.source_range, description)
         and _contains(role.source_range, name)
     ]

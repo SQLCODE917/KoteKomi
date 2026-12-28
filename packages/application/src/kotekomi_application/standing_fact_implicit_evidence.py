@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.subject_names import exact_named_occurrence, named_descriptor_heads
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
@@ -51,18 +52,16 @@ def implicit_product_geometry(
     text: str, focus: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...], offset: int
 ) -> ImplicitProductEvidence | None:
     """Use exact, segment-local syntax; returned ranges are paragraph-local."""
-    heads = tuple(
-        t for t in tokens if (t.start, t.end, t.text) == (focus.start, focus.end, focus.text)
-    )
-    if len(heads) != 1:
+    binding = exact_named_occurrence(text, focus, tokens)
+    if binding is None or len(binding[1]) != 1:
         return None
-    (head,) = heads
+    head, _ = binding
     sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
     roots = tuple(
         t for t in sentence if t.head_token_id is None and t.dependency_relation == "root"
     )
     dependents = direct_dependents(head, sentence)
-    attachments = tuple(t for t in dependents if t.dependency_relation == "appos")
+    attachments = named_descriptor_heads(head, dependents, relation="appos")
     if (
         head.part_of_speech not in {"NOUN", "PROPN"}
         or head.dependency_relation == "conj"

@@ -22,16 +22,33 @@ def is_honorific(token: EventEntityLinguisticToken) -> bool:
     )
 
 
-def _named_descriptors(
-    head: EventEntityLinguisticToken, tokens: Iterable[EventEntityLinguisticToken]
+def named_descriptor_heads(
+    head: EventEntityLinguisticToken,
+    tokens: Iterable[EventEntityLinguisticToken],
+    *,
+    relation: str | None = None,
 ) -> tuple[EventEntityLinguisticToken, ...]:
+    """One retained descriptor attachment lookup, independent of semantic kind."""
     return tuple(
         token
         for token in tokens
         if token.head_token_id == head.token_id
         and token.sentence_id == head.sentence_id
-        and token.dependency_relation in {"nmod:desc", "appos"}
+        and token.dependency_relation
+        in ({relation} if relation is not None else {"nmod:desc", "appos"})
     )
+
+
+def exact_named_occurrence(
+    source: str, name: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[EventEntityLinguisticToken, frozenset[str]] | None:
+    """One exact token-head binding for a selected source occurrence."""
+    selected = tuple(t for t in tokens if name.start <= t.start < t.end <= name.end)
+    if source_exact_range(source, selected, tokens) != name:
+        return None
+    ids = frozenset(t.token_id for t in selected)
+    heads = tuple(t for t in selected if t.head_token_id not in ids)
+    return (heads[0], ids) if len(heads) == 1 else None
 
 
 def named_descriptor_range(
@@ -42,16 +59,12 @@ def named_descriptor_range(
     The caller supplies an independently selected named occurrence. No title
     vocabulary, employer, or actor/participant inference is made here.
     """
-    selected = tuple(t for t in tokens if name.start <= t.start < t.end <= name.end)
-    if source_exact_range(source, selected, tokens) != name:
+    binding = exact_named_occurrence(source, name, tokens)
+    if binding is None or binding[0].part_of_speech != "PROPN":
         return None
-    selected_ids = {t.token_id for t in selected}
-    heads = tuple(t for t in selected if t.head_token_id not in selected_ids)
-    if len(heads) != 1 or heads[0].part_of_speech != "PROPN":
-        return None
-    (head,) = heads
+    head, _ = binding
     sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
-    descriptors = _named_descriptors(head, sentence)
+    descriptors = named_descriptor_heads(head, sentence)
     if len(descriptors) != 1:
         return None
     (descriptor,) = descriptors
@@ -85,11 +98,7 @@ def name_after_subject_title(
     (head,) = heads
     head_index = words.index(head)
     prefix, name_suffix = words[:head_index], words[head_index + 1 :]
-    titles = [
-        token
-        for token in _named_descriptors(head, prefix)
-        if token.dependency_relation == "nmod:desc"
-    ]
+    titles = named_descriptor_heads(head, prefix, relation="nmod:desc")
     if (
         len(titles) != 1
         or words[0].start != subject.start

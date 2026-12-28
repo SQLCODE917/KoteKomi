@@ -82,6 +82,7 @@ from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_OBSERVATION_STAGE,
     PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentCandidate,
     PredicateArgumentReceipt,
 )
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
@@ -281,7 +282,7 @@ class ReplayedHybridProposalPlan:
     document_id: str
     source_grounded_events: tuple[SourceGroundedEventDraft, ...]
     evidence_by_id: Mapping[str, EvidenceTarget]
-    native_role_candidates: tuple[tuple[str, PredicateArgumentReceipt], ...] = ()
+    native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -811,7 +812,7 @@ def replay_hybrid_proposal_plan(
         evidence_by_id=lineage.evidence_by_id,
         native_role_candidates=tuple(
             (
-                trace.id,
+                trace,
                 PredicateArgumentReceipt.model_validate_json(
                     _canonical_json(trace.output["receipt"])
                 ),
