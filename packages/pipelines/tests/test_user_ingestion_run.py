@@ -1945,12 +1945,13 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
         assert hashlib.sha256(foreign_raw).hexdigest() == foreign.output_digest
         rewritten = run.model_copy(update={"output_digest": foreign.output_digest})
         read_raw = archive.read_model_run_output
+        target_id = run.id
 
         def substituted_run(record_id: str) -> ModelRun | None:
-            return rewritten if record_id == run.id else read_run(record_id)
+            return rewritten if record_id == target_id else read_run(record_id)
 
         def substituted_raw(record_id: str) -> bytes:
-            return foreign_raw if record_id == run.id else read_raw(record_id)
+            return foreign_raw if record_id == target_id else read_raw(record_id)
 
         with monkeypatch.context() as patch:
             patch.setattr(ledger, "get_model_run", substituted_run)
