@@ -888,14 +888,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert source is not None
         real_source = ledger.get_source
         foreign_source = source.model_copy(update={"id": "src_foreign_assertion_control"})
+
+        def foreign_source_lookup(source_id: str):
+            return foreign_source if source_id == foreign_source.id else real_source(source_id)
+
         with monkeypatch.context() as tamper:
-            tamper.setattr(
-                ledger,
-                "get_source",
-                lambda source_id: (
-                    foreign_source if source_id == foreign_source.id else real_source(source_id)
-                ),
-            )
+            tamper.setattr(ledger, "get_source", foreign_source_lookup)
             tamper.setattr(
                 ledger,
                 "list_accepted_graph_records",
