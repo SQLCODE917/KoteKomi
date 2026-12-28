@@ -297,7 +297,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         else UniversalPartOfSpeech.ADPOSITION
                         if item.text == "In"
                         else UniversalPartOfSpeech.NUMERAL
-                        if item.text == "2026"
+                        if item.text in ("2026", "1")
                         else UniversalPartOfSpeech.PROPER_NOUN
                     ),
                     dependency_relation=(
@@ -315,6 +315,8 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "2026"
                         else ("nmod" if self.nested_time else "obl")
                         if item.text == "April"
+                        else "discourse"
+                        if item.text == "1"
                         else "nsubj"
                     ),
                     head_token_id=(
@@ -2553,8 +2555,11 @@ def _run_to_triggers(
     linguistic_analyzer: LinguisticAnalyzer | None = None,
     source_key: str = "hsq6-fixture",
     predicate_argument_proposer: PredicateArgumentProposer | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> tuple[_Ledger, _Archive, HybridEventTriggerResult]:
     ledger = _Ledger(text, source_key)
+    if source_bundle is not None:
+        ledger.bundle = source_bundle
     archive = _Archive()
     mention = run_hybrid_mention_preview(
         command=HybridMentionPreviewCommand(
@@ -3394,3 +3399,232 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         )
         with pytest.raises(ValueError, match="earlier native observations"):
             load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+
+
+def test_native_citation_cold_replay_rejects_removed_foreign_and_partial_marker() -> None:
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+    )
+    from kotekomi_application.source_ranges import SourceRange
+    from kotekomi_domain import (
+        DocumentReference,
+        DocumentReferenceKind,
+        PdfNamedReferenceEvidence,
+        SourceCoordinateSystem,
+        SourceRegion,
+    )
+
+    source = "Ramos saw regulation [1]"
+    text = "Events\n" + source + "\nReferences\n1. Fixture bibliography witness."
+    initial = _bundle("doc_hsq6_fixture", text)
+    root, heading, paragraph = initial.nodes
+    marker_start = text.index("[1]")
+    ref_heading_start = text.index("References")
+    target_start = text.index("1. Fixture")
+    view = initial.text_views[0]
+    rid = initial.representation.id
+    marker_region = SourceRegion(
+        id="srg_citation_marker",
+        representation_id=rid,
+        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
+        page_number=1,
+        page_width=100.0,
+        page_height=100.0,
+        left=5.0,
+        top=60.0,
+        right=90.0,
+        bottom=90.0,
+        rotation_applied=0,
+    )
+    target_region = marker_region.model_copy(update={"id": "srg_citation_target", "page_number": 2})
+    paragraph = paragraph.model_copy(
+        update={
+            "end_char": paragraph.start_char + len(source),
+            "source_region_ids": (marker_region.id,),
+            "source_page_numbers": (1,),
+            "source_text_digest": hashlib.sha256(source.encode()).hexdigest(),
+        }
+    )
+    ref_heading = DocumentNode(
+        id="nod_citation_refs",
+        representation_id=rid,
+        parent_node_id=root.id,
+        node_type="heading",
+        order_index=3,
+        text_view_id=view.id,
+        start_char=ref_heading_start,
+        end_char=ref_heading_start + len("References"),
+        section_path=("References",),
+    )
+    target = DocumentNode(
+        id="nod_citation_target",
+        representation_id=rid,
+        parent_node_id=ref_heading.id,
+        node_type="list_item",
+        order_index=4,
+        text_view_id=view.id,
+        start_char=target_start,
+        end_char=len(text),
+        section_path=("References",),
+        source_region_ids=(target_region.id,),
+        source_page_numbers=(2,),
+        source_text_digest=hashlib.sha256(text[target_start:].encode()).hexdigest(),
+    )
+    citation = DocumentReference(
+        id="drf_citation_fixture",
+        representation_id=rid,
+        kind=DocumentReferenceKind.CITATION,
+        marker_node_id=paragraph.id,
+        target_node_id=target.id,
+        marker_start_char=marker_start,
+        marker_end_char=marker_start + 3,
+        marker_text="[1]",
+        pdf_native_evidence=PdfNamedReferenceEvidence(
+            source_sha256=initial.representation.input_blob_digest,
+            annotation_object="9 0 R",
+            source_page_object="3 0 R",
+            source_page_number=1,
+            native_rectangle=(10.0, 20.0, 20.0, 25.0),
+            marker_region_id=marker_region.id,
+            destination_name="/cite_note-1",
+            destination_page_object="4 0 R",
+            destination_page_number=2,
+            destination_xyz=(10.0, 50.0, 0.0),
+            target_label_start_char=target_start,
+            target_label_end_char=target_start + 2,
+            target_label_text="1.",
+        ),
+    )
+    nodes = (root, heading, paragraph, ref_heading, target)
+    regions = (marker_region, target_region)
+    rep = initial.representation.model_copy(
+        update={
+            "canonical_output_digest": canonical_representation_digest(
+                initial.representation,
+                text_views=(view,),
+                nodes=nodes,
+                edges=(),
+                source_regions=regions,
+                quality_report=initial.quality_report,
+                references=(citation,),
+            )
+        }
+    )
+    bundle = DocumentRepresentationBundle(
+        representation=rep,
+        text_views=(view,),
+        nodes=nodes,
+        source_regions=regions,
+        quality_report=initial.quality_report,
+        references=(citation,),
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            (window,) = windows
+            return (
+                PredicateArgumentOutput(
+                    token_echo=window,
+                    frames=(
+                        (
+                            PredicateRoleInterval(label="ARG1", start=0, end=1),
+                            PredicateRoleInterval(label="PRED", start=1, end=2),
+                            PredicateRoleInterval(label="ARG2", start=2, end=3),
+                        ),
+                    ),
+                ),
+            )
+
+    class CitationAnalyzer(_EvaluationDependencyLinguisticAnalyzer):
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            base = super().analyze(request)
+            *prefix, number = base.tokens
+            assert number.text == "1"
+            opening = replace(
+                number,
+                token_id="t4",
+                text="[",
+                lemma="[",
+                start=number.start - 1,
+                end=number.start,
+                part_of_speech=UniversalPartOfSpeech.PUNCTUATION,
+                dependency_relation="punct",
+            )
+            closing = replace(
+                number,
+                token_id="t6",
+                text="]",
+                lemma="]",
+                start=number.end,
+                end=number.end + 1,
+                part_of_speech=UniversalPartOfSpeech.PUNCTUATION,
+                dependency_relation="punct",
+            )
+            return replace(base, tokens=(*prefix, opening, replace(number, token_id="t5"), closing))
+
+    runtime = _Runtime(
+        mentions=(("Ramos", "person"),),
+        trigger_output=b"event: o2 | see\n",
+        semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
+    )
+    ledger, archive, hp4 = _run_to_triggers(
+        text,
+        (("Ramos", "person"),),
+        runtime,
+        linguistic_analyzer=CitationAnalyzer(),
+        predicate_argument_proposer=Provider(),
+        source_bundle=bundle,
+    )
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    (assessment,) = result.preview.direct_assessments
+    (marker,) = assessment.bound.citation_markers
+    assert marker.reference_id == citation.id and marker.source_range.text == "[1]"
+    assert assessment.proposition.text == "Ramos saw regulation"
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    (claim,) = tuple(
+        p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
+    )
+    lineage = claim.proposed_json["hybrid_lineage"]
+    assert isinstance(lineage, dict) and lineage["source_citation_reference_ids"] == [citation.id]
+    assert ledger.evidence_targets[assessment.proposition.evidence_target_id].exact_text == source
+    assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
+    for markers in (
+        (),
+        (marker.model_copy(update={"reference_id": "drf_foreign"}),),
+        (marker.model_copy(update={"reference_sha256": "f" * 64}),),
+        (
+            marker.model_copy(
+                update={
+                    "source_range": SourceRange(
+                        start=marker.source_range.start + 1,
+                        end=marker.source_range.end - 1,
+                        text="1",
+                    )
+                }
+            ),
+        ),
+    ):
+        altered = assessment.model_copy(
+            update={"bound": assessment.bound.model_copy(update={"citation_markers": markers})}
+        )
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+    assert not ledger.accepted_state_called

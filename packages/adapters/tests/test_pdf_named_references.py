@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
 import pytest
 from kotekomi_adapters.docling_pdf_parser import DoclingPdfParser, DoclingPdfParserConfig
 from kotekomi_application import PdfParseInput
-from kotekomi_domain import Document, DocumentRepresentationBundle
+from kotekomi_domain import Document, DocumentRepresentationBundle, EvidenceTarget
 from kotekomi_domain.models import JsonValue
 
 from .fixtures.pdf.generate_project_fixtures import _pdf_string, _serialize_pdf, _stream
@@ -214,6 +215,82 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
     assert bundle.references == refs and baseline.text_views == bundle.text_views
     assert baseline.nodes == bundle.nodes and baseline.source_regions == bundle.source_regions
     assert DocumentRepresentationBundle.model_validate_json(bundle.model_dump_json()) == bundle
+    from kotekomi_adapters.extraction_view.render import profile_annotations
+    from kotekomi_application.ingestion_inspection import build_profile
+    from kotekomi_application.source_ranges import citation_markers_for_evidence
+
+    marker_node = next(n for n in bundle.nodes if n.id == ref.marker_node_id)
+    marker_view = next(v for v in bundle.text_views if v.id == marker_node.text_view_id)
+    source = marker_view.text[marker_node.start_char : marker_node.end_char]
+    evidence = EvidenceTarget(
+        id="etg_native_citation_fixture",
+        source_id=document.source_id,
+        document_id=document.id,
+        representation_id=bundle.representation.id,
+        text_view_id=marker_view.id,
+        text_view_digest=marker_view.content_digest,
+        start_char=marker_node.start_char,
+        end_char=marker_node.end_char,
+        exact_text=source,
+        normalization_policy=marker_view.normalization_policy,
+        node_ids=(marker_node.id,),
+        pdf_region_ids=marker_node.source_region_ids,
+    )
+    (marker,) = citation_markers_for_evidence(bundle, evidence)
+    assert (
+        marker.reference_id == ref.id
+        and source[marker.source_range.start : marker.source_range.end] == "[1]"
+    )
+    assert (
+        marker.reference_sha256
+        == hashlib.sha256(
+            json.dumps(
+                ref.model_dump(mode="json"),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+    )
+    sliced = evidence.model_copy(
+        update={
+            "end_char": ref.marker_end_char - 1,
+            "exact_text": marker_view.text[marker_node.start_char : ref.marker_end_char - 1],
+        }
+    )
+    assert citation_markers_for_evidence(bundle, sliced) == ()
+    for field, value in (
+        ("representation_id", "rep_foreign"),
+        ("document_id", "doc_foreign"),
+        ("text_view_digest", "f" * 64),
+        ("exact_text", "foreign"),
+    ):
+        with pytest.raises(ValueError, match="Citation marker EvidenceTarget"):
+            citation_markers_for_evidence(bundle, evidence.model_copy(update={field: value}))
+    profile = build_profile(
+        text=source,
+        representation_id=bundle.representation.id,
+        paragraph_node_id=marker_node.id,
+        node_start_char=marker_node.start_char,
+        stage_outputs={},
+        bundle=bundle,
+    )
+    (citation,) = profile.source_citations
+    assert citation.source_reference_id == ref.id and citation.source_span.text == "[1]"
+    assert citation.targets[0].node_id == ref.target_node_id and citation.targets[
+        0
+    ].text.startswith("1. ")
+    assert not profile.references and "hp2_references" not in profile.present_stages
+    (record,) = profile.records
+    assert record.record_type == "DocumentReference" and record.record_id == ref.id
+    (annotation,) = profile_annotations(
+        replace(profile, present_stages=frozenset({"hp2_references"}))
+    )
+    assert (
+        annotation.span.text == "[1]"
+        and "Source link, not a semantic assertion" in annotation.details
+    )
+
     for field, value in (
         ("source_sha256", "f" * 64),
         ("destination_page_number", 1),

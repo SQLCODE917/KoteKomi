@@ -532,7 +532,8 @@ class DirectEventAssessment(BaseModel):
         Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
     specialist_binding_policy: (
-        Literal["native_literal_roles_v2", "native_literal_roles_v3"] | None
+        Literal["native_literal_roles_v2", "native_literal_roles_v3", "native_literal_roles_v4"]
+        | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
 
     @property
@@ -545,6 +546,13 @@ class DirectEventAssessment(BaseModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if (
+            self.bound.citation_markers
+            and self.specialist_binding_policy != "native_literal_roles_v4"
+        ):
+            raise ValueError(
+                "Citation marker evidence requires the current specialist binding policy."
+            )
         if self.bound.predicate_auxiliaries:
             raise ValueError(
                 "Direct Event auxiliary actuality has not been independently established."

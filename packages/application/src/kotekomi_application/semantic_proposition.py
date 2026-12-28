@@ -11,7 +11,7 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
 
 
 class PropositionKind(StrEnum):
@@ -86,8 +86,12 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v3"
-NATIVE_LITERAL_ROLE_POLICIES = ("native_literal_roles_v2", NATIVE_LITERAL_ROLE_POLICY_ID)
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v4"
+NATIVE_LITERAL_ROLE_POLICIES = (
+    "native_literal_roles_v2",
+    "native_literal_roles_v3",
+    NATIVE_LITERAL_ROLE_POLICY_ID,
+)
 
 
 class DirectSourceEvent(BaseModel):
@@ -105,6 +109,9 @@ class DirectSourceEvent(BaseModel):
     predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
     time_attachment_token_id: Annotated[str, Field(pattern=r"^t[1-9][0-9]*$")] | None = Field(
         default=None, exclude_if=lambda v: v is None
+    )
+    citation_markers: tuple[SourceCitationMarker, ...] = Field(
+        default=(), exclude_if=lambda v: not v
     )
     statement: SourceRange
 
@@ -127,6 +134,20 @@ class DirectSourceEvent(BaseModel):
             ),
             key=lambda r: r.start,
         )
+        citations = tuple(marker.source_range for marker in self.citation_markers)
+        if (
+            citations != tuple(sorted(citations, key=lambda span: span.start))
+            or len({marker.reference_id for marker in self.citation_markers}) != len(citations)
+            or any(a.end > b.start for a, b in zip(citations, citations[1:], strict=False))
+            or any(
+                part.start < marker.end and marker.start < part.end
+                for part in parts
+                for marker in citations
+            )
+        ):
+            raise ValueError(
+                "Direct Source Event citation markers overlap semantic roles or each other."
+            )
         if (
             not contains(self.subject, self.subject_name)
             or (self.time_attachment_token_id is not None and self.time is None)

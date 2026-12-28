@@ -1151,6 +1151,15 @@ def _direct_event_assertion_change(
                             assessment.source_grounded_event_id
                         ],
                         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+                        **(
+                            {
+                                "source_citation_reference_ids": [
+                                    marker.reference_id for marker in bound.citation_markers
+                                ]
+                            }
+                            if bound.citation_markers
+                            else {}
+                        ),
                     }
                     if assessment.predicate_argument_trace_id is not None
                     else {}

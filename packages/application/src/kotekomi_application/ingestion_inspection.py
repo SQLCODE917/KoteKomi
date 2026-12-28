@@ -18,6 +18,7 @@ from typing import Protocol, cast
 from kotekomi_domain import (
     Actor,
     Assertion,
+    DocumentReferenceKind,
     DocumentRepresentationBundle,
     Event,
     Organization,
@@ -118,6 +119,7 @@ class ReferenceAnnotation:
     kind: str
     status: str
     reason: str
+    source_reference_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,7 @@ class ParagraphAnnotationProfile:
     events: tuple[EventAnnotation, ...]
     standing_facts: tuple[StandingFactAnnotation, ...]
     present_stages: frozenset[str]
+    source_citations: tuple[ReferenceAnnotation, ...] = ()
     proposal_plan: tuple[ProposalPlanAnnotation, ...] = ()
     stage_statuses: tuple[tuple[str, str], ...] = ()
     records: tuple[InspectionRecord, ...] = ()
@@ -466,6 +469,56 @@ def _references(
     return tuple(references)
 
 
+def _source_citations(
+    bundle: DocumentRepresentationBundle | None, paragraph_node_id: str, node_start_char: int
+) -> tuple[ReferenceAnnotation, ...]:
+    """Project an existing source link, not a new HP-2 semantic reference decision."""
+    if bundle is None:
+        return ()
+    nodes = {node.id: node for node in bundle.nodes}
+    views = {view.id: view for view in bundle.text_views}
+    citations: list[ReferenceAnnotation] = []
+    for reference in bundle.references:
+        native = reference.pdf_native_evidence
+        if (
+            reference.kind is not DocumentReferenceKind.CITATION
+            or native is None
+            or reference.marker_node_id != paragraph_node_id
+        ):
+            continue
+        target = nodes[reference.target_node_id]
+        view = views[target.text_view_id]
+        citations.append(
+            ReferenceAnnotation(
+                source_span=normalize_text_view_span(
+                    start_char=reference.marker_start_char,
+                    end_char=reference.marker_end_char,
+                    text=reference.marker_text,
+                    node_start_char=node_start_char,
+                ),
+                targets=(
+                    ReferenceTargetAnnotation(
+                        node_id=target.id,
+                        text_view_id=view.id,
+                        start_char=target.start_char,
+                        end_char=target.end_char,
+                        text=view.text[target.start_char : target.end_char],
+                        local_span=None,
+                    ),
+                ),
+                kind="citation",
+                status="source_bound",
+                reason=(
+                    f"PDF destination name and page match label {native.target_label_text} "
+                    f"on page {native.destination_page_number}. Raw anchor coordinates are not "
+                    "verified target-region geometry. Source link, not a semantic assertion."
+                ),
+                source_reference_id=reference.id,
+            )
+        )
+    return tuple(citations)
+
+
 def _groundings(
     preview: HybridEntityGroundingPreview, by_id: Mapping[str, SourceSegment]
 ) -> tuple[GroundingAnnotation, ...]:
@@ -664,6 +717,7 @@ def build_profile(
         if references_preview
         else ()
     )
+    source_citations = _source_citations(bundle, paragraph_node_id, node_start_char)
     groundings = _groundings(grounding_preview, by_id) if grounding_preview else ()
     triggers = _triggers(triggers_preview, by_id) if triggers_preview else ()
     events = _events(
@@ -690,7 +744,7 @@ def build_profile(
 
     for mention in mentions:
         _check(mention.span, text)
-    for reference in references:
+    for reference in (*references, *source_citations):
         _check(reference.source_span, text)
         for target in reference.targets:
             if target.local_span is not None:
@@ -729,6 +783,7 @@ def build_profile(
         ),
         mentions=mentions,
         references=references,
+        source_citations=source_citations,
         groundings=groundings,
         triggers=triggers,
         events=events,
@@ -1049,6 +1104,29 @@ def inspection_records(
                 tuple(d.antecedent_span_ids) + tuple(d.declaration_ids),
                 (d.trace_id,),
             )
+    for citation in profile.source_citations:
+        assert citation.source_reference_id is not None
+        add(
+            "hp2_references",
+            citation.source_reference_id,
+            "DocumentReference",
+            (citation.source_span,),
+            {
+                "kind": citation.kind,
+                "status": citation.status,
+                "reason": citation.reason,
+                "authority": "named_page_printed_label_corroboration",
+                "targets": [
+                    {
+                        "node_id": target.node_id,
+                        "text_view_id": target.text_view_id,
+                        "range": [target.start_char, target.end_char],
+                    }
+                    for target in citation.targets
+                ],
+            },
+            tuple(target.node_id for target in citation.targets),
+        )
     hp3 = _stage(outputs, HybridStageId.HP3_GROUNDING, HybridEntityGroundingPreview)
     if hp3 is not None:
         for evidence, item in zip(hp3.link_evidence, profile.groundings, strict=True):

@@ -29,7 +29,7 @@ from kotekomi_application.source_grounded_selection import (
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
 from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
@@ -166,6 +166,35 @@ def _uncovered_tokens(
     )
 
 
+def _accounted_citation_markers(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    parts: tuple[SourceRange, ...],
+    markers: tuple[SourceCitationMarker, ...],
+) -> tuple[SourceCitationMarker, ...]:
+    """Only exact whole uncovered tokens, never a fragment or literal role content."""
+    used: list[SourceCitationMarker] = []
+    for marker in markers:
+        span = marker.source_range
+        if source_text[span.start : span.end] != span.text:
+            raise ValueError("Citation marker text differs from exact Source.")
+        if any(part.start < span.end and span.start < part.end for part in parts):
+            continue
+        if any(
+            token.start < span.end
+            and span.start < token.end
+            and not span.start <= token.start < token.end <= span.end
+            for token in tokens
+        ):
+            continue
+        if any(
+            token.part_of_speech != "PUNCT" and span.start <= token.start < token.end <= span.end
+            for token in tokens
+        ):
+            used.append(marker)
+    return tuple(used)
+
+
 def _assemble_literal_event(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -178,6 +207,7 @@ def _assemble_literal_event(
     manner: SourceRange | None = None,
     predicate_auxiliaries: tuple[SourceRange, ...] = (),
     time_attachment_token_id: str | None = None,
+    citation_markers: tuple[SourceCitationMarker, ...] = (),
     single_line: bool = False,
 ) -> DirectSourceEvent | None:
     """One exact coverage/order invariant for both parser and specialist role sources."""
@@ -195,10 +225,13 @@ def _assemble_literal_event(
             key=lambda span: span.start,
         )
     )
+    accounted_citations = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
         or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
-        or _uncovered_tokens(tokens, parts)
+        or _uncovered_tokens(
+            tokens, (*parts, *(marker.source_range for marker in accounted_citations))
+        )
     ):
         return None
     statement = SourceRange(
@@ -218,6 +251,7 @@ def _assemble_literal_event(
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
         time_attachment_token_id=time_attachment_token_id,
+        citation_markers=accounted_citations,
         statement=statement,
     )
 
@@ -284,6 +318,7 @@ def bind_complete_predicate_arguments(
     named_subjects: tuple[SourceRange, ...] | None = None,
     missing_object_candidate: bool = False,
     carry_source_context: bool = False,
+    citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
 
@@ -410,9 +445,12 @@ def bind_complete_predicate_arguments(
         # Only source intervals left uncovered by every supplied role are candidates.
         # The same coverage/order/quotation checks below still apply; do not infer
         # that these words really fill the role until the bounded selector says so.
+        accounted = _accounted_citation_markers(source_text, sentence, known, citation_markers)
         objects = tuple(
             SourceRange(start=t.start, end=t.end, text=t.text)
-            for t in _uncovered_tokens(sentence, known)
+            for t in _uncovered_tokens(
+                sentence, (*known, *(marker.source_range for marker in accounted))
+            )
         )
     object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
     if object_range is None:
@@ -435,5 +473,6 @@ def bind_complete_predicate_arguments(
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
         time_attachment_token_id=time_attachment_token_id,
+        citation_markers=citation_markers,
         single_line=True,
     )

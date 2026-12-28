@@ -199,7 +199,11 @@ from kotekomi_application.source_name_admission import (
     interpreted_source_mentions,
 )
 from kotekomi_application.source_occurrences import SourceOccurrence
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import (
+    SourceCitationMarker,
+    SourceRange,
+    citation_markers_for_evidence,
+)
 from kotekomi_application.source_token_windows import ProjectedSourceRole, bind_role_references
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
@@ -274,6 +278,7 @@ class _SegmentContext:
     segment_id: str
     support_target: EvidenceTarget
     support_attempt: EvidenceValidationAttempt
+    source_citations: tuple[SourceCitationMarker, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1798,7 +1803,9 @@ def _load_context(
             source_id=document.source_id,
             ledger=ledger,
         )
-        segment_contexts[segment_id] = _SegmentContext(segment, segment_id, target, attempt)
+        segment_contexts[segment_id] = _SegmentContext(
+            segment, segment_id, target, attempt, citation_markers_for_evidence(bundle, target)
+        )
     triggers = {item.id: item for item in parent.triggers}
     candidates = {item.id: item for item in mentions.candidates}
     if any(item.source_segment_id not in segment_contexts for item in parent.triggers):
@@ -3055,7 +3062,11 @@ def _specialist_literal_candidate(
             trigger_span=(trigger.head_start, trigger.head_end),
             named_subjects=named_subjects,
             missing_object_candidate=missing_object_candidate,
-            carry_source_context=binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID,
+            carry_source_context=binding_policy
+            in ("native_literal_roles_v3", NATIVE_LITERAL_ROLE_POLICY_ID),
+            citation_markers=segment.source_citations
+            if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
+            else (),
         )
         if bound is None:
             continue

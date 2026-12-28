@@ -1273,7 +1273,10 @@ class DocumentTableAnnotation(DomainModel):
 
 
 class PdfNamedReferenceEvidence(DomainModel):
-    """Exact native PDF link, visible marker geometry and printed destination label."""
+    """Exact native marker and named/page/printed-label corroboration.
+
+    Destination XYZ is raw authored metadata, not verified target-region geometry.
+    """
 
     source_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     annotation_object: NonEmptyStr

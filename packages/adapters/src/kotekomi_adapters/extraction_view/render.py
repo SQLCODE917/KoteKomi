@@ -89,7 +89,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 (),
             )
         )
-    for item in profile.references:
+    for item in (*profile.references, *profile.source_citations):
         targets = (
             "\n".join(
                 f'"{target.text}" · node {target.node_id} · TextView {target.text_view_id} '

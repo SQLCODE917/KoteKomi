@@ -18,7 +18,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PredicateRoleInterval,
 )
 from kotekomi_application.semantic_proposition import DirectSourceEvent
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
 from kotekomi_application.source_token_windows import source_token_windows
 
 
@@ -355,3 +355,103 @@ def test_native_auxiliary_context_is_exact_evidence_not_a_realization_decision(c
     forged = value.model_copy(update={"predicate_auxiliaries": (value.manner,)})
     with pytest.raises(ValueError, match="Direct Source Event ranges disagree"):
         DirectSourceEvent.model_validate_json(forged.model_dump_json())
+
+
+def test_native_citation_accounts_for_only_verified_whole_unrepresented_tokens() -> None:
+    source, tokens = _sentence(
+        (
+            ("Beacon", "Beacon", "PROPN", "nsubj", 2),
+            ("opened", "open", "VERB", "root", None),
+            ("the", "the", "DET", "det", 4),
+            ("depot", "depot", "NOUN", "obj", 2),
+            ("[1]", "[1]", "NUM", "discourse", 2),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+    receipt = _native_receipt(source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG1", 2, 4)))
+    name, head, marker_token = tokens[0], tokens[1], tokens[4]
+    marker = SourceCitationMarker(
+        reference_id="drf_fixture_0001",
+        reference_sha256="a" * 64,
+        source_range=SourceRange(
+            start=marker_token.start, end=marker_token.end, text=marker_token.text
+        ),
+    )
+
+    def bind(
+        markers: tuple[SourceCitationMarker, ...] = (),
+        role_receipt: PredicateArgumentReceipt = receipt,
+    ) -> DirectSourceEvent | None:
+        return bind_complete_predicate_arguments(
+            receipt=role_receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(head.start, head.end),
+            named_subjects=(SourceRange(start=name.start, end=name.end, text=name.text),),
+            carry_source_context=True,
+            citation_markers=markers,
+        )
+
+    assert bind() is None
+    bound = bind((marker,))
+    assert bound is not None and bound.statement.text == "Beacon opened the depot"
+    assert (
+        bound.citation_markers == (marker,)
+        and source[marker.source_range.start : marker.source_range.end] == "[1]"
+    )
+    # A partial token, even with matching text, is not an accounted source marker.
+    partial = marker.model_copy(
+        update={
+            "source_range": SourceRange(
+                start=marker_token.start + 1, end=marker_token.end - 1, text="1"
+            )
+        }
+    )
+    assert bind((partial,)) is None
+    forged = marker.model_copy(
+        update={
+            "source_range": SourceRange(start=marker_token.start, end=marker_token.end, text="[9]")
+        }
+    )
+    with pytest.raises(ValueError, match="Citation marker text differs"):
+        bind((forged,))
+    # If the native object already literally includes that marker, never strip it.
+    literal_receipt = _native_receipt(
+        source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG1", 2, 5))
+    )
+    literal = bind((marker,), literal_receipt)
+    assert (
+        literal is not None
+        and literal.object.text == "the depot [1]"
+        and not literal.citation_markers
+    )
+    # A citation-only uncovered complement must not become a guessed object.
+    no_object_source, no_object_tokens = _sentence(
+        (
+            ("Beacon", "Beacon", "PROPN", "nsubj", 2),
+            ("opened", "open", "VERB", "root", None),
+            ("[1]", "[1]", "NUM", "discourse", 2),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+    citation = no_object_tokens[2]
+    no_object_marker = marker.model_copy(
+        update={
+            "source_range": SourceRange(start=citation.start, end=citation.end, text=citation.text)
+        }
+    )
+    assert (
+        bind_complete_predicate_arguments(
+            receipt=_native_receipt(
+                no_object_source, no_object_tokens, (("ARG0", 0, 1), ("PRED", 1, 2))
+            ),
+            source_text=no_object_source,
+            tokens=no_object_tokens,
+            trigger_span=(no_object_tokens[1].start, no_object_tokens[1].end),
+            named_subjects=(SourceRange(start=0, end=6, text="Beacon"),),
+            missing_object_candidate=True,
+            citation_markers=(no_object_marker,),
+            carry_source_context=True,
+        )
+        is None
+    )
