@@ -30,7 +30,9 @@ from kotekomi_application.analysis_coverage import (
     load_frozen_analysis_plan,
 )
 from kotekomi_application.context_planning import (
+    PARAGRAPH_SEGMENT_V3,
     AnalysisUnitPlanningInput,
+    paragraph_source_segments,
     plan_analysis_units_for_bundle,
 )
 from kotekomi_application.document_entity_reconciliation import (
@@ -44,16 +46,22 @@ from kotekomi_application.document_entity_reconciliation import (
     publish_reconciled_document_proposal_plan,
     submit_reconciled_document_proposal_plan,
 )
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
-from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+from kotekomi_application.hybrid_event_triggers import (
+    HYBRID_EVENT_TRIGGER_POLICY_ID,
+    TRIGGER_RECONCILIATION_POLICY_ID,
+    HybridEventTriggerPreview,
+)
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
+    hybrid_source_segment_id,
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
@@ -642,6 +650,56 @@ def validate_native_linguistic_metadata_policy(
         )
 
 
+def validate_event_trigger_route_policy(
+    pins: tuple[HybridPolicyPin, ...],
+    hp4: HybridEventTriggerPreview,
+    paragraph_text: str,
+) -> None:
+    """Bind the current source-route proof to this ordinary policy and actual Source."""
+    reconciliations = tuple(
+        trace
+        for trace in hp4.traces
+        if trace.stage_id == "event_trigger_reconciliation"
+        and trace.stage_version == TRIGGER_RECONCILIATION_POLICY_ID
+    )
+    expected = {HYBRID_EVENT_TRIGGER_POLICY_ID, TRIGGER_RECONCILIATION_POLICY_ID}
+    actual = tuple(pin for pin in pins if pin.identity in expected)
+    if not actual and hp4.policy_id != HYBRID_EVENT_TRIGGER_POLICY_ID and not reconciliations:
+        return
+    if (
+        hp4.policy_id != HYBRID_EVENT_TRIGGER_POLICY_ID
+        or len(actual) != len(expected)
+        or {pin.identity for pin in actual} != expected
+        or any(
+            pin.kind != "policy" or pin.sha256 != hashlib.sha256(pin.identity.encode()).hexdigest()
+            for pin in actual
+        )
+    ):
+        raise ValueError("Paragraph Receipt deterministic Event route policy is invalid.")
+    source_digests = {
+        hybrid_source_segment_id(
+            hp4.representation_id, hp4.paragraph_node_id, segment
+        ): hashlib.sha256(segment.exact_text.encode()).hexdigest()
+        for segment in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V3)
+    }
+    failures = tuple(
+        trace
+        for trace in hp4.traces
+        if trace.stage_id == "event_candidate_analysis"
+        and trace.status is ExtractionStageStatus.FAILED
+    )
+    completed_or_failed = (*reconciliations, *failures)
+    if any(
+        source_digests.get(trace.source_segment_id) != trace.source_text_sha256
+        for trace in completed_or_failed
+    ):
+        raise ValueError("Paragraph Receipt deterministic Event route differs from its Source.")
+    if len(completed_or_failed) != len(source_digests) or {
+        trace.source_segment_id for trace in completed_or_failed
+    } != set(source_digests):
+        raise ValueError("Paragraph Receipt deterministic Event route segment coverage is invalid.")
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -706,6 +764,7 @@ def validate_hybrid_paragraph_receipt(
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     if isinstance(hp4, HybridEventTriggerPreview):
         validate_native_linguistic_metadata_policy(manifest.pins, hp4)
+        validate_event_trigger_route_policy(manifest.pins, hp4, source_text)
     if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
         fingerprint = next(
             (
@@ -923,6 +982,7 @@ def close_hybrid_document_ingestion(
         document_proposal_plan,
         submitted_at=input.closed_at,
         ledger=ledger,
+        archive=archive,
     )
     change_set = build_ingestion_change_set_record(
         ingestion_run_id=input.ingestion_run_id,

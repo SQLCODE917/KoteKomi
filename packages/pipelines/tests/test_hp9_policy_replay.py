@@ -307,3 +307,190 @@ def test_specialist_replay_only_ignores_execution_wrappers_with_same_verified_pr
                 update={"proposed_json": {**base, "hybrid_lineage": {**lineage, **delta}}}
             )
             assert exact_document_proposal_key(other) != exact_document_proposal_key(current)
+
+
+def test_same_exact_deterministic_event_occurrence_does_not_reopen_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_adapters import LocalArchiveStore
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.document_entity_reconciliation import DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+    from kotekomi_application.document_proposal_replay import plan_document_replay_supersessions
+    from kotekomi_application.hybrid_proposed_changes import HYBRID_PROPOSAL_AGENT
+    from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+
+    source = "Mira held discussions, held hearings, and held discussions."
+    rows = [
+        ("Mira", "PROPN", "nsubj", 2),
+        ("held", "VERB", "root", 0),
+        ("discussions", "NOUN", "obj", 2),
+        (",", "PUNCT", "punct", 2),
+        ("held", "VERB", "conj", 2),
+        ("hearings", "NOUN", "obj", 5),
+        (",", "PUNCT", "punct", 2),
+        ("and", "CCONJ", "cc", 9),
+        ("held", "VERB", "conj", 2),
+        ("discussions", "NOUN", "obj", 9),
+        (".", "PUNCT", "punct", 2),
+    ]
+    analyzer = AppositionAnalyzer(source, rows, "hold")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb="held", subjects=("Mira",)
+    )
+    _install_apposition_source(monkeypatch, source, ("Mira",))
+    previous = FixtureModelTaskRuntime.run_model_task
+    tasks: list[str] = []
+
+    def recorded(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        tasks.append(task.task_type)
+        return previous(runtime, task)
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", recorded)
+    config = write_fixture_ingestion_config(tmp_path)
+    db, archive = tmp_path / "state" / "kotekomi.db", tmp_path / "state" / "archive"
+
+    def ingest() -> str:
+        err = StringIO()
+        outcome = run_ingestion_workflow(
+            config_path=config,
+            source_file_path=PDF_FIXTURE,
+            analyzer=analyzer,
+            source_url="https://example.test/deterministic-event-replay",
+            stdout=StringIO(),
+            stderr=err,
+        )
+        assert outcome.ingestion_code == 0, err.getvalue()
+        assert outcome.ingestion_run_id is not None
+        return outcome.ingestion_run_id
+
+    def head(change: ProposedChange, ledger: SQLiteLedgerRepository) -> int:
+        # Actual EventMention target, not the name or generated Event ID.
+        from kotekomi_domain import Event
+
+        record = Event.model_validate_json(json.dumps(change.proposed_json["record"]))
+        (mention,) = record.mentions
+        target = ledger.get_evidence_target(mention.head_evidence_target_id)
+        assert target is not None
+        return target.start_char
+
+    before_run = ingest()
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        prior = ledger.get_ingestion_run(before_run)
+        assert prior is not None
+        first = sorted(
+            (
+                p
+                for p in ledger.list_proposed_changes()
+                if p.proposed_json.get("record_type") == "Event"
+            ),
+            key=lambda p: head(p, ledger),
+        )
+        assert len(first) == 3 and [head(p, ledger) for p in first] == [10, 28, 47]
+        for p in first:
+            lineage = p.proposed_json["hybrid_lineage"]
+            assert isinstance(lineage, dict) and lineage["model_run_ids"] == []
+        approve_proposed_change(
+            ReviewProposedChangeInput(
+                first[0].id,
+                "fixture-review",
+                datetime.now(UTC),
+                validate_acceptance=validate_event_proposal_acceptance(db, archive, ledger),
+            ),
+            ledger,
+        )
+        reject_proposed_change(
+            ReviewProposedChangeInput(first[1].id, "fixture-review", datetime.now(UTC)), ledger
+        )
+        original = {p.id: ledger.get_proposed_change(p.id) for p in first}
+        assert all(original.values())
+
+    config.write_text(config.read_text() + "\n[runtime_profiles.fixture]\ntimeout_seconds = 2.0\n")
+    after_run = ingest()
+    assert "event_noun_inventory" not in tasks
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        after = ledger.get_ingestion_run(after_run)
+        assert after is not None and after.representation_id == prior.representation_id
+        assert after.ingestion_change_set_id is not None
+        batch = ledger.get_ingestion_change_set(after.ingestion_change_set_id)
+        assert batch is not None
+        all_events = [
+            p
+            for p in ledger.list_proposed_changes()
+            if p.proposed_json.get("record_type") == "Event"
+        ]
+        current = sorted(
+            [p for p in all_events if p.id in batch.proposed_change_ids],
+            key=lambda p: head(p, ledger),
+        )
+        assert len(current) == 3 and {p.id for p in first}.isdisjoint(p.id for p in current)
+        assert [head(p, ledger) for p in current] == [10, 28, 47]
+        assert [p.review_status for p in current] == [
+            ReviewStatus.SUPERSEDED,
+            ReviewStatus.SUPERSEDED,
+            ReviewStatus.PENDING,
+        ]
+        assert ledger.get_proposed_change(first[0].id) == original[first[0].id]
+        assert ledger.get_proposed_change(first[1].id) == original[first[1].id]
+        retired = ledger.get_proposed_change(first[2].id)
+        assert retired is not None and retired.review_status is ReviewStatus.SUPERSEDED
+        assert retired.proposed_json == first[2].proposed_json
+        pending = [p for p in all_events if p.review_status is ReviewStatus.PENDING]
+        assert len(pending) == 1 and head(pending[0], ledger) == 47
+        assert len(ledger.list_events()) == 1 and not ledger.list_assertions()
+
+        # Source route equality cannot hide meaningful scope or leave a new
+        # reference pointing to a replaced Event. Test policy only, no writes.
+        owner = LocalArchiveStore(archive)
+        extra = json.loads(json.dumps(current[0].proposed_json))
+        extra["hybrid_lineage"]["scope_prerequisite_id"] = "adverse-different-scope"
+        scoped = current[0].model_copy(
+            update={
+                "id": "pcg_" + "1" * 24,
+                "review_status": ReviewStatus.PENDING,
+                "proposed_json": extra,
+            }
+        )
+
+        def plan(*changes: ProposedChange):
+            return plan_document_replay_supersessions(
+                changes,
+                ledger,
+                now=datetime.now(UTC),
+                activity_type=DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
+                activity_agent=HYBRID_PROPOSAL_AGENT,
+                event_route_archive=owner,
+            )
+
+        assert plan(scoped) == ()
+        extra = json.loads(json.dumps(current[0].proposed_json))
+        extra["record"]["name"] = "adverse unrelated content"
+        changed_meaning = current[0].model_copy(
+            update={
+                "id": "pcg_" + "2" * 24,
+                "review_status": ReviewStatus.PENDING,
+                "proposed_json": extra,
+            }
+        )
+        with pytest.raises(ValueError, match="actual source route"):
+            plan(changed_meaning)
+
+        duplicate = current[0].model_copy(
+            update={
+                "id": "pcg_" + "3" * 24,
+                "review_status": ReviewStatus.PENDING,
+            }
+        )
+        dependent = duplicate.model_copy(
+            update={
+                "id": "pcg_" + "4" * 24,
+                "proposed_json": {
+                    "record_type": "Assertion",
+                    "record": {
+                        "subject_entity_id": duplicate.proposed_json["stable_label"],
+                    },
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="dependent reference"):
+            plan(duplicate, dependent)

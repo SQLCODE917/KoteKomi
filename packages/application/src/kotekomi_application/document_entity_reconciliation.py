@@ -663,6 +663,7 @@ def submit_reconciled_document_proposal_plan(
     *,
     submitted_at: datetime,
     ledger: DocumentProposalPublicationLedger,
+    archive: DocumentEntityReconciliationArchive | None = None,
 ) -> str:
     return submit_planned_proposal_batch(
         proposed_changes=plan.proposed_changes,
@@ -678,6 +679,7 @@ def submit_reconciled_document_proposal_plan(
             now=submitted_at,
             activity_type=DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
             activity_agent=HYBRID_PROPOSAL_AGENT,
+            event_route_archive=archive,
         ),
     )
 

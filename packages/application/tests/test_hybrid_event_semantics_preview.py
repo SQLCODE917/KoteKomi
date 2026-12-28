@@ -1214,15 +1214,19 @@ def test_each_candidate_gets_exactly_one_primary_routing_judgment() -> None:
     }
 
 
-def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event() -> None:
+@pytest.mark.parametrize("ignored_inventory", [b"E", b"N", b"invalid nominal response"])
+def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event(
+    ignored_inventory: bytes,
+) -> None:
     text = "Events\nOfficials held discussions."
     runtime = _Runtime(
         mentions=(),
         trigger_output=b"event: o2 | held\nevent: o3 | discussions\n",
         semantic_output=b"",
+        event_head_outputs={"discussions": ignored_inventory},
     )
 
-    _, _, hp4 = _run_to_triggers(
+    ledger, archive, hp4 = _run_to_triggers(
         text,
         (),
         runtime,
@@ -1232,7 +1236,7 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event() -
     assert [(item.text, item.event_type_label) for item in hp4.preview.triggers] == [
         ("discussions", "discussions")
     ]
-    assert any(
+    assert not any(
         request.task_type == "event_noun_inventory"
         and b'Marked noun as a JSON string:\n"discussions"' in request.rendered_input
         for request in runtime.requests
@@ -1250,6 +1254,149 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event() -
         "o2": "support_verb_for_selected_nominal",
         "o3": "support_verb_nominal_head",
     }
+
+    (trigger,) = hp4.preview.triggers
+    assert trigger.extraction_task_id is None and trigger.model_run_id is None
+    assert trigger.deterministic_evidence is not None
+    assert trigger.deterministic_evidence.reason_code == "support_verb_nominal_head"
+    decisions = cast(list[dict[str, JsonValue]], reconciliation.output["event_decisions"])
+    noun = next(row for row in decisions if row["occurrence_id"] == "o3")
+    assert "extraction_task_id" not in noun and "model_run_id" not in noun
+    assert noun["deterministic_evidence"] == trigger.deterministic_evidence.model_dump(mode="json")
+    assert all(
+        task.task_type != "event_noun_inventory" for task in ledger.extraction_tasks.values()
+    )
+    from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
+
+    assert load_hybrid_event_trigger_preview(hp4.preview.id, archive) == hp4.preview
+
+    if ignored_inventory == b"E":
+        from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+        from kotekomi_application.hybrid_document_orchestration import (
+            HybridPolicyPin,
+            validate_event_trigger_route_policy,
+        )
+        from kotekomi_application.hybrid_event_triggers import (
+            HYBRID_EVENT_TRIGGER_POLICY_ID,
+            TRIGGER_RECONCILIATION_POLICY_ID,
+        )
+
+        pins = tuple(
+            HybridPolicyPin(
+                kind="policy", identity=policy, sha256=hashlib.sha256(policy.encode()).hexdigest()
+            )
+            for policy in (HYBRID_EVENT_TRIGGER_POLICY_ID, TRIGGER_RECONCILIATION_POLICY_ID)
+        )
+        validate_event_trigger_route_policy(pins, hp4.preview, "Officials held discussions.")
+        with pytest.raises(ValueError, match="policy is invalid"):
+            validate_event_trigger_route_policy(
+                pins[:1], hp4.preview, "Officials held discussions."
+            )
+        with pytest.raises(ValueError, match="differs from its Source"):
+            validate_event_trigger_route_policy(pins, hp4.preview, "Others held discussions.")
+
+        preview_values = {
+            name: getattr(hp4.preview, name) for name in type(hp4.preview).model_fields
+        }
+        missing_reconciliation = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "traces": tuple(
+                    item for item in hp4.preview.traces if item.id != reconciliation.id
+                ),
+                "triggers": (),
+            }
+        )
+        with pytest.raises(ValueError, match="reconciliation coverage"):
+            hybrid_event_trigger_preview_from_bytes(
+                canonical_hybrid_event_trigger_preview_bytes(missing_reconciliation)
+            )
+
+        legacy = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "schema_version": "hybrid_event_trigger_preview_v14",
+                "policy_id": "hybrid_event_trigger_v18",
+                "traces": (),
+                "triggers": (),
+                "extraction_task_ids": (),
+                "model_run_ids": (),
+            }
+        )
+        validate_event_trigger_route_policy((), legacy, "Officials held discussions.")
+        with pytest.raises(ValueError, match="policy is invalid"):
+            validate_event_trigger_route_policy(pins, legacy, "Officials held discussions.")
+        with pytest.raises(ValueError, match="policy is invalid"):
+            validate_event_trigger_route_policy(
+                (), missing_reconciliation, "Officials held discussions."
+            )
+        missing_segment = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "traces": (),
+                "triggers": (),
+                "extraction_task_ids": (),
+                "model_run_ids": (),
+            }
+        )
+        with pytest.raises(ValueError, match="segment coverage"):
+            validate_event_trigger_route_policy(
+                pins, missing_segment, "Officials held discussions."
+            )
+
+        for field, value in (
+            ("linguistic_trace_id", "xst_" + "a" * 24),
+            ("source_proof_sha256", "0" * 64),
+        ):
+            forged_evidence = trigger.deterministic_evidence.model_copy(update={field: value})
+            forged_decisions = [
+                {**row, "deterministic_evidence": forged_evidence.model_dump(mode="json")}
+                if row["occurrence_id"] == "o3"
+                else row
+                for row in decisions
+            ]
+            forged_trace = build_extraction_stage_trace(
+                trace_run_id=reconciliation.trace_run_id,
+                ordinal=reconciliation.ordinal,
+                stage_id=reconciliation.stage_id,
+                stage_version=reconciliation.stage_version,
+                producer_id=reconciliation.producer_id,
+                source_segment_id=reconciliation.source_segment_id,
+                source_text_sha256=reconciliation.source_text_sha256,
+                configuration=reconciliation.configuration,
+                input_payload=reconciliation.input,
+                output_payload={
+                    **reconciliation.output,
+                    "event_decisions": cast(JsonValue, forged_decisions),
+                },
+                status=reconciliation.status,
+                parent_trace_ids=reconciliation.parent_trace_ids,
+            )
+            # Rebuild both identities, so this fails exact source proof rather than
+            # merely a stale content hash or trace ID.
+            fields = {
+                name: getattr(trigger, name) for name in type(trigger).model_fields if name != "id"
+            }
+            fields.update(trace_id=forged_trace.id, deterministic_evidence=forged_evidence)
+            forged_id = event_trigger_id(**fields)
+            forged_trigger = trigger.model_copy(update={**fields, "id": forged_id})
+            preview_values = {
+                name: getattr(hp4.preview, name) for name in type(hp4.preview).model_fields
+            }
+            forged_preview = build_hybrid_event_trigger_preview(
+                **{
+                    **preview_values,
+                    "traces": tuple(
+                        forged_trace if item.id == reconciliation.id else item
+                        for item in hp4.preview.traces
+                    ),
+                    "triggers": (forged_trigger,),
+                }
+            )
+            with pytest.raises(ValueError, match="differs from its source decision"):
+                hybrid_event_trigger_preview_from_bytes(
+                    canonical_hybrid_event_trigger_preview_bytes(forged_preview)
+                )
 
 
 @pytest.mark.parametrize(
@@ -1428,6 +1575,11 @@ def test_bare_have_proform_is_not_promoted_to_an_event() -> None:
     )
 
     assert all(item.text != "had" for item in hp4.preview.triggers)
+    assert not any(
+        request.task_type == "event_verb_role"
+        and b'Marked verb as a JSON string:\n"had"' in request.rendered_input
+        for request in runtime.requests
+    )
     reconciliation = next(
         item for item in hp4.preview.traces if item.stage_id == "event_trigger_reconciliation"
     )
@@ -1550,13 +1702,13 @@ def test_malformed_candidate_answer_does_not_erase_valid_sibling_event() -> None
 
 
 def test_malformed_nominal_answer_does_not_erase_valid_verb_sibling() -> None:
-    text = "Events\nOfficials held discussions."
+    text = "Events\nOfficials observed discussions."
     runtime = _Runtime(
         mentions=(),
-        trigger_output=b"event: o2 | held\nevent: o3 | discussions\n",
+        trigger_output=b"event: o2 | observed\nevent: o3 | discussions\n",
         semantic_output=b"",
         event_head_outputs={
-            "held": b"E",
+            "observed": b"E",
             "discussions": b"E because it names the occurrence.\n",
         },
     )
@@ -1565,10 +1717,12 @@ def test_malformed_nominal_answer_does_not_erase_valid_verb_sibling() -> None:
         text,
         (),
         runtime,
-        linguistic_analyzer=_DirectDependencyLinguisticAnalyzer(),
+        linguistic_analyzer=_LinguisticAnalyzer(
+            {"Officials": UniversalPartOfSpeech.PROPER_NOUN, "observed": UniversalPartOfSpeech.VERB}
+        ),
     )
 
-    assert [item.text for item in hp4.preview.triggers] == ["held"]
+    assert [item.text for item in hp4.preview.triggers] == ["observed"]
     assert hp4.preview.terminal_status is HybridEventTriggerStatus.PARTIAL
     reconciliation = next(
         item for item in hp4.preview.traces if item.stage_id == "event_trigger_reconciliation"

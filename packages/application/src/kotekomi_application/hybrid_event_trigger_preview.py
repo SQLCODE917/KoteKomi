@@ -62,7 +62,9 @@ from kotekomi_application.hybrid_event_trigger_model_output import (
 )
 from kotekomi_application.hybrid_event_triggers import (
     EVENT_HEAD_CANDIDATE_POLICY_ID,
+    EVENT_SUPPORT_VERBS,
     HYBRID_EVENT_TRIGGER_POLICY_ID,
+    TRIGGER_RECONCILIATION_POLICY_ID,
     EventHeadCandidate,
     EventHeadCandidateSelection,
     EventRoutingAnswerValue,
@@ -76,6 +78,7 @@ from kotekomi_application.hybrid_event_triggers import (
     TriggerDecisionDispositionValue,
     build_hybrid_event_trigger_preview,
     canonical_hybrid_event_trigger_preview_bytes,
+    deterministic_event_route_evidence,
     event_trigger_expression_range,
     event_trigger_id,
     hybrid_event_trigger_preview_sha256,
@@ -135,11 +138,7 @@ _PAIRED_NOUN_ROUTES = frozenset(
         EventSemanticRoute.NOUN_REACTION,
     }
 )
-TRIGGER_RECONCILIATION_POLICY_ID = "routed_event_judgment_v4"
 _EVENT_TYPE_LABEL = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+){0,3}$"
-_SUPPORT_VERBS = frozenset(
-    {"conduct", "do", "express", "give", "hold", "make", "perform", "reach", "take"}
-)
 # These predicates admit a comparison or standing relation even with a direct object.
 _STANDING_PREDICATES = frozenset(
     {
@@ -564,7 +563,9 @@ def run_hybrid_event_trigger_preview(
             if item.part_of_speech is UniversalPartOfSpeech.NOUN
         )
         for candidate in noun_candidates:
-            decision = _route_noun_candidate(
+            decision = _deterministic_event_trigger_decision(
+                candidate, token_by_id, candidate_trace, linguistic_trace
+            ) or _route_noun_candidate(
                 candidate,
                 source_copy.text,
                 token_by_id,
@@ -584,7 +585,9 @@ def run_hybrid_event_trigger_preview(
             if item.part_of_speech is UniversalPartOfSpeech.VERB
         )
         for candidate in verb_candidates:
-            decision = _route_verb_candidate(
+            decision = _deterministic_event_trigger_decision(
+                candidate, token_by_id, candidate_trace, linguistic_trace
+            ) or _route_verb_candidate(
                 candidate,
                 candidate_by_id,
                 token_by_id,
@@ -725,6 +728,25 @@ def _run_and_record_route(
     return execution.judgment
 
 
+def _deterministic_event_trigger_decision(
+    candidate: EventHeadCandidate,
+    token_by_id: dict[str, LinguisticToken],
+    candidate_trace: ExtractionStageTrace,
+    linguistic_trace: ExtractionStageTrace,
+) -> EventTriggerDecision | None:
+    evidence = deterministic_event_route_evidence(
+        candidate, token_by_id, candidate_trace, linguistic_trace
+    )
+    if evidence is None:
+        return None
+    return EventTriggerDecision(
+        occurrence_id=candidate.occurrence_id,
+        answer=evidence.answer,
+        reason_code=evidence.reason_code,
+        deterministic_evidence=evidence,
+    )
+
+
 def _route_noun_candidate(
     candidate: EventHeadCandidate,
     source_text: str,
@@ -742,17 +764,6 @@ def _route_noun_candidate(
         item for item in token_by_id.values() if item.head_token_id == candidate.linguistic_token_id
     )
 
-    if candidate.dependency_relation == "compound":
-        accepted = candidate.text.casefold().endswith("ing")
-        reason = "gerundive_compound_occurrence" if accepted else "non_gerundive_compound_modifier"
-        return _final_decision(candidate, accepted, reason, inventory)
-    if (
-        governor is not None
-        and governor.part_of_speech is UniversalPartOfSpeech.VERB
-        and governor.lemma.casefold() in _SUPPORT_VERBS
-        and candidate.dependency_relation in {"obj", "iobj"}
-    ):
-        return _final_decision(candidate, True, "support_verb_nominal_head", inventory)
     if inventory is None:
         return None
     if inventory.answer is EventRoutingAnswerValue.NO:
@@ -899,12 +910,6 @@ def _route_verb_candidate(
         if token.head_token_id == candidate.linguistic_token_id
         and token.sentence_id == candidate.sentence_id
     )
-    has_content_complement = any(
-        token.dependency_relation in {"ccomp", "iobj", "obj", "obl", "xcomp"}
-        for token in dependents
-    )
-    if candidate.lemma.casefold() == "have" and not has_content_complement:
-        return _final_decision(candidate, False, "bare_have_proform_or_state", role)
     if role.answer is EventRoutingAnswerValue.STANDING:
         return _final_decision(candidate, False, "model_non_event_role", role)
     if role.answer is EventRoutingAnswerValue.HELPER:
@@ -924,7 +929,7 @@ def _route_verb_candidate(
             if _supports_transitive_event(candidate, dependents, token_by_id):
                 return _final_decision(candidate, True, "transitive_event_role", role)
         return _final_decision(candidate, False, "standing_similarity", similarity)
-    if candidate.lemma.casefold() in _SUPPORT_VERBS and linked_noun:
+    if candidate.lemma.casefold() in EVENT_SUPPORT_VERBS and linked_noun:
         return _final_decision(
             candidate,
             False,
@@ -944,7 +949,7 @@ def _supports_transitive_event(
     if (
         candidate.dependency_relation != "root"
         or candidate.dependency_head_token_id is not None
-        or lemma in _SUPPORT_VERBS
+        or lemma in EVENT_SUPPORT_VERBS
     ):
         return False
     relations = {token.dependency_relation for token in dependents}
@@ -1468,6 +1473,7 @@ def _resolve_trigger(
             extraction_task_id=decision.extraction_task_id,
             model_run_id=decision.model_run_id,
             trace_id=trace_id,
+            deterministic_evidence=decision.deterministic_evidence,
         ),
         source_segment_id=segment_id,
         source_text_sha256=digest,
@@ -1481,6 +1487,7 @@ def _resolve_trigger(
         extraction_task_id=decision.extraction_task_id,
         model_run_id=decision.model_run_id,
         trace_id=trace_id,
+        deterministic_evidence=decision.deterministic_evidence,
     )
 
 

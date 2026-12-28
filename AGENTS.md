@@ -40,6 +40,8 @@ Before changing code, read:
 
 Follow the command from the operator action through its callers, typed inputs and results, decisions,
 persistence, and consumers. [Follow the Command](docs/agent/implement-tdd-workflow.md#follow-the-command)
+Whenever code is touched, progressively straighten that feature's command path and keep a focused,
+executable discoverability check for its real command and single decision owner (reuse one if it already covers the path).
 
 Use [Implementing a TDD](docs/agent/implement-tdd-workflow.md) for ordinary PR work.
 The Agile package evolves with code on the same branch.

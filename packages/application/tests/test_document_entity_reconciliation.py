@@ -106,6 +106,13 @@ class _Ledger:
             if change.proposed_json.get("stable_label") in stable_labels
         )
 
+    def list_proposed_changes_for_event_mentions(
+        self, event_mention_ids: tuple[str, ...]
+    ) -> tuple[ProposedChange, ...]:
+        # These fixture cases do not submit new source-only Event routes.
+        assert not event_mention_ids
+        return ()
+
     def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None:
         return self.provenance_activities.get(record_id)
 

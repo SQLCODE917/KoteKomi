@@ -2421,6 +2421,27 @@ class SQLiteLedgerRepository:
         ).fetchall()
         return tuple(ProposedChange.model_validate_json(str(row[0])) for row in rows)
 
+    def list_proposed_changes_for_event_mentions(
+        self, event_mention_ids: tuple[str, ...]
+    ) -> tuple[ProposedChange, ...]:
+        """Load only proposals for exact source EventMention occurrences, never by name."""
+        if not event_mention_ids:
+            return ()
+        rows = self._connection.execute(
+            """
+            SELECT payload_json FROM proposed_changes
+            WHERE json_extract(payload_json, '$.proposed_json.record_type') = 'Event'
+              AND json_array_length(
+                  json_extract(payload_json, '$.proposed_json.record.mentions')
+              ) = 1
+              AND json_extract(payload_json, '$.proposed_json.record.mentions[0].id')
+                  IN (SELECT value FROM json_each(?))
+            ORDER BY id
+            """,
+            (json.dumps(event_mention_ids),),
+        ).fetchall()
+        return tuple(ProposedChange.model_validate_json(str(row[0])) for row in rows)
+
     def list_proposed_changes_for_quoted_review(self, review_id: str) -> tuple[ProposedChange, ...]:
         """Find quoted Assertion proposals even when recomposition changes the Assertion ID."""
         rows = self._connection.execute(
