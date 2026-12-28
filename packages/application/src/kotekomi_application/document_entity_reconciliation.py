@@ -370,7 +370,7 @@ class DocumentEntityReconciliationPreview(BaseModel):
                     raise ValueError("HP-9 stage trace does not replay its decision evidence.")
         for trace in self.traces:
             validate_extraction_stage_trace_chain((trace,))
-        expected = _content_id("erp", self.model_dump(mode="json", exclude={"id"}))
+        expected = _content_id("erp", _document_record_payload(self, omit_id=True))
         if self.id != expected:
             raise ValueError("Document reconciliation Preview ID does not match its contents.")
         return self
@@ -402,7 +402,7 @@ class ReconciledDocumentProposalPlan(BaseModel):
             for item in self.proposed_changes
         ):
             raise ValueError("Document Plan changes must share one provenance activity.")
-        expected = _content_id("rdp", self.model_dump(mode="json", exclude={"id"}))
+        expected = _content_id("rdp", _document_record_payload(self, omit_id=True))
         if self.id != expected:
             raise ValueError("Reconciled Document Proposal Plan ID does not match its contents.")
         return self
@@ -694,7 +694,7 @@ def validate_reconciled_standing_fact_parent(
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            (draft.implicit_classification is not None) == implicit
+            (draft.implicit_source_fact is not None) == implicit
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED
@@ -858,7 +858,7 @@ def load_reconciled_document_proposal_plan(
 def canonical_document_entity_reconciliation_preview_bytes(
     preview: DocumentEntityReconciliationPreview,
 ) -> bytes:
-    return (_canonical_json(preview.model_dump(mode="json")) + "\n").encode()
+    return (_canonical_json(_document_record_payload(preview)) + "\n").encode()
 
 
 def document_entity_reconciliation_preview_from_bytes(
@@ -870,7 +870,7 @@ def document_entity_reconciliation_preview_from_bytes(
 def canonical_reconciled_document_proposal_plan_bytes(
     plan: ReconciledDocumentProposalPlan,
 ) -> bytes:
-    return (_canonical_json(plan.model_dump(mode="json")) + "\n").encode()
+    return (_canonical_json(_document_record_payload(plan)) + "\n").encode()
 
 
 def reconciled_document_proposal_plan_from_bytes(
@@ -1354,11 +1354,40 @@ def _distinct(label: str, values: tuple[str, ...]) -> None:
         raise ValueError(f"HP-9 {label} must be distinct.")
 
 
-def _parse_canonical[ModelT: BaseModel](payload: bytes, model: type[ModelT], label: str) -> ModelT:
+def _document_record_payload(
+    record: DocumentEntityReconciliationPreview | ReconciledDocumentProposalPlan,
+    *,
+    omit_id: bool = False,
+) -> dict[str, JsonValue]:
+    """Project the top-level scalar and record lists without recursive aggregate serialization.
+
+    This is the same per-record JSON used to build the immutable document IDs.
+    Individual typed records still own their canonical serialization.
+    """
+    payload: dict[str, JsonValue] = {}
+    for field_name in type(record).model_fields:
+        if omit_id and field_name == "id":
+            continue
+        value: object = getattr(record, field_name)
+        if isinstance(value, tuple):
+            payload[field_name] = [
+                cast(JsonValue, item.model_dump(mode="json"))
+                if isinstance(item, BaseModel)
+                else cast(JsonValue, item)
+                for item in cast(tuple[object, ...], value)
+            ]
+        else:
+            payload[field_name] = cast(JsonValue, value)
+    return payload
+
+
+def _parse_canonical[ModelT: DocumentEntityReconciliationPreview | ReconciledDocumentProposalPlan](
+    payload: bytes, model: type[ModelT], label: str
+) -> ModelT:
     try:
         parsed = model.model_validate_json(payload)
     except (ValueError, json.JSONDecodeError) as error:
         raise ValueError(f"{label} is not valid JSON.") from error
-    if (_canonical_json(parsed.model_dump(mode="json")) + "\n").encode() != payload:
+    if (_canonical_json(_document_record_payload(parsed)) + "\n").encode() != payload:
         raise ValueError(f"{label} does not use canonical encoding.")
     return parsed

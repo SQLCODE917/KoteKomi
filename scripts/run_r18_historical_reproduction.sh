@@ -8,9 +8,9 @@
 # historical R18 run reproduces only in the pre-R19 checkout that also holds the
 # frozen R18 run root. That is commit `c46d5e6` (the R18 record commit, still
 # pre-R19); the earlier R18 implementation commit `3998862` predates the frozen
-# run data and cannot reproduce it. Current runner regression coverage instead
-# uses an explicitly bound current test contract under
-# `data/r18-current-regression`.
+# run data and cannot reproduce it. The live diagnostic and its development-only
+# test fixtures have since been retired from the current tree; this pinned
+# report/show replay remains the supported historical reproduction.
 #
 # This script creates an isolated git worktree at the pinned commit with its own
 # `uv` environment, so editable package imports resolve to that checkout rather

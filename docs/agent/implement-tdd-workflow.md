@@ -65,11 +65,14 @@ Do not introduce a duplicate implementation or broken intermediate step solely t
 Use [Testing Rules](testing.md#evidence-at-the-changed-boundary) to select evidence for the promised behavior.
 Capture a failing regression for a defect or a concrete before-example for an enhancement.
 Run focused tests while editing and `./scripts/verify.sh fast` before submitting a candidate.
+When a Domain Core record changes, regenerate and stage its generated schema with that same change using the Check Plan.
 Use the additional checks in [Check Plan](../CHECK_PLAN.md) that exercise the changed behavior.
 For local Python checks, give the checkout its own editable environment and synchronize it with `uv sync --frozen`.
 Record the tested commit or working-tree diff, the `uv.lock` digest, and the actual tool versions in the check evidence.
 Confirm and record that affected imports resolve inside that checkout using the modules' `__file__` paths.
 When a binding differs, correct the environment and rerun the affected check before using the result.
+Keep the tested checkout frozen during a running binding-sensitive check; continue edits in another checkout.
+If the checkout changes under the check, invalidate that mixed result and rerun only the affected selection.
 Commit and push the candidate, then request review with the behavior change, checks, and any remaining question.
 Review the requested commit through Git; a shared checkout need not move for a read-only review.
 Send one consolidated revision request when changes are needed.

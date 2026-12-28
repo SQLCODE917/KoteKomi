@@ -6,9 +6,12 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Self, cast
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -225,6 +228,7 @@ class TableAnnotationKind(StrEnum):
 class DocumentReferenceKind(StrEnum):
     FOOTNOTE = "footnote"
     CROSS_REFERENCE = "cross_reference"
+    CITATION = "citation"
 
 
 class DocumentSourceSelectorKind(StrEnum):
@@ -1270,6 +1274,195 @@ class DocumentTableAnnotation(DomainModel):
         return self
 
 
+def supported_pdf_uri(uri: str) -> bool:
+    """Validate an authored web URI as inert evidence; never normalize or fetch it."""
+    if not uri or any(
+        character.isspace() or unicodedata.category(character) == "Cc" for character in uri
+    ):
+        return False
+    try:
+        parsed = urlsplit(uri)
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
+class PdfTargetUriEvidence(DomainModel):
+    """One PDF-authored outgoing link and exact visible text in a citation target."""
+
+    annotation_object: NonEmptyStr
+    struct_parent: Annotated[int, Field(ge=0)] | None = None
+    source_page_object: NonEmptyStr
+    source_page_number: Annotated[int, Field(ge=1)]
+    native_rectangle: tuple[float, float, float, float]
+    source_region_id: SourceRegionId
+    source_start_char: Annotated[int, Field(ge=0)]
+    source_end_char: Annotated[int, Field(gt=0)]
+    visible_text: NonEmptyStr
+    uri: Annotated[str, Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_native_link(self) -> Self:
+        left, bottom, right, top = self.native_rectangle
+        if (
+            not (0 <= left < right and 0 <= bottom < top)
+            or not all(
+                re.fullmatch(r"[1-9][0-9]* [0-9]+ R", ref)
+                for ref in (self.annotation_object, self.source_page_object)
+            )
+            or self.source_end_char - self.source_start_char != len(self.visible_text)
+            or not supported_pdf_uri(self.uri)
+        ):
+            raise ValueError("PDF target URI evidence is invalid.")
+        return self
+
+
+class PdfNamedReferenceEvidence(DomainModel):
+    """Exact native marker and named/page/printed-label corroboration.
+
+    Destination XYZ is raw authored metadata, not verified target-region geometry.
+    """
+
+    source_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    annotation_object: NonEmptyStr
+    struct_parent: Annotated[int, Field(ge=0)] | None = None
+    source_page_object: NonEmptyStr
+    source_page_number: Annotated[int, Field(ge=1)]
+    native_rectangle: tuple[float, float, float, float]
+    marker_region_id: SourceRegionId
+    destination_name: NonEmptyStr
+    destination_page_object: NonEmptyStr
+    destination_page_number: Annotated[int, Field(ge=1)]
+    destination_xyz: tuple[float, float, float]
+    target_label_start_char: Annotated[int, Field(ge=0)]
+    target_label_end_char: Annotated[int, Field(gt=0)]
+    target_label_text: NonEmptyStr
+    target_uri_links: tuple[PdfTargetUriEvidence, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    @model_validator(mode="after")
+    def validate_geometry(self) -> Self:
+        left, bottom, right, top = self.native_rectangle
+        if not (0 <= left < right and 0 <= bottom < top):
+            raise ValueError("PDF native citation rectangle must have positive bounds.")
+        if any(
+            re.fullmatch(r"[1-9][0-9]* [0-9]+ R", ref) is None
+            for ref in (
+                self.annotation_object,
+                self.source_page_object,
+                self.destination_page_object,
+            )
+        ):
+            raise ValueError("PDF native citation object identifiers are invalid.")
+        if self.target_label_end_char - self.target_label_start_char != len(self.target_label_text):
+            raise ValueError("PDF native citation destination label range is invalid.")
+        links = self.target_uri_links
+        if (
+            links
+            != tuple(
+                sorted(
+                    links,
+                    key=lambda x: (x.source_start_char, x.source_end_char, x.annotation_object),
+                )
+            )
+            or len({x.annotation_object for x in links}) != len(links)
+            or any(
+                x.source_end_char > y.source_start_char
+                for x, y in zip(links, links[1:], strict=False)
+            )
+        ):
+            raise ValueError(
+                "PDF target URI annotations must be exact, ordered and non-overlapping."
+            )
+        return self
+
+
+@dataclass(frozen=True)
+class PdfCitationBinding:
+    marker_node: DocumentNode
+    marker_region: SourceRegion
+    marker_start: int
+    target_node: DocumentNode
+    target_label: str
+
+
+def pdf_native_text_binding(
+    marker_text: str,
+    page: int,
+    rectangle: tuple[float, float, float, float],
+    nodes: tuple[DocumentNode, ...],
+    views: dict[str, str],
+    regions: dict[str, SourceRegion],
+) -> tuple[DocumentNode, SourceRegion, int] | None:
+    """One exact native visible-text owner; neither nearest geometry nor repeated text is proof."""
+    if not marker_text:
+        return None
+    left, bottom, right, top = rectangle
+    candidates: list[tuple[DocumentNode, SourceRegion, int]] = []
+    for node in nodes:
+        if node.parent_node_id is None or node.node_type not in {
+            "paragraph",
+            "list_item",
+            "caption",
+            "heading",
+        }:
+            continue
+        text = views[node.text_view_id][node.start_char : node.end_char]
+        if text.count(marker_text) != 1:
+            continue
+        matching = [
+            region
+            for region_id in node.source_region_ids
+            if (region := regions.get(region_id)) is not None
+            and region.coordinate_system is SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1
+            and region.rotation_applied == 0
+            and region.page_number == page
+            and region.left <= left < right <= region.right
+            and region.top
+            <= region.page_height - top
+            < region.page_height - bottom
+            <= region.bottom
+        ]
+        if len(matching) == 1:
+            candidates.append((node, matching[0], node.start_char + text.index(marker_text)))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def bind_pdf_named_citation(
+    marker_text: str,
+    destination_name: str,
+    destination_page: int,
+    marker_binding: tuple[DocumentNode, SourceRegion, int],
+    nodes: tuple[DocumentNode, ...],
+    views: dict[str, str],
+) -> tuple[PdfCitationBinding | None, str]:
+    """Corroborate the supported named reference format with its printed target."""
+    number = re.fullmatch(r"/cite_note-([1-9][0-9]*)", destination_name)
+    if number is None or marker_text != f"[{number.group(1)}]":
+        return None, "named_destination_visible_marker_disagree"
+    label = f"{number.group(1)}."
+    marker, region, start = marker_binding
+    targets = [
+        node
+        for node in nodes
+        if node.id != marker.id
+        and node.node_type == "list_item"
+        and node.section_path
+        and node.section_path[-1].casefold() == "references"
+        and destination_page in node.source_page_numbers
+        and views[node.text_view_id][node.start_char : node.end_char].startswith(label + " ")
+    ]
+    if len(targets) != 1:
+        return None, "destination_page_bibliography_label_not_unique"
+    return PdfCitationBinding(marker, region, start, targets[0], label), ""
+
+
 class DocumentReference(DomainModel):
     id: DocumentReferenceId
     representation_id: DocumentRepresentationId
@@ -1279,9 +1472,14 @@ class DocumentReference(DomainModel):
     marker_start_char: Annotated[int, Field(ge=0)]
     marker_end_char: Annotated[int, Field(gt=0)]
     marker_text: NonEmptyStr
+    pdf_native_evidence: PdfNamedReferenceEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_reference(self) -> Self:
+        if (self.kind is DocumentReferenceKind.CITATION) != (self.pdf_native_evidence is not None):
+            raise ValueError("Citation DocumentReference requires native PDF evidence.")
         if self.marker_node_id == self.target_node_id:
             raise ValueError("DocumentReference marker and target must differ.")
         if self.marker_end_char <= self.marker_start_char:
@@ -1345,6 +1543,13 @@ class DocumentRepresentationBundle(DomainModel):
         _require_unique_ids(self.table_cells, "DocumentTableCell")
         _require_unique_ids(self.table_annotations, "DocumentTableAnnotation")
         _require_unique_ids(self.references, "DocumentReference")
+        if any(
+            r.pdf_native_evidence is not None
+            and r.pdf_native_evidence.source_sha256 != self.representation.input_blob_digest
+            for r in self.references
+        ):
+            raise ValueError("PDF native citation source digest differs from its representation.")
+
         _require_unique_ids(self.source_selectors, "DocumentSourceSelector")
         if not text_views:
             raise ValueError("Document representation must contain at least one TextView.")
@@ -1672,6 +1877,12 @@ def _validate_document_table_structure(
         raise ValueError("Orphan DocumentTableCell is forbidden.")
     if set(annotation.table_id for annotation in annotations) - set(tables_by_id):
         raise ValueError("Orphan DocumentTableAnnotation is forbidden.")
+    native_markers: set[tuple[str, int, int]] = set()
+    native_annotations: set[str] = set()
+    uri_by_target: dict[str, tuple[PdfTargetUriEvidence, ...]] = {}
+    uri_annotations: dict[str, tuple[str, PdfTargetUriEvidence]] = {}
+    views = {view.id: view.text for view in text_views.values()}
+    node_values = tuple(nodes.values())
     for reference in references:
         marker = nodes.get(reference.marker_node_id)
         target = nodes.get(reference.target_node_id)
@@ -1690,11 +1901,74 @@ def _validate_document_table_structure(
             != reference.marker_text
         ):
             raise ValueError("DocumentReference marker text does not match its TextView.")
+        native = reference.pdf_native_evidence
+        if native is not None:
+            key = (reference.marker_node_id, reference.marker_start_char, reference.marker_end_char)
+            if key in native_markers or native.annotation_object in native_annotations:
+                raise ValueError("Duplicate PDF native citation evidence.")
+            native_markers.add(key)
+            native_annotations.add(native.annotation_object)
+            marker_binding = pdf_native_text_binding(
+                reference.marker_text,
+                native.source_page_number,
+                native.native_rectangle,
+                node_values,
+                views,
+                source_regions,
+            )
+            if marker_binding is None:
+                raise ValueError("PDF native citation marker geometry is not unique.")
+            binding, reason = bind_pdf_named_citation(
+                reference.marker_text,
+                native.destination_name,
+                native.destination_page_number,
+                marker_binding,
+                node_values,
+                views,
+            )
+            if (
+                binding is None
+                or binding.marker_node.id != marker.id
+                or binding.marker_region.id != native.marker_region_id
+                or binding.marker_start != reference.marker_start_char
+                or reference.marker_end_char != binding.marker_start + len(reference.marker_text)
+                or binding.target_node.id != target.id
+                or native.target_label_start_char != target.start_char
+                or native.target_label_end_char != target.start_char + len(binding.target_label)
+                or native.target_label_text != binding.target_label
+            ):
+                raise ValueError(f"PDF native citation exact binding differs from source: {reason}")
+            uri_links = native.target_uri_links
+            if uri_by_target.setdefault(target.id, uri_links) != uri_links:
+                raise ValueError("PDF citation targets disagree on their authored URI evidence.")
+            for uri in uri_links:
+                exact = pdf_native_text_binding(
+                    uri.visible_text,
+                    uri.source_page_number,
+                    uri.native_rectangle,
+                    node_values,
+                    views,
+                    source_regions,
+                )
+                if (
+                    exact is None
+                    or exact[0].id != target.id
+                    or exact[1].id != uri.source_region_id
+                    or exact[2] != uri.source_start_char
+                    or uri.source_end_char != exact[2] + len(uri.visible_text)
+                    or uri_annotations.setdefault(uri.annotation_object, (target.id, uri))
+                    != (target.id, uri)
+                ):
+                    raise ValueError("PDF target URI exact binding differs from source.")
+
         if reference.kind is DocumentReferenceKind.FOOTNOTE and target.node_type not in {
             "footnote",
             "table_note",
         }:
             raise ValueError("Footnote DocumentReference requires a footnote target.")
+
+    if native_annotations & set(uri_annotations):
+        raise ValueError("PDF link annotation cannot be both citation and target URI evidence.")
 
 
 def canonical_representation_digest(
@@ -1751,7 +2025,7 @@ def canonical_representation_digest(
             for annotation in sorted(table_annotations, key=lambda x: x.id)
         ],
         "references": [
-            _canonical_record_payload(reference)
+            reference.model_dump(mode="json")
             for reference in sorted(references, key=lambda x: x.id)
         ],
         "source_selectors": [
@@ -2366,6 +2640,26 @@ class Assertion(DomainModel):
 
         has_object_entity = self.object_entity_id is not None
         has_object_value = self.object_value is not None
+        if "role_title" in self.qualifiers:
+            title = self.qualifiers["role_title"]
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not self.subject_entity_id
+                or not str(self.subject_entity_id).startswith("act_")
+                or (
+                    self.object_entity_id is not None
+                    and not str(self.object_entity_id).startswith("org_")
+                )
+                or (self.object_entity_id is None and self.object_value != title)
+                or self.assertion_type is not AssertionType.SOURCE_CLAIM
+                or self.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+                or not self.source_ids
+                or not self.evidence_target_ids
+            ):
+                raise ValueError(
+                    "A role assignment requires a person, literal title and exact source."
+                )
         if any(key.startswith("recipient_") for key in self.qualifiers):
             q = self.qualifiers
             start = q.get("recipient_start")
@@ -2536,6 +2830,8 @@ class ProposedAssertion(DomainModel):
     def validate_proposed_assertion_rules(self) -> Self:
         """Apply Assertion's intrinsic rules without inventing accepted-state metadata."""
 
+        if (self.relation_label == "role assignment") != ("role_title" in self.qualifiers):
+            raise ValueError("A role assignment must retain its typed role title.")
         Assertion(
             id=self.id,
             assertion_type=self.assertion_type,

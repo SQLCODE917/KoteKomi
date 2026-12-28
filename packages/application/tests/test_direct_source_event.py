@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
-from kotekomi_application.direct_source_event import derive_direct_source_event
+from kotekomi_application.direct_source_event import (
+    bind_complete_predicate_arguments,
+    derive_direct_source_event,
+)
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentFrame,
+    PredicateArgumentOutput,
+    PredicateArgumentReceipt,
+    PredicateArgumentRole,
+    PredicateRoleInterval,
+)
 from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
+from kotekomi_application.source_token_windows import source_token_windows
 
 
 def _sentence(
@@ -157,6 +171,287 @@ def test_common_role_or_pronoun_is_not_named_subject_authority(name: str, pos: s
                 (".", ".", "PUNCT", "punct", 2),
             ),
             "opened",
+        )
+        is None
+    )
+
+
+def _native_receipt(
+    source: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    roles: tuple[tuple[str, int, int], ...],
+) -> PredicateArgumentReceipt:
+    (window,) = (w for w in source_token_windows(source, tokens) if w.tokens[0].sentence_id == "s1")
+    aligned = window.bind_echo(window.token_texts)
+    raw = PredicateArgumentOutput(
+        token_echo=window.token_texts,
+        frames=(
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in roles
+            ),
+        ),
+    )
+    mapped = tuple(aligned.project_role(label, start, end) for label, start, end in roles)
+    return PredicateArgumentReceipt(
+        parent_preview_id="fixture",
+        parent_preview_sha256="a" * 64,
+        linguistic_trace_id="xst_" + "b" * 24,
+        source_segment_id="fixture",
+        source_text_sha256=window.source_text_sha256,
+        sentence_id="s1",
+        model_fingerprint="c" * 64,
+        raw_result=raw,
+        raw_result_sha256=hashlib.sha256(raw.model_dump_json().encode()).hexdigest(),
+        frames=(
+            PredicateArgumentFrame(
+                status="complete",
+                roles=tuple(
+                    PredicateArgumentRole(
+                        label=r.label, source_range=r.source_range, token_ids=r.token_ids
+                    )
+                    for r in mapped
+                ),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "adverse",
+    [
+        None,
+        "wrong_subject",
+        "ambiguous_subject",
+        "missing_object",
+        "gap",
+        "passive",
+        "negated",
+        "open_quote",
+        "outside_quote",
+    ],
+)
+def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
+    adverse: str | None,
+) -> None:
+    specification = (
+        ("Director", "director", "NOUN", "nmod:desc", 2),
+        ("Mira", "Mira", "PROPN", "nsubj:pass" if adverse == "passive" else "nsubj", 4),
+        ("publicly", "publicly", "ADV", "advmod", 4),
+        ("described", "describe", "VERB", "root", None),
+        ("the", "the", "DET", "det", 6),
+        ("proposal", "proposal", "NOUN", "obj", 4),
+        ("as", "as", "ADP", "case", 9),
+        ('"', '"', "PUNCT", "punct", 9),
+        ("urgent", "urgent", "ADJ", "xcomp", 4),
+        ('"', '"', "PUNCT", "punct", 9),
+    )
+    if adverse == "open_quote":
+        specification = specification[:-1]
+    source, tokens = _sentence(specification)
+    if adverse == "outside_quote":
+        start = len(source) + 1
+        source += ' "'
+        tokens += (
+            EventEntityLinguisticToken(
+                token_id="t11",
+                sentence_id="s2",
+                text='"',
+                start=start,
+                end=start + 1,
+                lemma='"',
+                part_of_speech="PUNCT",
+                dependency_relation="punct",
+                head_token_id=None,
+            ),
+        )
+    role_label = "ARGM-NEG" if adverse == "negated" else "ARGM-MNR"
+    roles = (
+        ("ARG1", 0, 2),
+        (role_label, 2, 3),
+        ("PRED", 3, 4),
+        ("ARG2", 4, 6),
+        ("ARG2", 7 if adverse == "gap" else 6, 9),
+    )
+    if adverse == "missing_object":
+        roles = roles[:3]
+    receipt = _native_receipt(source, tokens, roles)
+    name = SourceRange(start=tokens[1].start, end=tokens[1].end, text=tokens[1].text)
+    names = (name,)
+    if adverse == "wrong_subject":
+        names = (SourceRange(start=tokens[5].start, end=tokens[5].end, text=tokens[5].text),)
+    if adverse == "ambiguous_subject":
+        names = (
+            *names,
+            SourceRange(
+                start=tokens[0].start,
+                end=tokens[1].end,
+                text=source[tokens[0].start : tokens[1].end],
+            ),
+        )
+    result = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[3].start, tokens[3].end),
+        named_subjects=names,
+    )
+    if adverse is not None:
+        assert result is None
+    else:
+        assert result is not None and result.subject_name == name
+        assert result.manner is not None and result.manner.text == "publicly"
+        assert result.object.text == source[tokens[4].start : tokens[9].end]
+        assert result.statement.text == source
+
+
+@pytest.mark.parametrize("case", ("actual", "modal", "negated", "passive", "foreign", "legacy"))
+def test_native_auxiliary_context_is_exact_evidence_not_a_realization_decision(case: str) -> None:
+    extra = int(case == "negated")
+    head_index = 4 + extra
+    specification = (
+        ("Mira", "Mira", "PROPN", "nsubj:pass" if case == "passive" else "nsubj", head_index),
+        (
+            "would" if case == "modal" else "has",
+            "would" if case == "modal" else "have",
+            "AUX",
+            "aux:pass" if case == "passive" else "aux",
+            1 if case == "foreign" else head_index,
+        ),
+        *((("not", "not", "ADV", "advmod", head_index),) if extra else ()),
+        ("publicly", "publicly", "ADV", "advmod", head_index),
+        ("praised", "praise", "VERB", "root", None),
+        ("the", "the", "DET", "det", head_index + 2),
+        ("plan", "plan", "NOUN", "obj", head_index),
+    )
+    source, tokens = _sentence(specification)
+    roles = (
+        ("ARG0", 0, 1),
+        ("ARGM-MNR", 2 + extra, 3 + extra),
+        ("PRED", 3 + extra, 4 + extra),
+        ("ARG1", 4 + extra, 6 + extra),
+    )
+    receipt = _native_receipt(source, tokens, roles)
+    name = SourceRange(start=tokens[0].start, end=tokens[0].end, text=tokens[0].text)
+    head = tokens[head_index - 1]
+    value = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(name,),
+        carry_source_context=case != "legacy",
+    )
+    if case not in ("actual", "modal"):
+        assert value is None
+        return
+    assert value is not None and value.statement.text == source
+    assert value.predicate_auxiliaries == (
+        SourceRange(start=tokens[1].start, end=tokens[1].end, text=tokens[1].text),
+    )
+    assert DirectSourceEvent.model_validate_json(value.model_dump_json()) == value
+    assert value.manner is not None
+    # A source range cannot be retagged to overlap the manner.
+    forged = value.model_copy(update={"predicate_auxiliaries": (value.manner,)})
+    with pytest.raises(ValueError, match="Direct Source Event ranges disagree"):
+        DirectSourceEvent.model_validate_json(forged.model_dump_json())
+
+
+def test_native_citation_accounts_for_only_verified_whole_unrepresented_tokens() -> None:
+    source, tokens = _sentence(
+        (
+            ("Beacon", "Beacon", "PROPN", "nsubj", 2),
+            ("opened", "open", "VERB", "root", None),
+            ("the", "the", "DET", "det", 4),
+            ("depot", "depot", "NOUN", "obj", 2),
+            ("[1]", "[1]", "NUM", "discourse", 2),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+    receipt = _native_receipt(source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG1", 2, 4)))
+    name, head, marker_token = tokens[0], tokens[1], tokens[4]
+    marker = SourceCitationMarker(
+        reference_id="drf_fixture_0001",
+        reference_sha256="a" * 64,
+        source_range=SourceRange(
+            start=marker_token.start, end=marker_token.end, text=marker_token.text
+        ),
+    )
+
+    def bind(
+        markers: tuple[SourceCitationMarker, ...] = (),
+        role_receipt: PredicateArgumentReceipt = receipt,
+    ) -> DirectSourceEvent | None:
+        return bind_complete_predicate_arguments(
+            receipt=role_receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(head.start, head.end),
+            named_subjects=(SourceRange(start=name.start, end=name.end, text=name.text),),
+            carry_source_context=True,
+            citation_markers=markers,
+        )
+
+    assert bind() is None
+    bound = bind((marker,))
+    assert bound is not None and bound.statement.text == "Beacon opened the depot"
+    assert (
+        bound.citation_markers == (marker,)
+        and source[marker.source_range.start : marker.source_range.end] == "[1]"
+    )
+    # A partial token, even with matching text, is not an accounted source marker.
+    partial = marker.model_copy(
+        update={
+            "source_range": SourceRange(
+                start=marker_token.start + 1, end=marker_token.end - 1, text="1"
+            )
+        }
+    )
+    assert bind((partial,)) is None
+    forged = marker.model_copy(
+        update={
+            "source_range": SourceRange(start=marker_token.start, end=marker_token.end, text="[9]")
+        }
+    )
+    with pytest.raises(ValueError, match="Citation marker text differs"):
+        bind((forged,))
+    # If the native object already literally includes that marker, never strip it.
+    literal_receipt = _native_receipt(
+        source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG1", 2, 5))
+    )
+    literal = bind((marker,), literal_receipt)
+    assert (
+        literal is not None
+        and literal.object.text == "the depot [1]"
+        and not literal.citation_markers
+    )
+    # A citation-only uncovered complement must not become a guessed object.
+    no_object_source, no_object_tokens = _sentence(
+        (
+            ("Beacon", "Beacon", "PROPN", "nsubj", 2),
+            ("opened", "open", "VERB", "root", None),
+            ("[1]", "[1]", "NUM", "discourse", 2),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+    citation = no_object_tokens[2]
+    no_object_marker = marker.model_copy(
+        update={
+            "source_range": SourceRange(start=citation.start, end=citation.end, text=citation.text)
+        }
+    )
+    assert (
+        bind_complete_predicate_arguments(
+            receipt=_native_receipt(
+                no_object_source, no_object_tokens, (("ARG0", 0, 1), ("PRED", 1, 2))
+            ),
+            source_text=no_object_source,
+            tokens=no_object_tokens,
+            trigger_span=(no_object_tokens[1].start, no_object_tokens[1].end),
+            named_subjects=(SourceRange(start=0, end=6, text="Beacon"),),
+            missing_object_candidate=True,
+            citation_markers=(no_object_marker,),
+            carry_source_context=True,
         )
         is None
     )

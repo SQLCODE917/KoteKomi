@@ -17,10 +17,12 @@ from kotekomi_application.document_entity_reconciliation import (
     build_document_entity_reconciliation_preview,
     build_reconciled_document_proposal_plan,
     canonical_document_entity_reconciliation_preview_bytes,
+    canonical_reconciled_document_proposal_plan_bytes,
     document_entity_reconciliation_preview_from_bytes,
     normalize_entity_name,
     publish_document_entity_reconciliation_preview,
     publish_reconciled_document_proposal_plan,
+    reconciled_document_proposal_plan_from_bytes,
     submit_reconciled_document_proposal_plan,
 )
 from kotekomi_application.extraction_stage_trace import (
@@ -962,3 +964,42 @@ def _id(prefix: str, *parts: str) -> str:
 
 def _canonical_json(value: JsonValue) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def test_document_canonical_read_does_not_recursively_dump_entire_aggregate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _plan(
+        ordinal=1, changes=(_organization_change("org_" + "1" * 24, 0, "Anthropic", "company"),)
+    )
+    ledger = cast(HybridProposalLedger, _Ledger())
+    preview = build_document_entity_reconciliation_preview((parent,), ledger)
+    document_plan = build_reconciled_document_proposal_plan(preview, (parent,), ledger)
+    preview_bytes = (
+        json.dumps(
+            preview.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
+    plan_bytes = (
+        json.dumps(
+            document_plan.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
+
+    def reject_recursive_dump(*args: object, **kwargs: object) -> None:
+        raise AssertionError("recursive whole-document dump is not permitted")
+
+    monkeypatch.setattr(DocumentEntityReconciliationPreview, "model_dump", reject_recursive_dump)
+    monkeypatch.setattr(ReconciledDocumentProposalPlan, "model_dump", reject_recursive_dump)
+    assert document_entity_reconciliation_preview_from_bytes(preview_bytes) == preview
+    assert reconciled_document_proposal_plan_from_bytes(plan_bytes) == document_plan
+    assert canonical_document_entity_reconciliation_preview_bytes(preview) == preview_bytes
+    assert canonical_reconciled_document_proposal_plan_bytes(document_plan) == plan_bytes

@@ -1,5 +1,7 @@
 """Shared dependency lookups for selection, review and composition."""
 
+from collections.abc import Sequence
+
 from pydantic import BaseModel, ConfigDict
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
@@ -127,8 +129,8 @@ def dependency_subtree(
 
 def source_exact_range(
     source_text: str,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    sentence_tokens: tuple[EventEntityLinguisticToken, ...],
+    tokens: Sequence[EventEntityLinguisticToken],
+    sentence_tokens: Sequence[EventEntityLinguisticToken],
 ) -> SourceRange | None:
     if not tokens:
         return None

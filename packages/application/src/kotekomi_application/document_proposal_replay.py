@@ -84,6 +84,9 @@ def _source_lineage(value: JsonValue) -> JsonValue:
         and all(isinstance(reference, str) for reference in references)
     ):
         wrappers = wrappers | {"predicate_argument_trace_id", "presentation_trace_id"}
+        selection_trace = value.get("literal_object_selection_trace_id")
+        if isinstance(selection_trace, str) and re.fullmatch(r"xst_[a-f0-9]{24}", selection_trace):
+            wrappers = wrappers | {"literal_object_selection_trace_id"}
     return {k: v for k, v in value.items() if k not in wrappers}
 
 

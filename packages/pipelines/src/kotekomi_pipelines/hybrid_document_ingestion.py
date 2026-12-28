@@ -25,6 +25,7 @@ from kotekomi_adapters.gliner_organization_mention_proposer import (
     GLINER_PACKAGE_VERSION,
     GLINER_THRESHOLD,
 )
+from kotekomi_adapters.hanlp_predicate_arguments import HanlpPredicateArgumentAdapter
 from kotekomi_adapters.model_resources import (
     fcoref_expected_resource_identity,
     fcoref_model_path,
@@ -171,6 +172,7 @@ from kotekomi_application.ingestion_inspection import (
 )
 from kotekomi_application.ingestion_runs import IngestionRunClock
 from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
     LinguisticAnalysis,
     LinguisticAnalysisInput,
     LinguisticAnalyzer,
@@ -188,8 +190,15 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationAnalyzer,
     NominalizationCandidate,
 )
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_DISCOVERY_PIN,
+    PREDICATE_ARGUMENT_RESOURCE_PIN,
+    PredicateArgumentProposer,
+    PredicateArgumentReceipt,
+    PredicateArgumentUnavailable,
+)
 from kotekomi_application.semantic_proposition import (
+    NATIVE_LITERAL_ROLE_POLICY_ID,
     NaturalLanguageInferenceExecution,
     NaturalLanguageInferenceInput,
     NaturalLanguageInferencePort,
@@ -442,6 +451,7 @@ class _RuntimeResources:
         self._refined: RefinedEntityLinkingAdapter | None = None
         self._linguistic_analyzer: LinguisticAnalyzer | None = None
         self._nominalization_analyzer: NominalizationAnalyzer | None = None
+        self._predicate_arguments: HanlpPredicateArgumentAdapter | None = None
 
     @property
     def proposer(self) -> MentionProposer:
@@ -515,6 +525,15 @@ class _RuntimeResources:
         return self._linguistic_analyzer
 
     @property
+    def native_metadata_policy(self) -> str | None:
+        # The selected local linguistic adapter owns its metadata policy, not
+        # the unrelated generative transport. Its lazy constructor loads no model.
+        policy = getattr(self.linguistic_analyzer, "native_metadata_policy", None)
+        if policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID):
+            raise ValueError("Configured linguistic adapter has an unsupported metadata policy.")
+        return policy
+
+    @property
     def nominalization_analyzer(self) -> NominalizationAnalyzer:
         if self._nominalization_analyzer is None:
             if self._config.model_execution.adapter == "fixture":
@@ -529,7 +548,20 @@ class _RuntimeResources:
                 )
         return self._nominalization_analyzer
 
+    @property
+    def predicate_arguments(self) -> PredicateArgumentProposer | None:
+        if self._config.hanlp is not None and self._predicate_arguments is None:
+            try:
+                self._predicate_arguments = HanlpPredicateArgumentAdapter(self._config.hanlp)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise PredicateArgumentUnavailable(
+                    "Configured specialist is unavailable."
+                ) from error
+        return self._predicate_arguments
+
     def close(self) -> None:
+        if self._predicate_arguments is not None:
+            self._predicate_arguments.close()
         if self._refined is not None:
             self._refined.close()
         if self._fcoref is not None:
@@ -584,23 +616,24 @@ def run_hybrid_document_ingestion(
         256,
     )
     generation = generation_parameters(config.model_execution)
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        plan = plan_hybrid_document(
-            _policy_input(
-                input.representation_id,
-                config,
-                runtime,
-                prompts,
-                profile=profile,
-                generation=generation,
-            ),
-            ledger,
-            archive,
-        )
     resources = _RuntimeResources(config, runtime)
-    reused_count = 0
-    total = len(plan.manifest.work_items)
     try:
+        with sqlite_ledger_transaction(config.ledger_path) as ledger:
+            plan = plan_hybrid_document(
+                _policy_input(
+                    input.representation_id,
+                    config,
+                    runtime,
+                    prompts,
+                    profile=profile,
+                    generation=generation,
+                    native_metadata_policy=resources.native_metadata_policy,
+                ),
+                ledger,
+                archive,
+            )
+        reused_count = 0
+        total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
                 checked = read_validated_hybrid_paragraph_receipt(
@@ -874,6 +907,7 @@ def _run_paragraph(
             ),
             linguistic_analyzer=resources.linguistic_analyzer,
             nominalization_analyzer=resources.nominalization_analyzer,
+            predicate_argument_proposer=resources.predicate_arguments,
         )
     stages.append(_stage(HybridStageId.HP4_EVENT_TRIGGERS, hp4))
     _emit_stage_progress(
@@ -1056,6 +1090,7 @@ def _policy_input(
     *,
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
+    native_metadata_policy: str | None,
 ) -> HybridPolicyManifestInput:
     identity = runtime.configured_identity
     pins = [
@@ -1131,6 +1166,36 @@ def _policy_input(
             ),
         )
     )
+    if native_metadata_policy is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=native_metadata_policy,
+                sha256=_sha(native_metadata_policy.encode()),
+            )
+        )
+    if config.hanlp is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NATIVE_LITERAL_ROLE_POLICY_ID,
+                sha256=_sha(NATIVE_LITERAL_ROLE_POLICY_ID.encode()),
+            )
+        )
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=PREDICATE_ARGUMENT_DISCOVERY_PIN,
+                sha256=_sha(PREDICATE_ARGUMENT_DISCOVERY_PIN.encode()),
+            )
+        )
+        pins.append(
+            HybridPolicyPin(
+                kind="model_resource",
+                identity=PREDICATE_ARGUMENT_RESOURCE_PIN,
+                sha256=config.hanlp.model_fingerprint,
+            )
+        )
     for policy_id in (
         EVENT_SINGLE_TARGET_CONTEXT_VERSION,
         MENTION_BOUNDARY_ADJUDICATION_CONTEXT_VERSION,

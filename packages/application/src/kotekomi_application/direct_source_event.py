@@ -15,17 +15,29 @@ from kotekomi_application.event_entity_connections import EventEntityLinguisticT
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
-from kotekomi_application.quoted_reporting import has_quotation_delimiter
+from kotekomi_application.predicate_argument_receipt import (
+    CORE_PREDICATE_ROLES,
+    PredicateArgumentReceipt,
+)
+from kotekomi_application.quoted_reporting import (
+    close_literal_object_quotation,
+    has_quotation_delimiter,
+)
 from kotekomi_application.semantic_proposition import DirectSourceEvent
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
 from kotekomi_application.subject_names import name_after_subject_title
-from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    dependency_subtree,
+    direct_dependents,
+    source_exact_range,
+    trigger_head_token,
+)
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -138,23 +150,88 @@ def derive_direct_source_event(
         return None
     if completion is not None:
         object_range = completion.completed_range
-    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     time = args.time.exact_range if args.time is not None else None
     name = name_after_subject_title(subject, tokens) or subject
-    if not (subject.end <= predicate.start < predicate.end <= object_range.start):
-        return None
+    return _assemble_literal_event(source_text, tokens, head, subject, name, object_range, time)
+
+
+def _uncovered_tokens(
+    tokens: tuple[EventEntityLinguisticToken, ...], parts: tuple[SourceRange, ...]
+) -> tuple[EventEntityLinguisticToken, ...]:
+    return tuple(
+        token
+        for token in tokens
+        if token.part_of_speech != "PUNCT"
+        and not any(part.start <= token.start < token.end <= part.end for part in parts)
+    )
+
+
+def _accounted_citation_markers(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    parts: tuple[SourceRange, ...],
+    markers: tuple[SourceCitationMarker, ...],
+) -> tuple[SourceCitationMarker, ...]:
+    """Only exact whole uncovered tokens, never a fragment or literal role content."""
+    used: list[SourceCitationMarker] = []
+    for marker in markers:
+        span = marker.source_range
+        if source_text[span.start : span.end] != span.text:
+            raise ValueError("Citation marker text differs from exact Source.")
+        if any(part.start < span.end and span.start < part.end for part in parts):
+            continue
+        if any(
+            token.start < span.end
+            and span.start < token.end
+            and not span.start <= token.start < token.end <= span.end
+            for token in tokens
+        ):
+            continue
+        if any(
+            token.part_of_speech != "PUNCT" and span.start <= token.start < token.end <= span.end
+            for token in tokens
+        ):
+            used.append(marker)
+    return tuple(used)
+
+
+def _assemble_literal_event(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    subject: SourceRange,
+    name: SourceRange,
+    object_range: SourceRange,
+    time: SourceRange | None,
+    *,
+    manner: SourceRange | None = None,
+    predicate_auxiliaries: tuple[SourceRange, ...] = (),
+    time_attachment_token_id: str | None = None,
+    citation_markers: tuple[SourceCitationMarker, ...] = (),
+    single_line: bool = False,
+) -> DirectSourceEvent | None:
+    """One exact coverage/order invariant for both parser and specialist role sources."""
+    predicate = SourceRange(start=head.start, end=head.end, text=head.text)
     parts = tuple(
         sorted(
-            (subject, predicate, object_range, *((time,) if time is not None else ())),
-            key=lambda r: r.start,
+            (
+                subject,
+                predicate,
+                *predicate_auxiliaries,
+                object_range,
+                *((time,) if time else ()),
+                *((manner,) if manner else ()),
+            ),
+            key=lambda span: span.start,
         )
     )
-    if any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False)):
-        return None
-    if any(
-        token.part_of_speech != "PUNCT"
-        and not any(part.start <= token.start < token.end <= part.end for part in parts)
-        for token in tokens
+    accounted_citations = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
+    if (
+        not subject.end <= predicate.start < predicate.end <= object_range.start
+        or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
+        or _uncovered_tokens(
+            tokens, (*parts, *(marker.source_range for marker in accounted_citations))
+        )
     ):
         return None
     statement = SourceRange(
@@ -162,6 +239,8 @@ def derive_direct_source_event(
         end=parts[-1].end,
         text=source_text[parts[0].start : parts[-1].end],
     )
+    if single_line and ("\n" in statement.text or "\r" in statement.text):
+        return None
     return DirectSourceEvent(
         subject=subject,
         subject_name=name,
@@ -169,8 +248,65 @@ def derive_direct_source_event(
         predicate_label=head.lemma.casefold(),
         object=object_range,
         time=time,
+        manner=manner,
+        predicate_auxiliaries=predicate_auxiliaries,
+        time_attachment_token_id=time_attachment_token_id,
+        citation_markers=accounted_citations,
         statement=statement,
     )
+
+
+def _literal_role_span(
+    source_text: str,
+    ranges: tuple[SourceRange, ...],
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    allow_punctuation: bool,
+) -> SourceRange | None:
+    """Combine adjacent exact literal fragments without inventing intervening words."""
+    if not ranges:
+        return None
+    ordered = tuple(sorted(ranges, key=lambda span: span.start))
+    for left, right in zip(ordered, ordered[1:], strict=False):
+        if left.end > right.start:
+            return None
+        gap = source_text[left.end : right.start]
+        if gap.strip() and (
+            not allow_punctuation
+            or any(
+                t.part_of_speech != "PUNCT"
+                for t in tokens
+                if left.end <= t.start < t.end <= right.start
+            )
+        ):
+            return None
+    return SourceRange(
+        start=ordered[0].start,
+        end=ordered[-1].end,
+        text=source_text[ordered[0].start : ordered[-1].end],
+    )
+
+
+def _exact_time_attachment(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    time: SourceRange,
+) -> str | None:
+    """Confirm one native temporal role with the parser's exact outer attachment."""
+    children = children_by_head(tokens)
+    matches: list[str] = []
+    for dependent in direct_dependents(head, tokens):
+        if dependent.dependency_relation not in {"obl", "advmod", "obl:tmod"}:
+            continue
+        subtree = tuple(
+            t
+            for t in dependency_subtree(dependent, children)
+            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
+        )
+        if source_exact_range(source_text, subtree, tokens) == time:
+            matches.append(dependent.token_id)
+    return matches[0] if len(matches) == 1 else None
 
 
 def bind_complete_predicate_arguments(
@@ -179,22 +315,31 @@ def bind_complete_predicate_arguments(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
+    named_subjects: tuple[SourceRange, ...] | None = None,
+    missing_object_candidate: bool = False,
+    carry_source_context: bool = False,
+    citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
-    """Project a complete specialist candidate; presentation is independently judged.
+    """Bind one exact native literal candidate to a source name, never publish it.
 
-    The provider labels are structural candidates, not grammatical or semantic authority.
-    Only a closed outer literal packet is eligible for the already existing direct gate.
-    Missing, discontinuous or unfamiliar role evidence remains held.
+    Finite core role labels do not assign business roles. For current observations
+    the retained parser's grammatical subject and independently admitted named
+    occurrence must select one exact role. Historical receipts keep their original
+    conservative interpretation for immutable replay. The explicit gap mode
+    returns only a candidate for one absent literal object, requiring a separate
+    retained role decision before qualification.
     """
+    current = named_subjects is not None
     head = trigger_head_token(*trigger_span, tokens)
     if (
         head is None
         or "?" in source_text
-        or has_quotation_delimiter(source_text)
+        or (not current and has_quotation_delimiter(source_text))
         or head.sentence_id != receipt.sentence_id
         or (head.part_of_speech, head.dependency_relation) != ("VERB", "root")
     ):
         return None
+    sentence = tuple(t for t in tokens if t.sentence_id == receipt.sentence_id)
     matches = [
         frame
         for frame in receipt.frames
@@ -208,63 +353,126 @@ def bind_complete_predicate_arguments(
     if len(matches) != 1:
         return None
     roles = matches[0].roles
+    core = CORE_PREDICATE_ROLES
     labels = {role.label for role in roles}
-    if not labels <= {"PRED", "ARG0", "ARG1", "ARG2", "ARG3", "ARG4", "ARG5", "ARGM-TMP"}:
+    allowed = set(core) | {"PRED", "ARGM-TMP"}
+    if current:
+        allowed.add("ARGM-MNR")
+    if not labels <= allowed:
         return None
-    if len(labels) != len(roles) or not {"ARG0", "PRED"} <= labels:
+    if not current and (len(labels) != len(roles) or not {"ARG0", "PRED"} <= labels):
         return None
-    by_label = {r.label: r.source_range for r in roles}
-    subject, predicate = by_label["ARG0"], by_label["PRED"]
     subjects = [r for r in direct_dependents(head, tokens) if r.dependency_relation == "nsubj"]
-    if (
-        len(subjects) != 1
-        or not subject.start <= subjects[0].start < subjects[0].end <= subject.end
-    ):
+    if len(subjects) != 1:
         return None
-    arguments = sorted(
-        (
-            span
-            for label, span in by_label.items()
-            if label in {"ARG1", "ARG2", "ARG3", "ARG4", "ARG5"}
-        ),
-        key=lambda span: span.start,
-    )
-    if not arguments or any(
-        left.end > right.start or source_text[left.end : right.start].strip()
-        for left, right in zip(arguments, arguments[1:], strict=False)
-    ):
+    (subject_head,) = subjects
+    predicates = tuple(role for role in roles if role.label == "PRED")
+    if len(predicates) != 1:
         return None
-    object_range = SourceRange(
-        start=arguments[0].start,
-        end=arguments[-1].end,
-        text=source_text[arguments[0].start : arguments[-1].end],
+    predicate = predicates[0].source_range
+    subject_candidates = tuple(
+        role
+        for role in roles
+        if role.label in (core if current else {"ARG0"})
+        and role.source_range.start
+        <= subject_head.start
+        < subject_head.end
+        <= role.source_range.end
     )
-    time = by_label.get("ARGM-TMP")
-    parts = sorted(
-        (subject, predicate, object_range, *((time,) if time else ())), key=lambda span: span.start
-    )
-    if (
-        not subject.end <= predicate.start < predicate.end <= object_range.start
-        or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
-        or any(
-            token.part_of_speech != "PUNCT"
-            and not any(span.start <= token.start < token.end <= span.end for span in parts)
-            for token in tokens
-            if token.sentence_id == receipt.sentence_id
+    if len(subject_candidates) != 1:
+        return None
+    (subject_role,) = subject_candidates
+    subject = subject_role.source_range
+    if named_subjects is None:
+        subject_name = name_after_subject_title(subject, tokens) or subject
+    else:
+        exact_names = tuple(
+            name
+            for name in named_subjects
+            if subject.start
+            <= name.start
+            <= subject_head.start
+            < subject_head.end
+            <= name.end
+            <= subject.end
+            and source_text[name.start : name.end] == name.text
         )
-    ):
-        return None
-    statement = SourceRange(
-        start=parts[0].start, end=parts[-1].end, text=source_text[parts[0].start : parts[-1].end]
+        if len(exact_names) != 1:
+            return None
+        (subject_name,) = exact_names
+    # The literal complement preserves every original role separately in the
+    # receipt. It is not a decision that distinct role labels mean the same thing.
+    objects = tuple(
+        role.source_range for role in roles if role.label in core and role is not subject_role
     )
-    if "\n" in statement.text or "\r" in statement.text:
+    time_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-TMP")
+    manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
+    time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
+    manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
+    if (time_ranges and time is None) or (manner_ranges and manner is None):
         return None
-    return DirectSourceEvent(
-        subject=subject,
-        subject_name=name_after_subject_title(subject, tokens) or subject,
-        predicate=predicate,
-        predicate_label=head.lemma.casefold(),
-        object=object_range,
-        time=time,
-        statement=statement,
+    # The native model supplies temporal role semantics; the independent
+    # retained parser can prove its exact attachment to this predicate. Only
+    # agreement on a complete source interval resolves the scope.
+    time_attachment_token_id = (
+        _exact_time_attachment(source_text, sentence, head, time)
+        if current and carry_source_context and time is not None
+        else None
+    )
+    # Preserve parser-supplied auxiliaries literally, never interpret their
+    # tense/modality as semantic fact here. The presentation gate still decides.
+    predicate_auxiliaries = (
+        tuple(
+            SourceRange(start=t.start, end=t.end, text=t.text)
+            for t in direct_dependents(head, sentence)
+            if t.part_of_speech == "AUX"
+            and t.dependency_relation == "aux"
+            and subject.end <= t.start < t.end <= head.start
+        )
+        if current and carry_source_context
+        else ()
+    )
+    if missing_object_candidate:
+        if not current or objects:
+            return None
+        known = (
+            subject,
+            predicate,
+            *predicate_auxiliaries,
+            *((time,) if time else ()),
+            *((manner,) if manner else ()),
+        )
+        # Only source intervals left uncovered by every supplied role are candidates.
+        # The same coverage/order/quotation checks below still apply; do not infer
+        # that these words really fill the role until the bounded selector says so.
+        accounted = _accounted_citation_markers(source_text, sentence, known, citation_markers)
+        objects = tuple(
+            SourceRange(start=t.start, end=t.end, text=t.text)
+            for t in _uncovered_tokens(
+                sentence, (*known, *(marker.source_range for marker in accounted))
+            )
+        )
+    object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
+    if object_range is None:
+        return None
+    if current:
+        object_range = close_literal_object_quotation(source_text, object_range, tokens)
+        if object_range is None:
+            return None
+    # A projected native singleton supplies the same exact retained head.
+    if (predicate.start, predicate.end) != (head.start, head.end):
+        return None
+    return _assemble_literal_event(
+        source_text,
+        sentence,
+        head,
+        subject,
+        subject_name,
+        object_range,
+        time,
+        manner=manner,
+        predicate_auxiliaries=predicate_auxiliaries,
+        time_attachment_token_id=time_attachment_token_id,
+        citation_markers=citation_markers,
+        single_line=True,
     )

@@ -79,7 +79,12 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_OBSERVATION_STAGE,
+    PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentCandidate,
+    PredicateArgumentReceipt,
+)
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
@@ -277,6 +282,7 @@ class ReplayedHybridProposalPlan:
     document_id: str
     source_grounded_events: tuple[SourceGroundedEventDraft, ...]
     evidence_by_id: Mapping[str, EvidenceTarget]
+    native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -439,20 +445,20 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                                 x
                                 for x in (
                                     direct.predicate_argument_trace_id,
-                                    direct.presentation_trace_id,
+                                    *direct.specialist_judgment_trace_ids,
                                 )
                                 if x is not None
                             ),
                         }
                     )
                 )
-                presentation_runs = {
+                specialist_runs = {
                     t.execution_record_ids[1]
                     for t in preview.traces
-                    if t.id == direct.presentation_trace_id
+                    if t.id in direct.specialist_judgment_trace_ids
                 }
                 model_run_ids = tuple(
-                    sorted({trigger.model_run_id, direct.model_run_id, *presentation_runs})
+                    sorted({trigger.model_run_id, direct.model_run_id, *specialist_runs})
                 )
         proposal_ids = tuple(
             sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
@@ -804,6 +810,18 @@ def replay_hybrid_proposal_plan(
         document_id=lineage.document_id,
         source_grounded_events=lineage.preview.source_grounded_events,
         evidence_by_id=lineage.evidence_by_id,
+        native_role_candidates=tuple(
+            (
+                trace,
+                PredicateArgumentReceipt.model_validate_json(
+                    _canonical_json(trace.output["receipt"])
+                ),
+            )
+            for trace in lineage.preview.traces
+            if trace.stage_id == PREDICATE_ARGUMENT_STAGE
+        )
+        if any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in lineage.triggers.traces)
+        else (),
     )
 
 
@@ -923,6 +941,11 @@ def specialist_semantic_proof_sha256(
             "output_digest": run.output_digest,
         }
 
+    selection = traces.get(assessment.literal_object_selection_trace_id or "")
+    if assessment.literal_object_selection_trace_id is not None and (
+        selection is None or len(selection.execution_record_ids) != 2
+    ):
+        raise ValueError("Specialist proof requires exact literal object selection.")
     nli = assessment.nli_observation
     if nli is None:
         raise ValueError("Specialist proof requires its independent NLI observation.")
@@ -933,8 +956,18 @@ def specialist_semantic_proof_sha256(
             exclude={"parent_preview_id", "parent_preview_sha256", "linguistic_trace_id"},
         ),
         "bound": assessment.bound.model_dump(mode="json"),
+        **(
+            {"binding_policy": assessment.specialist_binding_policy}
+            if assessment.specialist_binding_policy
+            else {}
+        ),
         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
         "presentation": execution(*presentation.execution_record_ids),
+        **(
+            {"literal_object_selection": execution(*selection.execution_record_ids)}
+            if selection
+            else {}
+        ),
         "support": execution(assessment.extraction_task_id, assessment.model_run_id),
         "nli": nli.model_dump(
             mode="json", exclude={"id", "proposition_id", "elapsed_milliseconds"}
@@ -1042,6 +1075,8 @@ def _direct_event_assertion_change(
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if bound.time is not None:
         qualifiers["time"] = bound.time.text
+    if bound.manner is not None:
+        qualifiers["manner"] = bound.manner.text
     assertion = ProposedAssertion(
         id=_id(
             "ast",
@@ -1063,10 +1098,11 @@ def _direct_event_assertion_change(
         source_ids=(lineage.source_id,),
         evidence_target_ids=(target.id,),
     )
-    presentation_execution = tuple(
+    selection_trace_id = assessment.literal_object_selection_trace_id
+    role_execution = tuple(
         trace.execution_record_ids
         for trace in lineage.preview.traces
-        if trace.id == assessment.presentation_trace_id
+        if trace.id in assessment.specialist_judgment_trace_ids
     )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
@@ -1096,20 +1132,34 @@ def _direct_event_assertion_change(
                 "subject_candidate_id": candidate_id,
                 "model_run_ids": [
                     assessment.model_run_id,
-                    *(ids[1] for ids in presentation_execution),
+                    *(ids[1] for ids in role_execution),
                 ],
                 "extraction_task_ids": [
                     assessment.extraction_task_id,
-                    *(ids[0] for ids in presentation_execution),
+                    *(ids[0] for ids in role_execution),
                 ],
                 **(
                     {
                         "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
                         "presentation_trace_id": assessment.presentation_trace_id,
+                        **(
+                            {"literal_object_selection_trace_id": selection_trace_id}
+                            if assessment.literal_object_selection_trace_id
+                            else {}
+                        ),
                         "specialist_semantic_proof_sha256": lineage.specialist_proof_by_event[
                             assessment.source_grounded_event_id
                         ],
                         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+                        **(
+                            {
+                                "source_citation_reference_ids": [
+                                    marker.reference_id for marker in bound.citation_markers
+                                ]
+                            }
+                            if bound.citation_markers
+                            else {}
+                        ),
                     }
                     if assessment.predicate_argument_trace_id is not None
                     else {}

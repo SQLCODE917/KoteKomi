@@ -13,6 +13,7 @@ from kotekomi_application import (
     LinguisticToken,
     UniversalPartOfSpeech,
 )
+from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
 
 STANZA_PACKAGE_VERSION = "1.14.0"
 STANZA_MODEL_ID = "en_ewt"
@@ -26,6 +27,8 @@ class _StanzaWord(Protocol):
     end_char: int | None
     lemma: str | None
     upos: str | None
+    xpos: str | None
+    feats: str | None
     deprel: str | None
     head: int
 
@@ -46,6 +49,8 @@ class _StanzaPipeline(Protocol):
 
 class StanzaLinguisticAnalyzer:
     """Map one pinned Stanza EWT result into Application Layer DTOs."""
+
+    native_metadata_policy = NATIVE_TOKEN_METADATA_POLICY_ID
 
     def __init__(
         self,
@@ -99,6 +104,8 @@ class StanzaLinguisticAnalyzer:
                     part_of_speech=part_of_speech,
                     dependency_relation=word.deprel.casefold(),
                     head_token_id=head_token_id,
+                    xpos=word.xpos,
+                    ud_features=word.feats,
                 )
             )
         return LinguisticAnalysis(
@@ -108,6 +115,7 @@ class StanzaLinguisticAnalyzer:
             model_version=STANZA_MODEL_VERSION,
             resource_identity=self._resource_identity,
             tokens=tuple(tokens),
+            native_metadata_policy=self.native_metadata_policy,
         )
 
 

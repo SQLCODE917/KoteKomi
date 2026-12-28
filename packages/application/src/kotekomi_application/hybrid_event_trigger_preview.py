@@ -24,6 +24,7 @@ from kotekomi_application.context_planning import (
     ContextPlanningLedger,
     ContextTokenizer,
     SourceCopyView,
+    SourceSegment,
     SourceSegmentAnalysisUnitInput,
     build_context_manifest,
     create_analysis_unit_from_source_segment,
@@ -101,6 +102,10 @@ from kotekomi_application.nominalization_analysis import (
     NominalizationCandidate,
 )
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentProposer,
+    observe_predicate_arguments,
+)
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_occurrences import SourceOccurrence
 from kotekomi_application.source_occurrences import source_occurrences as _source_occurrences
@@ -253,6 +258,19 @@ class EventTriggerDecisionReconciliation:
 
 
 @dataclass(frozen=True)
+class _PreparedTriggerSegment:
+    segment: SourceSegment
+    segment_id: str
+    unit: AnalysisUnit
+    source_copy: SourceCopyView
+    occurrences: tuple[SourceOccurrence, ...]
+    linguistic: LinguisticAnalysis
+    nominalization: NominalizationAnalysis
+    linguistic_trace: ExtractionStageTrace
+    nominalization_trace: ExtractionStageTrace
+
+
+@dataclass(frozen=True)
 class _RouteExecution:
     judgment: EventRoutingJudgment | None
     outcome: BoundedExtractionOutcome
@@ -363,6 +381,7 @@ def run_hybrid_event_trigger_preview(
     prompts: HybridEventTriggerPrompts,
     linguistic_analyzer: LinguisticAnalyzer,
     nominalization_analyzer: NominalizationAnalyzer,
+    predicate_argument_proposer: PredicateArgumentProposer | None = None,
 ) -> HybridEventTriggerResult:
     """Route specialist candidates through bounded judgments and publish exact triggers."""
     context, digests = _load_source_context(command.parent_preview_id, ledger, archive)
@@ -380,6 +399,7 @@ def run_hybrid_event_trigger_preview(
     traces: list[ExtractionStageTrace] = []
     diagnostics: list[str] = []
     triggers: list[EventTriggerDraft] = []
+    prepared: list[_PreparedTriggerSegment] = []
     for segment in segments:
         segment_id = hybrid_source_segment_id(
             context.mentions.representation_id,
@@ -403,12 +423,6 @@ def run_hybrid_event_trigger_preview(
             linguistic = linguistic_analyzer.analyze(LinguisticAnalysisInput(source_copy.text))
             nominalization = nominalization_analyzer.analyze(
                 NominalizationAnalysisInput(source_copy.text, linguistic)
-            )
-            selection = select_event_head_candidates(
-                source_copy.text,
-                occurrences,
-                linguistic,
-                nominalization,
             )
         except (OSError, RuntimeError, ValueError) as error:
             traces.append(
@@ -440,15 +454,75 @@ def run_hybrid_event_trigger_preview(
             analysis=nominalization,
             parent_trace_id=linguistic_trace.id,
         )
+        prepared.append(
+            _PreparedTriggerSegment(
+                segment,
+                segment_id,
+                unit,
+                source_copy,
+                occurrences,
+                linguistic,
+                nominalization,
+                linguistic_trace,
+                nominalization_trace,
+            )
+        )
+
+    observations = (
+        observe_predicate_arguments(
+            tuple((item.linguistic_trace, item.segment.exact_text) for item in prepared),
+            predicate_argument_proposer,
+        )
+        if predicate_argument_proposer is not None
+        else {}
+    )
+    for item in prepared:
+        segment, segment_id = item.segment, item.segment_id
+        source_copy, occurrences, unit = item.source_copy, item.occurrences, item.unit
+        linguistic, nominalization = item.linguistic, item.nominalization
+        linguistic_trace, nominalization_trace = item.linguistic_trace, item.nominalization_trace
+        trace_run_id = linguistic_trace.trace_run_id
+        segment_traces = [linguistic_trace, nominalization_trace]
+        native_predicates: frozenset[str] = frozenset()
+        if native := observations.get(linguistic_trace.id):
+            observation, native_predicates = native
+            segment_traces.append(observation)
+        try:
+            selection = select_event_head_candidates(
+                source_copy.text,
+                occurrences,
+                linguistic,
+                nominalization,
+                native_predicate_token_ids=native_predicates,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            segment_traces.append(
+                _failed_specialist_trace(
+                    trace_run_id=trace_run_id,
+                    source_segment_id=segment_id,
+                    source_text=segment.exact_text,
+                    source_copy=source_copy,
+                    occurrences=occurrences,
+                    error=error,
+                    input_record_id=context.grounding.id,
+                    ordinal=len(segment_traces),
+                    parent_trace_ids=tuple(t.id for t in segment_traces),
+                )
+            )
+            traces.extend(segment_traces)
+            diagnostics.append(f"event_candidate_analysis_failed:{segment_id}")
+            continue
         candidate_trace = _event_head_candidate_trace(
             trace_run_id=trace_run_id,
             source_segment_id=segment_id,
             source_text=segment.exact_text,
             occurrences=occurrences,
             selection=selection,
-            parent_trace_ids=tuple(sorted((linguistic_trace.id, nominalization_trace.id))),
+            parent_trace_ids=tuple(t.id for t in segment_traces),
+            ordinal=len(segment_traces),
+            native_predicate_token_ids=native_predicates,
         )
-        segment_traces = [linguistic_trace, nominalization_trace, candidate_trace]
+        segment_traces.append(candidate_trace)
         manifests: dict[EventSemanticRoute, ContextManifest] = {}
         judgments: list[EventRoutingJudgment] = []
         decisions: list[EventTriggerDecision] = []
@@ -1496,7 +1570,8 @@ def _linguistic_analysis_trace(
         trace_run_id=trace_run_id,
         ordinal=0,
         stage_id="linguistic_analysis",
-        stage_version=f"{analysis.model_id}:{analysis.model_version}",
+        stage_version=f"{analysis.model_id}:{analysis.model_version}"
+        + (f":{analysis.native_metadata_policy}" if analysis.native_metadata_policy else ""),
         producer_id=analysis.producer_id,
         source_segment_id=source_segment_id,
         source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
@@ -1505,6 +1580,11 @@ def _linguistic_analysis_trace(
             "model_id": analysis.model_id,
             "model_version": analysis.model_version,
             "resource_identity": analysis.resource_identity,
+            **(
+                {"token_metadata_policy": analysis.native_metadata_policy}
+                if analysis.native_metadata_policy
+                else {}
+            ),
         },
         input_payload={"source_copy_text": source_copy.text},
         output_payload={
@@ -1555,15 +1635,18 @@ def _failed_specialist_trace(
     occurrences: tuple[SourceOccurrence, ...],
     error: Exception,
     input_record_id: str,
+    ordinal: int = 0,
+    parent_trace_ids: tuple[str, ...] = (),
 ) -> ExtractionStageTrace:
     return build_extraction_stage_trace(
         trace_run_id=trace_run_id,
-        ordinal=0,
+        ordinal=ordinal,
         stage_id="event_candidate_analysis",
         stage_version=EVENT_HEAD_CANDIDATE_POLICY_ID,
         producer_id="kotekomi_application",
         source_segment_id=source_segment_id,
         source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
+        parent_trace_ids=tuple(sorted(parent_trace_ids)),
         input_record_ids=(input_record_id,),
         configuration={"policy_id": EVENT_HEAD_CANDIDATE_POLICY_ID},
         input_payload={
@@ -1584,10 +1667,14 @@ def _event_head_candidate_trace(
     occurrences: tuple[SourceOccurrence, ...],
     selection: EventHeadCandidateSelection,
     parent_trace_ids: tuple[str, ...],
+    ordinal: int,
+    native_predicate_token_ids: frozenset[str],
 ) -> ExtractionStageTrace:
+    mapped = {d.linguistic_token_id for d in selection.dispositions}
+    unmapped = native_predicate_token_ids - mapped
     return build_extraction_stage_trace(
         trace_run_id=trace_run_id,
-        ordinal=2,
+        ordinal=ordinal,
         stage_id="event_head_candidate_selection",
         stage_version=selection.policy_id,
         producer_id="kotekomi_application",
@@ -1595,13 +1682,30 @@ def _event_head_candidate_trace(
         source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
         parent_trace_ids=tuple(sorted(parent_trace_ids)),
         configuration={"policy_id": selection.policy_id},
-        input_payload={"source_occurrences": [_occurrence_payload(item) for item in occurrences]},
+        input_payload={
+            "source_occurrences": [_occurrence_payload(item) for item in occurrences],
+            **(
+                {"native_predicate_token_ids": cast(JsonValue, sorted(native_predicate_token_ids))}
+                if native_predicate_token_ids
+                else {}
+            ),
+        },
         output_payload={
             "candidates": [_event_head_candidate_payload(item) for item in selection.candidates],
             "dispositions": [
                 cast(dict[str, JsonValue], item.model_dump(mode="json"))
                 for item in selection.dispositions
             ],
+            **(
+                {
+                    "unmapped_native_predicates": [
+                        {"token_id": token_id, "reason": "no_exact_source_occurrence"}
+                        for token_id in sorted(unmapped)
+                    ]
+                }
+                if unmapped
+                else {}
+            ),
         },
         status=ExtractionStageStatus.COMPLETED,
     )
@@ -1671,6 +1775,8 @@ def _linguistic_token_payload(token: LinguisticToken | None) -> dict[str, JsonVa
         "part_of_speech": token.part_of_speech.value,
         "dependency_relation": token.dependency_relation,
         "head_token_id": token.head_token_id,
+        **({"xpos": token.xpos} if token.xpos is not None else {}),
+        **({"ud_features": token.ud_features} if token.ud_features is not None else {}),
     }
 
 

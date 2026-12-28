@@ -1,8 +1,9 @@
 # Exact argument interpretation
 
-Use the Application Layer exact-argument interpreter when pinned linguistic
-evidence supports one complete subject, relation, and object more precisely
-than the general source-grounded selector.
+Use a mature specialist model to supply source-bound role candidates before adding a linguistic construction rule.
+The [optional ordinary specialist](model-runtime.md#optional-predicate-and-argument-specialist) supplies candidate evidence, not semantic authority.
+KoteKomi binds exact Source ranges, validates known decisions, and asks the model only for unresolved meaning.
+The exact-argument interpreter below remains an owner for existing review and recomposition contracts.
 
 `exact_argument_interpretation.py` is the semantic owner. Candidate inventory
 stores its typed decision, including exact Source ranges, token heads,
@@ -10,7 +11,7 @@ provenance-bearing attribution, and the rule identity. Selection, review, and
 composition consume that decision. They must validate source and token
 bindings, but must not independently re-run its grammatical choice.
 
-## Current bounded rules
+## Existing review and recomposition contracts
 
 - `quoted_reporting` preserves one direct quoted statement and its speaker.
 - A quoted complement governed by the same trigger requires coverage by the exact object.
@@ -24,9 +25,10 @@ bindings, but must not independently re-run its grammatical choice.
   and participation actions. Nested activities do not inherit the whole
   statement.
 
-Add a rule only from captured, approved Source evidence. Require the narrow
-dependency shape, source-exact contiguous ranges, and explicit negative or
-near-miss coverage. Keep unsupported shapes on the general held route.
+Retain these contracts until production evidence establishes an equivalent replacement.
+Do not use the list as a template for another handwritten recognizer.
+Compare established specialist outputs and the existing bounded judgment before planning a capability change.
+Retain an unsupported construction as held evidence rather than adding a recognizer to force a fixture score.
 
 HP-2 retains an exact specialist-owned prior Source span separately from an
 upstream MentionCandidate. A unique determiner-bounded cluster span must align
@@ -57,19 +59,18 @@ remain held.
 The ordinary paragraph composition operation consumes receipts only against
 their exact retained HP-4 parent and builds one HP-7/HP-10 plan, keeping sibling
 meanings. HP-9 reconciles the complete plans and owns pending publication and
-review replay. Its specialist proof digest retains exact geometry, reference
-decisions, model pins and semantic evidence; only the two known trace wrappers
-may vary without creating new review work. Changed evidence remains reviewable.
+review replay. Its specialist proof digest retains exact geometry, reference decisions, model pins and semantic evidence.
+Only the execution-wrapper identities admitted by the existing exact replay comparator can vary without creating new review work.
+Changed evidence remains reviewable.
 Do not append a second standalone paragraph plan to an existing document.
-No specialist provider is installed or enabled by this contract.
+The optional specialist configuration belongs to [Model Runtime Rules](model-runtime.md#optional-predicate-and-argument-specialist).
 
 ## Change and verification path
 
-Put the next same-kind semantic rule in
-`packages/application/src/kotekomi_application/exact_argument_interpretation.py`.
-Keep its captured regression beside the owning Application tests. When the
-operator-visible packet or pending proposal changes, exercise the real review
-and recomposition path in `packages/pipelines/tests/` as well.
+Start from the missing intelligence in the actual Source and trace the first loss.
+Retain or replace an existing exact-argument rule only after showing equivalent meaning, evidence and adverse behavior.
+Keep its captured regression beside the owning Application tests.
+When the operator-visible packet or pending proposal changes, exercise the real review and recomposition path in `packages/pipelines/tests/`.
 
 Preserve independent digest, evidence, accepted-identity, review, transaction,
 and write-authorization checks. Those checks validate a stored decision; they

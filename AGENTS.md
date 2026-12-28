@@ -120,7 +120,8 @@ Prefer clean breaking changes over compatibility code.
 
 Delete superseded code in the same change.
 
-Do not add migration logic, compatibility shims, fallback branches, dual-read paths, dual-write paths, deprecation markers, or legacy branches unless a TDD requires them.
+Do not add migration logic, compatibility shims, fallback branches, dual-read paths, dual-write paths, deprecation markers, or parallel legacy implementations unless a TDD requires them.
+Retire superseded writers. Preserve the exact reader of immutable historical evidence while that evidence governs review or provenance.
 
 ## Architecture Rule
 

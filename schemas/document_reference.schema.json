@@ -3,10 +3,239 @@
     "DocumentReferenceKind": {
       "enum": [
         "footnote",
-        "cross_reference"
+        "cross_reference",
+        "citation"
       ],
       "title": "DocumentReferenceKind",
       "type": "string"
+    },
+    "PdfNamedReferenceEvidence": {
+      "additionalProperties": false,
+      "description": "Exact native marker and named/page/printed-label corroboration.\n\nDestination XYZ is raw authored metadata, not verified target-region geometry.",
+      "properties": {
+        "annotation_object": {
+          "minLength": 1,
+          "title": "Annotation Object",
+          "type": "string"
+        },
+        "destination_name": {
+          "minLength": 1,
+          "title": "Destination Name",
+          "type": "string"
+        },
+        "destination_page_number": {
+          "minimum": 1,
+          "title": "Destination Page Number",
+          "type": "integer"
+        },
+        "destination_page_object": {
+          "minLength": 1,
+          "title": "Destination Page Object",
+          "type": "string"
+        },
+        "destination_xyz": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Destination Xyz",
+          "type": "array"
+        },
+        "marker_region_id": {
+          "pattern": "^srg_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Marker Region Id",
+          "type": "string"
+        },
+        "native_rectangle": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Native Rectangle",
+          "type": "array"
+        },
+        "source_page_number": {
+          "minimum": 1,
+          "title": "Source Page Number",
+          "type": "integer"
+        },
+        "source_page_object": {
+          "minLength": 1,
+          "title": "Source Page Object",
+          "type": "string"
+        },
+        "source_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "struct_parent": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Struct Parent"
+        },
+        "target_label_end_char": {
+          "exclusiveMinimum": 0,
+          "title": "Target Label End Char",
+          "type": "integer"
+        },
+        "target_label_start_char": {
+          "minimum": 0,
+          "title": "Target Label Start Char",
+          "type": "integer"
+        },
+        "target_label_text": {
+          "minLength": 1,
+          "title": "Target Label Text",
+          "type": "string"
+        },
+        "target_uri_links": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PdfTargetUriEvidence"
+          },
+          "title": "Target Uri Links",
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_sha256",
+        "annotation_object",
+        "source_page_object",
+        "source_page_number",
+        "native_rectangle",
+        "marker_region_id",
+        "destination_name",
+        "destination_page_object",
+        "destination_page_number",
+        "destination_xyz",
+        "target_label_start_char",
+        "target_label_end_char",
+        "target_label_text"
+      ],
+      "title": "PdfNamedReferenceEvidence",
+      "type": "object"
+    },
+    "PdfTargetUriEvidence": {
+      "additionalProperties": false,
+      "description": "One PDF-authored outgoing link and exact visible text in a citation target.",
+      "properties": {
+        "annotation_object": {
+          "minLength": 1,
+          "title": "Annotation Object",
+          "type": "string"
+        },
+        "native_rectangle": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Native Rectangle",
+          "type": "array"
+        },
+        "source_end_char": {
+          "exclusiveMinimum": 0,
+          "title": "Source End Char",
+          "type": "integer"
+        },
+        "source_page_number": {
+          "minimum": 1,
+          "title": "Source Page Number",
+          "type": "integer"
+        },
+        "source_page_object": {
+          "minLength": 1,
+          "title": "Source Page Object",
+          "type": "string"
+        },
+        "source_region_id": {
+          "pattern": "^srg_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Source Region Id",
+          "type": "string"
+        },
+        "source_start_char": {
+          "minimum": 0,
+          "title": "Source Start Char",
+          "type": "integer"
+        },
+        "struct_parent": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Struct Parent"
+        },
+        "uri": {
+          "minLength": 1,
+          "title": "Uri",
+          "type": "string"
+        },
+        "visible_text": {
+          "minLength": 1,
+          "title": "Visible Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "annotation_object",
+        "source_page_object",
+        "source_page_number",
+        "native_rectangle",
+        "source_region_id",
+        "source_start_char",
+        "source_end_char",
+        "visible_text",
+        "uri"
+      ],
+      "title": "PdfTargetUriEvidence",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -39,6 +268,17 @@
       "minLength": 1,
       "title": "Marker Text",
       "type": "string"
+    },
+    "pdf_native_evidence": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PdfNamedReferenceEvidence"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "representation_id": {
       "pattern": "^rep_[A-Za-z0-9][A-Za-z0-9_-]*$",

@@ -319,7 +319,11 @@ class ReplayApp(App[int]):
             if witness is None:
                 return
             artifact = next((item for item in old.artifacts if item.stage == witness.stage), None)
-            if artifact is not None and artifact not in new.artifacts:
+            if (
+                witness.record_type != "DocumentReference"
+                and artifact is not None
+                and artifact not in new.artifacts
+            ):
                 self.selected_keys.pop(ordinal)
                 return
         next_key = next(
@@ -329,6 +333,10 @@ class ReplayApp(App[int]):
                 if item.stage == witness.stage
                 and item.record_id == witness.record_id
                 and item.spans == witness.spans
+                and (
+                    witness.record_type != "DocumentReference"
+                    or (item.record_type == witness.record_type and item.data == witness.data)
+                )
             ),
             None,
         )
@@ -599,16 +607,32 @@ class ReplayApp(App[int]):
             + "\n".join(f"{STAGE_LABELS[stage]}: {statuses[stage]}" for stage in INSPECTION_LAYERS)
         )
         if selected is not None:
-            result_label = (
-                "Inspection result" if selected.stage == COMPOSITION_LAYER else "Phase result"
+            record = next(
+                (item for item in snapshot.profile.records if item.key == selected.key), None
             )
+            source_owned = record is not None and record.record_type == "DocumentReference"
+            result_label = (
+                "Source evidence"
+                if source_owned
+                else "Inspection result"
+                if selected.stage == COMPOSITION_LAYER
+                else "Phase result"
+            )
+            result_status = "source bound" if source_owned else statuses[selected.stage]
             inspector = (
                 f'{selected.label}\n\nSource: "{selected.span.text}"\n'
                 f"Range: {selected.span.start}:{selected.span.end}\n"
-                f"{result_label}: {statuses[selected.stage]}\n\n{selected.details}"
+                f"{result_label}: {result_status}\n\n{selected.details}"
             )
             artifact = artifacts.get(selected.stage)
-            if artifact is not None and context is not None:
+            if source_owned:
+                start = snapshot.profile.node_start_char + selected.span.start
+                end = snapshot.profile.node_start_char + selected.span.end
+                inspector += (
+                    f"\n\nSource authority · {snapshot.profile.representation_id}\n"
+                    f"TextView: {snapshot.profile.text_view_id} · {start}:{end}"
+                )
+            elif artifact is not None and context is not None:
                 start = snapshot.profile.node_start_char + selected.span.start
                 end = snapshot.profile.node_start_char + selected.span.end
                 inspector += (

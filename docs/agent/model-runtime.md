@@ -84,10 +84,59 @@ Normal GLiNER loading uses its managed model and tokenizer files with local-only
 Normal ReFinED loading uses its managed Python environment with downloads disabled.
 
 Normal Stanza analysis uses its managed English EWT files with downloads disabled.
+HP-4 retains native XPOS and UD feature strings with the exact Source token and the versioned metadata policy.
+These annotations supply evidence about syntax and form, not a semantic decision about realized occurrence.
+Historical traces that lack these fields remain exact; KoteKomi does not reconstruct them.
 
 Normal QANom analysis uses its managed classifier and lexical files with local-only loading.
 
 Do not add runtime model downloads to an Adapter or Pipeline.
+
+### Optional predicate and argument specialist
+
+Ordinary ingestion may use an already installed HanLP 2.1.9 English ModernBERT
+SRL checkpoint through its isolated Python environment. Set the following local
+configuration explicitly; absence of the table disables the specialist.
+
+```toml
+[hanlp]
+python_executable = "/path/to/isolated/python"
+model_directory = "/path/to/local/hanlp-checkpoint"
+hf_home = "/path/to/isolated/transformer-cache"
+device = "cpu" # or cuda:0 on a suitable local GPU
+timeout_seconds = 120
+```
+
+The configured worker must have the pinned HanLP, torch and transformers versions.
+No runtime download, fallback or global installation occurs. The six required
+managed resources retain their existing installation/status workflow; this optional
+resource is validated by its explicit configuration and worker handshake.
+The document policy manifest pins its model, tokenizer, runtime, worker and device
+identity. HP-4 batches the retained Source sentence windows once, keeps raw typed
+observations, and passes exact native predicate token IDs to the existing bounded
+Event authority. HP-6 reprojects those observations into versioned candidate receipts
+without asking the specialist again. Unsupported, omitted or unreconciled trigger
+roles remain in the source-bound candidate evidence. HP-6 uses named occurrence
+authority and retained predicate/argument spans to bind one exact literal statement;
+source order, complete coverage, and quotation closure are checked before the
+existing presentation, support, and NLI judgments. Temporal and manner evidence travel verbatim.
+The retained parser can corroborate the exact attachment of the native temporal span to the outer predicate.
+Presentation still requires the exact bound time; a mismatched returned selector holds rather than changing the Source span.
+Literal predicate auxiliaries and their native morphology remain candidate evidence until occurrence authority is established.
+If neither existing source binding nor the specialist
+provides a complete object, one uniquely locatable remaining literal object may
+receive the existing bounded role selector; only its exact source selection is
+eligible for qualification. Missing multiple roles, competing spans, or absent
+selection remain held. HP-10 consumes the already verified native role receipt,
+not another specialist call: a parser descriptor attached to one selected person
+can nominate a role assignment. It retains the exact title and separately bound
+organization (only when the named organization is source-explicit), through the
+existing standing-fact qualification and NLI. Held and pending use the same role
+evidence and existing source-review view; no candidate becomes an accepted edge.
+Candidate geometry does not establish semantic roles or constitute qualified Assertions.
+A missing or malformed configured worker reports
+an automatic-extraction failure rather than silently reusing a specialist-off
+Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.
 
 The [Model Resource readiness TDD](../2026-09-04-specialized-model-resource-readiness.md)
 defines the complete contract.

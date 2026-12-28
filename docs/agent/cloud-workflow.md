@@ -47,6 +47,8 @@ Work outside the envelope or a materially different outcome requires a scope dec
 3. Inspect any unexpected commit and recover the original operation's result before repeating it.
    At each terminal checkpoint, the worker records the verified results and remaining limits.
    Dispatch the declared independent assessment at completion through the assigned owner, without a new operator instruction.
+   Verify that the named assessor actually starts against the sealed revision; an idle recipient is not a running assessment.
+   Resume that assessment if delivery is stale, rather than repeating the completed operation.
    Apply the recorded eligibility and stop criteria before starting dependent work.
    Continue independent authorized work while a required assessment or decision is pending.
    Escalate a material scope change, unresolved ambiguity, exhausted limit or missing authority.

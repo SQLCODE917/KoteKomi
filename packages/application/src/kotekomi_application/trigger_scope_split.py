@@ -89,20 +89,8 @@ class TriggerScopeHoldReason(StrEnum):
     GOVERNED_COMPLEMENT_MISSING = "governed_complement_missing"
 
 
-class TriggerScopeSourceRange(BaseModel):
-    """One exact authoritative half-open source range."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    start: Annotated[int, Field(ge=0)]
-    end: Annotated[int, Field(gt=0)]
-    text: Annotated[str, Field(min_length=1)]
-
-    @model_validator(mode="after")
-    def validate_range(self) -> Self:
-        if self.end - self.start != len(self.text):
-            raise ValueError("Trigger-scope source range does not match its text length.")
-        return self
+# Compatibility name; all exact source spans use the canonical range owner.
+TriggerScopeSourceRange = SourceRange
 
 
 class TriggerScopeSplit(BaseModel):
@@ -252,13 +240,15 @@ def inspect_fronted_reporting_scope(
     start = next((t.start for t in clause if t.text != ","), None)
     if start is None:
         return None
-    governed = _source_range(source_text, [t for t in clause if t.start >= start], list(sentence))
+    governed = source_exact_range(
+        source_text, [t for t in clause if t.start >= start], list(sentence)
+    )
     if governed is None or not (governed.start <= trigger.start < trigger.end <= governed.end):
         return None
-    origin = _source_range(source_text, [outlet], list(sentence))
+    origin = source_exact_range(source_text, [outlet], list(sentence))
     if origin is None:
         return None
-    exact_carrier = TriggerScopeSourceRange(start=carrier.start, end=carrier.end, text=carrier.text)
+    exact_carrier = carrier
     return TriggerScopeSplit(
         id=_split_id(event.id, trigger.id, "complete", exact_carrier, governed, None, origin),
         source_grounded_event_id=event.id,
@@ -334,8 +324,8 @@ def split_trigger_scope(
         and token.dependency_relation not in COMPLEMENT_FUNCTION_RELATIONS
     ]
 
-    carrier_range = _source_range(source_text, carrier_tokens, sentence_tokens)
-    complement_range = _source_range(source_text, complement_tokens, sentence_tokens)
+    carrier_range = source_exact_range(source_text, carrier_tokens, sentence_tokens)
+    complement_range = source_exact_range(source_text, complement_tokens, sentence_tokens)
     if carrier_range is None or complement_range is None:
         return _held(
             TriggerScopeHoldReason.GOVERNED_COMPLEMENT_MISSING, event, trigger, linguistic_evidence
@@ -512,25 +502,3 @@ def _subtree_ids(
         found.append(token_id)
         pending.extend(item.token_id for item in children.get(token_id, ()))
     return frozenset(found)
-
-
-def _source_range(
-    source_text: str,
-    tokens: list[EventEntityLinguisticToken],
-    sentence_tokens: list[EventEntityLinguisticToken],
-) -> TriggerScopeSourceRange | None:
-    if not tokens:
-        return None
-    selected_ids = {token.token_id for token in tokens}
-    ordered = sorted(tokens, key=lambda token: (token.start, token.end))
-    for token in ordered:
-        if source_text[token.start : token.end] != token.text:
-            raise ValueError("Trigger-scope token offsets drifted from authoritative source text.")
-    start = ordered[0].start
-    end = ordered[-1].end
-    for token in sentence_tokens:
-        if token.token_id in selected_ids:
-            continue
-        if start < token.start and token.end < end:
-            return None
-    return TriggerScopeSourceRange(start=start, end=end, text=source_text[start:end])

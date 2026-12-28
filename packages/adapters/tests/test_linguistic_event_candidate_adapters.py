@@ -26,6 +26,8 @@ class _Word:
     upos: str | None
     deprel: str | None
     head: int
+    xpos: str | None = None
+    feats: str | None = None
 
 
 @dataclass
@@ -64,7 +66,18 @@ def _document(*, changed: bool = False, upos: str = "PROPN") -> _Document:
                     ),
                     _Word(2, "–", 9, 10, "–", "PUNCT", "punct", 4),
                     _Word(3, "DoD", 10, 13, "DoD", "PROPN", "appos", 1),
-                    _Word(4, "partnered", 14, 23, "partner", "VERB", "root", 0),
+                    _Word(
+                        4,
+                        "partnered",
+                        14,
+                        23,
+                        "partner",
+                        "VERB",
+                        "root",
+                        0,
+                        "VBD",
+                        "Mood=Ind|Tense=Past|VerbForm=Fin",
+                    ),
                     _Word(5, ".", 23, 24, ".", "PUNCT", "punct", 4),
                 )
             ),
@@ -95,6 +108,49 @@ def test_stanza_adapter_preserves_exact_unicode_offsets_and_dependencies(
     ]
     assert result.tokens[3].head_token_id is None
     assert result.tokens[0].head_token_id == "t4"
+    assert result.tokens[3].xpos == "VBD"
+    assert result.tokens[3].ud_features == "Mood=Ind|Tense=Past|VerbForm=Fin"
+    assert result.tokens[0].xpos is None and result.tokens[0].ud_features is None
+    assert result.native_metadata_policy == "linguistic_native_metadata_v1"
+    from kotekomi_application.context_planning import derive_source_copy_view
+    from kotekomi_application.event_entity_connections import (
+        event_entity_linguistic_evidence_from_trace,
+    )
+    from kotekomi_application.hybrid_event_trigger_preview import (
+        _linguistic_analysis_trace,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    source = "Anthropic–DoD partnered."
+    trace = _linguistic_analysis_trace(
+        trace_run_id="fixture-native-token-metadata",
+        source_segment_id="fixture-segment",
+        source_text=source,
+        source_copy=derive_source_copy_view(source),
+        analysis=result,
+        input_record_id="fixture-parent",
+    )
+    mapped = event_entity_linguistic_evidence_from_trace(trace, source_text=source)
+    assert trace.configuration["token_metadata_policy"] == result.native_metadata_policy
+    assert trace.stage_version.endswith(":" + result.native_metadata_policy)
+    assert mapped.native_metadata_policy == result.native_metadata_policy
+    assert (
+        mapped.tokens[3].xpos == "VBD"
+        and mapped.tokens[3].ud_features == result.tokens[3].ud_features
+    )
+    assert "xpos" not in mapped.tokens[0].model_dump(mode="json")
+    assert "ud_features" not in mapped.tokens[0].model_dump(mode="json")
+    for modification in (
+        {"stage_version": "en_ewt:1.14.0"},
+        {
+            "configuration": {
+                k: v for k, v in trace.configuration.items() if k != "token_metadata_policy"
+            }
+        },
+    ):
+        with pytest.raises(ValueError, match="linguistic native metadata"):
+            event_entity_linguistic_evidence_from_trace(
+                trace.model_copy(update=modification), source_text=source
+            )
 
 
 @pytest.mark.parametrize(

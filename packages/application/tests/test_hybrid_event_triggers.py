@@ -324,3 +324,69 @@ def _candidate(
         lexical_nominalization_candidate=True if nominal else None,
         nominalization_probability=0.9 if nominal else None,
     )
+
+
+def test_native_predicate_candidates_reuse_the_existing_event_authority() -> None:
+    source = "The postponed vote was debated."
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    analysis = LinguisticAnalysis(
+        source_text_sha256=digest,
+        producer_id="fixture",
+        model_id="fixture",
+        model_version="1",
+        resource_identity="a" * 64,
+        tokens=(
+            LinguisticToken(
+                "t1", "s1", "The", 0, 3, "the", UniversalPartOfSpeech.DETERMINER, "det", "t3"
+            ),
+            LinguisticToken(
+                "t2", "s1", "postponed", 4, 13, "postpone", UniversalPartOfSpeech.VERB, "amod", "t3"
+            ),
+            LinguisticToken(
+                "t3", "s1", "vote", 14, 18, "vote", UniversalPartOfSpeech.NOUN, "nsubj:pass", "t5"
+            ),
+            LinguisticToken(
+                "t4", "s1", "was", 19, 22, "be", UniversalPartOfSpeech.AUXILIARY, "aux:pass", "t5"
+            ),
+            LinguisticToken(
+                "t5", "s1", "debated", 23, 30, "debate", UniversalPartOfSpeech.VERB, "root", None
+            ),
+            LinguisticToken(
+                "t6", "s1", ".", 30, 31, ".", UniversalPartOfSpeech.PUNCTUATION, "punct", "t5"
+            ),
+        ),
+    )
+    nominal = NominalizationAnalysis(
+        source_text_sha256=digest,
+        producer_id="fixture",
+        model_id="fixture",
+        model_revision="1",
+        resource_identity="b" * 64,
+        threshold=0.45,
+        candidates=(NominalizationCandidate("t3", "vote", 14, 18, True, -2.0, 2.0, 0.12),),
+    )
+    original = select_event_head_candidates(source, source_occurrences(source), analysis, nominal)
+    assert [x.text for x in original.candidates] == ["debated"]
+    enriched = select_event_head_candidates(
+        source,
+        source_occurrences(source),
+        analysis,
+        nominal,
+        native_predicate_token_ids=frozenset(("t2", "t3", "t4", "t5")),
+    )
+    assert [x.text for x in enriched.candidates] == ["postponed", "vote", "debated"]
+    assert enriched.candidates[-1] == original.candidates[-1]
+    assert enriched.candidates[1].nominalization_probability == 0.12
+    assert enriched.dispositions[1].reason_code == "specialist_predicate_candidate"
+    assert enriched.dispositions[2].reason_code == "specialist_predicate_candidate"
+    assert enriched.dispositions[3].reason_code == "specialist_predicate_unsupported_route"
+    # Evidence establishes a candidate, not a completed action or Event decision.
+    assert enriched.dispositions[3].disposition is EventHeadCandidateDispositionValue.EXCLUDED
+    with pytest.raises(ValueError, match="unknown linguistic token"):
+        select_event_head_candidates(
+            source,
+            source_occurrences(source),
+            analysis,
+            nominal,
+            native_predicate_token_ids=frozenset(("t999",)),
+        )

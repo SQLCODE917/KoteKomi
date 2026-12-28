@@ -100,7 +100,10 @@ from kotekomi_application.hybrid_reference_preview import (
 )
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ports import ArchiveObject, ArchivePutDisposition, ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentProposer,
+    PredicateArgumentReceipt,
+)
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_domain import (
@@ -255,8 +258,17 @@ class _DirectDependencyLinguisticAnalyzer:
 
 
 class _EvaluationDependencyLinguisticAnalyzer:
+    def __init__(self, *, nested_time: bool = False, native_metadata: bool = False) -> None:
+        self.nested_time = nested_time
+        self.native_metadata = native_metadata
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
+        predicate = next(
+            item
+            for item in ("announced", "announce", "saw")
+            if item in {o.text for o in occurrences}
+        )
         token_ids = {item.text: f"t{ordinal}" for ordinal, item in enumerate(occurrences, 1)}
         return LinguisticAnalysis(
             source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
@@ -264,6 +276,9 @@ class _EvaluationDependencyLinguisticAnalyzer:
             model_id="fixture",
             model_version="1",
             resource_identity="f" * 64,
+            native_metadata_policy="linguistic_native_metadata_v1"
+            if self.native_metadata
+            else None,
             tokens=tuple(
                 LinguisticToken(
                     token_id=token_ids[item.text],
@@ -271,22 +286,61 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     text=item.text,
                     start=item.start,
                     end=item.end,
-                    lemma="see" if item.text == "saw" else item.text.casefold(),
+                    lemma=("announce" if predicate in ("announced", "announce") else "see")
+                    if item.text == predicate
+                    else item.text.casefold(),
                     part_of_speech=(
                         UniversalPartOfSpeech.VERB
-                        if item.text == "saw"
+                        if item.text == predicate
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
+                        else UniversalPartOfSpeech.ADVERB
+                        if item.text == "publicly"
+                        else UniversalPartOfSpeech.AUXILIARY
+                        if item.text in ("has", "would")
+                        else UniversalPartOfSpeech.ADPOSITION
+                        if item.text == "In"
+                        else UniversalPartOfSpeech.NUMERAL
+                        if item.text in ("2026", "1")
                         else UniversalPartOfSpeech.PROPER_NOUN
                     ),
                     dependency_relation=(
                         "root"
-                        if item.text == "saw"
+                        if item.text == predicate
                         else "obj"
                         if item.text == "regulation"
+                        else "advmod"
+                        if item.text == "publicly"
+                        else "aux"
+                        if item.text in ("has", "would")
+                        else "case"
+                        if item.text == "In"
+                        else "nmod:unmarked"
+                        if item.text == "2026"
+                        else ("nmod" if self.nested_time else "obl")
+                        if item.text == "April"
+                        else "discourse"
+                        if item.text == "1"
                         else "nsubj"
                     ),
-                    head_token_id=None if item.text == "saw" else token_ids["saw"],
+                    xpos={"has": "VBZ", "announced": "VBN"}.get(item.text)
+                    if self.native_metadata
+                    else None,
+                    ud_features={
+                        "has": "Mood=Ind|Tense=Pres|VerbForm=Fin",
+                        "announced": "Tense=Past|VerbForm=Part",
+                    }.get(item.text)
+                    if self.native_metadata
+                    else None,
+                    head_token_id=(
+                        None
+                        if item.text == predicate
+                        else token_ids["April"]
+                        if item.text in ("In", "2026")
+                        else token_ids["regulation"]
+                        if item.text == "April" and self.nested_time
+                        else token_ids[predicate]
+                    ),
                 )
                 for item in occurrences
             ),
@@ -2513,8 +2567,12 @@ def _run_to_triggers(
     short_answer_limit: int = 2,
     linguistic_analyzer: LinguisticAnalyzer | None = None,
     source_key: str = "hsq6-fixture",
+    predicate_argument_proposer: PredicateArgumentProposer | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> tuple[_Ledger, _Archive, HybridEventTriggerResult]:
     ledger = _Ledger(text, source_key)
+    if source_bundle is not None:
+        ledger.bundle = source_bundle
     archive = _Archive()
     mention = run_hybrid_mention_preview(
         command=HybridMentionPreviewCommand(
@@ -2580,6 +2638,7 @@ def _run_to_triggers(
         ),
         linguistic_analyzer=linguistic_analyzer or _LinguisticAnalyzer(),
         nominalization_analyzer=_NominalizationAnalyzer(),
+        predicate_argument_proposer=predicate_argument_proposer,
     )
     return ledger, archive, hp4
 
@@ -2995,3 +3054,635 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         )
         with pytest.raises(ValueError, match="retained exact execution"):
             load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+
+
+@pytest.mark.parametrize(
+    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode"),
+    [
+        (False, False, None, None, None),
+        (False, True, None, None, None),
+        (True, False, None, None, None),
+        (False, True, "o4", None, None),
+        (False, True, "o1", None, None),
+        (False, True, "absent", None, None),
+        (False, False, "known", None, None),
+        (False, False, "known_complete", None, None),
+        (False, True, None, "has", None),
+        (False, True, None, "would", None),
+        (False, True, None, "would_wrong_actual", None),
+        (False, True, None, None, "owned"),
+        (False, True, None, None, "unconfirmed_owned"),
+        (False, True, None, None, "nested"),
+        (False, True, None, None, "conflicting"),
+        (False, True, None, None, "malformed"),
+        (False, True, None, "has", "owned"),
+    ],
+)
+def test_native_observations_are_carried_once_and_never_invent_participants(
+    missing_arguments: bool,
+    manner: bool,
+    gap_selection: str | None,
+    auxiliary: str | None,
+    time_mode: str | None,
+) -> None:
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PREDICATE_ARGUMENT_OBSERVATION_STAGE,
+        PREDICATE_ARGUMENT_STAGE,
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+        predicate_argument_trace,
+    )
+
+    source = (
+        "The council postponed the vote yesterday"
+        if missing_arguments
+        else "Ramos has publicly announced regulation"
+        if auxiliary == "has"
+        else "Ramos would publicly announce regulation"
+        if auxiliary in ("would", "would_wrong_actual")
+        else "Ramos publicly saw regulation"
+        if manner
+        else "Ramos announced regulation"
+        if gap_selection in ("known", "known_complete")
+        else "Ramos saw regulation"
+    )
+    if time_mode is not None:
+        source = "In April 2026 " + source
+    mentions = () if missing_arguments else (("Ramos", "person"),)
+    runtime = _Runtime(
+        mentions=mentions,
+        trigger_output=b"event: o3 | postpone\n"
+        if missing_arguments
+        else (
+            f"event: o{5 + int(manner) + int(auxiliary is not None)} | "
+            f"{'announce' if auxiliary else 'see'}\n"
+        ).encode()
+        if time_mode is not None
+        else b"event: o4 | announce\n"
+        if auxiliary is not None
+        else b"event: o3 | see\n"
+        if manner
+        else b"event: o2 | announce\n"
+        if gap_selection in ("known", "known_complete")
+        else b"event: o2 | see\n",
+        semantic_output=(
+            (
+                b"polarity: affirmed\nmodality: prospective\nattribution: source_narrator\n"
+                if gap_selection == "known_complete"
+                else b"polarity: affirmed\nmodality: hypothetical\nattribution: source_narrator\n"
+                if auxiliary == "would"
+                else b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+            )
+            + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
+            + (
+                b"qualifier: time | at | o1-o3\n"
+                if time_mode == "owned"
+                else b"qualifier: time | at | o4\n"
+                if time_mode == "conflicting"
+                else b"qualifier: time | at | April 2026\n"
+                if time_mode == "malformed"
+                else b""
+            )
+        ),
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+        calls = 0
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            self.calls += 1
+            assert len(windows) == 1
+            (window,) = windows
+            if missing_arguments:
+                roles = (
+                    PredicateRoleInterval(label="PRED", start=2, end=3),
+                    PredicateRoleInterval(label="ARGM-TMP", start=5, end=6),
+                )
+            else:
+                offset = int(manner) + int(auxiliary is not None)
+                prefix = 3 if time_mode is not None else 0
+                roles = (
+                    *((PredicateRoleInterval(label="ARGM-TMP", start=0, end=3),) if prefix else ()),
+                    PredicateRoleInterval(label="ARG1", start=prefix, end=prefix + 1),
+                    PredicateRoleInterval(
+                        label="PRED", start=prefix + 1 + offset, end=prefix + 2 + offset
+                    ),
+                    *(
+                        (
+                            PredicateRoleInterval(
+                                label="ARG2", start=prefix + 2 + offset, end=prefix + 3 + offset
+                            ),
+                        )
+                        if gap_selection in (None, "known_complete")
+                        else ()
+                    ),
+                    *(
+                        (
+                            PredicateRoleInterval(
+                                label="ARGM-MNR",
+                                start=prefix + 1 + int(auxiliary is not None),
+                                end=prefix + 2 + int(auxiliary is not None),
+                            ),
+                        )
+                        if manner
+                        else ()
+                    ),
+                )
+            return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
+
+    metadata = auxiliary == "has" and time_mode is None
+    provider = Provider()
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        mentions,
+        runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
+        if missing_arguments
+        else _EvaluationDependencyLinguisticAnalyzer(
+            nested_time=time_mode == "nested", native_metadata=metadata
+        ),
+        predicate_argument_proposer=provider,
+    )
+    (observation,) = tuple(
+        t for t in hp4.preview.traces if t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE
+    )
+    assert provider.calls == 1
+    (selection,) = tuple(
+        t for t in hp4.preview.traces if t.stage_id == "event_head_candidate_selection"
+    )
+    assert observation.id in selection.parent_trace_ids
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    assert provider.calls == 1
+    (trace,) = tuple(t for t in result.preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
+    receipt = PredicateArgumentReceipt.model_validate_json(json.dumps(trace.output["receipt"]))
+    assert receipt.frames[0].status == "complete"
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    assertions = tuple(
+        p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
+    )
+    expected = (
+        not missing_arguments
+        and auxiliary is None
+        and time_mode in (None, "owned")
+        and gap_selection in (None, "o4", "known", "known_complete")
+    )
+    assert sum(
+        r.task_type == "hybrid_event_role_selection" for r in runtime.requests[before:]
+    ) == int(gap_selection not in (None, "known", "known_complete"))
+    assert len(assertions) == int(expected)
+    assert len(result.preview.direct_assessments) == int(expected)
+    if auxiliary is not None:
+        # Even a scripted erroneous affirmative/actual presentation must not
+        # publish an unproved modal or perfect occurrence. Exact role and
+        # parser candidates remain retained; no redundant model call.
+        assert not any(
+            r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
+            for r in runtime.requests[before:]
+        )
+        assert any(
+            reason.startswith("direct_auxiliary_actuality_held:")
+            for reason in result.preview.diagnostics
+        )
+    if time_mode is not None and auxiliary is None:
+        (request,) = [
+            r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
+        ]
+        assert b"fixed outer-event time" not in request.rendered_input
+        assert b"time | In April 2026" in request.rendered_input
+        assert b"source_occurrence_catalog:" in request.rendered_input
+        if time_mode == "owned":
+            (assessment,) = result.preview.direct_assessments
+            assert (
+                assessment.bound.time is not None and assessment.bound.time.text == "In April 2026"
+            )
+            assert assessment.bound.time_attachment_token_id == "t2"
+            assert assessment.proposition.text == source
+            claim = assertions[0].proposed_json["record"]
+            assert isinstance(claim, dict)
+            qualifiers = claim["qualifiers"]
+            assert isinstance(qualifiers, dict) and qualifiers["time"] == "In April 2026"
+        else:
+            assert not any(
+                r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
+            )
+    assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
+    assert provider.calls == 1 and not ledger.accepted_state_called
+    if metadata:
+        from kotekomi_application.hybrid_document_orchestration import (
+            HybridPolicyPin,
+            validate_native_linguistic_metadata_policy,
+        )
+        from kotekomi_application.ingestion_inspection import build_profile
+        from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+
+        pin = HybridPolicyPin(
+            kind="policy",
+            identity=NATIVE_TOKEN_METADATA_POLICY_ID,
+            sha256=hashlib.sha256(NATIVE_TOKEN_METADATA_POLICY_ID.encode()).hexdigest(),
+        )
+        validate_native_linguistic_metadata_policy((pin,), hp4.preview)
+        for invalid in ((), (pin.model_copy(update={"sha256": "a" * 64}),)):
+            with pytest.raises(ValueError, match="linguistic native metadata"):
+                validate_native_linguistic_metadata_policy(invalid, hp4.preview)
+        profile = build_profile(
+            text=source,
+            representation_id=hp4.preview.representation_id,
+            paragraph_node_id=hp4.preview.paragraph_node_id,
+            node_start_char=len("Events\n"),
+            stage_outputs={
+                "hp4_event_triggers": hp4.preview,
+                "hp6_event_semantics": result.preview,
+            },
+            bundle=ledger.bundle,
+        )
+        (pred,) = [
+            r
+            for r in profile.records
+            if r.record_type == "PredicateArgumentRoleCandidate" and r.data["role_label"] == "PRED"
+        ]
+        assert pred.data["morphology_authority"] == "parser_annotation_only"
+        native = pred.data["predicate_morphology"]
+        assert isinstance(native, list) and isinstance(native[0], dict)
+        assert native[0]["text"] == "announced" and native[0]["xpos"] == "VBN"
+        context = pred.data["auxiliary_context"]
+        assert isinstance(context, list) and isinstance(context[0], dict)
+        assert context[0]["text"] == "has" and context[0]["xpos"] == "VBZ"
+        assert context[0]["ud_features"] == "Mood=Ind|Tense=Pres|VerbForm=Fin"
+        assert not assertions
+    if time_mode == "owned" and auxiliary is None:
+        (assessment,) = result.preview.direct_assessments
+        changed = {"time_attachment_token_id": "t1"}
+        altered = assessment.model_copy(
+            update={"bound": assessment.bound.model_copy(update=changed)}
+        )
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+    if manner and expected:
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.bound.manner is not None
+        assert assessment.bound.manner.text == "publicly"
+        assert "publicly" in str(assertions[0].proposed_json)
+    if gap_selection in ("known", "known_complete"):
+        assert not any(
+            r.task_type in {"hybrid_event_role_selection", "hybrid_event_presentation"}
+            for r in runtime.requests[before:]
+        )
+    if gap_selection in ("o1", "absent"):
+        assert not any(
+            r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
+            for r in runtime.requests[before:]
+        )
+    if gap_selection == "o4":
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.literal_object_selection_trace_id is not None
+        gap_trace = next(
+            t for t in result.preview.traces if t.id == assessment.literal_object_selection_trace_id
+        )
+        task_id, model_run_id = gap_trace.execution_record_ids
+        assert task_id in result.preview.extraction_task_ids
+        assert model_run_id in result.preview.model_run_ids
+        assert model_run_id in str(assertions[0].proposed_json["hybrid_lineage"])
+        (admission,) = [
+            d
+            for d in plan.decisions
+            if d.source_grounded_event_id == assessment.source_grounded_event_id
+        ]
+        assert gap_trace.id in admission.source_trace_ids
+        assert model_run_id in admission.model_run_ids
+        from kotekomi_application.hybrid_proposed_changes import load_hybrid_proposal_plan
+
+        # Rehash the forged admission and plan, rather than relying on a corrupt hash.
+        body = plan.model_dump(mode="json")
+        decision = next(d for d in body["decisions"] if d["id"] == admission.id)
+        decision["source_trace_ids"].remove(gap_trace.id)
+        decision["model_run_ids"].remove(model_run_id)
+        decision["id"] = (
+            "pad_"
+            + hashlib.sha256(
+                "\x1f".join(
+                    (
+                        decision["source_grounded_event_id"],
+                        decision["disposition"],
+                        *decision["advisory_gap_ids"],
+                        *decision["model_run_ids"],
+                        *decision["source_trace_ids"],
+                        *decision["proposed_change_ids"],
+                    )
+                ).encode()
+            ).hexdigest()[:24]
+        )
+        del body["id"]
+
+        def canonical(value: object) -> str:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        forged_id = "hpp_" + hashlib.sha256(canonical(body).encode()).hexdigest()[:24]
+        body["id"] = forged_id
+        archive.proposal_plans[forged_id] = (canonical(body) + "\n").encode()
+        with pytest.raises(ValueError, match="pinned parent evidence"):
+            load_hybrid_proposal_plan(forged_id, ledger, archive)
+        repeated = _run_source_grounding(
+            ledger, archive, hp4, runtime, direct=True, run_id_prefix="native-repeat"
+        )
+        repeated_plan = build_hybrid_proposal_plan(repeated.preview.id, ledger, archive)
+        (repeated_assertion,) = [
+            p
+            for p in repeated_plan.proposed_changes
+            if p.proposed_json["record_type"] == "Assertion"
+        ]
+        original_lineage = assertions[0].proposed_json["hybrid_lineage"]
+        repeated_lineage = repeated_assertion.proposed_json["hybrid_lineage"]
+        assert isinstance(original_lineage, dict) and isinstance(repeated_lineage, dict)
+        assert (
+            original_lineage["specialist_semantic_proof_sha256"]
+            == repeated_lineage["specialist_semantic_proof_sha256"]
+        )
+        values = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{
+                **values,
+                "extraction_task_ids": tuple(
+                    t for t in result.preview.extraction_task_ids if t != task_id
+                ),
+                "model_run_ids": tuple(
+                    r for r in result.preview.model_run_ids if r != model_run_id
+                ),
+            }
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="retained exact selection"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+        archive.model_outputs[model_run_id] = b"target: absent\nreason: Changed.\n"
+        with pytest.raises(ValueError, match="retained exact selection"):
+            load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+    if missing_arguments:
+        assert [r.label for r in receipt.frames[0].roles] == ["PRED", "ARGM-TMP"]
+        assert receipt.frames[0].roles[-1].source_range.text == "yesterday"
+        assert len(runtime.requests) == before
+        # Even a correctly rehashed receipt cannot switch the earlier resource or input.
+        changed = receipt.model_copy(update={"model_fingerprint": "b" * 64})
+        forged_trace = predicate_argument_trace(changed, hp4.preview, source)
+        values = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{
+                **values,
+                "traces": tuple(
+                    forged_trace if t.id == trace.id else t for t in result.preview.traces
+                ),
+            }
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="earlier native observations"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+
+
+def test_native_citation_cold_replay_rejects_removed_foreign_and_partial_marker() -> None:
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+    )
+    from kotekomi_application.source_ranges import SourceRange
+    from kotekomi_domain import (
+        DocumentReference,
+        DocumentReferenceKind,
+        PdfNamedReferenceEvidence,
+        SourceCoordinateSystem,
+        SourceRegion,
+    )
+
+    source = "Ramos saw regulation [1]"
+    text = "Events\n" + source + "\nReferences\n1. Fixture bibliography witness."
+    initial = _bundle("doc_hsq6_fixture", text)
+    root, heading, paragraph = initial.nodes
+    marker_start = text.index("[1]")
+    ref_heading_start = text.index("References")
+    target_start = text.index("1. Fixture")
+    view = initial.text_views[0]
+    rid = initial.representation.id
+    marker_region = SourceRegion(
+        id="srg_citation_marker",
+        representation_id=rid,
+        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
+        page_number=1,
+        page_width=100.0,
+        page_height=100.0,
+        left=5.0,
+        top=60.0,
+        right=90.0,
+        bottom=90.0,
+        rotation_applied=0,
+    )
+    target_region = marker_region.model_copy(update={"id": "srg_citation_target", "page_number": 2})
+    paragraph = paragraph.model_copy(
+        update={
+            "end_char": paragraph.start_char + len(source),
+            "source_region_ids": (marker_region.id,),
+            "source_page_numbers": (1,),
+            "source_text_digest": hashlib.sha256(source.encode()).hexdigest(),
+        }
+    )
+    ref_heading = DocumentNode(
+        id="nod_citation_refs",
+        representation_id=rid,
+        parent_node_id=root.id,
+        node_type="heading",
+        order_index=3,
+        text_view_id=view.id,
+        start_char=ref_heading_start,
+        end_char=ref_heading_start + len("References"),
+        section_path=("References",),
+    )
+    target = DocumentNode(
+        id="nod_citation_target",
+        representation_id=rid,
+        parent_node_id=ref_heading.id,
+        node_type="list_item",
+        order_index=4,
+        text_view_id=view.id,
+        start_char=target_start,
+        end_char=len(text),
+        section_path=("References",),
+        source_region_ids=(target_region.id,),
+        source_page_numbers=(2,),
+        source_text_digest=hashlib.sha256(text[target_start:].encode()).hexdigest(),
+    )
+    citation = DocumentReference(
+        id="drf_citation_fixture",
+        representation_id=rid,
+        kind=DocumentReferenceKind.CITATION,
+        marker_node_id=paragraph.id,
+        target_node_id=target.id,
+        marker_start_char=marker_start,
+        marker_end_char=marker_start + 3,
+        marker_text="[1]",
+        pdf_native_evidence=PdfNamedReferenceEvidence(
+            source_sha256=initial.representation.input_blob_digest,
+            annotation_object="9 0 R",
+            source_page_object="3 0 R",
+            source_page_number=1,
+            native_rectangle=(10.0, 20.0, 20.0, 25.0),
+            marker_region_id=marker_region.id,
+            destination_name="/cite_note-1",
+            destination_page_object="4 0 R",
+            destination_page_number=2,
+            destination_xyz=(10.0, 50.0, 0.0),
+            target_label_start_char=target_start,
+            target_label_end_char=target_start + 2,
+            target_label_text="1.",
+        ),
+    )
+    nodes = (root, heading, paragraph, ref_heading, target)
+    regions = (marker_region, target_region)
+    rep = initial.representation.model_copy(
+        update={
+            "canonical_output_digest": canonical_representation_digest(
+                initial.representation,
+                text_views=(view,),
+                nodes=nodes,
+                edges=(),
+                source_regions=regions,
+                quality_report=initial.quality_report,
+                references=(citation,),
+            )
+        }
+    )
+    bundle = DocumentRepresentationBundle(
+        representation=rep,
+        text_views=(view,),
+        nodes=nodes,
+        source_regions=regions,
+        quality_report=initial.quality_report,
+        references=(citation,),
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            (window,) = windows
+            return (
+                PredicateArgumentOutput(
+                    token_echo=window,
+                    frames=(
+                        (
+                            PredicateRoleInterval(label="ARG1", start=0, end=1),
+                            PredicateRoleInterval(label="PRED", start=1, end=2),
+                            PredicateRoleInterval(label="ARG2", start=2, end=3),
+                        ),
+                    ),
+                ),
+            )
+
+    class CitationAnalyzer(_EvaluationDependencyLinguisticAnalyzer):
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            base = super().analyze(request)
+            *prefix, number = base.tokens
+            assert number.text == "1"
+            opening = replace(
+                number,
+                token_id="t4",
+                text="[",
+                lemma="[",
+                start=number.start - 1,
+                end=number.start,
+                part_of_speech=UniversalPartOfSpeech.PUNCTUATION,
+                dependency_relation="punct",
+            )
+            closing = replace(
+                number,
+                token_id="t6",
+                text="]",
+                lemma="]",
+                start=number.end,
+                end=number.end + 1,
+                part_of_speech=UniversalPartOfSpeech.PUNCTUATION,
+                dependency_relation="punct",
+            )
+            return replace(base, tokens=(*prefix, opening, replace(number, token_id="t5"), closing))
+
+    runtime = _Runtime(
+        mentions=(("Ramos", "person"),),
+        trigger_output=b"event: o2 | see\n",
+        semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
+    )
+    ledger, archive, hp4 = _run_to_triggers(
+        text,
+        (("Ramos", "person"),),
+        runtime,
+        linguistic_analyzer=CitationAnalyzer(),
+        predicate_argument_proposer=Provider(),
+        source_bundle=bundle,
+    )
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    (assessment,) = result.preview.direct_assessments
+    (marker,) = assessment.bound.citation_markers
+    assert marker.reference_id == citation.id and marker.source_range.text == "[1]"
+    assert assessment.proposition.text == "Ramos saw regulation"
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    (claim,) = tuple(
+        p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
+    )
+    lineage = claim.proposed_json["hybrid_lineage"]
+    assert isinstance(lineage, dict) and lineage["source_citation_reference_ids"] == [citation.id]
+    assert ledger.evidence_targets[assessment.proposition.evidence_target_id].exact_text == source
+    assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
+    for markers in (
+        (),
+        (marker.model_copy(update={"reference_id": "drf_foreign"}),),
+        (marker.model_copy(update={"reference_sha256": "f" * 64}),),
+        (
+            marker.model_copy(
+                update={
+                    "source_range": SourceRange(
+                        start=marker.source_range.start + 1,
+                        end=marker.source_range.end - 1,
+                        text="1",
+                    )
+                }
+            ),
+        ),
+    ):
+        altered = assessment.model_copy(
+            update={"bound": assessment.bound.model_copy(update={"citation_markers": markers})}
+        )
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+    assert not ledger.accepted_state_called

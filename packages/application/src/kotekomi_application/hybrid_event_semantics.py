@@ -528,15 +528,46 @@ class DirectEventAssessment(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     role_reference_decision_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    literal_object_selection_trace_id: (
+        Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None
+    ) = Field(default=None, exclude_if=lambda v: v is None)
+    specialist_binding_policy: (
+        Literal["native_literal_roles_v2", "native_literal_roles_v3", "native_literal_roles_v4"]
+        | None
+    ) = Field(default=None, exclude_if=lambda v: v is None)
+
+    @property
+    def specialist_judgment_trace_ids(self) -> tuple[str, ...]:
+        return tuple(
+            item
+            for item in (self.presentation_trace_id, self.literal_object_selection_trace_id)
+            if item is not None
+        )
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if (
+            self.bound.citation_markers
+            and self.specialist_binding_policy != "native_literal_roles_v4"
+        ):
+            raise ValueError(
+                "Citation marker evidence requires the current specialist binding policy."
+            )
+        if self.bound.predicate_auxiliaries:
+            raise ValueError(
+                "Direct Event auxiliary actuality has not been independently established."
+            )
         if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (
-            self.predicate_argument_trace_id is None and self.role_reference_decision_ids
+            self.predicate_argument_trace_id is None
+            and (self.role_reference_decision_ids or self.specialist_binding_policy is not None)
         ):
             raise ValueError(
                 "Specialist direct assessment requires its complete role and presentation evidence."
             )
+        if self.literal_object_selection_trace_id is not None and (
+            self.predicate_argument_trace_id is None or self.specialist_binding_policy is None
+        ):
+            raise ValueError("Literal object selection requires current specialist evidence.")
         _ordered_distinct("Role reference decision IDs", self.role_reference_decision_ids)
         p = self.proposition
         j = self.support_judgment

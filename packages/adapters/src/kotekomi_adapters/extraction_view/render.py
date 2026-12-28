@@ -89,7 +89,8 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 (),
             )
         )
-    for item in profile.references:
+    reference_decisions = profile.references if "hp2_references" in profile.present_stages else ()
+    for item in (*reference_decisions, *profile.source_citations):
         targets = (
             "\n".join(
                 f'"{target.text}" · node {target.node_id} · TextView {target.text_view_id} '
@@ -98,11 +99,16 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             )
             or "No resolved target"
         )
+        authored_links = "\n".join(
+            f'Authored source URL · "{link.visible_text}" · {link.uri}'
+            for target in item.targets
+            for link in target.uri_links
+        )
         entries["hp2_references"].append(
             (
                 item.source_span,
                 f"Reference · {item.kind} · {item.status}",
-                f"{item.reason}\n{targets}",
+                f"{item.reason}\n{targets}" + (f"\n{authored_links}" if authored_links else ""),
                 tuple(
                     target.local_span for target in item.targets if target.local_span is not None
                 ),
@@ -142,6 +148,37 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 (),
             )
         )
+    for record in profile.records:
+        if record.record_type != "PredicateArgumentRoleCandidate":
+            continue
+        label = (
+            f"Role candidate · {record.data['role_label']} · "
+            f"structure {record.data['frame_status']}"
+        )
+        morphology = record.data.get("predicate_morphology")
+        native_morphology = (
+            "\n".join(
+                f"{item.get('text')} · XPOS {item.get('xpos', 'unavailable')}"
+                f" · UD {item.get('ud_features', 'unavailable')}"
+                for item in morphology
+                if isinstance(item, dict)
+            )
+            if isinstance(morphology, list)
+            else ""
+        )
+        entries[record.stage].append(
+            (
+                record.spans[0],
+                label,
+                "Exact specialist role candidate; not a qualified or accepted claim."
+                + (
+                    f"\nNative parser morphology (annotation only):\n{native_morphology}"
+                    if native_morphology
+                    else ""
+                ),
+                record.spans[1:],
+            )
+        )
     for item in profile.proposal_plan:
         kinds = ", ".join(change.record_type for change in item.proposed_changes)
         details = "\n".join(
@@ -153,7 +190,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 item.trigger_span,
                 f"Proposal · {kinds or 'no changes'}",
                 f"Planned ProposedChanges; awaiting review\nEvent: {item.event_id}\n{details}",
-                (),
+                item.evidence_spans,
             )
         )
     for item in profile.standing_facts:
@@ -177,7 +214,9 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
     records = {r.key: r for r in profile.records}
     result: list[Annotation] = []
     for stage in STAGE_ORDER:
-        if stage not in profile.present_stages:
+        if stage not in profile.present_stages and not (
+            stage == "hp2_references" and profile.source_citations
+        ):
             continue
         for index, (span, label, details, related) in enumerate(entries[stage]):
             for anchor in (span, *related):
@@ -347,6 +386,9 @@ def annotated_rows(
     evidence_stages: Collection[str] = (),
 ) -> tuple[AnnotatedRow, ...]:
     visible = [item for item in profile_annotations(profile) if item.stage in visible_stages]
+    source_link_keys = {
+        record.key for record in profile.records if record.record_type == "DocumentReference"
+    }
     selected = next((item for item in visible if item.key == selected_key), None)
     result: list[AnnotatedRow] = []
     for line in source_lines(profile.text, width):
@@ -359,7 +401,7 @@ def annotated_rows(
         links = [
             (extent, item.key)
             for item in visible
-            if item.stage in evidence_stages
+            if (item.stage in evidence_stages or item.key in source_link_keys)
             and (extent := _source_style_range(line, item.span)) is not None
         ]
         # Keep overlapping evidence individually selectable through its annotation labels.
@@ -412,12 +454,21 @@ def render_annotated_paragraph(
     reveal_stages: Collection[str] | None = None,
     *,
     width: int = 100,
+    show_available_source_citations: bool = False,
 ) -> str:
     revealed = set(INSPECTION_LAYERS) if reveal_stages is None else set(reveal_stages)
     lines = ["stages: " + " ".join(stage for stage in STAGE_ORDER if stage in revealed), ""]
-    lines.extend(row.text.plain for row in annotated_rows(profile, revealed, width, color=False))
+    visible = set(revealed)
+    if (
+        show_available_source_citations
+        and profile.source_citations
+        and "hp2_references" not in profile.present_stages
+    ):
+        # Source links already exist; showing them does not mark HP-2 as run.
+        visible.add("hp2_references")
+    lines.extend(row.text.plain for row in annotated_rows(profile, visible, width, color=False))
     for item in profile_annotations(profile):
-        if item.stage in revealed:
+        if item.stage in visible:
             lines.extend(
                 (
                     "",
@@ -431,4 +482,6 @@ def render_annotated_paragraph(
 def render_live_block(
     profile: ParagraphAnnotationProfile, completed_stages: Collection[str]
 ) -> str:
-    return render_annotated_paragraph(profile, {*completed_stages, COMPOSITION_LAYER})
+    return render_annotated_paragraph(
+        profile, {*completed_stages, COMPOSITION_LAYER}, show_available_source_citations=True
+    )

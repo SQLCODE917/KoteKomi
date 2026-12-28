@@ -49,6 +49,8 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
+from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
@@ -70,7 +72,14 @@ from kotekomi_application.ingestion_runs import (
     IngestionRunRepository,
     complete_ingestion_run_as_captured,
 )
+from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_DISCOVERY_PIN,
+    PREDICATE_ARGUMENT_RESOURCE_PIN,
+    validate_predicate_argument_policy,
+)
+from kotekomi_application.semantic_proposition import NATIVE_LITERAL_ROLE_POLICIES
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -614,6 +623,25 @@ def read_validated_hybrid_paragraph_receipt(
     return validated, hashlib.sha256(payload).hexdigest()
 
 
+def validate_native_linguistic_metadata_policy(
+    pins: tuple[HybridPolicyPin, ...], hp4: HybridEventTriggerPreview
+) -> None:
+    pin = tuple(x for x in pins if x.identity == NATIVE_TOKEN_METADATA_POLICY_ID)
+    if pin and tuple((x.kind, x.sha256) for x in pin) != (
+        ("policy", hashlib.sha256(NATIVE_TOKEN_METADATA_POLICY_ID.encode()).hexdigest()),
+    ):
+        raise ValueError("Paragraph Receipt linguistic native metadata policy is invalid.")
+    expected = NATIVE_TOKEN_METADATA_POLICY_ID if pin else None
+    if any(
+        t.configuration.get("token_metadata_policy") != expected
+        for t in hp4.traces
+        if t.stage_id == "linguistic_analysis"
+    ):
+        raise ValueError(
+            "Paragraph Receipt linguistic native metadata differs from HP4 trace policy."
+        )
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -674,6 +702,53 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
+    hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if isinstance(hp4, HybridEventTriggerPreview):
+        validate_native_linguistic_metadata_policy(manifest.pins, hp4)
+    if isinstance(hp4, HybridEventTriggerPreview) and isinstance(hp6, HybridEventSemanticsPreview):
+        fingerprint = next(
+            (
+                pin.sha256
+                for pin in manifest.pins
+                if pin.kind == "model_resource" and pin.identity == PREDICATE_ARGUMENT_RESOURCE_PIN
+            ),
+            None,
+        )
+        discovery = next(
+            (pin for pin in manifest.pins if pin.identity == PREDICATE_ARGUMENT_DISCOVERY_PIN), None
+        )
+        if discovery is not None and (
+            discovery.kind != "policy"
+            or discovery.sha256
+            != hashlib.sha256(PREDICATE_ARGUMENT_DISCOVERY_PIN.encode()).hexdigest()
+            or fingerprint is None
+        ):
+            raise ValueError("Paragraph Receipt native predicate discovery policy is invalid.")
+        validate_predicate_argument_policy(
+            hp4, hp6.traces, fingerprint, native_discovery=discovery is not None
+        )
+        bindings = tuple(
+            pin for pin in manifest.pins if pin.identity.startswith("native_literal_roles_")
+        )
+        if len(bindings) > 1:
+            raise ValueError("Paragraph Receipt has conflicting native literal role policies.")
+        binding = bindings[0] if bindings else None
+        if binding is not None and (
+            binding.identity not in NATIVE_LITERAL_ROLE_POLICIES
+            or binding.kind != "policy"
+            or binding.sha256 != hashlib.sha256(binding.identity.encode()).hexdigest()
+            or discovery is None
+        ):
+            raise ValueError("Paragraph Receipt native literal role policy is invalid.")
+        if any(
+            item.specialist_binding_policy != (binding.identity if binding is not None else None)
+            for item in hp6.direct_assessments
+            if item.predicate_argument_trace_id is not None
+        ):
+            raise ValueError(
+                "Paragraph Receipt literal binding policy differs from its specialist assessment."
+            )
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
     replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):
