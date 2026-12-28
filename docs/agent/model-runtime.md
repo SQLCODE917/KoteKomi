@@ -134,6 +134,11 @@ organization (only when the named organization is source-explicit), through the
 existing standing-fact qualification and NLI. Held and pending use the same role
 evidence and existing source-review view; no candidate becomes an accepted edge.
 Candidate geometry does not establish semantic roles or constitute qualified Assertions.
+An existing unconditional source-only Event route carries its exact candidate/token
+proof and does not allocate a model task or run. HP-9 retains prior human review
+only when the exact EventMention, full evidence and meaning, and independently
+deterministic prior route are verified. Execution IDs alone are not semantic
+identity; changed scope or model-owned decisions remain distinct.
 A missing or malformed configured worker reports
 an automatic-extraction failure rather than silently reusing a specialist-off
 Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.

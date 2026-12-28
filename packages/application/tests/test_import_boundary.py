@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 
 FORBIDDEN_IMPORT_TOKENS = (
@@ -16,3 +17,65 @@ def test_application_layer_imports_no_adapter_or_sqlite_packages() -> None:
         for token in FORBIDDEN_IMPORT_TOKENS:
             assert f"import {token}" not in text
             assert f"from {token}" not in text
+
+
+def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> None:
+    """Trace the actual ingest command to the sole deterministic Event decision."""
+    packages = Path(__file__).resolve().parents[2]
+    roots = (
+        packages / "application" / "src" / "kotekomi_application",
+        packages / "pipelines" / "src" / "kotekomi_pipelines",
+    )
+    declarations: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for root in roots:
+        for path in root.rglob("*.py"):
+            for node in ast.parse(path.read_text()).body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    declarations.setdefault(node.name, []).append(node)
+
+    def owner(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+        matches = declarations.get(name, [])
+        assert len(matches) == 1, f"{name} must have exactly one discoverable definition."
+        return matches[0]
+
+    def calls(caller: str, callee: str) -> None:
+        assert any(
+            isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id == callee
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == callee
+            )
+            for node in ast.walk(owner(caller))
+        ), f"Follow {caller} to its actual {callee} call."
+
+    path = (
+        "run_ingestion_workflow",
+        "run_user_ingestion",
+        "run_hybrid_document_ingestion",
+        "_run_paragraph",
+        "run_hybrid_event_trigger_preview",
+        "_deterministic_event_trigger_decision",
+        "deterministic_event_route_evidence",
+        "deterministic_event_trigger_reason",
+    )
+    for caller, callee in zip(path[:-1], path[1:], strict=True):
+        calls(caller, callee)
+    owner(path[-1])
+    calls("_replay_deterministic_event_routes", "deterministic_event_route_evidence")
+    calls("_source_route_review_proof", "deterministic_event_route_evidence")
+    # The old model branches may coordinate residual judgments, but must
+    # not independently decide the source-only route.
+    deterministic_reasons = {
+        "gerundive_compound_occurrence",
+        "non_gerundive_compound_modifier",
+        "support_verb_nominal_head",
+        "bare_have_proform_or_state",
+    }
+    for route in ("_route_noun_candidate", "_route_verb_candidate"):
+        assert not deterministic_reasons.intersection(
+            node.value
+            for node in ast.walk(owner(route))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ), f"{route} must defer source-only decisions to their grepable owner."
