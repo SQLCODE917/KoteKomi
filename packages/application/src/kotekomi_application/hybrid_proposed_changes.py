@@ -422,7 +422,7 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
         additional: tuple[PlannedProposedChange, ...] = ()
         direct = direct_by_event.get(source_event.id)
         source_trace_ids = (trigger.trace_id,)
-        model_run_ids = (trigger.model_run_id,)
+        model_run_ids = trigger.model_run_ids
         if direct is not None:
             assertion_change = _direct_event_assertion_change(
                 lineage=lineage,
@@ -458,7 +458,7 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                     if t.id in direct.specialist_judgment_trace_ids
                 }
                 model_run_ids = tuple(
-                    sorted({trigger.model_run_id, direct.model_run_id, *specialist_runs})
+                    sorted({*trigger.model_run_ids, direct.model_run_id, *specialist_runs})
                 )
         proposal_ids = tuple(
             sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
@@ -1003,13 +1003,15 @@ def _build_source_grounded_event_change(
             "record_type": "Event",
             "stable_label": event.id,
             "record": cast(dict[str, JsonValue], event_record),
-            "evidence": _evidence_json(support),
+            "evidence": pinned_text_evidence_selector(support),
             "event_mention_evidence": {
-                "head": _evidence_json(evidence[source_event.mention.head_evidence_target_id]),
-                "expression": _evidence_json(
+                "head": pinned_text_evidence_selector(
+                    evidence[source_event.mention.head_evidence_target_id]
+                ),
+                "expression": pinned_text_evidence_selector(
                     evidence[source_event.mention.expression_evidence_target_id]
                 ),
-                "support": _evidence_json(support),
+                "support": pinned_text_evidence_selector(support),
             },
             "hybrid_lineage": {
                 "hp1_preview_id": lineage.mentions.id,
@@ -1026,7 +1028,7 @@ def _build_source_grounded_event_change(
                     if source_event.scope_prerequisite is not None
                     else {}
                 ),
-                "model_run_ids": [trigger.model_run_id],
+                "model_run_ids": list(trigger.model_run_ids),
                 "source_trace_ids": [trigger.trace_id],
             },
         },
@@ -1453,7 +1455,7 @@ def _planned_change(
     )
 
 
-def _evidence_json(target: EvidenceTarget) -> dict[str, JsonValue]:
+def pinned_text_evidence_selector(target: EvidenceTarget) -> dict[str, JsonValue]:
     return {
         "source_id": target.source_id,
         "document_id": target.document_id,

@@ -116,7 +116,6 @@ from kotekomi_application.hybrid_event_trigger_preview import (
     EVENT_HEAD_JUDGMENT_SCHEMA_ID,
     EVENT_SINGLE_TARGET_CONTEXT_VERSION,
     EVENT_VERB_ROLE_SCHEMA_ID,
-    TRIGGER_RECONCILIATION_POLICY_ID,
     HybridEventTriggerCommand,
     HybridEventTriggerPrompts,
     HybridEventTriggerResult,
@@ -124,6 +123,7 @@ from kotekomi_application.hybrid_event_trigger_preview import (
 )
 from kotekomi_application.hybrid_event_triggers import (
     HYBRID_EVENT_TRIGGER_POLICY_ID,
+    TRIGGER_RECONCILIATION_POLICY_ID,
 )
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
