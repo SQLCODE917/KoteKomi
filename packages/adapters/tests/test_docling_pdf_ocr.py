@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import subprocess
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ from kotekomi_application import (
     BuildIdentity,
     CaptureRequest,
     PdfIngestInput,
+    PdfIngestOutcome,
     PdfParseInput,
     SourceIdentityHint,
     StableSourceIdentityPolicy,
@@ -31,6 +33,7 @@ from kotekomi_domain import (
     Document,
     DocumentVersionKind,
     PdfExtractionPath,
+    PdfPageAccountingBundle,
     PdfPageQualityStatus,
     PdfTransformationType,
     SourceType,
@@ -318,3 +321,91 @@ def test_unrecoverable_type3_font_fallback_is_explicitly_blocked() -> None:
     assert tuple(payload.activity_type for payload in result.transformation_payloads) == (
         PdfTransformationType.RENDER,
     )
+
+
+def test_duplicate_pdf_scan_pages_keep_occurrences_and_share_render_blob(
+    tmp_path: Path,
+) -> None:
+    if run_pdf_test_in_subprocess(
+        __file__, test_duplicate_pdf_scan_pages_keep_occurrences_and_share_render_blob
+    ):
+        return
+    source = tmp_path / "duplicate-pages.pdf"
+    subprocess.run(
+        ["qpdf", "--empty", "--pages", str(MIXED_PATH), "2,2", "--", str(source)],
+        check=True,
+        capture_output=True,
+    )
+    raw = source.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    request = replace(
+        _capture_request(),
+        payload=raw,
+        storage_locator=f"sources/raw/blb_{digest}.bin",
+    )
+    ledger_path = tmp_path / "ledger.db"
+    archive = LocalArchiveStore(tmp_path / "archive")
+    archive.initialize()
+    SQLiteLedgerInitializer(ledger_path).initialize()
+    identity_policy = StableSourceIdentityPolicy()
+    identity = capture_identity(request, identity_policy)
+    archive.put_if_absent_or_identical(identity.raw_blob_id, raw, digest)
+    with sqlite_ledger_transaction(ledger_path) as ledger:
+        capture = capture_source(request, ledger, identity_policy)
+    command = PdfIngestInput(
+        document_id=capture.document.id,
+        raw_bytes=raw,
+        policy_id="selective_mixed_pdf_v1",
+        ingested_at=NOW,
+        raw_blob_id=capture.raw_blob.id,
+        build_identity=BUILD_IDENTITY,
+    )
+    parser = DoclingPdfParser(DoclingPdfParserConfig())
+    outcomes: list[PdfIngestOutcome] = []
+    accountings: list[PdfPageAccountingBundle] = []
+    for minute in (0, 1):
+        with sqlite_ledger_transaction(ledger_path) as ledger:
+            outcome = ingest_pdf(
+                replace(command, ingested_at=NOW + timedelta(minutes=minute)),
+                ledger,
+                parser,
+                Uuid4ProcessingAttemptIdFactory(),
+                transformation_archive=archive,
+            )
+            accounting = ledger.get_pdf_page_accounting_bundle(outcome.preflight_report_id)
+            assert accounting is not None and outcome.representation_id is not None
+            outcomes.append(outcome)
+            accountings.append(accounting)
+    first, retry = accountings
+    assert outcomes[0].representation_id == outcomes[1].representation_id
+    assert first.preflight_report.id != retry.preflight_report.id
+    assert_equivalent_pdf_page_accounting(first, retry)
+    renders = tuple(
+        a for a in first.transformation_artifacts if a.activity_type is PdfTransformationType.RENDER
+    )
+    ocrs = tuple(
+        a for a in first.transformation_artifacts if a.activity_type is PdfTransformationType.OCR
+    )
+    assert len(renders) == len(ocrs) == 2 and len(first.transformation_blobs) == 3
+    assert renders[0].id != renders[1].id and renders[0].output_blob_id == renders[1].output_blob_id
+    assert tuple(a.page_scope for a in renders) == ((1,), (2,))
+    blobs_by_id = {blob.id: blob for blob in first.transformation_blobs}
+    for artifact in ocrs:
+        # Unique output identities remain exactly in their original historical form.
+        identity_input = (
+            f"{first.preflight_report.id}:ocr:{blobs_by_id[artifact.output_blob_id].digest}"
+        )
+        assert artifact.id == "pta_" + hashlib.sha256(identity_input.encode()).hexdigest()[:24]
+    for page, render, ocr, status in zip(
+        (1, 2), renders, ocrs, first.page_extraction_statuses, strict=True
+    ):
+        assert ocr.page_scope == (page,) and ocr.input_blob_id == render.output_blob_id
+        assert status.transformation_artifact_ids == (render.id, ocr.id)
+        assert json.loads(archive.read_pdf_transformation_blob(ocr.output_blob_id))["page"] == page
+    for blob in first.transformation_blobs:
+        assert (
+            hashlib.sha256(archive.read_pdf_transformation_blob(blob.id)).hexdigest() == blob.digest
+        )
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        assert ledger.get_pdf_page_accounting_bundle(first.preflight_report.id) == first
+        assert ledger.get_pdf_page_accounting_bundle(retry.preflight_report.id) == retry

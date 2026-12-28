@@ -90,6 +90,7 @@ from kotekomi_domain import (
     SourceLineageRelation,
     SourceRegion,
     TextView,
+    pdf_transformation_output_blob_ids,
 )
 from pydantic import BaseModel
 
@@ -1514,12 +1515,11 @@ class SQLiteLedgerRepository:
         if report is None:
             return None
         transformations = self.list_pdf_transformation_artifacts_for_report(report.id)
+        output_blob_ids = pdf_transformation_output_blob_ids(transformations)
         transformation_blobs = tuple(
-            blob
-            for artifact in transformations
-            if (blob := self.get_raw_blob(artifact.output_blob_id)) is not None
+            blob for blob_id in output_blob_ids if (blob := self.get_raw_blob(blob_id)) is not None
         )
-        if len(transformation_blobs) != len(transformations):
+        if len(transformation_blobs) != len(output_blob_ids):
             raise RuntimeError("PDF transformation artifact output RawBlob is missing.")
         return PdfPageAccountingBundle(
             preflight_report=report,
@@ -1641,11 +1641,7 @@ class SQLiteLedgerRepository:
         for page in validated.page_inventory:
             self._save(PDF_PAGE_INVENTORY_SPEC, page)
         committed_blobs: list[RawBlob] = []
-        for artifact, blob in zip(
-            validated.transformation_artifacts,
-            validated.transformation_blobs,
-            strict=True,
-        ):
+        for blob in validated.transformation_blobs:
             # The report insert already acquired the SQLite writer. Preserve the
             # first publication time and compare all other fields in the immutable save.
             existing_blob = self.get_raw_blob(blob.id)
@@ -1653,6 +1649,7 @@ class SQLiteLedgerRepository:
                 blob = blob.model_copy(update={"created_at": existing_blob.created_at})
             self.save_raw_blob(blob)
             committed_blobs.append(blob)
+        for artifact in validated.transformation_artifacts:
             self._save(PDF_TRANSFORMATION_ARTIFACT_SPEC, artifact)
         for status in validated.page_extraction_statuses:
             self._save(PDF_PAGE_EXTRACTION_STATUS_SPEC, status)

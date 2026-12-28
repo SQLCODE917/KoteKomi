@@ -76,6 +76,17 @@ It would also make retrieval and `ContextManifest` output differ from the primar
 
 The rejection gate keeps the defect visible and keeps one producer responsible for authoritative text.
 
+## Transformation occurrences and content
+
+A PDF transformation occurrence retains its exact page scope and input blob.
+Different pages may produce identical raster bytes; those pages still have
+distinct transformation IDs and their own OCR lineage. The content-addressed
+Archive and Ledger retain the shared RawBlob once in first-use order.
+A page-derived input must have been produced by an earlier occurrence for
+that page, even when another page has identical bytes. Document-level source
+or repair inputs remain valid for their covered pages.
+Historical unique-output transformation IDs remain unchanged.
+
 ## Native source references
 
 QPDF retains the PDF-authored link object and its destination.

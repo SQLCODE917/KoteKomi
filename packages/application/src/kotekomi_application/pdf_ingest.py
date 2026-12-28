@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -937,17 +938,23 @@ def _build_pdf_page_accounting(
         raw_blob.digest: raw_blob.id,
         **{blob.digest: blob.id for blob in transformation_blobs},
     }
+    # The original allocator remains exact for historical unique outputs.
+    # Colliding output content has separate page/input occurrences.
+    payloads = tuple(
+        (payload, payload.output_digest) for payload in parse_result.transformation_payloads
+    )
+    output_occurrences = Counter((payload.activity_type, digest) for payload, digest in payloads)
     transformation_artifacts = tuple(
         PdfTransformationArtifact(
-            id=_derived_pdf_record_id(
-                "pta",
+            id=_pdf_transformation_occurrence_id(
                 report_id,
-                payload.activity_type.value,
-                payload.output_digest,
+                payload,
+                digest,
+                shared_output=output_occurrences[(payload.activity_type, digest)] > 1,
             ),
             preflight_report_id=report_id,
             input_blob_id=blob_id_by_digest[payload.input_digest],
-            output_blob_id=blob.id,
+            output_blob_id=blob_id_by_digest[digest],
             activity_type=payload.activity_type,
             tool_name=payload.tool_name,
             tool_version=payload.tool_version,
@@ -959,11 +966,7 @@ def _build_pdf_page_accounting(
             language_set=payload.language_set,
             confidence=payload.confidence,
         )
-        for payload, blob in zip(
-            parse_result.transformation_payloads,
-            transformation_blobs,
-            strict=True,
-        )
+        for payload, digest in payloads
     )
     report = PdfPreflightReport(
         id=report_id,
@@ -1148,28 +1151,45 @@ def _archive_pdf_transformation_payloads(
     if archive is None:
         return ()
     available_input_digests = {raw_blob.digest}
-    blobs: list[RawBlob] = []
+    blobs: dict[str, RawBlob] = {}
     for payload in payloads:
         if payload.input_digest not in available_input_digests:
             raise ValueError("PDF transformation input digest is not archived by this task.")
         output_digest = payload.output_digest
         blob_id = f"blb_{output_digest}"
-        archive.put_pdf_transformation_blob(blob_id, payload.output_payload, output_digest)
-        if archive.read_pdf_transformation_blob(blob_id) != payload.output_payload:
-            raise ValueError("Archived PDF transformation bytes disagree with parser output.")
-        blobs.append(
-            RawBlob(
-                id=blob_id,
-                hash_algorithm="sha256",
-                digest=output_digest,
-                byte_length=len(payload.output_payload),
-                media_type=payload.output_media_type,
-                storage_locator=f"transformations/{blob_id}.bin",
-                created_at=created_at,
-            )
+        blob = RawBlob(
+            id=blob_id,
+            hash_algorithm="sha256",
+            digest=output_digest,
+            byte_length=len(payload.output_payload),
+            media_type=payload.output_media_type,
+            storage_locator=f"transformations/{blob_id}.bin",
+            created_at=created_at,
         )
+        previous = blobs.get(blob_id)
+        if previous is not None:
+            if previous != blob:
+                raise ValueError("PDF transformation content has inconsistent RawBlob metadata.")
+        else:
+            archive.put_pdf_transformation_blob(blob_id, payload.output_payload, output_digest)
+            if archive.read_pdf_transformation_blob(blob_id) != payload.output_payload:
+                raise ValueError("Archived PDF transformation bytes disagree with parser output.")
+            blobs[blob_id] = blob
         available_input_digests.add(output_digest)
-    return tuple(blobs)
+    return tuple(blobs.values())
+
+
+def _pdf_transformation_occurrence_id(
+    report_id: str,
+    payload: PdfTransformationPayload,
+    output_digest: str,
+    *,
+    shared_output: bool,
+) -> str:
+    parts = (report_id, payload.activity_type.value, output_digest)
+    if shared_output:
+        parts += (payload.input_digest, ",".join(str(page) for page in payload.page_scope))
+    return _derived_pdf_record_id("pta", *parts)
 
 
 def _derived_pdf_record_id(prefix: str, *parts: str) -> str:
