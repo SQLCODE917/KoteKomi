@@ -308,6 +308,7 @@ def closed_fixture(
     *, coverage_order: tuple[int, ...] | None = None
 ) -> tuple[ScopedLedger, ScopedArchive]:
     ledger, archive = ScopedLedger(), ScopedArchive()
+    base = _complete_ledger("a" * 64)
     plan = _plan(_policy_input(), ledger, archive)
     from kotekomi_application.hybrid_mention_interpretation import (
         canonical_hybrid_extraction_preview_bytes,
@@ -351,8 +352,19 @@ def closed_fixture(
                 for s in HYBRID_STAGE_ORDER[1:]
             ),
         )
-        archive.receipts[receipt.id] = canonical_hybrid_paragraph_receipt_bytes(receipt)
+        receipt_bytes = canonical_hybrid_paragraph_receipt_bytes(receipt)
+        archive.receipts[receipt.id] = receipt_bytes
+        ledger.checkpoints.append(
+            IngestionParagraphCheckpoint(
+                base.runs[0].id,
+                work.ordinal,
+                work.paragraph_node_id,
+                receipt.id,
+                hashlib.sha256(receipt_bytes).hexdigest(),
+            )
+        )
     report = build_hybrid_document_coverage_report(
+        ingestion_run_id=base.runs[0].id,
         manifest=plan.manifest,
         ledger=cast(HybridDocumentLedger, ledger),
         archive=cast(HybridDocumentArchive, archive),
@@ -368,7 +380,6 @@ def closed_fixture(
             ),
         )
         archive.reports[report.id] = canonical_hybrid_document_coverage_report_bytes(report)
-    base = _complete_ledger("a" * 64)
     assert base.analysis and base.change_set
     ledger.analysis = AnalysisRun.model_validate_json(
         base.analysis.model_copy(
@@ -439,7 +450,7 @@ def test_run_lookup_preserves_a_retained_subset_of_the_policy_scope() -> None:
     report_id = paragraph.context.coverage_report_id
     assert report_id is not None
 
-    with pytest.raises(ValueError, match="no longer matches its Paragraph Receipts"):
+    with pytest.raises(ValueError, match="missing paragraph 1"):
         load_hybrid_document_coverage_report(
             report_id, cast(HybridDocumentLedger, ledger), cast(HybridDocumentArchive, archive)
         )
@@ -523,13 +534,14 @@ def test_coverage_binds_digest_to_the_receipt_it_validated(monkeypatch: pytest.M
     monkeypatch.setattr(archive, "read_hybrid_paragraph_receipt", swap_after_read)
     assert (
         build_hybrid_document_coverage_report(
+            ingestion_run_id=ledger.run.id,
             manifest=manifest,
             ledger=cast(HybridDocumentLedger, ledger),
             archive=cast(HybridDocumentArchive, archive),
         )
         == report
     )
-    with pytest.raises(ValueError, match="stage digest does not match Archive bytes"):
+    with pytest.raises(ValueError, match="no longer matches its Paragraph Receipts"):
         load_hybrid_document_coverage_report(
             report.id, cast(HybridDocumentLedger, ledger), cast(HybridDocumentArchive, archive)
         )

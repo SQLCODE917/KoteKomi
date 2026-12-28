@@ -1608,6 +1608,196 @@ def test_user_ingest_persists_a_completed_model_run_after_clock_rollback(
     assert raw_path.read_bytes() == response.raw_output
 
 
+def test_user_ingestion_selects_contextual_receipts_without_changing_static_work(
+    saved_pdf_checkpoint: SavedPdfCheckpoint,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridDocumentClosureInput,
+        HybridDocumentCoverageReport,
+        HybridParagraphContextPacket,
+        HybridParagraphWork,
+        close_hybrid_document_ingestion,
+        load_hybrid_document_coverage_report,
+        load_hybrid_pipeline_policy_manifest,
+        read_validated_hybrid_paragraph_receipt,
+    )
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+
+    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    receipt_dir = state / "archive/extraction/paragraph-receipts"
+    original_bytes = {file.name: file.read_bytes() for file in receipt_dir.glob("*.json")}
+    (coverage_file,) = (state / "archive/extraction/document-coverage").glob("*.json")
+    legacy_report = hybrid_document_coverage_report_from_bytes(coverage_file.read_bytes())
+    old = legacy_report.records[0]
+    baseline_receipt = hybrid_paragraph_receipt_from_bytes(original_bytes[f"{old.receipt_id}.json"])
+    with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
+        before_runs = len(ledger.list_model_runs())
+    completed: list[tuple[HybridParagraphProgress, HybridDocumentCoverageReport, int]] = []
+
+    for semantic_tag in ("packet-a", "packet-b", "packet-a", None):
+        progress: list[HybridParagraphProgress] = []
+
+        def select(
+            work: HybridParagraphWork, semantic_tag: str | None = semantic_tag
+        ) -> HybridParagraphContextPacket | None:
+            if semantic_tag is None or work.ordinal:
+                return None
+            return HybridParagraphContextPacket(
+                work_input_fingerprint=work.input_fingerprint,
+                semantic_packet_sha256=hashlib.sha256(semantic_tag.encode()).hexdigest(),
+            )
+
+        err = StringIO()
+        assert (
+            ingest_user_file(
+                config_path=config,
+                source_file_path=PDF_FIXTURE_PATH,
+                source_url=PDF_SOURCE_URL,
+                paragraph_context_packet=select,
+                paragraph_progress=progress.append,
+                stdout=StringIO(),
+                stderr=err,
+            )
+            == 0
+        ), err.getvalue()
+        first = progress[0]
+        assert first.receipt.input_fingerprint == baseline_receipt.input_fingerprint
+        assert first.receipt.policy_manifest_id == baseline_receipt.policy_manifest_id
+        if semantic_tag is not None:
+            assert first.receipt.id != baseline_receipt.id
+        with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
+            run = ledger.get_ingestion_run(first.checkpoint.ingestion_run_id)
+            assert run is not None and run.ingestion_change_set_id and run.analysis_run_id
+            change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+            assert change_set is not None
+            records = tuple(ledger.list_ingestion_paragraph_checkpoints(run.id))
+            report_file = next(
+                path
+                for path in (state / "archive/extraction/document-coverage").glob("*.json")
+                if hashlib.sha256(path.read_bytes()).hexdigest()
+                == change_set.coverage_report_digest
+            )
+            report = load_hybrid_document_coverage_report(report_file.stem, ledger, archive)
+            assert tuple((r.receipt_id, r.receipt_sha256) for r in report.records) == tuple(
+                (c.receipt_id, c.receipt_sha256) for c in records
+            )
+            planned = ledger.list_planned_items_for_analysis_run(run.analysis_run_id)
+            assert (
+                next(
+                    x for x in planned if x.analysis_unit_id == first.receipt.analysis_unit_id
+                ).input_fingerprint
+                == first.receipt.execution_fingerprint
+            )
+            completed.append((first, report, len(ledger.list_model_runs())))
+    a, b, a_again, legacy = completed
+    assert a[0].receipt.id != b[0].receipt.id
+    assert a[0].receipt.id == a_again[0].receipt.id
+    assert legacy[0].receipt == baseline_receipt
+    assert not a[0].receipt_reused and not b[0].receipt_reused
+    assert a_again[0].receipt_reused and legacy[0].receipt_reused
+    assert a[1] == a_again[1] and a[1] != b[1] and legacy[1] == legacy_report
+    assert before_runs < a[2] < b[2] == a_again[2] == legacy[2]
+    assert {name: (receipt_dir / name).read_bytes() for name in original_bytes} == original_bytes
+    assert "context_packet" not in json.loads(original_bytes[f"{old.receipt_id}.json"])
+    assert a[0].receipt.schema_version == "hybrid_paragraph_receipt_v2"
+    assert b[0].receipt.schema_version == "hybrid_paragraph_receipt_v2"
+    assert baseline_receipt.schema_version == "hybrid_paragraph_receipt_v1"
+    assert a[0].receipt.context_packet is not None
+    assert b[0].receipt.context_packet is not None
+    manifest = load_hybrid_pipeline_policy_manifest(baseline_receipt.policy_manifest_id, archive)
+    work = manifest.work_items[0]
+
+    with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
+        wrong_packet = a[0].receipt.context_packet.model_copy(
+            update={"work_input_fingerprint": "0" * 64}
+        )
+        with pytest.raises(ValueError, match="outside its static Work"):
+            read_validated_hybrid_paragraph_receipt(
+                manifest=manifest,
+                work=work,
+                ledger=ledger,
+                archive=archive,
+                context_packet=wrong_packet,
+            )
+        for malformed in (
+            a[0].receipt.context_packet.model_copy(update={"schema_version": "unknown"}),
+            a[0].receipt.context_packet.model_copy(update={"semantic_packet_sha256": "bad"}),
+        ):
+            with pytest.raises(ValueError):
+                read_validated_hybrid_paragraph_receipt(
+                    manifest=manifest,
+                    work=work,
+                    ledger=ledger,
+                    archive=archive,
+                    context_packet=malformed,
+                )
+
+        # A selected receipt with a lost stage is corrupt, not a variant miss.
+        def missing_stage(_preview_id: str) -> bytes:
+            raise FileNotFoundError("missing selected fixture stage")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(archive, "read_hybrid_extraction_preview", missing_stage)
+            with pytest.raises(FileNotFoundError, match="missing selected fixture stage"):
+                read_validated_hybrid_paragraph_receipt(
+                    manifest=manifest,
+                    work=work,
+                    ledger=ledger,
+                    archive=archive,
+                    context_packet=a[0].receipt.context_packet,
+                )
+
+        # A correctly encoded foreign variant at the selected path must not
+        # satisfy either a cache hit or the immutable coverage binding.
+        read = archive.read_hybrid_paragraph_receipt
+
+        def substitute(receipt_id: str) -> bytes:
+            return read(b[0].receipt.id if receipt_id == a[0].receipt.id else receipt_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(archive, "read_hybrid_paragraph_receipt", substitute)
+            with pytest.raises(ValueError, match="selected Archive path"):
+                read_validated_hybrid_paragraph_receipt(
+                    manifest=manifest,
+                    work=work,
+                    ledger=ledger,
+                    archive=archive,
+                    context_packet=a[0].receipt.context_packet,
+                )
+            with pytest.raises(ValueError, match="no longer matches its Paragraph Receipts"):
+                load_hybrid_document_coverage_report(a[1].id, ledger, archive)
+        # Even a fully valid existing report from the same static work cannot
+        # substitute the actual receipts selected and committed by another Run.
+        run_b = ledger.get_ingestion_run(b[0].checkpoint.ingestion_run_id)
+        assert run_b is not None and run_b.source_id and run_b.document_id
+        assert run_b.representation_id and run_b.provenance_activity_id
+        assert run_b.normalized_source_url and run_b.completed_at
+        with pytest.raises(ValueError, match="differs from its Run's committed receipts"):
+            close_hybrid_document_ingestion(
+                HybridDocumentClosureInput(
+                    ingestion_run_id=run_b.id,
+                    source_id=run_b.source_id,
+                    document_id=run_b.document_id,
+                    representation_id=run_b.representation_id,
+                    capture_provenance_activity_id=run_b.provenance_activity_id,
+                    normalized_source_url=run_b.normalized_source_url,
+                    report_id=a[1].id,
+                    analysis_origin=IngestionChangeSetOrigin.REUSED,
+                    closed_at=run_b.completed_at,
+                ),
+                ledger=ledger,
+                archive=archive,
+            )
+        assert ledger.get_ingestion_run(run_b.id) == run_b
+        assert load_hybrid_document_coverage_report(a[1].id, ledger, archive) == a[1]
+        assert load_hybrid_document_coverage_report(b[1].id, ledger, archive) == b[1]
+        assert not ledger.list_assertions()
+
+
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,

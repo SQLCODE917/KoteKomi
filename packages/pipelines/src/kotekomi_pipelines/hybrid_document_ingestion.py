@@ -63,8 +63,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridDocumentClosureInput,
     HybridDocumentClosureResult,
     HybridDocumentPlan,
+    HybridParagraphContextPacket,
     HybridParagraphReceipt,
     HybridParagraphStageRecord,
+    HybridParagraphWork,
     HybridPolicyManifestInput,
     HybridPolicyPin,
     HybridStageDisposition,
@@ -608,6 +610,8 @@ def run_hybrid_document_ingestion(
     clock: IngestionRunClock,
     progress: Callable[[HybridParagraphProgress], None] | None = None,
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
+    paragraph_context_packet: Callable[[HybridParagraphWork], HybridParagraphContextPacket | None]
+    | None = None,
     model_run_id_factory: ModelRunIdFactory,
 ) -> HybridDocumentIngestionResult:
     """Run or replay every paragraph route before document reconciliation."""
@@ -640,12 +644,14 @@ def run_hybrid_document_ingestion(
         reused_count = 0
         total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
+            context_packet = paragraph_context_packet(work) if paragraph_context_packet else None
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
                 checked = read_validated_hybrid_paragraph_receipt(
                     manifest=plan.manifest,
                     work=work,
                     ledger=ledger,
                     archive=archive,
+                    context_packet=context_packet,
                 )
             reused = checked is not None
             published_digest = None
@@ -662,12 +668,17 @@ def run_hybrid_document_ingestion(
                     generation=generation,
                     stage_progress=stage_progress,
                     total=total,
+                    context_packet=context_packet,
                 )
                 published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
                 if checked is None:
                     checked = read_validated_hybrid_paragraph_receipt(
-                        manifest=plan.manifest, work=work, ledger=ledger, archive=archive
+                        manifest=plan.manifest,
+                        work=work,
+                        ledger=ledger,
+                        archive=archive,
+                        context_packet=context_packet,
                     )
                     if checked is None or checked[1] != published_digest:
                         raise ValueError(
@@ -736,6 +747,7 @@ def run_hybrid_document_ingestion(
                 )
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
             report = build_hybrid_document_coverage_report(
+                ingestion_run_id=input.ingestion_run_id,
                 manifest=plan.manifest,
                 ledger=ledger,
                 archive=archive,
@@ -804,6 +816,7 @@ def _run_paragraph(
     generation: tuple[ExecutionSetting, ...],
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     total: int = 1,
+    context_packet: HybridParagraphContextPacket | None = None,
 ) -> HybridParagraphReceipt:
     manifest = plan.manifest
     work = manifest.work_items[work_ordinal]
@@ -852,6 +865,7 @@ def _run_paragraph(
             plan=plan,
             work=work,
             context_manifest_id=hp1.preview.context_manifest_id,
+            context_packet=context_packet,
             stages=tuple(stages),
         )
 
@@ -961,6 +975,7 @@ def _run_paragraph(
         plan=plan,
         work=work,
         context_manifest_id=hp1.preview.context_manifest_id,
+        context_packet=context_packet,
         stages=tuple(stages),
         proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
     )
