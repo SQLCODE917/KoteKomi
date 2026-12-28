@@ -535,6 +535,14 @@ class DirectEventAssessment(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
 
+    @property
+    def specialist_judgment_trace_ids(self) -> tuple[str, ...]:
+        return tuple(
+            item
+            for item in (self.presentation_trace_id, self.literal_object_selection_trace_id)
+            if item is not None
+        )
+
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
         if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (

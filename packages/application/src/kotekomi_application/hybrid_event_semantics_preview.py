@@ -463,8 +463,16 @@ def run_hybrid_event_semantics_preview(
                 trigger = context.triggers[source_event.trigger_id]
                 segment = context.segments[trigger.source_segment_id]
                 binding_policy = NATIVE_LITERAL_ROLE_POLICY_ID if observations else None
-                specialist = (
-                    _specialist_literal_candidate(
+                # Already complete source binding owns its exact proposition;
+                # optional specialist geometry cannot displace it or re-ask known roles.
+                direct = _direct_source_candidate(context, source_event, trigger, segment)
+                receipt_trace: ExtractionStageTrace | None = None
+                presentation_trace = None
+                literal_selection_trace = None
+                missing_object = False
+                reference_ids: tuple[str, ...] = ()
+                if direct is None:
+                    specialist = _specialist_literal_candidate(
                         context,
                         source_event,
                         trigger,
@@ -472,26 +480,8 @@ def run_hybrid_event_semantics_preview(
                         traces,
                         binding_policy=binding_policy,
                     )
-                    if binding_policy
-                    else None
-                )
-                receipt_trace: ExtractionStageTrace | None = None
-                presentation_trace = None
-                literal_selection_trace = None
-                missing_object = False
-                reference_ids: tuple[str, ...] = ()
-                if specialist is not None:
-                    direct, receipt_trace, reference_ids = specialist
-                else:
-                    direct = _direct_source_candidate(context, source_event, trigger, segment)
-                    if direct is None and binding_policy is None:
+                    if specialist is None and binding_policy:
                         specialist = _specialist_literal_candidate(
-                            context, source_event, trigger, segment, traces
-                        )
-                        if specialist is not None:
-                            direct, receipt_trace, reference_ids = specialist
-                    if direct is None and binding_policy:
-                        gap = _specialist_literal_candidate(
                             context,
                             source_event,
                             trigger,
@@ -500,11 +490,10 @@ def run_hybrid_event_semantics_preview(
                             binding_policy=binding_policy,
                             missing_object_candidate=True,
                         )
-                        if gap is not None:
-                            direct, receipt_trace, reference_ids = gap
-                            missing_object = True
-                    if direct is None:
+                        missing_object = specialist is not None
+                    if specialist is None:
                         continue
+                    direct, receipt_trace, reference_ids = specialist
                 bound, candidate_id, linguistic_trace_id = direct
                 unit = create_analysis_unit_from_source_segment(
                     SourceSegmentAnalysisUnitInput(

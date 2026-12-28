@@ -3019,6 +3019,7 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         (False, True, "o1"),
         (False, True, "absent"),
         (False, False, "known"),
+        (False, False, "known_complete"),
     ],
 )
 def test_native_observations_are_carried_once_and_never_invent_participants(
@@ -3043,7 +3044,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         else "Ramos publicly saw regulation"
         if manner
         else "Ramos announced regulation"
-        if gap_selection == "known"
+        if gap_selection in ("known", "known_complete")
         else "Ramos saw regulation"
     )
     mentions = () if missing_arguments else (("Ramos", "person"),)
@@ -3054,10 +3055,14 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         else b"event: o3 | see\n"
         if manner
         else b"event: o2 | announce\n"
-        if gap_selection == "known"
+        if gap_selection in ("known", "known_complete")
         else b"event: o2 | see\n",
         semantic_output=(
-            b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+            (
+                b"polarity: affirmed\nmodality: prospective\nattribution: source_narrator\n"
+                if gap_selection == "known_complete"
+                else b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+            )
             + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
         ),
     )
@@ -3084,7 +3089,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                     PredicateRoleInterval(label="PRED", start=1 + offset, end=2 + offset),
                     *(
                         (PredicateRoleInterval(label="ARG2", start=2 + offset, end=3 + offset),)
-                        if gap_selection is None
+                        if gap_selection in (None, "known_complete")
                         else ()
                     ),
                     *((PredicateRoleInterval(label="ARGM-MNR", start=1, end=2),) if manner else ()),
@@ -3119,10 +3124,10 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assertions = tuple(
         p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
     )
-    expected = not missing_arguments and gap_selection in (None, "o4", "known")
+    expected = not missing_arguments and gap_selection in (None, "o4", "known", "known_complete")
     assert sum(
         r.task_type == "hybrid_event_role_selection" for r in runtime.requests[before:]
-    ) == int(gap_selection not in (None, "known"))
+    ) == int(gap_selection not in (None, "known", "known_complete"))
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
@@ -3132,6 +3137,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         assert assessment.bound.manner is not None
         assert assessment.bound.manner.text == "publicly"
         assert "publicly" in str(assertions[0].proposed_json)
+    if gap_selection in ("known", "known_complete"):
+        assert not any(
+            r.task_type in {"hybrid_event_role_selection", "hybrid_event_presentation"}
+            for r in runtime.requests[before:]
+        )
     if gap_selection in ("o1", "absent"):
         assert not any(
             r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
@@ -3147,6 +3157,45 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         assert task_id in result.preview.extraction_task_ids
         assert model_run_id in result.preview.model_run_ids
         assert model_run_id in str(assertions[0].proposed_json["hybrid_lineage"])
+        (admission,) = [
+            d
+            for d in plan.decisions
+            if d.source_grounded_event_id == assessment.source_grounded_event_id
+        ]
+        assert gap_trace.id in admission.source_trace_ids
+        assert model_run_id in admission.model_run_ids
+        from kotekomi_application.hybrid_proposed_changes import load_hybrid_proposal_plan
+
+        # Rehash the forged admission and plan, rather than relying on a corrupt hash.
+        body = plan.model_dump(mode="json")
+        decision = next(d for d in body["decisions"] if d["id"] == admission.id)
+        decision["source_trace_ids"].remove(gap_trace.id)
+        decision["model_run_ids"].remove(model_run_id)
+        decision["id"] = (
+            "pad_"
+            + hashlib.sha256(
+                "\x1f".join(
+                    (
+                        decision["source_grounded_event_id"],
+                        decision["disposition"],
+                        *decision["advisory_gap_ids"],
+                        *decision["model_run_ids"],
+                        *decision["source_trace_ids"],
+                        *decision["proposed_change_ids"],
+                    )
+                ).encode()
+            ).hexdigest()[:24]
+        )
+        del body["id"]
+
+        def canonical(value: object) -> str:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        forged_id = "hpp_" + hashlib.sha256(canonical(body).encode()).hexdigest()[:24]
+        body["id"] = forged_id
+        archive.proposal_plans[forged_id] = (canonical(body) + "\n").encode()
+        with pytest.raises(ValueError, match="pinned parent evidence"):
+            load_hybrid_proposal_plan(forged_id, ledger, archive)
         repeated = _run_source_grounding(
             ledger, archive, hp4, runtime, direct=True, run_id_prefix="native-repeat"
         )

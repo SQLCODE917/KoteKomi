@@ -324,7 +324,7 @@ def bind_complete_predicate_arguments(
     if object_range is None:
         return None
     if current:
-        object_range = close_literal_object_quotation(source_text, object_range, sentence)
+        object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
     parts = sorted(

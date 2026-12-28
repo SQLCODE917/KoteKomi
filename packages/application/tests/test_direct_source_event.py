@@ -181,7 +181,7 @@ def _native_receipt(
     tokens: tuple[EventEntityLinguisticToken, ...],
     roles: tuple[tuple[str, int, int], ...],
 ) -> PredicateArgumentReceipt:
-    (window,) = source_token_windows(source, tokens)
+    (window,) = (w for w in source_token_windows(source, tokens) if w.tokens[0].sentence_id == "s1")
     aligned = window.bind_echo(window.token_texts)
     raw = PredicateArgumentOutput(
         token_echo=window.token_texts,
@@ -228,6 +228,7 @@ def _native_receipt(
         "passive",
         "negated",
         "open_quote",
+        "outside_quote",
     ],
 )
 def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
@@ -248,6 +249,22 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
     if adverse == "open_quote":
         specification = specification[:-1]
     source, tokens = _sentence(specification)
+    if adverse == "outside_quote":
+        start = len(source) + 1
+        source += ' "'
+        tokens += (
+            EventEntityLinguisticToken(
+                token_id="t11",
+                sentence_id="s2",
+                text='"',
+                start=start,
+                end=start + 1,
+                lemma='"',
+                part_of_speech="PUNCT",
+                dependency_relation="punct",
+                head_token_id=None,
+            ),
+        )
     role_label = "ARGM-NEG" if adverse == "negated" else "ARGM-MNR"
     roles = (
         ("ARG1", 0, 2),

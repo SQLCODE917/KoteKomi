@@ -439,20 +439,20 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                                 x
                                 for x in (
                                     direct.predicate_argument_trace_id,
-                                    direct.presentation_trace_id,
+                                    *direct.specialist_judgment_trace_ids,
                                 )
                                 if x is not None
                             ),
                         }
                     )
                 )
-                presentation_runs = {
+                specialist_runs = {
                     t.execution_record_ids[1]
                     for t in preview.traces
-                    if t.id == direct.presentation_trace_id
+                    if t.id in direct.specialist_judgment_trace_ids
                 }
                 model_run_ids = tuple(
-                    sorted({trigger.model_run_id, direct.model_run_id, *presentation_runs})
+                    sorted({trigger.model_run_id, direct.model_run_id, *specialist_runs})
                 )
         proposal_ids = tuple(
             sorted((event_change.id, *(item.id for item in (*entity_changes, *additional))))
@@ -1084,8 +1084,7 @@ def _direct_event_assertion_change(
     role_execution = tuple(
         trace.execution_record_ids
         for trace in lineage.preview.traces
-        if trace.id
-        in {assessment.presentation_trace_id, assessment.literal_object_selection_trace_id}
+        if trace.id in assessment.specialist_judgment_trace_ids
     )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
