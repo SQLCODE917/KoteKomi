@@ -924,10 +924,36 @@ def _replay_deterministic_event_routes(preview: HybridEventTriggerPreview) -> No
     if preview.policy_id != HYBRID_EVENT_TRIGGER_POLICY_ID:
         return
     trace_by_id = {trace.id: trace for trace in preview.traces}
+    candidate_trace_ids = {
+        trace.id
+        for trace in preview.traces
+        if trace.stage_id == "event_head_candidate_selection"
+        and trace.status is ExtractionStageStatus.COMPLETED
+    }
+    reconciliations = tuple(
+        trace for trace in preview.traces if trace.stage_id == "event_trigger_reconciliation"
+    )
+    parents = [
+        parent
+        for trace in reconciliations
+        for parent in trace.parent_trace_ids
+        if parent in candidate_trace_ids
+    ]
+    if (
+        len(parents) != len(candidate_trace_ids)
+        or set(parents) != candidate_trace_ids
+        or any(
+            trace.status is not ExtractionStageStatus.COMPLETED
+            or len(candidate_trace_ids.intersection(trace.parent_trace_ids)) != 1
+            for trace in reconciliations
+        )
+    ):
+        raise ValueError("Current Event route reconciliation coverage is invalid.")
+    traces_by_run: dict[str, list[ExtractionStageTrace]] = defaultdict(list)
+    for trace in preview.traces:
+        traces_by_run[trace.trace_run_id].append(trace)
     verified_triggers: set[str] = set()
-    for reconciliation in preview.traces:
-        if reconciliation.stage_id != "event_trigger_reconciliation":
-            continue
+    for reconciliation in reconciliations:
         if (
             reconciliation.stage_version != TRIGGER_RECONCILIATION_POLICY_ID
             or reconciliation.configuration.get("policy_id") != TRIGGER_RECONCILIATION_POLICY_ID
@@ -959,8 +985,8 @@ def _replay_deterministic_event_routes(preview: HybridEventTriggerPreview) -> No
             for item in _trace_rows(reconciliation, "routing_judgments", input_rows=True)
         )
         model_occurrences = {item.occurrence_id for item in judgments}
-        for trace in preview.traces:
-            if trace.trace_run_id == reconciliation.trace_run_id and trace.execution_record_ids:
+        for trace in traces_by_run[reconciliation.trace_run_id]:
+            if trace.execution_record_ids:
                 binding = trace.input.get("source_binding")
                 candidate_binding = binding.get("candidate") if isinstance(binding, dict) else None
                 if not isinstance(candidate_binding, dict) or not isinstance(

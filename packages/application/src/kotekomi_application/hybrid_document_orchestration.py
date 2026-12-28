@@ -46,6 +46,7 @@ from kotekomi_application.document_entity_reconciliation import (
     publish_reconciled_document_proposal_plan,
     submit_reconciled_document_proposal_plan,
 )
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
 from kotekomi_application.hybrid_document_references import (
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
@@ -661,10 +662,10 @@ def validate_event_trigger_route_policy(
         if trace.stage_id == "event_trigger_reconciliation"
         and trace.stage_version == TRIGGER_RECONCILIATION_POLICY_ID
     )
-    if not reconciliations:
-        return
     expected = {HYBRID_EVENT_TRIGGER_POLICY_ID, TRIGGER_RECONCILIATION_POLICY_ID}
     actual = tuple(pin for pin in pins if pin.identity in expected)
+    if not actual and hp4.policy_id != HYBRID_EVENT_TRIGGER_POLICY_ID and not reconciliations:
+        return
     if (
         hp4.policy_id != HYBRID_EVENT_TRIGGER_POLICY_ID
         or len(actual) != len(expected)
@@ -681,11 +682,22 @@ def validate_event_trigger_route_policy(
         ): hashlib.sha256(segment.exact_text.encode()).hexdigest()
         for segment in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V3)
     }
+    failures = tuple(
+        trace
+        for trace in hp4.traces
+        if trace.stage_id == "event_candidate_analysis"
+        and trace.status is ExtractionStageStatus.FAILED
+    )
+    completed_or_failed = (*reconciliations, *failures)
     if any(
         source_digests.get(trace.source_segment_id) != trace.source_text_sha256
-        for trace in reconciliations
+        for trace in completed_or_failed
     ):
         raise ValueError("Paragraph Receipt deterministic Event route differs from its Source.")
+    if len(completed_or_failed) != len(source_digests) or {
+        trace.source_segment_id for trace in completed_or_failed
+    } != set(source_digests):
+        raise ValueError("Paragraph Receipt deterministic Event route segment coverage is invalid.")
 
 
 def validate_hybrid_paragraph_receipt(

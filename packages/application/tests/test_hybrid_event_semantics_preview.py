@@ -1295,6 +1295,55 @@ def test_support_verb_is_suppressed_for_accepted_direct_object_nominal_event(
         with pytest.raises(ValueError, match="differs from its Source"):
             validate_event_trigger_route_policy(pins, hp4.preview, "Others held discussions.")
 
+        preview_values = {
+            name: getattr(hp4.preview, name) for name in type(hp4.preview).model_fields
+        }
+        missing_reconciliation = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "traces": tuple(
+                    item for item in hp4.preview.traces if item.id != reconciliation.id
+                ),
+                "triggers": (),
+            }
+        )
+        with pytest.raises(ValueError, match="reconciliation coverage"):
+            hybrid_event_trigger_preview_from_bytes(
+                canonical_hybrid_event_trigger_preview_bytes(missing_reconciliation)
+            )
+
+        legacy = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "schema_version": "hybrid_event_trigger_preview_v14",
+                "policy_id": "hybrid_event_trigger_v18",
+                "traces": (),
+                "triggers": (),
+                "extraction_task_ids": (),
+                "model_run_ids": (),
+            }
+        )
+        validate_event_trigger_route_policy((), legacy, "Officials held discussions.")
+        with pytest.raises(ValueError, match="policy is invalid"):
+            validate_event_trigger_route_policy(pins, legacy, "Officials held discussions.")
+        with pytest.raises(ValueError, match="policy is invalid"):
+            validate_event_trigger_route_policy(
+                (), missing_reconciliation, "Officials held discussions."
+            )
+        missing_segment = build_hybrid_event_trigger_preview(
+            **{
+                **preview_values,
+                "traces": (),
+                "triggers": (),
+                "extraction_task_ids": (),
+                "model_run_ids": (),
+            }
+        )
+        with pytest.raises(ValueError, match="segment coverage"):
+            validate_event_trigger_route_policy(
+                pins, missing_segment, "Officials held discussions."
+            )
+
         for field, value in (
             ("linguistic_trace_id", "xst_" + "a" * 24),
             ("source_proof_sha256", "0" * 64),

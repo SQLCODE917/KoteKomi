@@ -50,6 +50,21 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
             for node in ast.walk(owner(caller))
         ), f"Follow {caller} to its actual {callee} call."
 
+    cli = ast.parse((roots[1] / "cli.py").read_text())
+    ingest_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "args.command == 'ingest'"
+    ]
+    assert len(ingest_branches) == 1, "The ingest command must have one discoverable dispatch."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_ingestion_workflow"
+        for statement in ingest_branches[0].body
+        for node in ast.walk(statement)
+    ), "Follow ingest dispatch to its real run_ingestion_workflow call."
+
     path = (
         "run_ingestion_workflow",
         "run_user_ingestion",
