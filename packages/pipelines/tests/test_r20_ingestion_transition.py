@@ -236,31 +236,100 @@ def test_normal_worker_persists_the_hold_then_recomposition_composes(
         source_document = source_repository.get_document(bundle_document_id)
         assert source_document is not None
         source_id = source_document.source_id
+    from kotekomi_adapters import LocalArchiveStore
+    from kotekomi_application.local_identity_projection import project_local_identities
+
+    archive = LocalArchiveStore(state / "archive")
+    with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
+        initial = project_local_identities("igr_r20_worker", repository, archive)
+        checkpoints_before = repository.list_ingestion_paragraph_checkpoints("igr_r20_worker")
+        assert initial == project_local_identities("igr_r20_worker", repository, archive)
+        assert len(initial.receipt_ids) == len(checkpoints_before)
+        assert target.ordinal < len(checkpoints_before) - 1, (
+            "approval is later than another paragraph"
+        )
+        (early,) = (
+            item
+            for item in initial.mentions
+            if item.occurrence.evidence.location.start_char == target.node_start_char + chosen.start
+            and item.occurrence.evidence.exact_text == chosen.exact_text
+        )
+        assert early.current_entity_id == early.provisional_entity_id
+        assert early.authority.value == "provisional"
+        assert not repository.list_identity_occurrences()
+        run = repository.get_ingestion_run("igr_r20_worker")
+        assert run is not None and run.completed_at is not None
+        late_now = datetime.now(UTC)
+        assert late_now >= run.completed_at
+
+    proposal_input = IdentityOccurrenceProposalInput(
+        identity_kind=IdentityOccurrenceKind.ACTOR,
+        decision="new_identity",
+        existing_identity_id=None,
+        identity_name=chosen.candidate.identity_name,
+        source_id=source_id,
+        document_id=bundle_document_id,
+        representation_id=target.representation_id,
+        text_view_id=text_view.id,
+        text_view_digest=text_view.content_digest,
+        start_char=target.node_start_char + local,
+        end_char=target.node_start_char + chosen.end,
+        exact_text=chosen.exact_text,
+        node_id=target.paragraph_node_id,
+    )
+    # This fixture's machine-admitted mention is Organization, whereas its
+    # historical recomposition exercises operator-selected Actor. Verify both
+    # exact same-kind approval and wrong-kind refusal without changing that journey.
+    from dataclasses import replace
+    from shutil import copy2
+
+    assert early.occurrence.record_type == "Organization"
+    positive_db = tmp_path / "local-identity-positive.db"
+    copy2(state / "kotekomi.db", positive_db)
+    with sqlite_ledger_transaction(positive_db) as repository:
+        same_kind = propose_identity_occurrence(
+            chosen.candidate,
+            replace(proposal_input, identity_kind=IdentityOccurrenceKind.ORGANIZATION),
+            proposal_id="pcg_local_same_kind",
+            now=late_now,
+        )
+        repository.save_proposed_change(same_kind)
+        approved = accept_identity_occurrence(
+            same_kind, repository, agent="fixture-reviewer", now=late_now
+        )
+        current = project_local_identities("igr_r20_worker", repository, archive)
+        (updated,) = (item for item in current.mentions if item.mention_id == early.mention_id)
+        assert updated.provisional_entity_id == early.provisional_entity_id
+        assert updated.occurrence == early.occurrence
+        assert updated.current_entity_id == approved.identity_id
+        assert updated.authority.value == "accepted_occurrence"
+        (redirect,) = (
+            item for item in current.redirects if item.from_entity_id == early.provisional_entity_id
+        )
+        assert redirect.to_entity_id == approved.identity_id
+        assert redirect.accepted_occurrence_id == approved.id
+        assert redirect.authority_occurred_at == late_now
+        assert initial.mentions[initial.mentions.index(early)] == early
+        assert current.receipt_ids == initial.receipt_ids
+        assert (
+            repository.list_ingestion_paragraph_checkpoints("igr_r20_worker") == checkpoints_before
+        )
+        assert project_local_identities("igr_r20_worker", repository, archive) == current
+
     proposal = propose_identity_occurrence(
-        chosen.candidate,
-        IdentityOccurrenceProposalInput(
-            identity_kind=IdentityOccurrenceKind.ACTOR,
-            decision="new_identity",
-            existing_identity_id=None,
-            identity_name=chosen.candidate.identity_name,
-            source_id=source_id,
-            document_id=bundle_document_id,
-            representation_id=target.representation_id,
-            text_view_id=text_view.id,
-            text_view_digest=text_view.content_digest,
-            start_char=target.node_start_char + local,
-            end_char=target.node_start_char + chosen.end,
-            exact_text=chosen.exact_text,
-            node_id=target.paragraph_node_id,
-        ),
-        proposal_id="pcg_r20_worker",
-        now=NOW,
+        chosen.candidate, proposal_input, proposal_id="pcg_r20_worker", now=late_now
     )
     with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
         repository.save_proposed_change(proposal)
         occurrence = accept_identity_occurrence(
-            proposal, repository, agent="kotekomi_agent", now=NOW
+            proposal, repository, agent="kotekomi_agent", now=late_now
         )
+        wrong_kind = project_local_identities("igr_r20_worker", repository, archive)
+        (held,) = (item for item in wrong_kind.mentions if item.mention_id == early.mention_id)
+        assert held.provisional_entity_id == held.current_entity_id == early.provisional_entity_id
+        assert held.authority.value == "held" and held.hold_reason == "identity_kind_mismatch"
+        assert not wrong_kind.redirects
+        assert wrong_kind.receipt_ids == initial.receipt_ids
         record = run_recomposition(
             RecompositionRequest(
                 event_id=event_id,

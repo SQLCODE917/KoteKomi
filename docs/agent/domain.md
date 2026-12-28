@@ -156,6 +156,20 @@ link without changing or reinterpreting that review. The Application owner is
 links and projects internally from that verified Plan. A live caller can later
 reuse the verified Plan boundary without a second cold document rebuild.
 
+The Application read owner `project_local_identities` folds ordered committed
+paragraph receipts. A provisional handle identifies the exact admitted source
+MentionID, representation and kind, never a spelling or batch cluster.
+A unique exact source alias may bind provisional occurrences without human
+approval; unresolved, ambiguous or wrong-kind references stay separate and
+explicitly held. Verified accepted IdentityOccurrence evidence may redirect
+an existing handle without changing its original occurrence. The read uses
+current Ledger authority (including later review), not a historical claim
+about what the early receipt knew. It retains committed HP-9 candidate mapping
+as legacy batch evidence, not identity proof, and exact qualified role-reference
+context separately from identity binding. No record or history is written.
+This read does not yet maintain a pinned accepted base graph or publish
+incremental graph changes.
+
 ## Confidence Dimensions
 
 Use separate confidence dimensions.

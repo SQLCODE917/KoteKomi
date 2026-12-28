@@ -855,6 +855,15 @@ from kotekomi_application.linguistic_analysis import (
     LinguisticToken,
     UniversalPartOfSpeech,
 )
+from kotekomi_application.local_identity_projection import (
+    LegacyLocalCandidateMapping,
+    LocalIdentityAuthority,
+    LocalIdentityMention,
+    LocalIdentityProjection,
+    LocalIdentityRedirect,
+    LocalRoleReferenceWitness,
+    project_local_identities,
+)
 from kotekomi_application.mention_proposer import (
     MentionProposal,
     MentionProposalBatch,
@@ -1436,6 +1445,13 @@ __all__ = [
     "ParentProposalPlanReference",
     "ProposalEvidenceLocation",
     "ProposalEvidenceSelector",
+    "LegacyLocalCandidateMapping",
+    "LocalIdentityAuthority",
+    "LocalIdentityMention",
+    "LocalIdentityProjection",
+    "LocalIdentityRedirect",
+    "LocalRoleReferenceWitness",
+    "project_local_identities",
     "QualifiedEventSubjectLink",
     "QualifiedEventSubjectLinkStatus",
     "ReconciledDocumentProposalPlan",

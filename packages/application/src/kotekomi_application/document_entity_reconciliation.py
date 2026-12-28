@@ -22,6 +22,7 @@ from kotekomi_domain import (
     Organization,
     ProposedAssertion,
     ProposedChange,
+    ProvenanceActivity,
     ReviewStatus,
 )
 from kotekomi_domain.models import (
@@ -505,7 +506,7 @@ def build_document_entity_reconciliation_preview(
         raise ValueError("HP-9 parent Plan contains a foreign Document proposal.")
     if len({item.source_id for item in raw_changes.values()}) > 1:
         raise ValueError("HP-9 parent Plans contain proposals from multiple Sources.")
-    occurrences = _entity_occurrences(raw_changes.values(), bundle)
+    occurrences = entity_mention_evidence(raw_changes.values(), bundle)
     canonical_keys = _document_local_name_keys(occurrences)
     grouped: dict[tuple[ReconciledRecordType, str], list[EntityMentionEvidence]] = defaultdict(list)
     for occurrence in occurrences:
@@ -930,6 +931,25 @@ def _replay_document_plan(
     return proof
 
 
+def require_committed_document_activity(
+    activity: ProvenanceActivity | None,
+    expected_output_ids: tuple[str, ...],
+    *,
+    expected_preview_id: str | None = None,
+) -> ProvenanceActivity:
+    """One HP9 commitment authority for cold qualified and candidate projections."""
+    if (
+        activity is None
+        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+        or activity.agent != HYBRID_PROPOSAL_AGENT
+        or len(activity.input_ids) != 1
+        or (expected_preview_id is not None and activity.input_ids != (expected_preview_id,))
+        or activity.output_ids != expected_output_ids
+    ):
+        raise ValueError("Read projection requires the exact committed HP-9 Plan.")
+    return activity
+
+
 def project_qualified_event_subject_links(
     plan_id: str,
     ledger: QualifiedEventSubjectLedger,
@@ -948,15 +968,11 @@ def _project_qualified_event_subject_links(
 ) -> tuple[QualifiedEventSubjectLink, ...]:
     """Project already verified Plan evidence at its committed Ledger boundary."""
     plan = proof.plan
-    activity = ledger.get_provenance_activity(plan.provenance_activity_id)
-    if (
-        activity is None
-        or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
-        or activity.agent != HYBRID_PROPOSAL_AGENT
-        or activity.input_ids != (plan.parent_preview_id,)
-        or activity.output_ids != tuple(change.id for change in plan.proposed_changes)
-    ):
-        raise ValueError("Qualified Event links require the exact committed HP-9 Plan.")
+    require_committed_document_activity(
+        ledger.get_provenance_activity(plan.provenance_activity_id),
+        tuple(change.id for change in plan.proposed_changes),
+        expected_preview_id=plan.parent_preview_id,
+    )
     parent_by_change = {
         change.id: parent for parent in proof.parents for change in parent.proposed_changes
     }
@@ -1316,7 +1332,7 @@ def _unique_raw_changes(
     return dict(sorted(changes.items()))
 
 
-def _entity_occurrences(
+def entity_mention_evidence(
     changes: Iterable[PlannedProposedChange],
     bundle: DocumentRepresentationBundle,
 ) -> tuple[EntityMentionEvidence, ...]:
