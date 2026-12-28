@@ -5,6 +5,11 @@ from typing import TYPE_CHECKING
 
 from kotekomi_domain.models import JsonValue
 
+from kotekomi_application.accepted_graph_base import (
+    AcceptedGraphBase,
+    load_accepted_graph_base,
+    pin_accepted_graph_base,
+)
 from kotekomi_application.analysis_coverage import (
     LATEST_COMPLETED_VALID_ATTEMPT_POLICY_ID,
     AnalysisCoverageLedger,
@@ -862,7 +867,9 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityProjection,
     LocalIdentityRedirect,
     LocalRoleReferenceWitness,
+    WorkingGraphProjection,
     project_local_identities,
+    project_working_graph,
 )
 from kotekomi_application.mention_proposer import (
     MentionProposal,
@@ -1031,6 +1038,7 @@ from kotekomi_application.pipeline_readiness import (
 )
 from kotekomi_application.ports import (
     AcceptedCanonicalRecord,
+    AcceptedGraphRecord,
     ArchiveObject,
     ArchivePutDisposition,
     ArchivePutOutcome,
@@ -1448,6 +1456,11 @@ __all__ = [
     "LegacyLocalCandidateMapping",
     "LocalIdentityAuthority",
     "LocalIdentityMention",
+    "AcceptedGraphBase",
+    "load_accepted_graph_base",
+    "pin_accepted_graph_base",
+    "WorkingGraphProjection",
+    "project_working_graph",
     "LocalIdentityProjection",
     "LocalIdentityRedirect",
     "LocalRoleReferenceWitness",
@@ -1754,6 +1767,7 @@ __all__ = [
     "ArchivePutDisposition",
     "ArchivePutOutcome",
     "AcceptedCanonicalRecord",
+    "AcceptedGraphRecord",
     "ArchiveStore",
     "ExplicitNewsRightsPolicy",
     "BRIEFING_GENERATION_ACTIVITY",

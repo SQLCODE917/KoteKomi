@@ -407,9 +407,7 @@ def accept_identity_occurrence(
     outputs = (identity_id, evidence_target.id, occurrence_id)
     activity = repository.get_provenance_activity(provenance_id)
     if existing is not None:
-        _require_accepted_occurrence_proof(
-            existing, evidence_target.id, identity_id, kind, activity
-        )
+        require_accepted_occurrence_proof(existing, evidence_target.id, identity_id, kind, activity)
         occurrence = existing
     else:
         if activity is not None:
@@ -486,12 +484,40 @@ def build_identity_occurrence_evidence_target(
     )
 
 
+def require_accepted_identity_target(target: EvidenceTarget) -> None:
+    """The accepted occurrence target must retain its exact deterministic source binding."""
+    if len(target.node_ids) != 1:
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
+            "Accepted identity occurrence requires one exact source node.",
+        )
+    expected = build_identity_occurrence_evidence_target(
+        {
+            "source_id": target.source_id,
+            "document_id": target.document_id,
+            "representation_id": target.representation_id,
+            "text_view_id": target.text_view_id,
+            "text_view_digest": target.text_view_digest,
+            "start_char": target.start_char,
+            "end_char": target.end_char,
+            "exact_text": target.exact_text,
+            "node_id": target.node_ids[0],
+            "normalization_policy": target.normalization_policy,
+        }
+    )
+    if canonical_evidence_target_digest(expected) != canonical_evidence_target_digest(target):
+        raise IdentityOccurrenceHold(
+            IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
+            "Accepted identity occurrence target differs from its deterministic binding.",
+        )
+
+
 def _occurrence_proof_ids(identity_id: str, evidence_target_id: str) -> tuple[str, str]:
     occurrence_id = "ioc_" + _digest(identity_id, evidence_target_id)[:24]
     return occurrence_id, "prv_" + _digest("accept_identity_occurrence", occurrence_id)[:24]
 
 
-def _require_accepted_occurrence_proof(
+def require_accepted_occurrence_proof(
     occurrence: IdentityOccurrence,
     target_id: str,
     identity_id: str,
@@ -525,8 +551,8 @@ class AcceptedIdentityOccurrenceProof:
     activity: ProvenanceActivity
 
 
-class CurrentIdentityOccurrenceReader:
-    """Read latest-state authority once per exact target/kind in one Ledger snapshot."""
+class IdentityOccurrenceReader:
+    """Read one explicit accepted authority once per exact target/kind."""
 
     def __init__(self, ledger: IdentityOccurrenceReadLedger) -> None:
         self._ledger = ledger
@@ -575,7 +601,7 @@ class CurrentIdentityOccurrenceReader:
                 IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
                 "Stored EvidenceTarget selectors differ from the reviewed evidence.",
             )
-        activity = _require_accepted_occurrence_proof(
+        activity = require_accepted_occurrence_proof(
             occurrence,
             target.id,
             occurrence.identity_id,

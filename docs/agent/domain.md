@@ -167,8 +167,21 @@ current Ledger authority (including later review), not a historical claim
 about what the early receipt knew. It retains committed HP-9 candidate mapping
 as legacy batch evidence, not identity proof, and exact qualified role-reference
 context separately from identity binding. No record or history is written.
-This read does not yet maintain a pinned accepted base graph or publish
-incremental graph changes.
+At ordinary ingestion admission, `pin_accepted_graph_base` seals the exact
+accepted graph records and direct identity/Assertion proof membership in the
+existing Archive, addressed by SHA-256. The Run carries one immutable base
+digest; successful admission requires verified archive availability.
+Unrelated captures or unreferenced EvidenceTargets are not graph members.
+An old unpinned Run has no historical base view; unavailable or corrupted
+pin evidence does not fall back to current state. `project_working_graph`
+uses the same occurrence fold with accepted identity and evidence bodies from
+that base, and overlays its ordered committed source prefix. The current
+accepted head digest is a separate indicator, not a rebase or identity input.
+If current-state validation or storage fails, that indicator is explicitly unavailable;
+a valid pinned historical view remains readable.
+Direct evidence and provenance payloads are pinned; indirect archive inputs
+remain references, not a reconstructed history. This cold read does not yet
+publish deltas, perform context ranking or maintain a working graph store.
 
 ## Confidence Dimensions
 

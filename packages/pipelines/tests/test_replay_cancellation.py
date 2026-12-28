@@ -26,6 +26,7 @@ from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_e
 from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
 from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
+from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
@@ -65,8 +66,18 @@ from packages.pipelines.tests.support.replay_fixtures import example_profile
 
 def start_worker_run(request: IngestionProcessRequest) -> None:
     with sqlite_ledger_transaction(Path(request.ledger_path)) as ledger:
+        base = pin_accepted_graph_base(
+            ledger,
+            LocalArchiveStore(
+                load_config(
+                    config_path=Path(request.config_path),
+                    ledger_path_override=None,
+                    archive_path_override=None,
+                ).archive_path
+            ),
+        )
         start_ingestion_run(
-            StartIngestionRunInput(request.source_path, "source.md", request.source_url),
+            StartIngestionRunInput(request.source_path, "source.md", request.source_url, base),
             ledger,
             AssignedIngestionRunIdFactory(request.ingestion_run_id),
             UtcIngestionRunClock(),
@@ -79,8 +90,18 @@ def blocked_worker(request: IngestionProcessRequest, connection: Connection) -> 
         os.setsid()
     start_worker_run(request)
     with sqlite_ledger_transaction(Path(request.ledger_path)) as ledger:
+        base = pin_accepted_graph_base(
+            ledger,
+            LocalArchiveStore(
+                load_config(
+                    config_path=Path(request.config_path),
+                    ledger_path_override=None,
+                    archive_path_override=None,
+                ).archive_path
+            ),
+        )
         start_ingestion_run(
-            StartIngestionRunInput(request.source_path, "source.md", request.source_url),
+            StartIngestionRunInput(request.source_path, "source.md", request.source_url, base),
             ledger,
             AssignedIngestionRunIdFactory(request.ingestion_run_id + "_uncommitted"),
             UtcIngestionRunClock(),

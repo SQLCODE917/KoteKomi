@@ -64,6 +64,7 @@ class StartIngestionRunInput:
     requested_path: str
     display_filename: str
     requested_source_url: str
+    accepted_graph_base_sha256: str
 
 
 @dataclass(frozen=True)
@@ -102,9 +103,12 @@ def start_ingestion_run(
         requested_path=input.requested_path,
         display_filename=input.display_filename,
         requested_source_url=input.requested_source_url,
+        accepted_graph_base_sha256=input.accepted_graph_base_sha256,
         status=IngestionRunStatus.RUNNING,
         started_at=clock.now(),
     )
+    if record.accepted_graph_base_sha256 is None:
+        raise ValueError("New IngestionRun requires a pinned accepted graph base.")
     repository.create_ingestion_run(record)
     return record
 

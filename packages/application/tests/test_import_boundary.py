@@ -90,11 +90,9 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_replay_document_plan", "_replay_document_preview")
     calls("_validate_reconciled_assertion_parent", "_replay_document_preview")
     calls("_replay_document_preview", "build_reconciled_document_proposal_plan")
-    calls("project_local_identities", "load_committed_paragraph_receipts")
     calls("load_committed_paragraph_receipts", "_validate_linked_checkpoint")
     calls("_load_linked_checkpoint", "_validate_linked_checkpoint")
     calls("_validate_linked_checkpoint", "validate_hybrid_paragraph_receipt")
-    calls("project_local_identities", "_fold_local_identity_receipts")
     calls("_fold_local_identity_receipts", "entity_mention_evidence")
     calls("build_document_entity_reconciliation_preview", "entity_mention_evidence")
     calls("_fold_local_identity_receipts", "local_provisional_entity_id")
@@ -104,6 +102,16 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_project_qualified_event_subject_links", "require_committed_document_activity")
     calls("_read_legacy_candidate_mappings", "document_proposed_change_id")
     calls("_document_planned_change", "document_proposed_change_id")
+    calls("run_user_ingestion", "pin_accepted_graph_base")
+    calls("run_user_ingestion", "start_ingestion_run")
+    calls("pin_accepted_graph_base", "build_accepted_graph_base")
+    calls("project_working_graph", "load_accepted_graph_base")
+    calls("project_working_graph", "_project_local_identity_authority")
+    calls("project_local_identities", "_project_local_identity_authority")
+    calls("_project_local_identity_authority", "_fold_local_identity_receipts")
+    calls("_project_local_identity_authority", "load_committed_paragraph_receipts")
+    calls("project_working_graph", "read_current_accepted_graph_base")
+    calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

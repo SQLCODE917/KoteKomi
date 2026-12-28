@@ -45,6 +45,19 @@
   "additionalProperties": false,
   "description": "One durable user-admitted deposited-file ingestion attempt.",
   "properties": {
+    "accepted_graph_base_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Accepted Graph Base Sha256"
+    },
     "analysis_run_id": {
       "anyOf": [
         {

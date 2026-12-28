@@ -819,6 +819,98 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert accepted.subject_identity == link.subject_identity
         actual_claim = ledger.get_assertion(claim.id)
         assert actual_claim is not None
+        # Pin an actual reviewed Event and Assertion, not a constructed graph.
+        from kotekomi_application.accepted_graph_base import (
+            build_accepted_graph_base,
+            load_accepted_graph_base,
+            pin_accepted_graph_base,
+        )
+
+        digest = pin_accepted_graph_base(ledger, archive)
+        base = load_accepted_graph_base(digest, archive)
+        assert base == build_accepted_graph_base(ledger)
+        assert actual_claim in base.records
+        assert ledger.get_event(link.event_id) in base.records
+        assert {row.evidence_target_id for row in base.assertion_evidence_links} == set(
+            actual_claim.evidence_target_ids
+        )
+        assert len(base.validation_attempts) == len(base.assertion_evidence_links)
+        assert {row.id for row in base.evidence_targets}.issuperset(
+            actual_claim.evidence_target_ids
+        )
+        assert all(
+            ledger.get_provenance_activity(row.id) == row for row in base.provenance_activities
+        )
+        actual_links = ledger.list_assertion_evidence_links()
+        (actual_link,) = actual_links
+        unrelated_activity = next(
+            activity
+            for activity in ledger.list_provenance_activities()
+            if activity.activity_type == "proposed_change_approved"
+            and activity.id != actual_link.provenance_id
+            and actual_claim.id not in activity.output_ids
+        )
+        with monkeypatch.context() as tamper:
+            tamper.setattr(
+                ledger,
+                "list_assertion_evidence_links",
+                lambda: (actual_link.model_copy(update={"provenance_id": unrelated_activity.id}),),
+            )
+            with pytest.raises(ValueError, match="review provenance"):
+                build_accepted_graph_base(ledger)
+        from kotekomi_domain import AssertionStatus
+
+        # A standalone stored proposal has no accepted authority; a linked
+        # proposed Assertion cannot be made into a dangling accepted edge.
+        stored_proposed = actual_claim.model_copy(
+            update={"id": "ast_unreviewed_control", "status": AssertionStatus.PROPOSED}
+        )
+        ledger.save_assertion(stored_proposed)
+        assert all(row.id != stored_proposed.id for row in ledger.list_accepted_graph_records())
+        assert build_accepted_graph_base(ledger) == base
+        ledger.save_assertion(actual_claim.model_copy(update={"status": AssertionStatus.PROPOSED}))
+        try:
+            with pytest.raises(ValueError, match="dangling graph reference"):
+                build_accepted_graph_base(ledger)
+        finally:
+            ledger.save_assertion(actual_claim)
+        # Historical accepted statuses retain the exact recorded graph and
+        # links. This is a disposable persisted-status control, not a new review.
+        for historical_status in (AssertionStatus.SUPERSEDED, AssertionStatus.RETRACTED):
+            historical_claim = actual_claim.model_copy(update={"status": historical_status})
+            ledger.save_assertion(historical_claim)
+            historical_base = build_accepted_graph_base(ledger)
+            assert historical_claim in historical_base.records
+            assert historical_base.assertion_evidence_links == base.assertion_evidence_links
+        ledger.save_assertion(actual_claim)
+        actual_records = ledger.list_accepted_graph_records()
+        source = ledger.get_source(actual_claim.source_ids[0])
+        assert source is not None
+        real_source = ledger.get_source
+        foreign_source = source.model_copy(update={"id": "src_foreign_assertion_control"})
+
+        def foreign_source_lookup(source_id: str):
+            return foreign_source if source_id == foreign_source.id else real_source(source_id)
+
+        with monkeypatch.context() as tamper:
+            tamper.setattr(ledger, "get_source", foreign_source_lookup)
+            tamper.setattr(
+                ledger,
+                "list_accepted_graph_records",
+                lambda: tuple(
+                    row.model_copy(update={"source_ids": (foreign_source.id,)})
+                    if row.id == actual_claim.id
+                    else row
+                    for row in actual_records
+                ),
+            )
+            with pytest.raises(ValueError, match="must belong to the accepted Assertion"):
+                build_accepted_graph_base(ledger)
+        assert pin_accepted_graph_base(ledger, archive) == digest
+        with monkeypatch.context() as tamper:
+            tamper.setattr(ledger, "list_accepted_graph_records", lambda: (actual_claim,))
+            with pytest.raises(ValueError, match="dangling graph reference"):
+                build_accepted_graph_base(ledger)
         edited_body = actual_claim.model_dump(mode="json")
         edited_body.pop("provenance_activity_ids")
         event_record = ledger.get_event(link.event_id)

@@ -17,6 +17,10 @@ from kotekomi_application import (
     ArchivePutOutcome,
     StagedArchiveObject,
 )
+from kotekomi_application.accepted_graph_base import (
+    AcceptedGraphBase,
+    accepted_graph_base_from_bytes,
+)
 from kotekomi_application.candidate_wiki import (
     CandidateWikiAuditBundle,
     CandidateWikiPublishResult,
@@ -98,6 +102,7 @@ HYBRID_PARAGRAPH_RECEIPTS_DIR = Path("extraction/paragraph-receipts")
 HYBRID_DOCUMENT_COVERAGE_DIR = Path("extraction/document-coverage")
 DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR = Path("extraction/entity-reconciliation-previews")
 RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR = Path("extraction/document-proposal-plans")
+ACCEPTED_GRAPH_BASES_DIR = Path("graph/accepted-bases")
 PDF_TRANSFORMATIONS_DIR = Path("transformations")
 REVIEW_DIR = Path("review")
 WIKI_BUILDS_DIR = REVIEW_DIR / "wiki-builds"
@@ -126,6 +131,7 @@ class LocalArchiveStore:
             HYBRID_DOCUMENT_COVERAGE_DIR,
             DOCUMENT_ENTITY_RECONCILIATION_PREVIEWS_DIR,
             RECONCILED_DOCUMENT_PROPOSAL_PLANS_DIR,
+            ACCEPTED_GRAPH_BASES_DIR,
             PDF_TRANSFORMATIONS_DIR,
             WIKI_BUILDS_DIR,
         ):
@@ -553,6 +559,31 @@ class LocalArchiveStore:
             hybrid_document_coverage_report_from_bytes,
             identity_error="Stored Hybrid coverage report failed canonical validation.",
         )[0]
+
+    def put_accepted_graph_base(
+        self, base: AcceptedGraphBase, payload: bytes, expected_sha256: str
+    ) -> ArchivePutOutcome:
+        parsed = accepted_graph_base_from_bytes(payload)
+        if parsed != base:
+            raise ValueError("Accepted graph base payload differs from its typed identity.")
+        return self._put_hybrid_evidence(
+            ACCEPTED_GRAPH_BASES_DIR,
+            "agb_" + expected_sha256,
+            payload,
+            expected_sha256,
+            "Accepted graph base",
+        )
+
+    def read_accepted_graph_base(self, sha256: str) -> bytes:
+        if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise ValueError("Accepted graph base digest must be SHA-256.")
+        # The Application owns canonical typed decoding. The Archive returns
+        # exact content-addressed bytes, avoiding a second aggregate parse.
+        path = self._absolute_path(ACCEPTED_GRAPH_BASES_DIR / f"agb_{sha256}.json")
+        payload = path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != sha256:
+            raise ValueError("Stored accepted graph base content digest differs from its identity.")
+        return payload
 
     def put_document_entity_reconciliation_preview(
         self,
