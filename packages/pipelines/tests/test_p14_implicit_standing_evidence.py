@@ -1241,7 +1241,10 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             named_calls.append(task)
             return replace(
                 reply,
-                raw_output=f"verdict: {'supported' if scheduled else verdict}\nreason: Fixture bounded source judgment.".encode(),
+                raw_output=(
+                    f"verdict: {'supported' if scheduled else verdict}\n"
+                    "reason: Fixture bounded source judgment."
+                ).encode(),
             )
         if task.task_type == "hybrid_standing_fact_proposal":
             return replace(reply, raw_output=b"abstain: no_supported_standing_fact")

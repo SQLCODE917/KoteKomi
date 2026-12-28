@@ -30,10 +30,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     NAMED_SOURCE_CONTEXT_POLICY_ID,
-    NamedSourceContextPolicyId,
     HybridReferencePreview,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
+    NamedSourceContextPolicyId,
 )
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview

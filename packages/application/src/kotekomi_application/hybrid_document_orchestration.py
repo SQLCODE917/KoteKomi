@@ -52,11 +52,11 @@ from kotekomi_application.document_entity_reconciliation import (
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
-    NAMED_SOURCE_CONTEXT_POLICY_ID,
     LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
-    NamedSourceContextPolicyId,
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
     NAMED_SOURCE_CONTEXT_TASK_TYPE,
     HybridReferencePreview,
+    NamedSourceContextPolicyId,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
     named_source_context_task_input,

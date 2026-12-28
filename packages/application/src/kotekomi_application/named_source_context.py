@@ -20,11 +20,11 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
-    NAMED_SOURCE_CONTEXT_POLICY_ID,
     MAX_NAMED_SOURCE_JUDGMENTS,
-    NamedSourceContextPolicyId,
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
+    NamedSourceContextPolicyId,
     NamedSourceContextTarget,
     QualifiedNamedRoleWitness,
     ReferenceSpan,
