@@ -891,9 +891,42 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
     current = saved("igr_specialist_on")
     assert all(pin for _, pin, _ in current) and sum(count for _, _, count in current) > 0
     assert {key for key, _, _ in current}.isdisjoint(key for key, _, _ in original)
+    from kotekomi_adapters.extraction_view.render import profile_annotations
+    from kotekomi_application.ingestion_inspection import build_profile
+    from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+
+    def visible_native(run_id: str) -> tuple[str, ...]:
+        records: list[str] = []
+        for paragraph in load_paragraph_inputs(
+            state / "kotekomi.db", state / "archive", ingestion_run_id=run_id
+        ):
+            profile = build_profile(
+                text=paragraph.text,
+                representation_id=paragraph.representation_id,
+                paragraph_node_id=paragraph.paragraph_node_id,
+                node_start_char=paragraph.node_start_char,
+                stage_outputs=paragraph.stage_outputs,
+                bundle=paragraph.bundle,
+            )
+            annotations = {a.key: a for a in profile_annotations(profile)}
+            for r in profile.records:
+                if r.record_type == "PredicateArgumentRoleCandidate":
+                    assert r.data["authority"] == "source_candidate_only"
+                    assert r.data["frame_status"] == "held"
+                    assert r.data["hold_reason"] == "argument_missing"
+                    assert r.data["role_label"] == "PRED"
+                    assert r.spans[0].text == VERB
+                    assert "held" in annotations[r.key].label
+                    records.append(r.record_id)
+        return tuple(records)
+
+    assert not visible_native("igr_specialist_off")
+    visible_on = visible_native("igr_specialist_on")
+    assert visible_on
     sent = fixture.batches
     ordinary("igr_specialist_repeat", fixture.config_on())
     assert fixture.batches == sent and saved("igr_specialist_repeat") == current
+    assert visible_native("igr_specialist_repeat") == visible_on
     (fixture.model_directory / "model.pt").write_bytes(b"changed fixture")
     ordinary("igr_specialist_changed", fixture.config_on())
     assert fixture.batches > sent

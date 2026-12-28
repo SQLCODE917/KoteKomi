@@ -142,6 +142,21 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 (),
             )
         )
+    for record in profile.records:
+        if record.record_type != "PredicateArgumentRoleCandidate":
+            continue
+        label = (
+            f"Role candidate · {record.data['role_label']} · "
+            f"structure {record.data['frame_status']}"
+        )
+        entries["hp6_event_semantics"].append(
+            (
+                record.spans[0],
+                label,
+                "Exact specialist role candidate; not a qualified or accepted claim.",
+                record.spans[1:],
+            )
+        )
     for item in profile.proposal_plan:
         kinds = ", ".join(change.record_type for change in item.proposed_changes)
         details = "\n".join(
@@ -153,7 +168,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 item.trigger_span,
                 f"Proposal · {kinds or 'no changes'}",
                 f"Planned ProposedChanges; awaiting review\nEvent: {item.event_id}\n{details}",
-                (),
+                item.evidence_spans,
             )
         )
     for item in profile.standing_facts:

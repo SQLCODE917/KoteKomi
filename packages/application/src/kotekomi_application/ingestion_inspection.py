@@ -15,13 +15,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Protocol, cast
 
-from kotekomi_domain import Actor, Assertion, DocumentRepresentationBundle, Event, Organization
+from kotekomi_domain import (
+    Actor,
+    Assertion,
+    DocumentRepresentationBundle,
+    Event,
+    Organization,
+    ProposedAssertion,
+)
 from kotekomi_domain.models import JsonValue, ReviewStatus
 
 from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
     SourceSegment,
     paragraph_source_segments,
+)
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticToken,
+    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.event_review_readiness import EventReviewReadiness
 from kotekomi_application.hybrid_document_orchestration import (
@@ -53,6 +64,12 @@ from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
 )
+from kotekomi_application.predicate_argument_receipt import (
+    CORE_PREDICATE_ROLES,
+    PREDICATE_ARGUMENT_STAGE,
+    replay_predicate_argument_trace,
+)
+from kotekomi_application.source_ranges import SourceRange
 
 STAGE_ORDER: tuple[str, ...] = tuple(item.value for item in HYBRID_STAGE_ORDER)
 
@@ -147,6 +164,8 @@ class ProposedChangeAnnotation:
     record_type: str
     record_id: str
     name: str
+    assertion: ProposedAssertion | None = None
+    evidence_spans: tuple[Span, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -156,6 +175,17 @@ class ProposalPlanAnnotation:
     event_id: str
     trigger_span: Span
     proposed_changes: tuple[ProposedChangeAnnotation, ...]
+
+    @property
+    def evidence_spans(self) -> tuple[Span, ...]:
+        return tuple(
+            dict.fromkeys(
+                span
+                for change in self.proposed_changes
+                for span in change.evidence_spans
+                if span != self.trigger_span
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -507,15 +537,30 @@ def _standing_facts(
     return tuple(facts)
 
 
-def _proposed_change_annotation(change: PlannedProposedChange) -> ProposedChangeAnnotation:
-    """Resolve one planned change body into a display summary.
-
-    HP-7 plans only ``Actor``, ``Organization``, and ``Event`` records.
-    Parse their Domain records explicitly before displaying a planned change.
-    """
+def _proposed_change_annotation(
+    change: PlannedProposedChange, support_spans: Mapping[str, Span]
+) -> ProposedChangeAnnotation:
+    """Parse planned Domain records, without interpreting an Assertion as accepted."""
     record = cast(dict[str, object], change.proposed_json["record"])
     record_type = cast(str, change.proposed_json["record_type"])
     record_bytes = json.dumps(record, ensure_ascii=False)
+    if record_type == "Assertion":
+        assertion = ProposedAssertion.model_validate_json(record_bytes)
+        if any(target not in support_spans for target in assertion.evidence_target_ids):
+            raise ValueError("Planned Assertion has no retained Source support span.")
+        value = (
+            assertion.object_value
+            if assertion.object_value is not None
+            else assertion.object_entity_id
+        )
+        return ProposedChangeAnnotation(
+            change.id,
+            record_type,
+            assertion.id,
+            f"{assertion.relation_label} {value}",
+            assertion,
+            tuple(support_spans[target] for target in assertion.evidence_target_ids),
+        )
     if record_type == "Actor":
         parsed = Actor.model_validate_json(record_bytes)
     elif record_type == "Organization":
@@ -535,10 +580,12 @@ def _proposed_change_annotation(change: PlannedProposedChange) -> ProposedChange
 def _proposals(
     plan: HybridProposalPlan,
     events: tuple[EventAnnotation, ...],
+    support_spans: Mapping[str, Span],
 ) -> tuple[ProposalPlanAnnotation, ...]:
     event_by_id = {event.event_id: event for event in events}
     change_by_id = {
-        change.id: _proposed_change_annotation(change) for change in plan.proposed_changes
+        change.id: _proposed_change_annotation(change, support_spans)
+        for change in plan.proposed_changes
     }
     proposals: list[ProposalPlanAnnotation] = []
     for decision in plan.decisions:
@@ -630,7 +677,16 @@ def build_profile(
         )
     )
     standing_facts = _standing_facts(standing_facts_plan, by_id) if standing_facts_plan else ()
-    proposals = _proposals(proposal_plan, events) if proposal_plan else ()
+    # Direct Event proposals reference the same exact HP-6 support target as
+    # their source-grounded Event. Preserve that paragraph-local source span.
+    support_spans: dict[str, Span] = {}
+    for event in semantics_preview.source_grounded_events if semantics_preview else ():
+        segment = _resolve_segment(by_id, event.source_segment_id)
+        target = event.mention.support_evidence_target_id
+        support = normalize_segment_span(segment=segment, start=0, end=len(segment.exact_text))
+        if support_spans.setdefault(target, support) != support:
+            raise ValueError("Event support target refers to conflicting Source spans.")
+    proposals = _proposals(proposal_plan, events, support_spans) if proposal_plan else ()
 
     for mention in mentions:
         _check(mention.span, text)
@@ -655,6 +711,8 @@ def build_profile(
             _check(fact.object_span, text)
     for proposal in proposals:
         _check(proposal.trigger_span, text)
+        for support in proposal.evidence_spans:
+            _check(support, text)
 
     profile = ParagraphAnnotationProfile(
         text=text,
@@ -740,6 +798,128 @@ class ParagraphInput:
     context: InspectionContext | None = None
     artifacts: tuple[ArtifactHandle, ...] = ()
     phase_records: tuple[HybridParagraphStageRecord, ...] = ()
+
+
+def _native_role_records(
+    parent: HybridEventTriggerPreview,
+    semantics: HybridEventSemanticsPreview,
+    profile: ParagraphAnnotationProfile,
+    mentions: tuple[InspectionRecord, ...],
+    start_index: int,
+) -> tuple[InspectionRecord, ...]:
+    """Project existing source-local receipts; neither qualify nor publish their roles."""
+    rows: list[InspectionRecord] = []
+    by_segment = {s.segment_id: s for s in profile.segments}
+    by_trace = {t.id: t for t in parent.traces}
+    # One retained parser projection per segment, reused by all its role candidates.
+    linguistic: dict[str, dict[str, EventEntityLinguisticToken]] = {}
+
+    def token_data(t: EventEntityLinguisticToken, offset: int) -> dict[str, JsonValue]:
+        return {"id": t.token_id, "text": t.text, "range": [offset + t.start, offset + t.end]}
+
+    for trace in semantics.traces:
+        if trace.stage_id != PREDICATE_ARGUMENT_STAGE:
+            continue
+        segment = by_segment.get(trace.source_segment_id)
+        if segment is None:
+            raise ValueError("Native role receipt refers to an unknown source segment.")
+        receipt = replay_predicate_argument_trace(trace, parent, segment.text)
+        if receipt.linguistic_trace_id not in linguistic:
+            evidence = event_entity_linguistic_evidence_from_trace(
+                by_trace[receipt.linguistic_trace_id], source_text=segment.text
+            )
+            linguistic[receipt.linguistic_trace_id] = {t.token_id: t for t in evidence.tokens}
+        tokens = linguistic[receipt.linguistic_trace_id]
+
+        def span(role_range: SourceRange, segment: Segment = segment) -> Span:
+            result = Span(
+                segment.start + role_range.start,
+                segment.start + role_range.end,
+                role_range.text,
+            )
+            _check(result, profile.text)
+            return result
+
+        for frame_index, frame in enumerate(receipt.frames):
+            frame_id = f"{trace.id}:frame:{frame_index}"
+            predicate_spans = tuple(span(r.source_range) for r in frame.roles if r.label == "PRED")
+            trigger_ids = {t.trigger_id for t in profile.triggers if t.head_span in predicate_spans}
+            event_ids = {
+                e.id for e in semantics.source_grounded_events if e.trigger_id in trigger_ids
+            }
+            assessments = tuple(
+                a
+                for a in semantics.direct_assessments
+                if a.predicate_argument_trace_id == trace.id
+                and a.source_grounded_event_id in event_ids
+            )
+            for role_index, role in enumerate(frame.roles):
+                value = span(role.source_range)
+                local_tokens = tuple(tokens[t] for t in role.token_ids)
+                token_ids = set(role.token_ids)
+                heads = tuple(
+                    t
+                    for t in local_tokens
+                    if t.part_of_speech != "PUNCT" and t.head_token_id not in token_ids
+                )
+
+                inner_mentions = tuple(
+                    m
+                    for m in mentions
+                    if m.data.get("effective_selected") is True
+                    and value.start <= m.spans[0].start < m.spans[0].end <= value.end
+                )
+                data: dict[str, JsonValue] = {
+                    "authority": "source_candidate_only",
+                    "frame_id": frame_id,
+                    "frame_status": frame.status,
+                    "hold_reason": frame.hold_reason,
+                    "role_label": role.label,
+                    "sentence_id": receipt.sentence_id,
+                    "token_ids": list(role.token_ids),
+                    "value_head": token_data(heads[0], segment.start)
+                    if role.label in CORE_PREDICATE_ROLES and len(heads) == 1
+                    else None,
+                    "syntax_links": [
+                        {
+                            "dependent": token_data(t, segment.start),
+                            "head": token_data(tokens[t.head_token_id], segment.start),
+                            "dependency_relation": t.dependency_relation,
+                        }
+                        for t in local_tokens
+                        if t.head_token_id is not None
+                        and t.head_token_id in token_ids
+                        and t.part_of_speech != "PUNCT"
+                    ],
+                    "syntax_authority": "parser_dependency_only",
+                    "native_assessments": [
+                        {
+                            "proposition_id": a.proposition.id,
+                            "disposition": a.decision.disposition.value,
+                        }
+                        for a in assessments
+                    ],
+                    "model_fingerprint": receipt.model_fingerprint,
+                    "raw_result_sha256": receipt.raw_result_sha256,
+                }
+                # Keep related exact ranges and source occurrence IDs visible; a
+                # candidate link is not a semantic owner/topic or accepted edge.
+                spans = tuple(
+                    dict.fromkeys((value, *predicate_spans, *(m.spans[0] for m in inner_mentions)))
+                )
+                rows.append(
+                    InspectionRecord(
+                        f"hp6_event_semantics:{start_index + len(rows)}",
+                        "hp6_event_semantics",
+                        f"{frame_id}:role:{role_index}",
+                        "PredicateArgumentRoleCandidate",
+                        spans,
+                        data,
+                        (*sorted(event_ids), *(m.record_id for m in inner_mentions)),
+                        (trace.id, receipt.linguistic_trace_id),
+                    )
+                )
+    return tuple(rows)
 
 
 def inspection_records(
@@ -871,6 +1051,18 @@ def inspection_records(
                     if e.event_subject_id == event.event_subject_id
                 ),
             )
+        if any(t.stage_id == PREDICATE_ARGUMENT_STAGE for t in hp6.traces):
+            if hp4 is None:
+                raise ValueError("Native role inspection requires its retained HP4 parent.")
+            rows.extend(
+                _native_role_records(
+                    hp4,
+                    hp6,
+                    profile,
+                    tuple(r for r in rows if r.record_type == "MentionCandidate"),
+                    sum(r.stage == "hp6_event_semantics" for r in rows),
+                )
+            )
     hp7 = _stage(outputs, HybridStageId.HP7_PROPOSAL_PLAN, HybridProposalPlan)
     if hp7 is not None:
         for decision, item in zip(hp7.decisions, profile.proposal_plan, strict=True):
@@ -878,10 +1070,24 @@ def inspection_records(
                 "hp7_proposal_plan",
                 decision.id,
                 "ProposalAdmissionDecision",
-                (item.trigger_span,),
+                (item.trigger_span, *item.evidence_spans),
                 {
                     "disposition": decision.disposition,
                     "proposed_change_ids": list(decision.proposed_change_ids),
+                    **(
+                        {
+                            "planned_assertions": [
+                                {
+                                    "change_id": c.change_id,
+                                    "record": cast(JsonValue, c.assertion.model_dump(mode="json")),
+                                }
+                                for c in item.proposed_changes
+                                if c.assertion is not None
+                            ]
+                        }
+                        if any(c.assertion is not None for c in item.proposed_changes)
+                        else {}
+                    ),
                 },
                 (decision.source_grounded_event_id,),
                 tuple(
