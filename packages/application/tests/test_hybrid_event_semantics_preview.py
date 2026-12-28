@@ -2682,6 +2682,7 @@ def _run_source_grounding(
         frame_fit_prompt_bytes=b"Optional frame fit.",
         role_selection_prompt_bytes=b"Optional role selection.",
         presentation_prompt_bytes=b"Optional presentation.",
+        fixed_presentation_prompt_bytes=b"Classify only polarity, modality, narrator.",
         support_prompt_bytes=b"Optional support.",
         nli_runtime=_NliRuntime(),
     )
@@ -3053,6 +3054,7 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         (False, True, None, "would", None),
         (False, True, None, "would_wrong_actual", None),
         (False, True, None, None, "owned"),
+        (False, True, None, None, "extra_correct"),
         (False, True, None, None, "nested"),
         (False, True, None, None, "conflicting"),
         (False, True, None, None, "malformed"),
@@ -3121,6 +3123,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             + (
                 b"qualifier: time | at | o4\n"
                 if time_mode == "conflicting"
+                else b"qualifier: time | at | o1-o3\n"
+                if time_mode == "extra_correct"
                 else b"qualifier: time | at | April 2026\n"
                 if time_mode == "malformed"
                 else b""
@@ -3232,6 +3236,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         ]
         assert (b"fixed outer-event time" in request.rendered_input) == (time_mode != "nested")
         if time_mode == "owned":
+            assert b"source_occurrence_catalog:" not in request.rendered_input
+            assert b"qualifier: time |" not in request.rendered_input
             (assessment,) = result.preview.direct_assessments
             assert (
                 assessment.bound.time is not None and assessment.bound.time.text == "In April 2026"

@@ -117,8 +117,12 @@ def parse_event_frame_fit_output(raw_output: bytes) -> EventFrameFitDecision:
     return EventFrameFitDecision(fit_value == "yes", reason)
 
 
-def parse_event_presentation_output(raw_output: bytes) -> EventPresentationParseResult:
+def parse_event_presentation_output(
+    raw_output: bytes, *, fixed_evidence: bool = False
+) -> EventPresentationParseResult:
     lines = _strict_lines(raw_output, "Event-presentation")
+    if fixed_evidence and len(lines) != 4:
+        raise ValueError("Fixed Event-presentation requires exactly four lines.")
     if len(lines) < 4:
         raise ValueError("Event-presentation output requires four envelope lines.")
     polarity = _scalar(lines[0], "polarity")
@@ -136,6 +140,8 @@ def parse_event_presentation_output(raw_output: bytes) -> EventPresentationParse
     }:
         raise ValueError("Event-presentation modality is unknown.")
     if attribution not in {"source_narrator", "unresolved"}:
+        if fixed_evidence:
+            raise ValueError("Fixed Event-presentation attribution must be narrator or unresolved.")
         _target_selector(attribution, "attribution")
     if not lines[-1].startswith("reason: "):
         raise ValueError("Event-presentation output requires reason last.")
@@ -235,6 +241,19 @@ def event_presentation_schema_bytes() -> bytes:
         b"qualifier: time | before|during|after|at | <supplied oN[-oN] selector>\n"
         b"qualifier: place | <supplied oN[-oN] selector>\n"
         b"... zero or more qualifier lines\n"
+        b"reason: <one non-empty sentence>\n"
+    )
+
+
+def parse_fixed_event_presentation_output(raw_output: bytes) -> EventPresentationParseResult:
+    return parse_event_presentation_output(raw_output, fixed_evidence=True)
+
+
+def fixed_event_presentation_schema_bytes() -> bytes:
+    return (
+        b"polarity: affirmed|negated\n"
+        b"modality: actual|planned|possible|uncertain|recommended|hypothetical\n"
+        b"attribution: source_narrator|unresolved\n"
         b"reason: <one non-empty sentence>\n"
     )
 

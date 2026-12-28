@@ -71,6 +71,8 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
+    HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID,
+    HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID,
     HYBRID_EVENT_FRAME_FIT_PROMPT_ID,
     HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID,
@@ -131,10 +133,12 @@ from kotekomi_application.hybrid_event_semantics_model_output import (
     event_frame_selection_schema_bytes,
     event_presentation_schema_bytes,
     event_semantic_role_target_schema_bytes,
+    fixed_event_presentation_schema_bytes,
     parse_event_frame_fit_output,
     parse_event_frame_selection_output,
     parse_event_presentation_output,
     parse_event_semantic_role_target_output,
+    parse_fixed_event_presentation_output,
     parse_semantic_support_output,
     semantic_support_schema_bytes,
 )
@@ -341,6 +345,13 @@ class _SemanticSchemaRegistry:
                 schema_id,
                 parse_event_presentation_output,
             )
+        if schema_id == HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID:
+            return PinnedTaskSchema(
+                schema_id,
+                fixed_event_presentation_schema_bytes(),
+                schema_id,
+                parse_fixed_event_presentation_output,
+            )
         if schema_id == HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID:
             return PinnedTaskSchema(
                 schema_id,
@@ -365,6 +376,7 @@ def run_hybrid_event_semantics_preview(
     presentation_prompt_bytes: bytes,
     support_prompt_bytes: bytes,
     nli_runtime: NaturalLanguageInferencePort,
+    fixed_presentation_prompt_bytes: bytes | None = None,
 ) -> HybridEventSemanticsResult:
     """Build governed semantic drafts and independently verify every statement."""
     context = _load_context(command.parent_preview_id, ledger, archive)
@@ -373,6 +385,7 @@ def run_hybrid_event_semantics_preview(
     frame_fit_schema = registry.resolve(HYBRID_EVENT_FRAME_FIT_SCHEMA_ID)
     role_selection_schema = registry.resolve(HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID)
     presentation_schema = registry.resolve(HYBRID_EVENT_PRESENTATION_SCHEMA_ID)
+    fixed_presentation_schema = registry.resolve(HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID)
     support_schema = registry.resolve(HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID)
     parent_sha256 = hashlib.sha256(
         canonical_hybrid_event_trigger_preview_bytes(context.parent)
@@ -391,6 +404,13 @@ def run_hybrid_event_semantics_preview(
         support_prompt_bytes,
         support_schema,
     )
+    if fixed_presentation_prompt_bytes is not None:
+        common.update(
+            fixed_presentation_prompt_sha256=hashlib.sha256(
+                fixed_presentation_prompt_bytes
+            ).hexdigest(),
+            fixed_presentation_schema_sha256=fixed_presentation_schema.digest,
+        )
     if (
         command.predicate_argument_receipts
         and context.parent.terminal_status is HybridEventTriggerStatus.BLOCKED
@@ -582,12 +602,27 @@ def run_hybrid_event_semantics_preview(
                 )
                 if receipt_trace is not None:
                     assert local is not None
+                    fixed_contract = (
+                        bound.time_attachment_token_id is not None
+                        and fixed_presentation_prompt_bytes is not None
+                    )
+                    literal_prompt = (
+                        fixed_presentation_prompt_bytes
+                        if fixed_contract
+                        else presentation_prompt_bytes
+                    )
+                    assert literal_prompt is not None
+                    literal_schema = (
+                        fixed_presentation_schema if fixed_contract else presentation_schema
+                    )
                     presentation_manifest = _build_manifest(
                         unit=unit,
                         profile=command.model_profile,
-                        prompt_id=HYBRID_EVENT_PRESENTATION_PROMPT_ID,
-                        prompt_bytes=presentation_prompt_bytes,
-                        schema=presentation_schema,
+                        prompt_id=HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID
+                        if fixed_contract
+                        else HYBRID_EVENT_PRESENTATION_PROMPT_ID,
+                        prompt_bytes=literal_prompt,
+                        schema=literal_schema,
                         ledger=ledger,
                         tokenizer=tokenizer,
                     )
@@ -596,7 +631,9 @@ def run_hybrid_event_semantics_preview(
                             f"direct_presentation_context_unavailable:{source_event.id}"
                         )
                         continue
-                    presentation_input = _literal_presentation_input(trigger, segment, local, bound)
+                    presentation_input = _literal_presentation_input(
+                        trigger, segment, local, bound, fixed_contract=fixed_contract
+                    )
                     presentation_outcome = _execute_event_judgment(
                         task_type="hybrid_event_presentation",
                         subject_id=subject.id,
@@ -610,8 +647,8 @@ def run_hybrid_event_semantics_preview(
                         model_run_id_factory=model_run_id_factory,
                         tokenizer=tokenizer,
                         registry=registry,
-                        prompt_bytes=presentation_prompt_bytes,
-                        schema=presentation_schema,
+                        prompt_bytes=literal_prompt,
+                        schema=literal_schema,
                     )
                     task_ids.append(presentation_outcome.extraction_task.id)
                     run_ids.append(presentation_outcome.model_run.id)
@@ -622,8 +659,8 @@ def run_hybrid_event_semantics_preview(
                         trigger=trigger,
                         segment=segment,
                         task_input=presentation_input,
-                        prompt_bytes=presentation_prompt_bytes,
-                        schema=presentation_schema,
+                        prompt_bytes=literal_prompt,
+                        schema=literal_schema,
                         task_id=presentation_outcome.extraction_task.id,
                         model_run_id=presentation_outcome.model_run.id,
                         model_status=presentation_outcome.model_run.status,
@@ -647,7 +684,9 @@ def run_hybrid_event_semantics_preview(
                     if (
                         presentation_outcome.model_run.status is not ModelRunStatus.SUCCEEDED
                         or presentation_outcome.event_presentation_line_rejections
-                        or not _literal_presentation_supported(presentation, bound, local)
+                        or not _literal_presentation_supported(
+                            presentation, bound, local, fixed_contract=fixed_contract
+                        )
                     ):
                         diagnostics.append(f"direct_presentation_held:{source_event.id}")
                         continue
@@ -2911,6 +2950,7 @@ def _event_presentation_task_input(
     frame: EventFrameDefinition | None,
     selected_arguments: dict[str, EventSemanticArgumentProposal],
     literal: DirectSourceEvent | None = None,
+    fixed_contract: bool = False,
 ) -> bytes:
     lines = [
         "task: classify_one_event_presentation",
@@ -2945,7 +2985,8 @@ def _event_presentation_task_input(
             lines.append(f"manner | {literal.manner.text}")
     else:
         raise ValueError("Event presentation requires fixed source-bound roles.")
-    lines.extend(_role_source_catalog(local_inputs, include_mentions=True))
+    if not fixed_contract:
+        lines.extend(_role_source_catalog(local_inputs, include_mentions=True))
     lines.append(f"classify_only_presentation_for: {trigger.text}")
     return "\n".join(lines).encode()
 
@@ -2987,6 +3028,8 @@ def _literal_presentation_input(
     segment: _SegmentContext,
     local: _LocalInputs,
     bound: DirectSourceEvent,
+    *,
+    fixed_contract: bool = False,
 ) -> bytes:
     return _event_presentation_task_input(
         trigger=trigger,
@@ -2995,6 +3038,7 @@ def _literal_presentation_input(
         frame=None,
         selected_arguments={},
         literal=bound,
+        fixed_contract=fixed_contract,
     )
 
 
@@ -3002,6 +3046,8 @@ def _literal_presentation_supported(
     presentation: EventPresentationSelection | None,
     bound: DirectSourceEvent,
     local: _LocalInputs,
+    *,
+    fixed_contract: bool = False,
 ) -> bool:
     if presentation is None or (
         presentation.polarity,
@@ -3009,6 +3055,12 @@ def _literal_presentation_supported(
         presentation.attribution_selector,
     ) != ("affirmed", "actual", "source_narrator"):
         return False
+    if fixed_contract:
+        return (
+            bound.time is not None
+            and bound.time_attachment_token_id is not None
+            and not presentation.qualifiers
+        )
     if bound.time is None:
         return not presentation.qualifiers
     if bound.time_attachment_token_id is not None and not presentation.qualifiers:
@@ -3250,11 +3302,26 @@ def _verify_literal_presentation(
     archive: HybridEventSemanticsArchive,
 ) -> None:
     error = "Specialist Event presentation differs from retained exact execution."
+    fixed_contract = (
+        assessment.bound.time_attachment_token_id is not None
+        and preview.fixed_presentation_prompt_sha256 is not None
+    )
+    prompt_sha256 = (
+        preview.fixed_presentation_prompt_sha256
+        if fixed_contract
+        else preview.presentation_prompt_sha256
+    )
+    schema_sha256 = (
+        preview.fixed_presentation_schema_sha256
+        if fixed_contract
+        else preview.presentation_schema_sha256
+    )
+    assert prompt_sha256 is not None and schema_sha256 is not None
     trace, raw = _replay_literal_judgment(
         trace_id=assessment.presentation_trace_id,
         task_type="hybrid_event_presentation",
-        prompt_sha256=preview.presentation_prompt_sha256,
-        schema_sha256=preview.presentation_schema_sha256,
+        prompt_sha256=prompt_sha256,
+        schema_sha256=schema_sha256,
         parent_trace_ids=tuple(
             sorted(
                 (
@@ -3269,17 +3336,21 @@ def _verify_literal_presentation(
         ),
         context=context,
         trigger=trigger,
-        expected=_literal_presentation_input(trigger, segment, local, assessment.bound),
+        expected=_literal_presentation_input(
+            trigger, segment, local, assessment.bound, fixed_contract=fixed_contract
+        ),
         preview=preview,
         ledger=ledger,
         archive=archive,
         error=error,
     )
-    parsed = parse_event_presentation_output(raw)
+    parsed = parse_event_presentation_output(raw, fixed_evidence=fixed_contract)
     if (
         parsed.rejections
         or trace.output.get("parsed_selection") != _model_payload(parsed.selection)
-        or not _literal_presentation_supported(parsed.selection, assessment.bound, local)
+        or not _literal_presentation_supported(
+            parsed.selection, assessment.bound, local, fixed_contract=fixed_contract
+        )
     ):
         raise ValueError(error)
 

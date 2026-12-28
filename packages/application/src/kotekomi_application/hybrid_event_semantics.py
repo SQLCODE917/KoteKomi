@@ -42,6 +42,8 @@ HYBRID_EVENT_ROLE_SELECTION_PROMPT_ID = "hybrid_event_role_selection_v1"
 HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID = "hybrid_event_role_selection_text_v1"
 HYBRID_EVENT_PRESENTATION_PROMPT_ID = "hybrid_event_presentation_v1"
 HYBRID_EVENT_PRESENTATION_SCHEMA_ID = "hybrid_event_presentation_text_v1"
+HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID = "hybrid_event_fixed_presentation_v1"
+HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID = "hybrid_event_fixed_presentation_text_v1"
 HYBRID_SEMANTIC_SUPPORT_PROMPT_ID = "hybrid_semantic_support_v1"
 HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID = "hybrid_semantic_support_text_v1"
 _SHA256 = r"^[a-f0-9]{64}$"
@@ -625,6 +627,12 @@ class HybridEventSemanticsPreview(BaseModel):
     role_selection_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     presentation_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
     presentation_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
+    fixed_presentation_prompt_sha256: Annotated[str, Field(pattern=_SHA256)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    fixed_presentation_schema_sha256: Annotated[str, Field(pattern=_SHA256)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     support_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
     support_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     source_grounded_events: tuple[SourceGroundedEventDraft, ...] = ()
@@ -655,6 +663,10 @@ class HybridEventSemanticsPreview(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if (self.fixed_presentation_prompt_sha256 is None) != (
+            self.fixed_presentation_schema_sha256 is None
+        ):
+            raise ValueError("Fixed presentation requires both exact contract pins.")
         for label, values in (
             (
                 "source-grounded event IDs",
@@ -1489,6 +1501,9 @@ def resolve_unique_source_literal(source_text: str, proposed_literal: str) -> tu
 def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanticsPreview:
     payload = dict(values)
     payload.pop("id", None)
+    for field in ("fixed_presentation_prompt_sha256", "fixed_presentation_schema_sha256"):
+        if payload.get(field) is None:
+            payload.pop(field, None)
     payload.setdefault("schema_version", "hybrid_event_semantics_preview_v5")
     for name in (
         "source_grounded_events",
