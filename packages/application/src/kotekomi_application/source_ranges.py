@@ -6,7 +6,12 @@ import hashlib
 import json
 from typing import Annotated, Self
 
-from kotekomi_domain import DocumentReferenceKind, DocumentRepresentationBundle, EvidenceTarget
+from kotekomi_domain import (
+    DocumentReference,
+    DocumentReferenceKind,
+    DocumentRepresentationBundle,
+    EvidenceTarget,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -33,6 +38,18 @@ class SourceCitationMarker(BaseModel):
     reference_id: Annotated[str, Field(pattern=r"^drf_[A-Za-z0-9][A-Za-z0-9_-]*$")]
     reference_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     source_range: SourceRange
+
+
+def document_reference_sha256(reference: DocumentReference) -> str:
+    """Pin the exact existing source record, not a newly derived relation."""
+    return hashlib.sha256(
+        json.dumps(
+            reference.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 def citation_markers_for_evidence(
@@ -74,14 +91,7 @@ def citation_markers_for_evidence(
         )
         if target.exact_text[start:end] != reference.marker_text:
             raise ValueError("Citation marker does not match exact source segment.")
-        digest = hashlib.sha256(
-            json.dumps(
-                reference.model_dump(mode="json"),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-        ).hexdigest()
+        digest = document_reference_sha256(reference)
         markers.append(
             SourceCitationMarker(
                 reference_id=reference.id,

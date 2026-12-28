@@ -70,7 +70,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_STAGE,
     replay_predicate_argument_trace,
 )
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import SourceRange, document_reference_sha256
 
 STAGE_ORDER: tuple[str, ...] = tuple(item.value for item in HYBRID_STAGE_ORDER)
 
@@ -120,6 +120,8 @@ class ReferenceAnnotation:
     status: str
     reason: str
     source_reference_id: str | None = None
+    source_reference_sha256: str | None = None
+    source_bundle_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -514,6 +516,8 @@ def _source_citations(
                     "verified target-region geometry. Source link, not a semantic assertion."
                 ),
                 source_reference_id=reference.id,
+                source_reference_sha256=document_reference_sha256(reference),
+                source_bundle_sha256=bundle.representation.canonical_output_digest,
             )
         )
     return tuple(citations)
@@ -1116,6 +1120,8 @@ def inspection_records(
                 "status": citation.status,
                 "reason": citation.reason,
                 "authority": "named_page_printed_label_corroboration",
+                "source_reference_sha256": citation.source_reference_sha256,
+                "source_bundle_sha256": citation.source_bundle_sha256,
                 "targets": [
                     {
                         "node_id": target.node_id,

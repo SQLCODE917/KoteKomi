@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
@@ -291,6 +292,56 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
     assert "Source link, not a semantic assertion" in live
     assert "hp2_references" not in live.splitlines()[0]
     assert not profile.present_stages
+
+    from kotekomi_application.ingestion_debug_summary import (
+        SnapshotOperation,
+        build_debug_summary,
+        resolve_copied_witness,
+    )
+    from kotekomi_application.ingestion_inspection import InspectionContext, ParagraphInput
+
+    context = InspectionContext("igr_citation_fixture", ".")
+    copied = build_debug_summary(
+        profile,
+        ordinal=0,
+        paragraph_status="processing",
+        operation=SnapshotOperation(
+            mode="ingestion", status="running", ingestion_run_id=context.ingestion_run_id
+        ),
+        visible_stages={"hp2_references"},
+        selected_key=record.key,
+        context=context,
+    )
+    assert copied.selected_record_id == ref.id and not copied.artifacts
+    paragraph = ParagraphInput(
+        0,
+        source,
+        bundle.representation.id,
+        marker_node.id,
+        marker_node.start_char,
+        "processing",
+        (),
+        {},
+        bundle,
+        context,
+    )
+    assert resolve_copied_witness(copied, (paragraph,)) == (0, record)
+    # Source authority remains exact when a later validated paragraph receipt exists.
+    later = replace(paragraph, context=replace(context, receipt_id="hpr_fixture_later"))
+    assert resolve_copied_witness(copied, (later,)) == (0, record)
+    # A real source witness is not merely a claimed ID or arbitrary copied range.
+    selected = copied.records["hp2_references"][0]
+    for field, value in (
+        ("source_bundle_sha256", "f" * 64),
+        ("source_reference_sha256", "f" * 64),
+        ("authority", "unverified"),
+    ):
+        altered = selected.model_copy(update={"data": {**selected.data, field: value}})
+        tampered = copied.model_copy(update={"records": {"hp2_references": (altered,)}})
+        with pytest.raises(ValueError, match="copied Source reference|exact TextView range"):
+            resolve_copied_witness(tampered, (later,))
+    assert selected.data["source_bundle_sha256"] == bundle.representation.canonical_output_digest
+    assert selected.data["source_reference_sha256"] == marker.reference_sha256
 
     for field, value in (
         ("source_sha256", "f" * 64),

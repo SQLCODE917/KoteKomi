@@ -810,7 +810,11 @@ def test_source_citation_selection_remaps_when_hp2_semantic_rows_arrive() -> Non
         "drf_fixture_1",
         "DocumentReference",
         (span,),
-        {"authority": "named_page_printed_label_corroboration"},
+        {
+            "authority": "named_page_printed_label_corroboration",
+            "source_bundle_sha256": "a" * 64,
+            "source_reference_sha256": "b" * 64,
+        },
         ("nod_bibliography",),
     )
     first = replace(
@@ -836,6 +840,8 @@ def test_source_citation_selection_remaps_when_hp2_semantic_rows_arrive() -> Non
         references=base.references,
         present_stages=frozenset({"hp2_references"}),
         records=(semantic, replace(record, key="hp2_references:1")),
+        stage_statuses=(("hp2_references", "complete"),),
+        artifacts=(ArtifactHandle("hp2_references", "href_semantic", "archive/fixture", "c" * 64),),
     )
     advance = Event()
     posted = Event()
@@ -844,10 +850,16 @@ def test_source_citation_selection_remaps_when_hp2_semantic_rows_arrive() -> Non
     def operation(
         publish: Callable[[ParagraphSnapshot], None], out: MessageStream, err: MessageStream
     ) -> int:
-        publish(ParagraphSnapshot(0, 1, first))
+        publish(
+            ParagraphSnapshot(0, 1, first, context=InspectionContext("igr_citation_fixture", "."))
+        )
         posted.set()
         assert advance.wait(5)
-        publish(ParagraphSnapshot(0, 1, second, "complete"))
+        publish(
+            ParagraphSnapshot(
+                0, 1, second, "complete", context=InspectionContext("igr_citation_fixture", ".")
+            )
+        )
         completed.set()
         return 0
 
@@ -867,6 +879,8 @@ def test_source_citation_selection_remaps_when_hp2_semantic_rows_arrive() -> Non
                 assert app.selected_keys[0] == "hp2_references:1"
                 assert 'Source: "[1]"' in content(app, "#inspector")
                 assert "Record: drf_fixture_1" in content(app, "#inspector")
+                assert "Source authority ·" in content(app, "#inspector")
+                assert "Archive evidence · href_semantic" not in content(app, "#inspector")
             finally:
                 advance.set()
 

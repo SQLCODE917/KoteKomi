@@ -365,6 +365,9 @@ def annotated_rows(
     evidence_stages: Collection[str] = (),
 ) -> tuple[AnnotatedRow, ...]:
     visible = [item for item in profile_annotations(profile) if item.stage in visible_stages]
+    source_link_keys = {
+        record.key for record in profile.records if record.record_type == "DocumentReference"
+    }
     selected = next((item for item in visible if item.key == selected_key), None)
     result: list[AnnotatedRow] = []
     for line in source_lines(profile.text, width):
@@ -377,7 +380,7 @@ def annotated_rows(
         links = [
             (extent, item.key)
             for item in visible
-            if item.stage in evidence_stages
+            if (item.stage in evidence_stages or item.key in source_link_keys)
             and (extent := _source_style_range(line, item.span)) is not None
         ]
         # Keep overlapping evidence individually selectable through its annotation labels.

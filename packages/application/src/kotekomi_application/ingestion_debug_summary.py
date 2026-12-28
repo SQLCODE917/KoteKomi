@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from typing import Literal
 
+from kotekomi_domain import DocumentReferenceKind
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -25,6 +26,7 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphSnapshot,
     build_profile,
 )
+from kotekomi_application.source_ranges import document_reference_sha256
 
 OperationMode = Literal["ingestion", "replay"]
 OperationStatus = Literal["running", "complete", "failed", "source_captured_composition_failed"]
@@ -151,7 +153,7 @@ def resolve_copied_witness(
     *,
     projections: Mapping[int, ParagraphSnapshot] | None = None,
 ) -> tuple[int, InspectionRecord]:
-    """Locate a copied stage witness in independently validated saved inputs."""
+    """Locate a copied semantic-stage or native Source witness in validated saved inputs."""
     selected = [
         (stage, record)
         for stage, records in summary.records.items()
@@ -162,6 +164,7 @@ def resolve_copied_witness(
     if context is None or len(selected) != 1:
         raise ValueError("The copied summary must identify one witness and its IngestionRun.")
     ((stage, record),) = selected
+    source_owned = record.record_type == "DocumentReference" and stage == "hp2_references"
     source = summary.source
     paragraph = next(
         (item for item in paragraphs if item.paragraph_node_id == source.paragraph_node_id), None
@@ -170,24 +173,53 @@ def resolve_copied_witness(
         paragraph is None
         or paragraph.context is None
         or paragraph.context.ingestion_run_id != context.ingestion_run_id
-        or paragraph.context.receipt_id is None
-        or (context.receipt_id is not None and context.receipt_id != paragraph.context.receipt_id)
+        or (
+            not source_owned
+            and (
+                paragraph.context.receipt_id is None
+                or (
+                    context.receipt_id is not None
+                    and context.receipt_id != paragraph.context.receipt_id
+                )
+            )
+        )
         or paragraph.representation_id != source.representation_id
         or paragraph.node_start_char != source.node_start_char
         or paragraph.text != source.text
     ):
         raise ValueError("The copied witness does not match this Run's saved paragraph.")
 
-    artifact = next((item for item in summary.artifacts if item.stage == stage), None)
-    if (
-        artifact is None
-        or artifact not in paragraph.artifacts
-        or not any(
-            phase.stage_id.value == stage and phase.terminal_status == "complete"
-            for phase in paragraph.phase_records
+    if source_owned:
+        bundle = paragraph.bundle
+        reference = (
+            next((item for item in bundle.references if item.id == record.record_id), None)
+            if bundle is not None
+            else None
         )
-    ):
-        raise ValueError("The copied witness does not match a completed stage in the receipt.")
+        if (
+            bundle is None
+            or reference is None
+            or reference.kind is not DocumentReferenceKind.CITATION
+            or reference.pdf_native_evidence is None
+            or reference.marker_node_id != paragraph.paragraph_node_id
+            or record.data.get("source_bundle_sha256")
+            != bundle.representation.canonical_output_digest
+            or record.data.get("source_reference_sha256") != document_reference_sha256(reference)
+        ):
+            raise ValueError(
+                "The copied Source reference does not match the retained Source bundle."
+            )
+    else:
+        artifact = next((item for item in summary.artifacts if item.stage == stage), None)
+        if (
+            artifact is None
+            or artifact not in paragraph.artifacts
+            or not any(
+                phase.stage_id.value == stage and phase.terminal_status == "complete"
+                for phase in paragraph.phase_records
+            )
+        ):
+            raise ValueError("The copied witness does not match a completed stage in the receipt.")
 
     snapshot = None if projections is None else projections.get(paragraph.ordinal)
     profile = (
@@ -213,6 +245,15 @@ def resolve_copied_witness(
     )
     if (
         witness is None
+        or (
+            source_owned
+            and (
+                witness.record_type != record.record_type
+                or witness.data != record.data
+                or witness.related_ids != record.related_ids
+                or witness.trace_ids != record.trace_ids
+            )
+        )
         or profile.text_view_id is None
         or profile.text_view_id != source.text_view_id
         or tuple((span.start, span.end) for span in witness.spans)
