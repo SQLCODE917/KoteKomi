@@ -117,6 +117,14 @@
           "minLength": 1,
           "title": "Target Label Text",
           "type": "string"
+        },
+        "target_uri_links": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PdfTargetUriEvidence"
+          },
+          "title": "Target Uri Links",
+          "type": "array"
         }
       },
       "required": [
@@ -135,6 +143,98 @@
         "target_label_text"
       ],
       "title": "PdfNamedReferenceEvidence",
+      "type": "object"
+    },
+    "PdfTargetUriEvidence": {
+      "additionalProperties": false,
+      "description": "One PDF-authored outgoing link and exact visible text in a citation target.",
+      "properties": {
+        "annotation_object": {
+          "minLength": 1,
+          "title": "Annotation Object",
+          "type": "string"
+        },
+        "native_rectangle": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Native Rectangle",
+          "type": "array"
+        },
+        "source_end_char": {
+          "exclusiveMinimum": 0,
+          "title": "Source End Char",
+          "type": "integer"
+        },
+        "source_page_number": {
+          "minimum": 1,
+          "title": "Source Page Number",
+          "type": "integer"
+        },
+        "source_page_object": {
+          "minLength": 1,
+          "title": "Source Page Object",
+          "type": "string"
+        },
+        "source_region_id": {
+          "pattern": "^srg_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Source Region Id",
+          "type": "string"
+        },
+        "source_start_char": {
+          "minimum": 0,
+          "title": "Source Start Char",
+          "type": "integer"
+        },
+        "struct_parent": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Struct Parent"
+        },
+        "uri": {
+          "minLength": 1,
+          "title": "Uri",
+          "type": "string"
+        },
+        "visible_text": {
+          "minLength": 1,
+          "title": "Visible Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "annotation_object",
+        "source_page_object",
+        "source_page_number",
+        "native_rectangle",
+        "source_region_id",
+        "source_start_char",
+        "source_end_char",
+        "visible_text",
+        "uri"
+      ],
+      "title": "PdfTargetUriEvidence",
       "type": "object"
     }
   },

@@ -1158,7 +1158,7 @@ def _parser_configuration(
         "policy_id": policy_id,
         "layout_contract_version": "canonical_pdf_layout_v18",
         "native_named_citation_contract": {
-            "version": "pdf_named_citation_v1",
+            "version": "pdf_named_citation_v2",
             "pdfium_version": version("pypdfium2"),
         },
         "blocked_inventory_contract": "pdf_syntax_page_tree_v1",

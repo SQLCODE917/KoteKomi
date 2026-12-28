@@ -99,11 +99,16 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             )
             or "No resolved target"
         )
+        authored_links = "\n".join(
+            f'Authored source URL · "{link.visible_text}" · {link.uri}'
+            for target in item.targets
+            for link in target.uri_links
+        )
         entries["hp2_references"].append(
             (
                 item.source_span,
                 f"Reference · {item.kind} · {item.status}",
-                f"{item.reason}\n{targets}",
+                f"{item.reason}\n{targets}" + (f"\n{authored_links}" if authored_links else ""),
                 tuple(
                     target.local_span for target in item.targets if target.local_span is not None
                 ),

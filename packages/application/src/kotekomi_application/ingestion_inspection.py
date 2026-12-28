@@ -22,6 +22,7 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     Event,
     Organization,
+    PdfTargetUriEvidence,
     ProposedAssertion,
 )
 from kotekomi_domain.models import JsonValue, ReviewStatus
@@ -110,6 +111,7 @@ class ReferenceTargetAnnotation:
     end_char: int
     text: str
     local_span: Span | None
+    uri_links: tuple[PdfTargetUriEvidence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -506,6 +508,7 @@ def _source_citations(
                         end_char=target.end_char,
                         text=view.text[target.start_char : target.end_char],
                         local_span=None,
+                        uri_links=native.target_uri_links,
                     ),
                 ),
                 kind="citation",
@@ -1122,6 +1125,20 @@ def inspection_records(
                 "authority": "named_page_printed_label_corroboration",
                 "source_reference_sha256": citation.source_reference_sha256,
                 "source_bundle_sha256": citation.source_bundle_sha256,
+                **(
+                    {
+                        "target_uri_links": cast(
+                            JsonValue,
+                            [
+                                link.model_dump(mode="json")
+                                for target in citation.targets
+                                for link in target.uri_links
+                            ],
+                        )
+                    }
+                    if any(target.uri_links for target in citation.targets)
+                    else {}
+                ),
                 "targets": [
                     {
                         "node_id": target.node_id,

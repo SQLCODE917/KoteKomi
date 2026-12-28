@@ -21,10 +21,16 @@ from kotekomi_domain import (
     DocumentReference,
     DocumentReferenceKind,
     PdfNamedReferenceEvidence,
+    PdfTargetUriEvidence,
     SourceRegion,
     TextView,
 )
-from kotekomi_domain.models import JsonValue, bind_pdf_named_citation, pdf_citation_marker_binding
+from kotekomi_domain.models import (
+    JsonValue,
+    bind_pdf_named_citation,
+    pdf_native_text_binding,
+    supported_pdf_uri,
+)
 
 
 @dataclass(frozen=True)
@@ -57,12 +63,24 @@ class NativeNamedLink:
 
 
 @dataclass(frozen=True)
+class NativeUriLink:
+    annotation_object: str
+    struct_parent: int | None
+    source_page_object: str
+    source_page_number: int
+    rectangle: tuple[float, float, float, float]
+    visible_text: str
+    uri: str
+
+
+@dataclass(frozen=True)
 class NativeNamedLinkCapture:
     source_sha256: str
     links: tuple[NativeNamedLink, ...] = ()
     held: tuple[dict[str, JsonValue], ...] = ()
     external_links: int = 0
     unavailable: bool = False
+    uri_links: tuple[NativeUriLink, ...] = ()
 
 
 def _dictionary(value: object) -> dict[str, object]:
@@ -131,6 +149,7 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
         links: list[NativeNamedLink] = []
         held: list[dict[str, JsonValue]] = []
         external = 0
+        uri_links: list[NativeUriLink] = []
         document = pdfium.PdfDocument(BytesIO(raw_bytes))
         try:
             for page_ref, page_number in sorted(pages.items(), key=lambda item: item[1]):
@@ -140,20 +159,57 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
                 page = document[page_number - 1]
                 try:
                     text_page = page.get_textpage()
+                    supported_page = page.get_rotation() == 0 and tuple(page.get_bbox()[:2]) == (
+                        0.0,
+                        0.0,
+                    )
+                    width, height = page.get_size()
                     try:
                         for annotation_ref in annotations:
                             annotation = _dictionary(dereference(annotation_ref))
                             if annotation.get("/Subtype") != "/Link":
                                 continue
+                            rectangle = _numbers(_items(annotation.get("/Rect")), 4)
+                            raw_parent = annotation.get("/StructParent")
+                            parent = (
+                                raw_parent if type(raw_parent) is int and raw_parent >= 0 else None
+                            )
+                            valid_rectangle = (
+                                rectangle is not None
+                                and 0 <= rectangle[0] < rectangle[2] <= width
+                                and 0 <= rectangle[1] < rectangle[3] <= height
+                            )
                             if "/Dest" not in annotation:
-                                if (
-                                    _dictionary(dereference(annotation.get("/A"))).get("/S")
-                                    == "/URI"
-                                ):
+                                action = _dictionary(dereference(annotation.get("/A")))
+                                if action.get("/S") == "/URI":
                                     external += 1
+                                    raw_uri = action.get("/URI")
+                                    if (
+                                        isinstance(annotation_ref, str)
+                                        and isinstance(raw_uri, str)
+                                        and raw_uri.startswith("u:")
+                                        and supported_pdf_uri(raw_uri[2:])
+                                        and supported_page
+                                        and valid_rectangle
+                                        and rectangle is not None
+                                    ):
+                                        left, bottom, right, top = rectangle
+                                        visible = text_page.get_text_bounded(  # pyright: ignore[reportUnknownMemberType]
+                                            left, bottom, right, top
+                                        ).strip()
+                                        uri_links.append(
+                                            NativeUriLink(
+                                                annotation_ref,
+                                                parent,
+                                                page_ref,
+                                                page_number,
+                                                (left, bottom, right, top),
+                                                visible,
+                                                raw_uri[2:],
+                                            )
+                                        )
                                 continue
                             name = annotation.get("/Dest")
-                            rectangle = _numbers(_items(annotation.get("/Rect")), 4)
                             target = (
                                 dereference(destinations.get(name))
                                 if isinstance(name, str)
@@ -164,10 +220,6 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
                             target_items = _items(target)
                             target_page = target_items[0] if len(target_items) == 5 else None
                             xyz = _numbers(target_items[2:], 3)
-                            raw_parent = annotation.get("/StructParent")
-                            parent = (
-                                raw_parent if type(raw_parent) is int and raw_parent >= 0 else None
-                            )
                             if (
                                 not isinstance(annotation_ref, str)
                                 or not isinstance(name, str)
@@ -177,8 +229,7 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
                                 or not isinstance(target_page, str)
                                 or target_page not in pages
                                 or xyz is None
-                                or page.get_rotation() != 0
-                                or tuple(page.get_bbox()[:2]) != (0.0, 0.0)
+                                or not supported_page
                             ):
                                 held.append(
                                     {
@@ -195,8 +246,7 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
                                 )
                                 continue
                             left, bottom, right, top = rectangle
-                            width, height = page.get_size()
-                            if not (0 <= left < right <= width and 0 <= bottom < top <= height):
+                            if not valid_rectangle:
                                 held.append(
                                     {
                                         "annotation_object": annotation_ref,
@@ -230,11 +280,76 @@ def capture_pdf_named_links(raw_bytes: bytes, qpdf_executable: str) -> NativeNam
                     page.close()
         finally:
             document.close()
-        return NativeNamedLinkCapture(digest, tuple(links), tuple(held), external)
+        return NativeNamedLinkCapture(
+            digest, tuple(links), tuple(held), external, uri_links=tuple(uri_links)
+        )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, IndexError, KeyError):
         # Native citation inventory is optional source enrichment, not authority
         # over already valid document text. Report unavailable rather than empty.
         return NativeNamedLinkCapture(digest, unavailable=True)
+
+
+def _target_uri_links(
+    capture: NativeNamedLinkCapture,
+    target_ids: set[str],
+    nodes: tuple[DocumentNode, ...],
+    views: dict[str, str],
+    regions: dict[str, SourceRegion],
+) -> tuple[dict[str, tuple[PdfTargetUriEvidence, ...]], dict[str, JsonValue]]:
+    grouped: dict[str, list[PdfTargetUriEvidence]] = {}
+    unbound = other = 0
+    for link in capture.uri_links:
+        match = pdf_native_text_binding(
+            link.visible_text, link.source_page_number, link.rectangle, nodes, views, regions
+        )
+        if match is None:
+            unbound += 1
+            continue
+        node, region, start = match
+        if node.id not in target_ids:
+            other += 1
+            continue
+        grouped.setdefault(node.id, []).append(
+            PdfTargetUriEvidence(
+                annotation_object=link.annotation_object,
+                struct_parent=link.struct_parent,
+                source_page_object=link.source_page_object,
+                source_page_number=link.source_page_number,
+                native_rectangle=link.rectangle,
+                source_region_id=region.id,
+                source_start_char=start,
+                source_end_char=start + len(link.visible_text),
+                visible_text=link.visible_text,
+                uri=link.uri,
+            )
+        )
+    annotation_counts = Counter(x.annotation_object for group in grouped.values() for x in group)
+    result: dict[str, tuple[PdfTargetUriEvidence, ...]] = {}
+    ambiguous = 0
+    for target, links in grouped.items():
+        bound: list[PdfTargetUriEvidence] = []
+        for link in links:
+            if annotation_counts[link.annotation_object] != 1 or any(
+                other is not link
+                and link.source_start_char < other.source_end_char
+                and other.source_start_char < link.source_end_char
+                for other in links
+            ):
+                ambiguous += 1
+                continue
+            bound.append(link)
+        result[target] = tuple(
+            sorted(
+                bound, key=lambda x: (x.source_start_char, x.source_end_char, x.annotation_object)
+            )
+        )
+    return result, {
+        "resolved_target_uri_annotations": sum(map(len, result.values())),
+        "ambiguous_target_uri_annotations": ambiguous,
+        "unbound_uri_annotations": unbound,
+        "other_source_uri_annotations": other,
+        "unsupported_uri_annotations": capture.external_links - len(capture.uri_links),
+    }
 
 
 def resolve_pdf_named_references(
@@ -253,7 +368,7 @@ def resolve_pdf_named_references(
     references: list[DocumentReference] = []
     held = list(capture.held)
     markers = tuple(
-        pdf_citation_marker_binding(
+        pdf_native_text_binding(
             link.marker, link.source_page_number, link.rectangle, nodes, views, regions
         )
         for link in capture.links
@@ -312,10 +427,30 @@ def resolve_pdf_named_references(
                 ),
             )
         )
+    uris, uri_metrics = _target_uri_links(
+        capture, {ref.target_node_id for ref in references}, nodes, views, regions
+    )
+    if uris:
+        references = [
+            ref.model_copy(
+                update={
+                    "pdf_native_evidence": PdfNamedReferenceEvidence.model_validate(
+                        {
+                            **native.model_dump(mode="python"),
+                            "target_uri_links": uris.get(ref.target_node_id, ()),
+                        }
+                    )
+                }
+            )
+            if (native := ref.pdf_native_evidence) is not None
+            else ref
+            for ref in references
+        ]
     return tuple(references), {
         "capture_status": "unavailable" if capture.unavailable else "complete",
         "named_link_count": len(capture.links) + len(capture.held),
         "resolved_citation_count": len(references),
         "held_named_links": cast(list[JsonValue], held),
         "external_uri_annotations": capture.external_links,
+        **uri_metrics,
     }
