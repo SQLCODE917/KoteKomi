@@ -19,7 +19,7 @@ from kotekomi_application.local_identity_projection import (
     _fold_local_identity_receipts,  # pyright: ignore[reportPrivateUsage]
     project_local_identities,
 )
-from kotekomi_domain import IdentityOccurrence, IdentityOccurrenceKind, Organization
+from kotekomi_domain import IdentityOccurrence, IdentityOccurrenceKind, Organization, ProposedChange
 from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -116,6 +116,49 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         assert not ledger.list_identity_occurrences() and not ledger.list_assertions()
         assert all(m.status == "legacy_batch_candidate" for m in initial.legacy_candidate_mappings)
         assert len(initial.legacy_candidate_mappings) == len(initial.mentions)
+        assert project_local_identities(run.ingestion_run_id, ledger, archive) == initial
+
+        real_candidates = ledger.list_proposed_changes_for_stable_labels
+        for defect in ("foreign_scope", "wrong_type", "wrong_record_id", "wrong_body", "duplicate"):
+
+            def changed_candidates(
+                labels: tuple[str, ...], defect: str = defect
+            ) -> tuple[ProposedChange, ...]:
+                rows = real_candidates(labels)
+                first = rows[0]
+                if defect == "duplicate":
+                    return (*rows, first)
+                if defect == "foreign_scope":
+                    changed = first.model_copy(
+                        update={
+                            "source_id": "src_foreign_control",
+                            "document_id": "doc_foreign_control",
+                        }
+                    )
+                else:
+                    body = dict(first.proposed_json)
+                    if defect == "wrong_type":
+                        body["record_type"] = "Event"
+                    else:
+                        record = body["record"]
+                        assert isinstance(record, dict)
+                        body["record"] = (
+                            {**record, "id": "org_" + "d" * 24}
+                            if defect == "wrong_record_id"
+                            else {**record, "name": "Foreign body"}
+                        )
+                    changed = first.model_copy(update={"proposed_json": body})
+                return (changed, *rows[1:])
+
+            with (
+                patch.object(
+                    ledger,
+                    "list_proposed_changes_for_stable_labels",
+                    side_effect=changed_candidates,
+                ),
+                pytest.raises(ValueError, match="Legacy identity candidate"),
+            ):
+                project_local_identities(run.ingestion_run_id, ledger, archive)
         assert project_local_identities(run.ingestion_run_id, ledger, archive) == initial
 
         receipts = load_committed_paragraph_receipts(run.ingestion_run_id, ledger, archive)

@@ -656,7 +656,7 @@ def build_reconciled_document_proposal_plan(
             decision_ids=decision_ids_by_cluster[cluster.id],
             record_mapping=record_mapping,
         )
-        final_changes.append(_planned_change(provenance_id, members[0], proposed_json))
+        final_changes.append(_document_planned_change(provenance_id, members[0], proposed_json))
     for change in raw_changes.values():
         record_type = change.proposed_json.get("record_type")
         if record_type in {"Actor", "Organization"}:
@@ -664,7 +664,7 @@ def build_reconciled_document_proposal_plan(
                 raise ValueError("HP-9 lost one named-entity proposal during reconciliation.")
             continue
         proposed_json = _rewrite_non_entity_proposal(change, record_mapping, preview.id)
-        final_changes.append(_planned_change(provenance_id, change, proposed_json))
+        final_changes.append(_document_planned_change(provenance_id, change, proposed_json))
     planned = tuple(sorted(final_changes, key=lambda item: item.id))
     validate_planned_proposed_changes(planned, ledger, error_label="HP-9 Document Plan")
     preview_bytes = canonical_document_entity_reconciliation_preview_bytes(preview)
@@ -1668,13 +1668,20 @@ def _rewrite_non_entity_proposal(
     return proposed
 
 
-def _planned_change(
+def document_proposed_change_id(
+    provenance_activity_id: str, proposed_json: dict[str, JsonValue]
+) -> str:
+    """Derive the immutable HP9 content ID from its original body and Activity."""
+    return _id("pcg", provenance_activity_id, _canonical_json(proposed_json))
+
+
+def _document_planned_change(
     provenance_activity_id: str,
     parent: PlannedProposedChange,
     proposed_json: dict[str, JsonValue],
 ) -> PlannedProposedChange:
     return PlannedProposedChange(
-        id=_id("pcg", provenance_activity_id, _canonical_json(proposed_json)),
+        id=document_proposed_change_id(provenance_activity_id, proposed_json),
         proposed_json=proposed_json,
         source_id=parent.source_id,
         document_id=parent.document_id,

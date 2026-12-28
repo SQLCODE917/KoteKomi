@@ -102,6 +102,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("accept_identity_occurrence", "build_identity_occurrence_evidence_target")
     calls("_read_legacy_candidate_mappings", "require_committed_document_activity")
     calls("_project_qualified_event_subject_links", "require_committed_document_activity")
+    calls("_read_legacy_candidate_mappings", "document_proposed_change_id")
+    calls("_document_planned_change", "document_proposed_change_id")
     # The old model branches may coordinate residual judgments, but must
     # not independently decide the source-only route.
     deterministic_reasons = {

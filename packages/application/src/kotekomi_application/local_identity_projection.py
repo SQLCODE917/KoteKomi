@@ -8,7 +8,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol, cast
 
-from kotekomi_domain import IdentityOccurrenceKind
+from kotekomi_domain import IdentityOccurrenceKind, ProposedChange
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict
 
@@ -16,6 +16,7 @@ from kotekomi_application.document_entity_reconciliation import (
     EntityIdentityDecision,
     EntityMentionEvidence,
     document_entity_reconciliation_preview_from_bytes,
+    document_proposed_change_id,
     entity_mention_evidence,
     require_committed_document_activity,
 )
@@ -212,19 +213,27 @@ def _read_legacy_candidate_mappings(
     decisions_by_cluster: dict[str, list[str]] = {}
     for decision in preview.decisions:
         decisions_by_cluster.setdefault(decision.cluster_id, []).append(decision.id)
-    committed = {
-        row.id: row
+    committed = tuple(
+        row
         for row in ledger.list_proposed_changes_for_stable_labels(
             tuple(c.record_id for c in preview.clusters)
         )
         if row.provenance_activity_id == activity.id and row.id in change_set.proposed_change_ids
-    }
-    by_cluster: dict[str, tuple[dict[str, JsonValue], dict[str, JsonValue]]] = {}
-    for row in committed.values():
+    )
+    by_cluster: dict[str, tuple[ProposedChange, dict[str, JsonValue], dict[str, JsonValue]]] = {}
+    for row in committed:
         body = row.original_proposed_json or row.proposed_json
         proof = body.get("identity_reconciliation")
-        if isinstance(proof, dict):
-            by_cluster[cast(str, proof.get("cluster_id"))] = (body, proof)
+        cluster_id = proof.get("cluster_id") if isinstance(proof, dict) else None
+        if (
+            not isinstance(proof, dict)
+            or not isinstance(cluster_id, str)
+            or cluster_id in by_cluster
+        ):
+            raise ValueError(
+                "Legacy identity candidate record has missing or repeated cluster proof."
+            )
+        by_cluster[cluster_id] = (row, body, proof)
     if len(by_cluster) != len(preview.clusters):
         raise ValueError("Legacy identity candidate records differ from the committed batch.")
     for cluster in preview.clusters:
@@ -233,10 +242,21 @@ def _read_legacy_candidate_mappings(
             raise ValueError(
                 "Legacy identity candidate cluster is missing from the committed batch."
             )
-        body, proof = pair
+        row, body, proof = pair
+        member_scopes = {
+            (members[member_id].evidence.source_id, members[member_id].evidence.document_id)
+            for member_id in cluster.member_proposed_change_ids
+        }
+        record = body.get("record")
         if (
-            body.get("stable_label") != cluster.record_id
+            member_scopes != {(row.source_id, row.document_id)}
+            or row.id != document_proposed_change_id(activity.id, body)
+            or body.get("record_type") != cluster.record_type
+            or not isinstance(record, dict)
+            or record.get("id") != cluster.record_id
+            or body.get("stable_label") != cluster.record_id
             or proof.get("preview_id") != preview.id
+            or proof.get("justification_id") != cluster.justification_id
             or proof.get("decision_ids") != decisions_by_cluster[cluster.id]
             or proof.get("member_proposed_change_ids") != list(cluster.member_proposed_change_ids)
         ):
