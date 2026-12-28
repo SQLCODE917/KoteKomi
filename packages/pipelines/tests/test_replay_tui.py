@@ -24,8 +24,12 @@ from kotekomi_application.ingestion_inspection import (
     ArtifactHandle,
     CompositionAnnotation,
     InspectionContext,
+    InspectionRecord,
     ParagraphAnnotationProfile,
     ParagraphSnapshot,
+    ReferenceAnnotation,
+    ReferenceTargetAnnotation,
+    Span,
 )
 from rich.text import Text
 from textual.binding import Binding
@@ -778,6 +782,91 @@ def test_warning_block_remains_readable_in_output_after_later_statuses() -> None
                 assert "Mention ·" in content(app, "#source")
                 await pilot.press("q")
                 assert app.return_value == 0
+            finally:
+                advance.set()
+
+    asyncio.run(scenario())
+
+
+def test_source_citation_selection_remaps_when_hp2_semantic_rows_arrive() -> None:
+    base = example_profile()
+    text = base.text + " [1]"
+    span = Span(len(base.text) + 1, len(text), "[1]")
+    citation = ReferenceAnnotation(
+        source_span=span,
+        targets=(
+            ReferenceTargetAnnotation(
+                "nod_bibliography", "view_1", 100, 118, "1. Fixture source.", None
+            ),
+        ),
+        kind="citation",
+        status="source_bound",
+        reason="Source link, not semantic assertion.",
+        source_reference_id="drf_fixture_1",
+    )
+    record = InspectionRecord(
+        "hp2_references:0",
+        "hp2_references",
+        "drf_fixture_1",
+        "DocumentReference",
+        (span,),
+        {"authority": "named_page_printed_label_corroboration"},
+        ("nod_bibliography",),
+    )
+    first = replace(
+        base,
+        text=text,
+        mentions=(),
+        references=(),
+        source_citations=(citation,),
+        groundings=(),
+        triggers=(),
+        events=(),
+        standing_facts=(),
+        proposal_plan=(),
+        composition=(),
+        present_stages=frozenset(),
+        records=(record,),
+        artifacts=(),
+        stage_statuses=(),
+    )
+    semantic = next(row for row in base.records if row.stage == "hp2_references")
+    second = replace(
+        first,
+        references=base.references,
+        present_stages=frozenset({"hp2_references"}),
+        records=(semantic, replace(record, key="hp2_references:1")),
+    )
+    advance = Event()
+    posted = Event()
+    completed = Event()
+
+    def operation(
+        publish: Callable[[ParagraphSnapshot], None], out: MessageStream, err: MessageStream
+    ) -> int:
+        publish(ParagraphSnapshot(0, 1, first))
+        posted.set()
+        assert advance.wait(5)
+        publish(ParagraphSnapshot(0, 1, second, "complete"))
+        completed.set()
+        return 0
+
+    async def scenario() -> None:
+        app = ReplayApp(operation, mode="ingestion", cancel=lambda: None)
+        async with app.run_test(size=(100, 30)) as pilot:
+            try:
+                assert await asyncio.to_thread(posted.wait, 2)
+                await pilot.pause()
+                await pilot.press("n")
+                assert app.selected_keys[0] == "hp2_references:0"
+                assert 'Source: "[1]"' in content(app, "#inspector")
+                assert "Record: drf_fixture_1" in content(app, "#inspector")
+                advance.set()
+                assert await asyncio.to_thread(completed.wait, 2)
+                await pilot.pause()
+                assert app.selected_keys[0] == "hp2_references:1"
+                assert 'Source: "[1]"' in content(app, "#inspector")
+                assert "Record: drf_fixture_1" in content(app, "#inspector")
             finally:
                 advance.set()
 
