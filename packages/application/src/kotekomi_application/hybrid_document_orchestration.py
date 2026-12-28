@@ -227,12 +227,28 @@ class HybridParagraphStageRecord(BaseModel):
         return self
 
 
+class HybridParagraphContextPacket(BaseModel):
+    """Versioned semantic digest selected for one exact static Work."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, revalidate_instances="always"
+    )
+
+    schema_version: Literal["hybrid_paragraph_context_packet_v1"] = (
+        "hybrid_paragraph_context_packet_v1"
+    )
+    work_input_fingerprint: Annotated[str, Field(pattern=_SHA256)]
+    semantic_packet_sha256: Annotated[str, Field(pattern=_SHA256)]
+
+
 class HybridParagraphReceipt(BaseModel):
     """One immutable terminal checkpoint for one Paragraph Work item."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["hybrid_paragraph_receipt_v1"] = "hybrid_paragraph_receipt_v1"
+    schema_version: Literal["hybrid_paragraph_receipt_v1", "hybrid_paragraph_receipt_v2"] = (
+        "hybrid_paragraph_receipt_v1"
+    )
     id: Annotated[str, Field(pattern=r"^hpr_[a-f0-9]{24}$")]
     policy_manifest_id: Annotated[str, Field(pattern=r"^hpm_[a-f0-9]{24}$")]
     policy_manifest_sha256: Annotated[str, Field(pattern=_SHA256)]
@@ -240,11 +256,18 @@ class HybridParagraphReceipt(BaseModel):
     paragraph_node_id: Annotated[str, Field(min_length=1)]
     analysis_unit_id: Annotated[str, Field(min_length=1)]
     input_fingerprint: Annotated[str, Field(pattern=_SHA256)]
+    context_packet: HybridParagraphContextPacket | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     context_manifest_id: Annotated[str, Field(min_length=1)]
     status: HybridParagraphStatus
     stages: tuple[HybridParagraphStageRecord, ...]
     proposed_change_ids: tuple[Annotated[str, Field(min_length=1)], ...] = ()
     gap_reasons: tuple[Annotated[str, Field(min_length=1)], ...] = ()
+
+    @property
+    def execution_fingerprint(self) -> str:
+        return paragraph_execution_fingerprint(self.input_fingerprint, self.context_packet)
 
     @model_validator(mode="after")
     def validate_contract(self) -> HybridParagraphReceipt:
@@ -256,8 +279,12 @@ class HybridParagraphReceipt(BaseModel):
             raise ValueError("A complete Paragraph Receipt cannot record gaps.")
         if self.status is HybridParagraphStatus.GAP and not self.gap_reasons:
             raise ValueError("A gap Paragraph Receipt requires a reason.")
-        if self.id != _receipt_id(self.input_fingerprint):
-            raise ValueError("Paragraph Receipt identity does not match its work fingerprint.")
+        if (self.schema_version == "hybrid_paragraph_receipt_v2") != (
+            self.context_packet is not None
+        ):
+            raise ValueError("Paragraph Receipt version does not match its context packet.")
+        if self.id != _receipt_id(self.execution_fingerprint):
+            raise ValueError("Paragraph Receipt identity does not match its execution fingerprint.")
         return self
 
 
@@ -412,6 +439,10 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
 class HybridDocumentLedger(
     AnalysisCoverageLedger, HybridStandingFactLedger, DocumentProposalPublicationLedger, Protocol
 ):
+    def list_ingestion_paragraph_checkpoints(
+        self, ingestion_run_id: str
+    ) -> tuple[IngestionParagraphCheckpoint, ...]: ...
+
     def save_ingestion_change_set(self, record: IngestionChangeSet) -> None: ...
 
     def get_ingestion_change_set(self, record_id: str) -> IngestionChangeSet | None: ...
@@ -551,6 +582,7 @@ def build_hybrid_paragraph_receipt(
     context_manifest_id: str,
     stages: tuple[HybridParagraphStageRecord, ...],
     proposed_change_ids: tuple[str, ...] = (),
+    context_packet: HybridParagraphContextPacket | None = None,
 ) -> HybridParagraphReceipt:
     """Construct one terminal receipt from exact HP stage results."""
     manifest = plan.manifest
@@ -573,7 +605,13 @@ def build_hybrid_paragraph_receipt(
         )
     )
     return HybridParagraphReceipt(
-        id=_receipt_id(work.input_fingerprint),
+        schema_version=(
+            "hybrid_paragraph_receipt_v2"
+            if context_packet is not None
+            else "hybrid_paragraph_receipt_v1"
+        ),
+        id=_receipt_id(paragraph_execution_fingerprint(work.input_fingerprint, context_packet)),
+        context_packet=context_packet,
         policy_manifest_id=manifest.id,
         policy_manifest_sha256=plan.sha256,
         representation_id=manifest.representation_id,
@@ -619,17 +657,47 @@ def read_validated_hybrid_paragraph_receipt(
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
     source_bundle: DocumentRepresentationBundle | None = None,
+    context_packet: HybridParagraphContextPacket | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
     """Validate a receipt and return its digest, optionally using the same Ledger snapshot."""
+    receipt_id = _receipt_id(
+        paragraph_execution_fingerprint(work.input_fingerprint, context_packet)
+    )
+    loaded = _read_bound_hybrid_paragraph_receipt(
+        manifest, work, receipt_id, ledger, archive, source_bundle=source_bundle
+    )
+    if loaded is None:
+        return None
+    validated, digest = loaded
+    if validated.receipt.context_packet != context_packet:
+        raise ValueError("Paragraph Receipt does not match its selected context packet.")
+    return validated, digest
+
+
+def _read_bound_hybrid_paragraph_receipt(
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    receipt_id: str,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    *,
+    expected_sha256: str | None = None,
+    source_bundle: DocumentRepresentationBundle | None = None,
+) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
+    """Read the exact selected immutable receipt, never infer a cache choice."""
     try:
-        payload = archive.read_hybrid_paragraph_receipt(_receipt_id(work.input_fingerprint))
+        payload = archive.read_hybrid_paragraph_receipt(receipt_id)
     except FileNotFoundError:
         return None
+    digest = hashlib.sha256(payload).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("Stored Hybrid coverage no longer matches its Paragraph Receipts.")
     receipt = hybrid_paragraph_receipt_from_bytes(payload)
-    validated = validate_hybrid_paragraph_receipt(
+    if receipt.id != receipt_id:
+        raise ValueError("Paragraph Receipt identity does not match its selected Archive path.")
+    return validate_hybrid_paragraph_receipt(
         receipt, manifest, work, ledger, archive, source_bundle=source_bundle
-    )
-    return validated, hashlib.sha256(payload).hexdigest()
+    ), digest
 
 
 def validate_native_linguistic_metadata_policy(
@@ -834,13 +902,18 @@ def validate_hybrid_paragraph_receipt(
 
 def build_hybrid_document_coverage_report(
     *,
+    ingestion_run_id: str,
     manifest: HybridPipelinePolicyManifest,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
 ) -> HybridDocumentCoverageReport:
-    """Require and reconcile one valid receipt for every planned paragraph."""
+    """Require the exact committed Run receipt for every planned paragraph."""
+    checkpoints = ledger.list_ingestion_paragraph_checkpoints(ingestion_run_id)
+    if any(item.ingestion_run_id != ingestion_run_id for item in checkpoints):
+        raise ValueError("Hybrid document coverage includes a foreign Run checkpoint.")
     report = _reconcile_hybrid_document_coverage_report(
         manifest=manifest,
+        bindings=checkpoints,
         ledger=ledger,
         archive=archive,
     )
@@ -853,6 +926,7 @@ def build_hybrid_document_coverage_report(
 def _reconcile_hybrid_document_coverage_report(
     *,
     manifest: HybridPipelinePolicyManifest,
+    bindings: tuple[IngestionParagraphCheckpoint, ...] | tuple[HybridDocumentCoverageRecord, ...],
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
     replayed_stages: list[ReplayedParagraphStages] | None = None,
@@ -863,12 +937,20 @@ def _reconcile_hybrid_document_coverage_report(
     manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
     records: list[HybridDocumentCoverageRecord] = []
     source_bundle: DocumentRepresentationBundle | None = None
-    for work in manifest.work_items:
-        loaded = read_validated_hybrid_paragraph_receipt(
-            manifest=manifest,
-            work=work,
-            ledger=ledger,
-            archive=archive,
+    if len(bindings) < len(manifest.work_items):
+        raise ValueError(f"Hybrid document coverage is missing paragraph {len(bindings)}.")
+    if len(bindings) != len(manifest.work_items):
+        raise ValueError("Hybrid document coverage has unexpected paragraph bindings.")
+    for work, bound in zip(manifest.work_items, bindings, strict=True):
+        if (bound.ordinal, bound.paragraph_node_id) != (work.ordinal, work.paragraph_node_id):
+            raise ValueError("Hybrid document coverage does not match ordered planned work.")
+        loaded = _read_bound_hybrid_paragraph_receipt(
+            manifest,
+            work,
+            bound.receipt_id,
+            ledger,
+            archive,
+            expected_sha256=bound.receipt_sha256,
             source_bundle=source_bundle,
         )
         if loaded is None:
@@ -934,6 +1016,15 @@ def close_hybrid_document_ingestion(
     _verify_hybrid_document_coverage_report(
         report, manifest, ledger, archive, replayed_stages=replayed_stages
     )
+    checkpoints = ledger.list_ingestion_paragraph_checkpoints(input.ingestion_run_id)
+    if any(item.ingestion_run_id != input.ingestion_run_id for item in checkpoints) or tuple(
+        (item.ordinal, item.paragraph_node_id, item.receipt_id, item.receipt_sha256)
+        for item in checkpoints
+    ) != tuple(
+        (item.ordinal, item.paragraph_node_id, item.receipt_id, item.receipt_sha256)
+        for item in report.records
+    ):
+        raise ValueError("HP-8 closure coverage differs from its Run's committed receipts.")
     receipts = tuple(receipt for receipt, _ in replayed_stages)
     model_runs_by_paragraph = tuple(
         hybrid_stage_model_runs(outputs) for _, outputs in replayed_stages
@@ -1062,7 +1153,7 @@ def _build_hybrid_document_closure_plan(
             required=True,
             dependencies=(),
             expected_manifest_id=receipt.context_manifest_id,
-            input_fingerprint=work.input_fingerprint,
+            input_fingerprint=receipt.execution_fingerprint,
         )
         for work, receipt in zip(manifest.work_items, receipts, strict=True)
     )
@@ -1148,6 +1239,7 @@ def _verify_hybrid_document_coverage_report(
 ) -> None:
     rebuilt = _reconcile_hybrid_document_coverage_report(
         manifest=manifest,
+        bindings=report.records,
         ledger=ledger,
         archive=archive,
         replayed_stages=replayed_stages,
@@ -1362,6 +1454,25 @@ def _require_bundle(
     if bundle is None:
         raise ValueError("Hybrid document orchestration requires a representation.")
     return bundle
+
+
+def paragraph_execution_fingerprint(
+    static_work_fingerprint: str,
+    context_packet: HybridParagraphContextPacket | None,
+) -> str:
+    """Only semantic packet evidence may vary the reusable static Work key."""
+    if context_packet is None:
+        return static_work_fingerprint
+    context_packet = HybridParagraphContextPacket.model_validate(context_packet)
+    if context_packet.work_input_fingerprint != static_work_fingerprint:
+        raise ValueError("Paragraph context packet is outside its static Work.")
+    return _digest(
+        {
+            "static_work_fingerprint": static_work_fingerprint,
+            "context_packet_version": context_packet.schema_version,
+            "semantic_packet_sha256": context_packet.semantic_packet_sha256,
+        }
+    )
 
 
 def _receipt_id(input_fingerprint: str) -> str:

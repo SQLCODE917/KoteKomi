@@ -156,6 +156,19 @@ link without changing or reinterpreting that review. The Application owner is
 links and projects internally from that verified Plan. A live caller can later
 reuse the verified Plan boundary without a second cold document rebuild.
 
+The static Paragraph Work fingerprint pins the manifest and exact source.
+`paragraph_execution_fingerprint` optionally binds one versioned semantic
+context packet digest for that Work; the packet is Work-scoped, not keyed by a
+Run, graph-base digest or global cursor. With no packet the receipt v1 ID and
+canonical bytes are unchanged. The receipt v2 stores the selected packet
+binding, and the live lookup and writer use the same execution fingerprint.
+Coverage creation uses the Run's ordered committed checkpoint receipt IDs and
+digests; cold replay reads the exact listed receipt rather than rediscovering
+a cache variant, and closure checks those bindings against the closing Run.
+The AnalysisRun's planned item uses the selected execution fingerprint.
+This contract is a compatibility seam only: no new context selection,
+interpretation, model behavior or identity authority is implied.
+
 The Application read owner `project_local_identities` folds ordered committed
 paragraph receipts. A provisional handle identifies the exact admitted source
 MentionID, representation and kind, never a spelling or batch cluster.

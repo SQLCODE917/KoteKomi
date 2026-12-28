@@ -44,6 +44,10 @@ from kotekomi_application import (
     start_ingestion_run,
 )
 from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
+from kotekomi_application.hybrid_document_orchestration import (
+    HybridParagraphContextPacket,
+    HybridParagraphWork,
+)
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
@@ -161,6 +165,8 @@ def ingest_user_file(
     source_url: str,
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     paragraph_progress: Callable[[HybridParagraphProgress], None] | None = None,
+    paragraph_context_packet: Callable[[HybridParagraphWork], HybridParagraphContextPacket | None]
+    | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
@@ -172,6 +178,7 @@ def ingest_user_file(
         source_url=source_url,
         stage_progress=stage_progress,
         paragraph_progress=paragraph_progress,
+        paragraph_context_packet=paragraph_context_packet,
         stdout=stdout,
         stderr=stderr,
         ingestion_run_id_factory=ingestion_run_id_factory,
@@ -185,6 +192,8 @@ def run_user_ingestion(
     source_url: str,
     stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
     paragraph_progress: Callable[[HybridParagraphProgress], None] | None = None,
+    paragraph_context_packet: Callable[[HybridParagraphWork], HybridParagraphContextPacket | None]
+    | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     ingestion_run_id_factory: IngestionRunIdFactory | None = None,
@@ -446,6 +455,7 @@ def run_user_ingestion(
                 else lambda item: _print_hybrid_paragraph_progress(item, stream=out)
             ),
             stage_progress=stage_progress,
+            paragraph_context_packet=paragraph_context_packet,
             model_run_id_factory=Uuid4ModelRunIdFactory(),
         )
         captured = extraction.closure.ingestion_run

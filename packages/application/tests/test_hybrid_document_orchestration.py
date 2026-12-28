@@ -40,6 +40,7 @@ from kotekomi_application.analysis_coverage import (
     AnalysisCoverageLedger,
     load_frozen_analysis_plan,
 )
+from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
 from kotekomi_domain import (
     AnalysisPlanArtifact,
     AnalysisUnitArtifact,
@@ -62,6 +63,12 @@ class _PlanningLedger:
         self.bundle = bundle or _bundle()
         self.analysis_units: dict[str, AnalysisUnitArtifact] = {}
         self.analysis_plans: dict[str, AnalysisPlanArtifact] = {}
+        self.checkpoints: list[IngestionParagraphCheckpoint] = []
+
+    def list_ingestion_paragraph_checkpoints(
+        self, ingestion_run_id: str
+    ) -> tuple[IngestionParagraphCheckpoint, ...]:
+        return tuple(item for item in self.checkpoints if item.ingestion_run_id == ingestion_run_id)
 
     def get_document_representation_bundle(
         self, record_id: str
@@ -282,6 +289,7 @@ def test_document_coverage_requires_every_receipt() -> None:
 
     with pytest.raises(ValueError, match="missing paragraph 0"):
         build_hybrid_document_coverage_report(
+            ingestion_run_id="fixture_run",
             manifest=plan.manifest,
             ledger=cast(HybridDocumentLedger, ledger),
             archive=cast(HybridDocumentArchive, archive),
@@ -294,6 +302,7 @@ def test_empty_document_produces_complete_empty_coverage() -> None:
     plan = _plan(_policy_input(), ledger, archive)
 
     report = build_hybrid_document_coverage_report(
+        ingestion_run_id="fixture_run",
         manifest=plan.manifest,
         ledger=cast(HybridDocumentLedger, ledger),
         archive=cast(HybridDocumentArchive, archive),
