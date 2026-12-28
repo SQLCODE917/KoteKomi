@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, Protocol, cast
 
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field
@@ -49,6 +49,19 @@ class PredicateArgumentOutput(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
     token_echo: tuple[str, ...]
     frames: tuple[tuple[PredicateRoleInterval, ...], ...]
+
+
+class PredicateArgumentUnavailable(RuntimeError):
+    """Configured specialist failed to produce a valid candidate batch."""
+
+
+class PredicateArgumentProposer(Protocol):
+    @property
+    def model_fingerprint(self) -> str: ...
+
+    def propose(
+        self, windows: tuple[tuple[str, ...], ...]
+    ) -> tuple[PredicateArgumentOutput, ...]: ...
 
 
 class PredicateArgumentRole(BaseModel):
