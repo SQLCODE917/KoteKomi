@@ -545,6 +545,10 @@ class DirectEventAssessment(BaseModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if self.bound.predicate_auxiliaries:
+            raise ValueError(
+                "Direct Event auxiliary actuality has not been independently established."
+            )
         if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (
             self.predicate_argument_trace_id is None
             and (self.role_reference_decision_ids or self.specialist_binding_policy is not None)

@@ -498,6 +498,12 @@ def run_hybrid_event_semantics_preview(
                         continue
                     direct, receipt_trace, reference_ids = specialist
                 bound, candidate_id, linguistic_trace_id = direct
+                if bound.predicate_auxiliaries:
+                    # Exact auxiliary geometry is retained as source candidate
+                    # evidence. The current literal NLI hypothesis does not
+                    # independently establish actual occurrence for modal scope.
+                    diagnostics.append(f"direct_auxiliary_actuality_held:{source_event.id}")
+                    continue
                 unit = create_analysis_unit_from_source_segment(
                     SourceSegmentAnalysisUnitInput(
                         representation_id=context.parent.representation_id,
@@ -2835,11 +2841,6 @@ def _role_selection_task_input(
     )
     if literal is not None:
         lines.extend((f"subject | {literal.subject.text}", f"predicate | {literal.predicate.text}"))
-        if literal.predicate_auxiliaries:
-            lines.append(
-                "predicate auxiliaries | "
-                + " | ".join(r.text for r in literal.predicate_auxiliaries)
-            )
         if literal.time:
             lines.append(f"time | {literal.time.text}")
         if literal.manner:
@@ -2931,11 +2932,6 @@ def _event_presentation_task_input(
         )
     elif literal is not None:
         lines.extend((f"subject | {literal.subject.text}", f"object | {literal.object.text}"))
-        if literal.predicate_auxiliaries:
-            lines.append(
-                "predicate auxiliaries | "
-                + " | ".join(r.text for r in literal.predicate_auxiliaries)
-            )
         if literal.time is not None:
             lines.append(
                 f"time | {literal.time.text}"

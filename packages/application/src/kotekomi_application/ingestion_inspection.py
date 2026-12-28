@@ -857,6 +857,17 @@ def _native_role_records(
                 value = span(role.source_range)
                 local_tokens = tuple(tokens[t] for t in role.token_ids)
                 token_ids = set(role.token_ids)
+                # Independently retained parser context that the native role
+                # frame omits is still exact source evidence, not a modality.
+                auxiliary_context = tuple(
+                    t
+                    for t in tokens.values()
+                    if role.label == "PRED"
+                    and t.sentence_id == receipt.sentence_id
+                    and t.head_token_id in token_ids
+                    and t.part_of_speech == "AUX"
+                    and t.dependency_relation in {"aux", "aux:pass"}
+                )
                 heads = tuple(
                     t
                     for t in local_tokens
@@ -892,6 +903,27 @@ def _native_role_records(
                         and t.part_of_speech != "PUNCT"
                     ],
                     "syntax_authority": "parser_dependency_only",
+                    **(
+                        {
+                            "auxiliary_context": [
+                                {
+                                    **token_data(t, segment.start),
+                                    "dependency_relation": t.dependency_relation,
+                                }
+                                for t in auxiliary_context
+                            ],
+                            "auxiliary_role_diagnostics": [
+                                reason
+                                for reason in semantics.diagnostics
+                                if any(
+                                    reason == f"direct_auxiliary_actuality_held:{event_id}"
+                                    for event_id in event_ids
+                                )
+                            ],
+                        }
+                        if auxiliary_context
+                        else {}
+                    ),
                     "native_assessments": [
                         {
                             "proposition_id": a.proposition.id,
@@ -905,7 +937,17 @@ def _native_role_records(
                 # Keep related exact ranges and source occurrence IDs visible; a
                 # candidate link is not a semantic owner/topic or accepted edge.
                 spans = tuple(
-                    dict.fromkeys((value, *predicate_spans, *(m.spans[0] for m in inner_mentions)))
+                    dict.fromkeys(
+                        (
+                            value,
+                            *predicate_spans,
+                            *(
+                                span(SourceRange(start=t.start, end=t.end, text=t.text))
+                                for t in auxiliary_context
+                            ),
+                            *(m.spans[0] for m in inner_mentions),
+                        )
+                    )
                 )
                 rows.append(
                     InspectionRecord(

@@ -3051,6 +3051,7 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         (False, False, "known_complete", None, None),
         (False, True, None, "has", None),
         (False, True, None, "would", None),
+        (False, True, None, "would_wrong_actual", None),
         (False, True, None, None, "owned"),
         (False, True, None, None, "nested"),
         (False, True, None, None, "conflicting"),
@@ -3082,7 +3083,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         else "Ramos has publicly announced regulation"
         if auxiliary == "has"
         else "Ramos would publicly announce regulation"
-        if auxiliary == "would"
+        if auxiliary in ("would", "would_wrong_actual")
         else "Ramos publicly saw regulation"
         if manner
         else "Ramos announced regulation"
@@ -3204,7 +3205,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
     expected = (
         not missing_arguments
-        and auxiliary != "would"
+        and auxiliary is None
         and time_mode in (None, "owned")
         and gap_selection in (None, "o4", "known", "known_complete")
     )
@@ -3214,22 +3215,18 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
     if auxiliary is not None:
-        assert (
-            sum(r.task_type == "hybrid_event_presentation" for r in runtime.requests[before:]) == 1
+        # Even a scripted erroneous affirmative/actual presentation must not
+        # publish an unproved modal or perfect occurrence. Exact role and
+        # parser candidates remain retained; no redundant model call.
+        assert not any(
+            r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
+            for r in runtime.requests[before:]
         )
-        assert sum(
-            r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
-        ) == int(auxiliary == "has")
-        if auxiliary == "has":
-            (assessment,) = result.preview.direct_assessments
-            assert tuple(r.text for r in assessment.bound.predicate_auxiliaries) == ("has",)
-            assert assessment.proposition.text == source
-            claim = assertions[0].proposed_json["record"]
-            assert isinstance(claim, dict)
-            qualifiers = claim["qualifiers"]
-            assert isinstance(qualifiers, dict)
-            assert qualifiers["predicate_auxiliaries"] == ["has"]
-    if time_mode is not None:
+        assert any(
+            reason.startswith("direct_auxiliary_actuality_held:")
+            for reason in result.preview.diagnostics
+        )
+    if time_mode is not None and auxiliary is None:
         (request,) = [
             r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
         ]
@@ -3251,31 +3248,24 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             )
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
     assert provider.calls == 1 and not ledger.accepted_state_called
-    if time_mode == "owned" or auxiliary == "has":
+    if time_mode == "owned" and auxiliary is None:
         (assessment,) = result.preview.direct_assessments
-        mutations: list[dict[str, object]] = []
-        if time_mode == "owned":
-            mutations.append({"time_attachment_token_id": "t1"})
-        if auxiliary == "has":
-            mutations.append({"predicate_auxiliaries": ()})
-        for changed in mutations:
-            altered = assessment.model_copy(
-                update={"bound": assessment.bound.model_copy(update=changed)}
-            )
-            fields = {
-                name: getattr(result.preview, name) for name in type(result.preview).model_fields
-            }
-            forged = build_hybrid_event_semantics_preview(
-                **{**fields, "direct_assessments": (altered,)}
-            )
-            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
-            archive.put_hybrid_event_semantics_preview(
-                forged, payload, hashlib.sha256(payload).hexdigest()
-            )
-            with pytest.raises(
-                ValueError, match="Specialist direct assessment differs from retained source roles"
-            ):
-                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+        changed = {"time_attachment_token_id": "t1"}
+        altered = assessment.model_copy(
+            update={"bound": assessment.bound.model_copy(update=changed)}
+        )
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if manner and expected:
         (assessment,) = result.preview.direct_assessments
         assert assessment.bound.manner is not None
