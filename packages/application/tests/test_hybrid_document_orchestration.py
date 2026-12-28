@@ -525,3 +525,36 @@ def _bundle(*, include_paragraphs: bool = True) -> DocumentRepresentationBundle:
         nodes=nodes,
         quality_report=quality,
     )
+
+
+def test_fixed_presentation_policy_matches_both_retained_contract_pins() -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        validate_fixed_presentation_policy,
+    )
+    from kotekomi_application.hybrid_event_semantics import (
+        HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID,
+        HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID,
+    )
+
+    pins = (
+        HybridPolicyPin(
+            kind="prompt", identity=HYBRID_EVENT_FIXED_PRESENTATION_PROMPT_ID, sha256="a" * 64
+        ),
+        HybridPolicyPin(
+            kind="schema", identity=HYBRID_EVENT_FIXED_PRESENTATION_SCHEMA_ID, sha256="b" * 64
+        ),
+    )
+    validate_fixed_presentation_policy((), None, None)
+    validate_fixed_presentation_policy(pins, "a" * 64, "b" * 64)
+    for altered, prompt, schema in (
+        (pins, "c" * 64, "b" * 64),
+        (pins, "a" * 64, "c" * 64),
+        (pins[:1], "a" * 64, "b" * 64),
+        (pins, None, None),
+        ((), "a" * 64, "b" * 64),
+        (pins[:1], None, None),
+        (pins, "a" * 64, None),
+        ((pins[0], pins[1].model_copy(update={"kind": "prompt"})), "a" * 64, "b" * 64),
+    ):
+        with pytest.raises(ValueError, match="fixed presentation policy"):
+            validate_fixed_presentation_policy(altered, prompt, schema)
