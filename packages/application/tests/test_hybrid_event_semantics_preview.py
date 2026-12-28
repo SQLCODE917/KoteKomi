@@ -260,6 +260,7 @@ class _DirectDependencyLinguisticAnalyzer:
 class _EvaluationDependencyLinguisticAnalyzer:
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
+        predicate = "announced" if "announced" in request.source_text else "saw"
         token_ids = {item.text: f"t{ordinal}" for ordinal, item in enumerate(occurrences, 1)}
         return LinguisticAnalysis(
             source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
@@ -274,10 +275,12 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     text=item.text,
                     start=item.start,
                     end=item.end,
-                    lemma="see" if item.text == "saw" else item.text.casefold(),
+                    lemma=("announce" if predicate == "announced" else "see")
+                    if item.text == predicate
+                    else item.text.casefold(),
                     part_of_speech=(
                         UniversalPartOfSpeech.VERB
-                        if item.text == "saw"
+                        if item.text == predicate
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
                         else UniversalPartOfSpeech.ADVERB
@@ -286,14 +289,14 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     ),
                     dependency_relation=(
                         "root"
-                        if item.text == "saw"
+                        if item.text == predicate
                         else "obj"
                         if item.text == "regulation"
                         else "advmod"
                         if item.text == "publicly"
                         else "nsubj"
                     ),
-                    head_token_id=None if item.text == "saw" else token_ids["saw"],
+                    head_token_id=None if item.text == predicate else token_ids[predicate],
                 )
                 for item in occurrences
             ),
@@ -3007,11 +3010,21 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
 
 
 @pytest.mark.parametrize(
-    ("missing_arguments", "manner"), [(False, False), (False, True), (True, False)]
+    ("missing_arguments", "manner", "gap_selection"),
+    [
+        (False, False, None),
+        (False, True, None),
+        (True, False, None),
+        (False, True, "o4"),
+        (False, True, "o1"),
+        (False, True, "absent"),
+        (False, False, "known"),
+    ],
 )
 def test_native_observations_are_carried_once_and_never_invent_participants(
     missing_arguments: bool,
     manner: bool,
+    gap_selection: str | None,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3029,6 +3042,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         if missing_arguments
         else "Ramos publicly saw regulation"
         if manner
+        else "Ramos announced regulation"
+        if gap_selection == "known"
         else "Ramos saw regulation"
     )
     mentions = () if missing_arguments else (("Ramos", "person"),)
@@ -3038,8 +3053,13 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         if missing_arguments
         else b"event: o3 | see\n"
         if manner
+        else b"event: o2 | announce\n"
+        if gap_selection == "known"
         else b"event: o2 | see\n",
-        semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
+        semantic_output=(
+            b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+            + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
+        ),
     )
 
     class Provider:
@@ -3062,7 +3082,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 roles = (
                     PredicateRoleInterval(label="ARG1", start=0, end=1),
                     PredicateRoleInterval(label="PRED", start=1 + offset, end=2 + offset),
-                    PredicateRoleInterval(label="ARG2", start=2 + offset, end=3 + offset),
+                    *(
+                        (PredicateRoleInterval(label="ARG2", start=2 + offset, end=3 + offset),)
+                        if gap_selection is None
+                        else ()
+                    ),
                     *((PredicateRoleInterval(label="ARGM-MNR", start=1, end=2),) if manner else ()),
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
@@ -3095,15 +3119,71 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assertions = tuple(
         p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
     )
-    assert len(assertions) == int(not missing_arguments)
-    assert len(result.preview.direct_assessments) == int(not missing_arguments)
+    expected = not missing_arguments and gap_selection in (None, "o4", "known")
+    assert sum(
+        r.task_type == "hybrid_event_role_selection" for r in runtime.requests[before:]
+    ) == int(gap_selection not in (None, "known"))
+    assert len(assertions) == int(expected)
+    assert len(result.preview.direct_assessments) == int(expected)
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
     assert provider.calls == 1 and not ledger.accepted_state_called
-    if manner:
+    if manner and expected:
         (assessment,) = result.preview.direct_assessments
         assert assessment.bound.manner is not None
         assert assessment.bound.manner.text == "publicly"
         assert "publicly" in str(assertions[0].proposed_json)
+    if gap_selection in ("o1", "absent"):
+        assert not any(
+            r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
+            for r in runtime.requests[before:]
+        )
+    if gap_selection == "o4":
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.literal_object_selection_trace_id is not None
+        gap_trace = next(
+            t for t in result.preview.traces if t.id == assessment.literal_object_selection_trace_id
+        )
+        task_id, model_run_id = gap_trace.execution_record_ids
+        assert task_id in result.preview.extraction_task_ids
+        assert model_run_id in result.preview.model_run_ids
+        assert model_run_id in str(assertions[0].proposed_json["hybrid_lineage"])
+        repeated = _run_source_grounding(
+            ledger, archive, hp4, runtime, direct=True, run_id_prefix="native-repeat"
+        )
+        repeated_plan = build_hybrid_proposal_plan(repeated.preview.id, ledger, archive)
+        (repeated_assertion,) = [
+            p
+            for p in repeated_plan.proposed_changes
+            if p.proposed_json["record_type"] == "Assertion"
+        ]
+        original_lineage = assertions[0].proposed_json["hybrid_lineage"]
+        repeated_lineage = repeated_assertion.proposed_json["hybrid_lineage"]
+        assert isinstance(original_lineage, dict) and isinstance(repeated_lineage, dict)
+        assert (
+            original_lineage["specialist_semantic_proof_sha256"]
+            == repeated_lineage["specialist_semantic_proof_sha256"]
+        )
+        values = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{
+                **values,
+                "extraction_task_ids": tuple(
+                    t for t in result.preview.extraction_task_ids if t != task_id
+                ),
+                "model_run_ids": tuple(
+                    r for r in result.preview.model_run_ids if r != model_run_id
+                ),
+            }
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="retained exact selection"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+        archive.model_outputs[model_run_id] = b"target: absent\nreason: Changed.\n"
+        with pytest.raises(ValueError, match="retained exact selection"):
+            load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
     if missing_arguments:
         assert [r.label for r in receipt.frames[0].roles] == ["PRED", "ARGM-TMP"]
         assert receipt.frames[0].roles[-1].source_range.text == "yesterday"

@@ -477,6 +477,8 @@ def run_hybrid_event_semantics_preview(
                 )
                 receipt_trace: ExtractionStageTrace | None = None
                 presentation_trace = None
+                literal_selection_trace = None
+                missing_object = False
                 reference_ids: tuple[str, ...] = ()
                 if specialist is not None:
                     direct, receipt_trace, reference_ids = specialist
@@ -488,15 +490,22 @@ def run_hybrid_event_semantics_preview(
                         )
                         if specialist is not None:
                             direct, receipt_trace, reference_ids = specialist
+                    if direct is None and binding_policy:
+                        gap = _specialist_literal_candidate(
+                            context,
+                            source_event,
+                            trigger,
+                            segment,
+                            traces,
+                            binding_policy=binding_policy,
+                            missing_object_candidate=True,
+                        )
+                        if gap is not None:
+                            direct, receipt_trace, reference_ids = gap
+                            missing_object = True
                     if direct is None:
                         continue
                 bound, candidate_id, linguistic_trace_id = direct
-                proposition = build_complete_proposition(
-                    kind=PropositionKind.EVENT,
-                    subject_record_id=source_event.id,
-                    text=bound.statement.text,
-                    evidence_target_id=segment.support_target.id,
-                )
                 unit = create_analysis_unit_from_source_segment(
                     SourceSegmentAnalysisUnitInput(
                         representation_id=context.parent.representation_id,
@@ -506,6 +515,71 @@ def run_hybrid_event_semantics_preview(
                         task_type="hybrid_event_semantics_preview",
                     ),
                     ledger,
+                )
+                if missing_object and receipt_trace is not None:
+                    role_manifest = _build_manifest(
+                        unit=unit,
+                        profile=command.model_profile,
+                        prompt_id=HYBRID_EVENT_ROLE_SELECTION_PROMPT_ID,
+                        prompt_bytes=role_selection_prompt_bytes,
+                        schema=role_selection_schema,
+                        ledger=ledger,
+                        tokenizer=tokenizer,
+                    )
+                    if role_manifest.status is not ContextManifestStatus.READY:
+                        diagnostics.append(f"direct_object_context_unavailable:{source_event.id}")
+                        continue
+                    local = _local_inputs(context, segment)
+                    subject = next(x for x in subjects if x.id == source_event.event_subject_id)
+                    role_input = _literal_object_selection_input(trigger, segment, local, bound)
+                    role_outcome = _execute_event_judgment(
+                        task_type="hybrid_event_role_selection",
+                        subject_id=subject.id,
+                        context=context,
+                        manifest=role_manifest,
+                        task_input=role_input,
+                        command=command,
+                        ledger=ledger,
+                        archive=archive,
+                        model_runtime=model_runtime,
+                        model_run_id_factory=model_run_id_factory,
+                        tokenizer=tokenizer,
+                        registry=registry,
+                        prompt_bytes=role_selection_prompt_bytes,
+                        schema=role_selection_schema,
+                    )
+                    task_ids.append(role_outcome.extraction_task.id)
+                    run_ids.append(role_outcome.model_run.id)
+                    selection = role_outcome.event_semantic_role_target_proposal
+                    literal_selection_trace = _role_selection_trace(
+                        subject=subject,
+                        frame=None,
+                        role=None,
+                        trigger=trigger,
+                        segment=segment,
+                        task_input=role_input,
+                        prompt_bytes=role_selection_prompt_bytes,
+                        schema=role_selection_schema,
+                        task_id=role_outcome.extraction_task.id,
+                        model_run_id=role_outcome.model_run.id,
+                        model_status=role_outcome.model_run.status,
+                        raw_output_sha256=role_outcome.model_run.output_digest,
+                        proposal=selection,
+                        parent_trace_id=receipt_trace.id,
+                        literal=bound,
+                    )
+                    traces.append(literal_selection_trace)
+                    if (
+                        role_outcome.model_run.status is not ModelRunStatus.SUCCEEDED
+                        or not _literal_object_selected(selection, bound, local)
+                    ):
+                        diagnostics.append(f"direct_object_held:{source_event.id}")
+                        continue
+                proposition = build_complete_proposition(
+                    kind=PropositionKind.EVENT,
+                    subject_record_id=source_event.id,
+                    text=bound.statement.text,
+                    evidence_target_id=segment.support_target.id,
                 )
                 if receipt_trace is not None:
                     presentation_manifest = _build_manifest(
@@ -525,7 +599,8 @@ def run_hybrid_event_semantics_preview(
                     local = _local_inputs(context, segment)
                     subject = next(x for x in subjects if x.id == source_event.event_subject_id)
                     presentation_input = _literal_presentation_input(trigger, segment, local, bound)
-                    presentation_outcome = _execute_event_presentation(
+                    presentation_outcome = _execute_event_judgment(
+                        task_type="hybrid_event_presentation",
                         subject_id=subject.id,
                         context=context,
                         manifest=presentation_manifest,
@@ -557,7 +632,18 @@ def run_hybrid_event_semantics_preview(
                         raw_output_sha256=presentation_outcome.model_run.output_digest,
                         selection=presentation,
                         rejections=presentation_outcome.event_presentation_line_rejections,
-                        parent_trace_ids=(receipt_trace.id,),
+                        parent_trace_ids=tuple(
+                            sorted(
+                                (
+                                    receipt_trace.id,
+                                    *(
+                                        (literal_selection_trace.id,)
+                                        if literal_selection_trace
+                                        else ()
+                                    ),
+                                )
+                            )
+                        ),
                     )
                     traces.append(presentation_trace)
                     if (
@@ -654,6 +740,9 @@ def run_hybrid_event_semantics_preview(
                         else None,
                         presentation_trace_id=presentation_trace.id if presentation_trace else None,
                         role_reference_decision_ids=reference_ids,
+                        literal_object_selection_trace_id=literal_selection_trace.id
+                        if literal_selection_trace
+                        else None,
                         specialist_binding_policy=NATIVE_LITERAL_ROLE_POLICY_ID
                         if receipt_trace is not None and binding_policy is not None
                         else None,
@@ -1007,31 +1096,21 @@ def run_hybrid_event_semantics_preview(
                     selected_arguments=selected_arguments,
                     rejected_target=rejected_target,
                 )
-                role_outcome = run_bounded_extraction(
-                    BoundedExtractionInput(
-                        source_id=context.source_id,
-                        document_id=context.document_id,
-                        representation_id=context.parent.representation_id,
-                        context_manifest_id=role_manifest.id,
-                        prompt_bytes=role_selection_prompt_bytes,
-                        execution_spec=_execution_spec(
-                            role_manifest,
-                            model_runtime,
-                            command.generation_parameters,
-                            role_selection_schema,
-                            role_input,
-                        ),
-                        validator_version="hybrid_event_role_selection_validator_v1",
-                        task_type="hybrid_event_role_selection",
-                        input_candidate_ids=(subject.id,),
-                        task_local_input=role_input,
-                    ),
-                    ledger,
-                    archive,
-                    model_runtime,
-                    model_run_id_factory,
-                    tokenizer,
-                    registry,
+                role_outcome = _execute_event_judgment(
+                    task_type="hybrid_event_role_selection",
+                    subject_id=subject.id,
+                    context=context,
+                    manifest=role_manifest,
+                    task_input=role_input,
+                    command=command,
+                    ledger=ledger,
+                    archive=archive,
+                    model_runtime=model_runtime,
+                    model_run_id_factory=model_run_id_factory,
+                    tokenizer=tokenizer,
+                    registry=registry,
+                    prompt_bytes=role_selection_prompt_bytes,
+                    schema=role_selection_schema,
                 )
                 task_ids.append(role_outcome.extraction_task.id)
                 run_ids.append(role_outcome.model_run.id)
@@ -1097,7 +1176,8 @@ def run_hybrid_event_semantics_preview(
             frame=frame_definition,
             selected_arguments=selected_arguments,
         )
-        presentation_outcome = _execute_event_presentation(
+        presentation_outcome = _execute_event_judgment(
+            task_type="hybrid_event_presentation",
             subject_id=subject.id,
             context=context,
             manifest=presentation_manifest,
@@ -1491,6 +1571,7 @@ def load_hybrid_event_semantics_with_trigger(
                 segment,
                 preview.traces,
                 binding_policy=assessment.specialist_binding_policy,
+                missing_object_candidate=assessment.literal_object_selection_trace_id is not None,
             )
             if specialist is None:
                 raise ValueError("Specialist direct assessment has no retained source candidate.")
@@ -1506,6 +1587,10 @@ def load_hybrid_event_semantics_with_trigger(
                 or reference_ids != assessment.role_reference_decision_ids
             ):
                 raise ValueError("Specialist direct assessment differs from retained source roles.")
+            if assessment.literal_object_selection_trace_id is not None:
+                _verify_literal_object_selection(
+                    assessment, receipt_trace, context, trigger, segment, preview, ledger, archive
+                )
             _verify_literal_presentation(
                 assessment, receipt_trace, context, trigger, segment, preview, ledger, archive
             )
@@ -2692,18 +2777,22 @@ def _role_selection_task_input(
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
     local_inputs: _LocalInputs,
-    frame: EventFrameDefinition,
-    role: FrameRoleDefinition,
+    frame: EventFrameDefinition | None,
+    role: FrameRoleDefinition | None,
     selected_arguments: dict[str, EventSemanticArgumentProposal],
     rejected_target: str | None,
+    literal: DirectSourceEvent | None = None,
 ) -> bytes:
     lines = [
         "task: select_one_frame_role",
         f"target_trigger_expression: {trigger.text}",
         f"target_trigger_head: {trigger.head_text}",
-        f"selected_frame: {frame.id} | {frame.definition}",
+        f"selected_frame: {frame.id} | {frame.definition}"
+        if frame is not None
+        else "selected_frame: none | fixed source-literal outer event",
         "sibling_role_catalog:",
     ]
+    siblings = frame.roles if frame is not None else ()
     lines.extend(
         " | ".join(
             (
@@ -2714,14 +2803,20 @@ def _role_selection_task_input(
                 sibling.definition,
             )
         )
-        for sibling in frame.roles
+        for sibling in siblings
     )
     lines.append("selected_sibling_targets:")
     lines.extend(
         f"{sibling.id} | {selected_arguments[sibling.id].target_value}"
-        for sibling in frame.roles
+        for sibling in siblings
         if sibling.id in selected_arguments
     )
+    if literal is not None:
+        lines.extend((f"subject | {literal.subject.text}", f"predicate | {literal.predicate.text}"))
+        if literal.time:
+            lines.append(f"time | {literal.time.text}")
+        if literal.manner:
+            lines.append(f"manner | {literal.manner.text}")
     lines.extend(
         [
             "target_role: "
@@ -2733,7 +2828,10 @@ def _role_selection_task_input(
                     role.upper_role.value,
                     role.definition,
                 )
-            ),
+            )
+            if role is not None
+            else "target_role: literal.object | required | source_span | "
+            "complete literal object/content of the supplied outer predicate",
             f"source_segment: {segment.segment.exact_text}",
             f"source_before_target_trigger: {segment.segment.exact_text[: trigger.start]}",
             f"source_after_target_trigger: {segment.segment.exact_text[trigger.end :]}",
@@ -2743,7 +2841,8 @@ def _role_selection_task_input(
     lines.extend(
         f"{label} | {candidate.text}"
         for label, candidate in local_inputs.candidates.items()
-        if SemanticArgumentTargetKind.MENTION_CANDIDATE in role.allowed_target_kinds
+        if role is not None
+        and SemanticArgumentTargetKind.MENTION_CANDIDATE in role.allowed_target_kinds
     )
     lines.append("reference_metadata:")
     lines.extend(
@@ -2763,7 +2862,7 @@ def _role_selection_task_input(
     )
     if rejected_target is not None:
         lines.append(f"rejected_previous_target: {rejected_target}")
-    lines.append(f"select_only_frame_role: {role.id}")
+    lines.append(f"select_only_frame_role: {role.id if role is not None else 'literal.object'}")
     return "\n".join(lines).encode()
 
 
@@ -2825,6 +2924,38 @@ def _event_presentation_task_input(
     return "\n".join(lines).encode()
 
 
+def _literal_object_selection_input(
+    trigger: EventTriggerDraft,
+    segment: _SegmentContext,
+    local: _LocalInputs,
+    literal: DirectSourceEvent,
+) -> bytes:
+    return _role_selection_task_input(
+        trigger=trigger,
+        segment=segment,
+        local_inputs=local,
+        frame=None,
+        role=None,
+        selected_arguments={},
+        rejected_target=None,
+        literal=literal,
+    )
+
+
+def _literal_object_selected(
+    proposal: EventSemanticRoleTargetProposal | None,
+    literal: DirectSourceEvent,
+    local: _LocalInputs,
+) -> bool:
+    if proposal is None or proposal.target_selector is None:
+        return False
+    try:
+        selected = _source_selector_range(proposal.target_selector, local)
+    except ValueError:
+        return False
+    return selected == literal.object
+
+
 def _literal_presentation_input(
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
@@ -2878,6 +3009,7 @@ def _specialist_literal_candidate(
     traces: list[ExtractionStageTrace] | tuple[ExtractionStageTrace, ...],
     *,
     binding_policy: str | None = None,
+    missing_object_candidate: bool = False,
 ) -> tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]] | None:
     if source_event.scope_prerequisite is not None:
         return None
@@ -2912,6 +3044,7 @@ def _specialist_literal_candidate(
             tokens=tokens,
             trigger_span=(trigger.head_start, trigger.head_end),
             named_subjects=named_subjects,
+            missing_object_candidate=missing_object_candidate,
         )
         if bound is None:
             continue
@@ -2957,8 +3090,9 @@ def _specialist_literal_candidate(
     return matches[0] if len(matches) == 1 else None
 
 
-def _execute_event_presentation(
+def _execute_event_judgment(
     *,
+    task_type: Literal["hybrid_event_role_selection", "hybrid_event_presentation"],
     subject_id: str,
     context: _SourceContext,
     manifest: ContextManifest,
@@ -2983,8 +3117,8 @@ def _execute_event_presentation(
             execution_spec=_execution_spec(
                 manifest, model_runtime, command.generation_parameters, schema, task_input
             ),
-            validator_version="hybrid_event_presentation_validator_v1",
-            task_type="hybrid_event_presentation",
+            validator_version=f"{task_type}_validator_v1",
+            task_type=task_type,
             input_candidate_ids=(subject_id,),
             task_local_input=task_input,
         ),
@@ -2995,6 +3129,91 @@ def _execute_event_presentation(
         tokenizer,
         registry,
     )
+
+
+def _replay_literal_judgment(
+    *,
+    trace_id: str | None,
+    task_type: str,
+    prompt_sha256: str,
+    schema_sha256: str,
+    parent_trace_ids: tuple[str, ...],
+    context: _SourceContext,
+    trigger: EventTriggerDraft,
+    expected: bytes,
+    preview: HybridEventSemanticsPreview,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+    error: str,
+) -> tuple[ExtractionStageTrace, bytes]:
+    matches = [trace for trace in preview.traces if trace.id == trace_id]
+    if len(matches) != 1:
+        raise ValueError(error)
+    (trace,) = matches
+    if len(trace.execution_record_ids) != 2 or trace.stage_id != task_type:
+        raise ValueError(error)
+    task_id, run_id = trace.execution_record_ids
+    _, run, raw = _replay_exact_task_output(
+        ledger,
+        archive,
+        task_id=task_id,
+        run_id=run_id,
+        task_type=task_type,
+        input_id=event_subject_draft_id(context.parent.id, trigger.id),
+        task_input=expected,
+        error=error,
+    )
+    if (
+        task_id not in preview.extraction_task_ids
+        or run_id not in preview.model_run_ids
+        or run.prompt_digest != prompt_sha256
+        or run.schema_digest != schema_sha256
+        or trace.parent_trace_ids != parent_trace_ids
+        or trace.status is not ExtractionStageStatus.COMPLETED
+        or trace.input.get("model_visible_task") != expected.decode()
+        or trace.input.get("selected_frame") is not None
+        or trace.configuration.get("prompt_sha256") != prompt_sha256
+        or trace.configuration.get("schema_sha256") != schema_sha256
+        or trace.output.get("raw_output_sha256") != run.output_digest
+    ):
+        raise ValueError(error)
+    return trace, raw
+
+
+def _verify_literal_object_selection(
+    assessment: DirectEventAssessment,
+    receipt_trace: ExtractionStageTrace,
+    context: _SourceContext,
+    trigger: EventTriggerDraft,
+    segment: _SegmentContext,
+    preview: HybridEventSemanticsPreview,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+) -> None:
+    error = "Specialist literal object differs from retained exact selection."
+    local = _local_inputs(context, segment)
+    trace, raw = _replay_literal_judgment(
+        trace_id=assessment.literal_object_selection_trace_id,
+        task_type="hybrid_event_role_selection",
+        prompt_sha256=preview.role_selection_prompt_sha256,
+        schema_sha256=preview.role_selection_schema_sha256,
+        parent_trace_ids=(receipt_trace.id,),
+        context=context,
+        trigger=trigger,
+        expected=_literal_object_selection_input(trigger, segment, local, assessment.bound),
+        preview=preview,
+        ledger=ledger,
+        archive=archive,
+        error=error,
+    )
+    parsed = parse_event_semantic_role_target_output(raw)
+    if (
+        trace.input.get("target_role") != "literal.object"
+        or trace.input.get("literal_candidate") != assessment.bound.model_dump(mode="json")
+        or trace.output.get("parsed_target_proposal") != _model_payload(parsed)
+        or not _literal_object_selected(parsed, assessment.bound, local)
+    ):
+        raise ValueError(error)
 
 
 def _verify_literal_presentation(
@@ -3008,42 +3227,35 @@ def _verify_literal_presentation(
     archive: HybridEventSemanticsArchive,
 ) -> None:
     error = "Specialist Event presentation differs from retained exact execution."
-    traces = [t for t in preview.traces if t.id == assessment.presentation_trace_id]
-    if len(traces) != 1:
-        raise ValueError(error)
-    trace = traces[0]
-    if len(trace.execution_record_ids) != 2 or trace.stage_id != "hybrid_event_presentation":
-        raise ValueError(error)
-    task_id, run_id = trace.execution_record_ids
     local = _local_inputs(context, segment)
-    expected = _literal_presentation_input(trigger, segment, local, assessment.bound)
-    _, run, raw = _replay_exact_task_output(
-        ledger,
-        archive,
-        task_id=task_id,
-        run_id=run_id,
+    trace, raw = _replay_literal_judgment(
+        trace_id=assessment.presentation_trace_id,
         task_type="hybrid_event_presentation",
-        input_id=event_subject_draft_id(context.parent.id, trigger.id),
-        task_input=expected,
+        prompt_sha256=preview.presentation_prompt_sha256,
+        schema_sha256=preview.presentation_schema_sha256,
+        parent_trace_ids=tuple(
+            sorted(
+                (
+                    receipt_trace.id,
+                    *(
+                        (assessment.literal_object_selection_trace_id,)
+                        if assessment.literal_object_selection_trace_id
+                        else ()
+                    ),
+                )
+            )
+        ),
+        context=context,
+        trigger=trigger,
+        expected=_literal_presentation_input(trigger, segment, local, assessment.bound),
+        preview=preview,
+        ledger=ledger,
+        archive=archive,
         error=error,
     )
-    if (
-        task_id not in preview.extraction_task_ids
-        or run_id not in preview.model_run_ids
-        or run.prompt_digest != preview.presentation_prompt_sha256
-        or run.schema_digest != preview.presentation_schema_sha256
-        or trace.parent_trace_ids != (receipt_trace.id,)
-        or trace.status is not ExtractionStageStatus.COMPLETED
-        or trace.input.get("model_visible_task") != expected.decode()
-        or trace.input.get("selected_frame") is not None
-        or trace.configuration.get("prompt_sha256") != preview.presentation_prompt_sha256
-        or trace.configuration.get("schema_sha256") != preview.presentation_schema_sha256
-    ):
-        raise ValueError(error)
     parsed = parse_event_presentation_output(raw)
     if (
         parsed.rejections
-        or trace.output.get("raw_output_sha256") != run.output_digest
         or trace.output.get("parsed_selection") != _model_payload(parsed.selection)
         or not _literal_presentation_supported(parsed.selection, assessment.bound, local)
     ):
@@ -3091,13 +3303,17 @@ def _resolve_model_selector(
 
 
 def _resolve_source_selector(selector: str, local_inputs: _LocalInputs) -> str:
+    return _source_selector_range(selector, local_inputs).text
+
+
+def _source_selector_range(selector: str, local_inputs: _LocalInputs) -> SourceRange:
     endpoints = selector.split("-", maxsplit=1)
     first = local_inputs.occurrences.get(endpoints[0])
     last = local_inputs.occurrences.get(endpoints[-1])
     if first is None or last is None or first.start > last.start:
         raise ValueError("unknown_or_reversed_source_selector")
     start, end = local_inputs.source_copy.authoritative_range(first.start, last.end)
-    return local_inputs.source_text[start:end]
+    return SourceRange(start=start, end=end, text=local_inputs.source_text[start:end])
 
 
 def _execute_source_support(
@@ -3364,8 +3580,8 @@ def _frame_selection_trace(
 def _role_selection_trace(
     *,
     subject: EventSubjectDraft,
-    frame: EventFrameDefinition,
-    role: FrameRoleDefinition,
+    frame: EventFrameDefinition | None,
+    role: FrameRoleDefinition | None,
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
     task_input: bytes,
@@ -3377,10 +3593,12 @@ def _role_selection_trace(
     raw_output_sha256: str | None,
     proposal: EventSemanticRoleTargetProposal | None,
     parent_trace_id: str,
+    literal: DirectSourceEvent | None = None,
 ) -> ExtractionStageTrace:
     completed = proposal is not None and model_status is ModelRunStatus.SUCCEEDED
+    role_id = role.id if role else "literal.object"
     return build_extraction_stage_trace(
-        trace_run_id=f"hp6:select-role:{subject.id}:{role.id}:{model_run_id}",
+        trace_run_id=f"hp6:select-role:{subject.id}:{role_id}:{model_run_id}",
         ordinal=0,
         stage_id="hybrid_event_role_selection",
         stage_version="1",
@@ -3398,8 +3616,9 @@ def _role_selection_trace(
             dict[str, JsonValue],
             {
                 "event_subject": subject.model_dump(mode="json"),
-                "selected_frame": frame.model_dump(mode="json"),
-                "target_role": role.model_dump(mode="json"),
+                "selected_frame": frame.model_dump(mode="json") if frame else None,
+                "target_role": role.model_dump(mode="json") if role else "literal.object",
+                **({"literal_candidate": literal.model_dump(mode="json")} if literal else {}),
                 "trigger": trigger.model_dump(mode="json"),
                 "model_visible_task": task_input.decode(),
             },

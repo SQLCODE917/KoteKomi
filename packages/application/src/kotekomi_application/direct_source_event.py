@@ -214,13 +214,16 @@ def bind_complete_predicate_arguments(
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
     named_subjects: tuple[SourceRange, ...] | None = None,
+    missing_object_candidate: bool = False,
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
 
     Finite core role labels do not assign business roles. For current observations
     the retained parser's grammatical subject and independently admitted named
     occurrence must select one exact role. Historical receipts keep their original
-    conservative interpretation for immutable replay.
+    conservative interpretation for immutable replay. The explicit gap mode
+    returns only a candidate for one absent literal object, requiring a separate
+    retained role decision before qualification.
     """
     current = named_subjects is not None
     head = trigger_head_token(*trigger_span, tokens)
@@ -295,26 +298,35 @@ def bind_complete_predicate_arguments(
         (subject_name,) = exact_names
     # The literal complement preserves every original role separately in the
     # receipt. It is not a decision that distinct role labels mean the same thing.
-    object_range = _literal_role_span(
-        source_text,
-        tuple(
-            role.source_range for role in roles if role.label in core and role is not subject_role
-        ),
-        sentence,
-        allow_punctuation=current,
+    objects = tuple(
+        role.source_range for role in roles if role.label in core and role is not subject_role
     )
-    if object_range is None:
-        return None
-    if current:
-        object_range = close_literal_object_quotation(source_text, object_range, sentence)
-        if object_range is None:
-            return None
     time_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-TMP")
     manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
     time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
     manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
     if (time_ranges and time is None) or (manner_ranges and manner is None):
         return None
+    if missing_object_candidate:
+        if not current or objects:
+            return None
+        known = (subject, predicate, *((time,) if time else ()), *((manner,) if manner else ()))
+        # Only source intervals left uncovered by every supplied role are candidates.
+        # The same coverage/order/quotation checks below still apply; do not infer
+        # that these words really fill the role until the bounded selector says so.
+        objects = tuple(
+            SourceRange(start=t.start, end=t.end, text=t.text)
+            for t in sentence
+            if t.part_of_speech != "PUNCT"
+            and not any(span.start <= t.start < t.end <= span.end for span in known)
+        )
+    object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
+    if object_range is None:
+        return None
+    if current:
+        object_range = close_literal_object_quotation(source_text, object_range, sentence)
+        if object_range is None:
+            return None
     parts = sorted(
         (
             subject,

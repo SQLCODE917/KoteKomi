@@ -528,6 +528,9 @@ class DirectEventAssessment(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     role_reference_decision_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    literal_object_selection_trace_id: (
+        Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None
+    ) = Field(default=None, exclude_if=lambda v: v is None)
     specialist_binding_policy: Literal["native_literal_roles_v2"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -541,6 +544,10 @@ class DirectEventAssessment(BaseModel):
             raise ValueError(
                 "Specialist direct assessment requires its complete role and presentation evidence."
             )
+        if self.literal_object_selection_trace_id is not None and (
+            self.predicate_argument_trace_id is None or self.specialist_binding_policy is None
+        ):
+            raise ValueError("Literal object selection requires current specialist evidence.")
         _ordered_distinct("Role reference decision IDs", self.role_reference_decision_ids)
         p = self.proposition
         j = self.support_judgment

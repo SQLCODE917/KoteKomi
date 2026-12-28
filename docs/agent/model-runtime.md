@@ -117,7 +117,11 @@ roles remain in the source-bound candidate evidence. HP-6 uses named occurrence
 authority and retained predicate/argument spans to bind one exact literal statement;
 source order, complete coverage, and quotation closure are checked before the
 existing presentation, support, and NLI judgments. Temporal and manner evidence
-are carried forward verbatim. Candidate geometry does not establish semantic
+are carried forward verbatim. If neither existing source binding nor the specialist
+provides a complete object, one uniquely locatable remaining literal object may
+receive the existing bounded role selector; only its exact source selection is
+eligible for qualification. Missing multiple roles, competing spans, or absent
+selection remain held. Candidate geometry does not establish semantic
 roles or constitute qualified Assertions. A missing or malformed configured worker reports
 an automatic-extraction failure rather than silently reusing a specialist-off
 Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.

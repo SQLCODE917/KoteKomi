@@ -923,6 +923,11 @@ def specialist_semantic_proof_sha256(
             "output_digest": run.output_digest,
         }
 
+    selection = traces.get(assessment.literal_object_selection_trace_id or "")
+    if assessment.literal_object_selection_trace_id is not None and (
+        selection is None or len(selection.execution_record_ids) != 2
+    ):
+        raise ValueError("Specialist proof requires exact literal object selection.")
     nli = assessment.nli_observation
     if nli is None:
         raise ValueError("Specialist proof requires its independent NLI observation.")
@@ -940,6 +945,11 @@ def specialist_semantic_proof_sha256(
         ),
         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
         "presentation": execution(*presentation.execution_record_ids),
+        **(
+            {"literal_object_selection": execution(*selection.execution_record_ids)}
+            if selection
+            else {}
+        ),
         "support": execution(assessment.extraction_task_id, assessment.model_run_id),
         "nli": nli.model_dump(
             mode="json", exclude={"id", "proposition_id", "elapsed_milliseconds"}
@@ -1070,10 +1080,12 @@ def _direct_event_assertion_change(
         source_ids=(lineage.source_id,),
         evidence_target_ids=(target.id,),
     )
-    presentation_execution = tuple(
+    selection_trace_id = assessment.literal_object_selection_trace_id
+    role_execution = tuple(
         trace.execution_record_ids
         for trace in lineage.preview.traces
-        if trace.id == assessment.presentation_trace_id
+        if trace.id
+        in {assessment.presentation_trace_id, assessment.literal_object_selection_trace_id}
     )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
@@ -1103,16 +1115,21 @@ def _direct_event_assertion_change(
                 "subject_candidate_id": candidate_id,
                 "model_run_ids": [
                     assessment.model_run_id,
-                    *(ids[1] for ids in presentation_execution),
+                    *(ids[1] for ids in role_execution),
                 ],
                 "extraction_task_ids": [
                     assessment.extraction_task_id,
-                    *(ids[0] for ids in presentation_execution),
+                    *(ids[0] for ids in role_execution),
                 ],
                 **(
                     {
                         "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
                         "presentation_trace_id": assessment.presentation_trace_id,
+                        **(
+                            {"literal_object_selection_trace_id": selection_trace_id}
+                            if assessment.literal_object_selection_trace_id
+                            else {}
+                        ),
                         "specialist_semantic_proof_sha256": lineage.specialist_proof_by_event[
                             assessment.source_grounded_event_id
                         ],
