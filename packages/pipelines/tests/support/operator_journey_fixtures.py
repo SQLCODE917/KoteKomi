@@ -10,6 +10,8 @@ through production code.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ from kotekomi_application.mention_proposer import (
     MentionProposalBatch,
     MentionProposalInput,
 )
+from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
 from kotekomi_application.source_occurrences import source_occurrences
 from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
@@ -87,6 +90,69 @@ def write_fixture_ingestion_config(root: Path) -> Path:
         encoding="utf-8",
     )
     return config
+
+
+@dataclass
+class PredicateArgumentFixture:
+    root: Path
+    model_directory: Path
+    cache_directory: Path
+    batches: int = 0
+    fail: bool = False
+
+    def config_on(self) -> Path:
+        path = write_fixture_ingestion_config(self.root)
+        with path.open("a") as stream:
+            stream.write(
+                "[hanlp]\n"
+                f'python_executable = "{(self.root / "python").as_posix()}"\n'
+                f'model_directory = "{self.model_directory.as_posix()}"\n'
+                f'hf_home = "{self.cache_directory.as_posix()}"\n'
+            )
+        return path
+
+
+def install_predicate_argument_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+    frames: Callable[[tuple[str, ...]], tuple[tuple[PredicateRoleInterval, ...], ...]],
+) -> PredicateArgumentFixture:
+    """Only the specialist output is supplied; ordinary receipt/replay runs unchanged."""
+    from kotekomi_adapters.hanlp_predicate_arguments import HanlpConfig
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateArgumentUnavailable,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion
+
+    model, cache = root / "model", root / "hf"
+    model.mkdir()
+    cache.mkdir()
+    for item in ("model.pt", "config.json", "srl_vocabs.json"):
+        (model / item).write_bytes(b"fixture")
+    (cache / "tokenizer.json").write_bytes(b"fixture")
+    fixture = PredicateArgumentFixture(root, model, cache)
+
+    class Specialist:
+        def __init__(self, config: HanlpConfig) -> None:
+            self.model_fingerprint = config.model_fingerprint
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            fixture.batches += 1
+            if fixture.fail:
+                raise PredicateArgumentUnavailable("fixture worker unavailable")
+            return tuple(
+                PredicateArgumentOutput(token_echo=window, frames=frames(window))
+                for window in windows
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(hybrid_document_ingestion, "HanlpPredicateArgumentAdapter", Specialist)
+    return fixture
 
 
 class ChosenAnalyzer:

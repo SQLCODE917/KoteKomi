@@ -711,3 +711,270 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         == 0
     )
     assert assessment.proposition.id in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ("prefix", "postposed", "neutral", "nearby", "non_role"))
+def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    from kotekomi_application.document_proposal_replay import exact_document_proposal_key
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.semantic_proposition import (
+        NaturalLanguageInferenceExecution,
+        NaturalLanguageInferenceInput,
+    )
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureNli,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    if case in ("postposed", "non_role"):
+        source = (
+            "Mira, the regional director, announced a plan."
+            if case == "postposed"
+            else "Mira, a cheerful tourist, announced a plan."
+        )
+        rows = [
+            ("Mira", "PROPN", "nsubj", 7),
+            (",", "PUNCT", "punct", 5),
+            ("the", "DET", "det", 5),
+            ("regional", "ADJ", "amod", 5),
+            ("director", "NOUN", "appos", 1),
+            (",", "PUNCT", "punct", 1),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", 9),
+            ("plan", "NOUN", "obj", 7),
+            (".", "PUNCT", "punct", 7),
+        ]
+        names = ("Mira",)
+        expected_title = "the regional director" if case == "postposed" else "a cheerful tourist"
+        if case == "non_role":
+            rows[2:5] = [
+                ("a", "DET", "det", 5),
+                ("cheerful", "ADJ", "amod", 5),
+                ("tourist", "NOUN", "appos", 1),
+            ]
+    elif case == "nearby":
+        source = "Northstar praised Mira."
+        rows = [
+            ("Northstar", "PROPN", "nsubj", 2),
+            ("praised", "VERB", "root", 0),
+            ("Mira", "PROPN", "obj", 2),
+            (".", "PUNCT", "punct", 2),
+        ]
+        names = ("Northstar", "Mira")
+        expected_title = None
+    else:
+        source = "Northstar director Mira announced a plan."
+        rows = [
+            ("Northstar", "PROPN", "compound", 2),
+            ("director", "NOUN", "nmod:desc", 3),
+            ("Mira", "PROPN", "nsubj", 4),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", 6),
+            ("plan", "NOUN", "obj", 4),
+            (".", "PUNCT", "punct", 4),
+        ]
+        names = ("Northstar", "Mira")
+        expected_title = "director"
+    verb = "praised" if case == "nearby" else "announced"
+    analyzer = AppositionAnalyzer(source, rows, "praise" if case == "nearby" else "announce")
+    install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb=verb)
+    _install_apposition_source(monkeypatch, source, names, kinds={"Mira": "person"})
+    previous = FixtureModelTaskRuntime.run_model_task
+    hypotheses: list[str] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            for name in names:
+                if f"candidate_text: {name}".encode() in task.rendered_input:
+                    kind = "person" if name == "Mira" else "organization"
+                    return replace(
+                        reply,
+                        raw_output=(
+                            "referentiality: specific_entity\n"
+                            f"contextual_kind: {kind}\n"
+                            "discourse_role: participant\nsupport: s1\n"
+                        ).encode(),
+                    )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        if task.task_type == "hybrid_standing_fact_qualification":
+            (line,) = [
+                x
+                for x in task.rendered_input.decode().splitlines()
+                if x.startswith("complete_proposition_json: ")
+            ]
+            hypotheses.append(json.loads(line.split(": ", 1)[1]))
+            return replace(
+                reply,
+                raw_output=(
+                    b"outcome: unsupported\nreason: A tourist is not the stated position."
+                    if case == "non_role"
+                    else b"outcome: supported_standing_fact\nreason: Fixture source."
+                ),
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    original_nli = _FixtureNli.classify
+
+    def nli(
+        runtime: _FixtureNli, request: NaturalLanguageInferenceInput
+    ) -> NaturalLanguageInferenceExecution:
+        result = original_nli(runtime, request)
+        if case == "neutral" and "holding the position" in request.hypothesis:
+            return replace(result, entailment_score=0.01, neutral_score=0.98)
+        return result
+
+    monkeypatch.setattr(_FixtureNli, "classify", nli)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if verb not in window:
+            return ()
+        index = window.index(verb)
+        return (
+            (
+                PredicateRoleInterval(label="ARG0", start=0, end=index),
+                PredicateRoleInterval(label="PRED", start=index, end=index + 1),
+                PredicateRoleInterval(label="ARG1", start=index + 1, end=len(window) - 1),
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    args = [
+        "--config",
+        str(config),
+        "ingest",
+        str(PDF_FIXTURE),
+        "--url",
+        "https://example.test/source-role",
+    ]
+    assert cli.main(args) == 0
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (ingestion,) = ledger.list_ingestion_runs()
+        (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(ingestion.id)
+        receipt = hybrid_paragraph_receipt_from_bytes(
+            archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+        )
+        stage = receipt.stages[-1]
+        assert stage.output_id is not None
+        plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        drafts = [
+            draft for draft in plan.drafts if getattr(draft, "role_assignment", None) is not None
+        ]
+        assert len(drafts) == int(expected_title is not None)
+        pending = [
+            change
+            for change in ledger.list_proposed_changes()
+            if change.proposed_json.get("record_type") == "Assertion"
+            and isinstance(record := change.proposed_json.get("record"), dict)
+            and record.get("relation_label") == "role assignment"
+        ]
+        proposed = expected_title is not None and case not in ("neutral", "non_role")
+        assert len(pending) == int(proposed)
+        assert not ledger.list_assertions()
+        if drafts:
+            (draft,) = drafts
+            proof = draft.role_assignment
+            assert proof is not None and proof.title.text == expected_title
+            assert draft.subject_text == "Mira"
+            assert source[proof.title.start : proof.title.end] == proof.title.text
+            assert (
+                proof.organization is None
+                if case in ("postposed", "non_role")
+                else proof.organization is not None
+            )
+            assert len(hypotheses) == 1
+            assert draft.relation_start is draft.relation_end is None
+            assert next(d for d in plan.decisions if d.draft_id == draft.id).disposition.value == (
+                "proposed" if proposed else "held"
+            )
+            if case not in ("postposed", "non_role"):
+                assert proof.organization is not None and proof.organization.text == "Northstar"
+            if proposed:
+                (claim,) = pending
+                record = ProposedAssertion.model_validate_json(
+                    json.dumps(claim.proposed_json["record"])
+                )
+                assert record.qualifiers == {"role_title": expected_title}
+                assert record.subject_entity_id is not None
+                assert str(record.subject_entity_id).startswith("act_")
+                if proof.organization is None:
+                    assert record.object_entity_id is None and record.object_value == expected_title
+                else:
+                    assert record.object_entity_id is not None and record.object_value is None
+                    assert str(record.object_entity_id).startswith("org_")
+                validate = validate_event_proposal_acceptance(
+                    state / "kotekomi.db", state / "archive", ledger
+                )
+                validate(claim)
+                for field in ("title", "native_proof"):
+                    forged = json.loads(json.dumps(claim.proposed_json))
+                    if field == "title":
+                        forged["record"]["qualifiers"]["role_title"] = "invented title"
+                    else:
+                        forged["hybrid_lineage"]["role_assignment"]["native_raw_result_sha256"] = (
+                            "0" * 64
+                        )
+                    with pytest.raises(ValueError):
+                        validate(claim.model_copy(update={"proposed_json": forged}))
+                lineage = claim.proposed_json["hybrid_lineage"]
+                assert isinstance(lineage, dict)
+                trace_ids = lineage["source_trace_ids"]
+                assert isinstance(trace_ids, list)
+                assert set(trace_ids) == {
+                    proof.linguistic_trace_id,
+                    proof.predicate_argument_trace_id,
+                }
+            elif case == "neutral":
+                assert any(
+                    observation.neutral_score > observation.entailment_score
+                    for observation in plan.nli_observations
+                )
+        assert not ledger.list_assertions()
+        before = tuple(exact_document_proposal_key(p) for p in ledger.list_proposed_changes())
+    from kotekomi_application.ingestion_inspection import build_profile
+    from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
+
+    (paragraph,) = load_paragraph_inputs(
+        state / "kotekomi.db", state / "archive", ingestion_run_id=ingestion.id
+    )
+    profile = build_profile(
+        text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    role_records = [r for r in profile.records if "role_assignment" in r.data]
+    assert len(role_records) == int(expected_title is not None)
+    if role_records:
+        (view,) = role_records
+        assert view.data["span_roles"] == (
+            ["person", "title", "organization"]
+            if case not in ("postposed", "non_role")
+            else ["person", "title"]
+        )
+        assert view.spans[0].text == "Mira" and view.spans[1].text == expected_title
+        assert all(paragraph.text[span.start : span.end] == span.text for span in view.spans)
+        assert view.data["disposition"] == ("proposed" if proposed else "held")
+    if case == "prefix":
+        batches = fixture.batches
+        assert cli.main(args) == 0
+        assert capsys.readouterr().err == ""
+        assert fixture.batches == batches
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            assert (
+                tuple(exact_document_proposal_key(p) for p in ledger.list_proposed_changes())
+                == before
+            )

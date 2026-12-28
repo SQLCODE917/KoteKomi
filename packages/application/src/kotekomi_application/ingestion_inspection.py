@@ -895,15 +895,38 @@ def inspection_records(
         decisions = {d.draft_id: d for d in hp10.decisions}
         for draft, item in zip(hp10.drafts, profile.standing_facts, strict=True):
             decision = decisions[draft.id]
+            spans = tuple(
+                s
+                for s in (item.relation_span, item.subject_span, item.object_span)
+                if s is not None
+            )
+            span_roles = (
+                (["relation"] if item.relation_span is not None else [])
+                + (["subject"] if item.subject_span is not None else [])
+                + (["object"] if item.object_span is not None else [])
+            )
+            role = draft.role_assignment
+            if role is not None:
+                segment = next(
+                    s for s in profile.segments if s.segment_id == draft.source_segment_id
+                )
+                title = Span(
+                    segment.start + role.title.start,
+                    segment.start + role.title.end,
+                    role.title.text,
+                )
+                assert item.subject_span is not None
+                spans = (item.subject_span, title)
+                span_roles = ["person", "title"]
+                if role.organization is not None:
+                    assert item.object_span is not None
+                    spans += (item.object_span,)
+                    span_roles.append("organization")
             add(
                 "hp10_standing_facts",
                 draft.id,
                 "StandingFactDraft",
-                tuple(
-                    s
-                    for s in (item.relation_span, item.subject_span, item.object_span)
-                    if s is not None
-                ),
+                spans,
                 {
                     "disposition": decision.disposition.value,
                     "reason_codes": [r.value for r in decision.reason_codes],
@@ -911,11 +934,11 @@ def inspection_records(
                         cast(JsonValue, event.model_dump(mode="json"))
                         for event in decision.event_alternatives
                     ],
-                    "span_roles": cast(
-                        JsonValue,
-                        (["relation"] if item.relation_span is not None else [])
-                        + (["subject"] if item.subject_span is not None else [])
-                        + (["object"] if item.object_span is not None else []),
+                    "span_roles": cast(JsonValue, span_roles),
+                    **(
+                        {"role_assignment": cast(JsonValue, role.model_dump(mode="json"))}
+                        if role
+                        else {}
                     ),
                 },
                 (decision.id,)
@@ -928,9 +951,7 @@ def inspection_records(
                     t.id
                     for t in hp10.traces
                     if draft.model_run_id in t.execution_record_ids
-                    or (
-                        draft.implicit_classification is not None and draft.id in t.input_record_ids
-                    )
+                    or (draft.implicit_source_fact is not None and draft.id in t.input_record_ids)
                 ),
             )
     return tuple(rows)

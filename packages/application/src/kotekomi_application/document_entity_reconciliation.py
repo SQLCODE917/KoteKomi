@@ -694,7 +694,7 @@ def validate_reconciled_standing_fact_parent(
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            (draft.implicit_classification is not None) == implicit
+            (draft.implicit_source_fact is not None) == implicit
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED

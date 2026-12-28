@@ -79,7 +79,11 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import PredicateArgumentReceipt
+from kotekomi_application.predicate_argument_receipt import (
+    PREDICATE_ARGUMENT_OBSERVATION_STAGE,
+    PREDICATE_ARGUMENT_STAGE,
+    PredicateArgumentReceipt,
+)
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
 from kotekomi_application.source_grounded_events import (
@@ -277,6 +281,7 @@ class ReplayedHybridProposalPlan:
     document_id: str
     source_grounded_events: tuple[SourceGroundedEventDraft, ...]
     evidence_by_id: Mapping[str, EvidenceTarget]
+    native_role_candidates: tuple[tuple[str, PredicateArgumentReceipt], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -804,6 +809,18 @@ def replay_hybrid_proposal_plan(
         document_id=lineage.document_id,
         source_grounded_events=lineage.preview.source_grounded_events,
         evidence_by_id=lineage.evidence_by_id,
+        native_role_candidates=tuple(
+            (
+                trace.id,
+                PredicateArgumentReceipt.model_validate_json(
+                    _canonical_json(trace.output["receipt"])
+                ),
+            )
+            for trace in lineage.preview.traces
+            if trace.stage_id == PREDICATE_ARGUMENT_STAGE
+        )
+        if any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in lineage.triggers.traces)
+        else (),
     )
 
 

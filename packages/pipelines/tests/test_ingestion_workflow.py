@@ -726,7 +726,6 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
     from dataclasses import replace
 
     from kotekomi_adapters import LocalArchiveStore
-    from kotekomi_adapters.hanlp_predicate_arguments import HanlpConfig
     from kotekomi_application.hybrid_document_orchestration import (
         HybridStageId,
         hybrid_paragraph_receipt_from_bytes,
@@ -745,14 +744,14 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
         PREDICATE_ARGUMENT_OBSERVATION_STAGE,
         PREDICATE_ARGUMENT_RESOURCE_PIN,
         PREDICATE_ARGUMENT_STAGE,
-        PredicateArgumentOutput,
-        PredicateArgumentUnavailable,
         PredicateRoleInterval,
         validate_predicate_argument_policy,
     )
-    from kotekomi_pipelines import hybrid_document_ingestion
 
-    from packages.pipelines.tests.support.operator_journey_fixtures import VERB
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        VERB,
+        install_predicate_argument_fixture,
+    )
 
     class FullCoverageAnalyzer(_ChosenAnalyzer):
         """Fixture annotation includes all nonspace Source characters."""
@@ -798,57 +797,21 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=FullCoverageAnalyzer())
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
-    model, cache = tmp_path / "model", tmp_path / "hf"
-    model.mkdir()
-    cache.mkdir()
-    for item in ("model.pt", "config.json", "srl_vocabs.json"):
-        (model / item).write_bytes(b"fixture")
-    (cache / "tokenizer.json").write_bytes(b"fixture")
-
-    class Specialist:
-        batches = 0
-        fail = False
-
-        def __init__(self, config: HanlpConfig) -> None:
-            self.model_fingerprint = config.model_fingerprint
-
-        def propose(
-            self, windows: tuple[tuple[str, ...], ...]
-        ) -> tuple[PredicateArgumentOutput, ...]:
-            Specialist.batches += 1
-            if Specialist.fail:
-                raise PredicateArgumentUnavailable("fixture worker unavailable")
-            return tuple(
-                PredicateArgumentOutput(
-                    token_echo=window,
-                    frames=(
-                        (
-                            PredicateRoleInterval(
-                                label="PRED", start=window.index(VERB), end=window.index(VERB) + 1
-                            ),
-                        ),
-                    )
-                    if VERB in window
-                    else (),
-                )
-                for window in windows
+    fixture = install_predicate_argument_fixture(
+        monkeypatch,
+        tmp_path,
+        lambda window: (
+            (
+                (
+                    PredicateRoleInterval(
+                        label="PRED", start=window.index(VERB), end=window.index(VERB) + 1
+                    ),
+                ),
             )
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(hybrid_document_ingestion, "HanlpPredicateArgumentAdapter", Specialist)
-
-    def config_on() -> Path:
-        path = write_fixture_ingestion_config(tmp_path)
-        with path.open("a") as stream:
-            stream.write(
-                "[hanlp]\n"
-                f'python_executable = "{(tmp_path / "python").as_posix()}"\n'
-                f'model_directory = "{model.as_posix()}"\n'
-                f'hf_home = "{cache.as_posix()}"\n'
-            )
-        return path
+            if VERB in window
+            else ()
+        ),
+    )
 
     def saved(run_id: str) -> tuple[tuple[str, str | None, int], ...]:
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
@@ -923,27 +886,27 @@ def test_specialist_policy_pins_ordinary_paragraph_receipts(
     ordinary("igr_specialist_off", write_fixture_ingestion_config(tmp_path))
     original = saved("igr_specialist_off")
     assert all(pin is None and count == 0 for _, pin, count in original)
-    assert Specialist.batches == 0
-    ordinary("igr_specialist_on", config_on())
+    assert fixture.batches == 0
+    ordinary("igr_specialist_on", fixture.config_on())
     current = saved("igr_specialist_on")
     assert all(pin for _, pin, _ in current) and sum(count for _, _, count in current) > 0
     assert {key for key, _, _ in current}.isdisjoint(key for key, _, _ in original)
-    sent = Specialist.batches
-    ordinary("igr_specialist_repeat", config_on())
-    assert Specialist.batches == sent and saved("igr_specialist_repeat") == current
-    (model / "model.pt").write_bytes(b"changed fixture")
-    ordinary("igr_specialist_changed", config_on())
-    assert Specialist.batches > sent
+    sent = fixture.batches
+    ordinary("igr_specialist_repeat", fixture.config_on())
+    assert fixture.batches == sent and saved("igr_specialist_repeat") == current
+    (fixture.model_directory / "model.pt").write_bytes(b"changed fixture")
+    ordinary("igr_specialist_changed", fixture.config_on())
+    assert fixture.batches > sent
     newer = saved("igr_specialist_changed")
     assert {key for key, _, _ in newer}.isdisjoint(key for key, _, _ in current)
     assert saved("igr_specialist_on") == current and saved("igr_specialist_off") == original
 
     # A genuinely changed configured resource cannot silently reuse the earlier plan.
-    (model / "model.pt").write_bytes(b"unavailable fixture")
-    Specialist.fail = True
+    (fixture.model_directory / "model.pt").write_bytes(b"unavailable fixture")
+    fixture.fail = True
     output, errors = io.StringIO(), io.StringIO()
     result = ingestion_workflow.run_user_ingestion(
-        config_path=config_on(),
+        config_path=fixture.config_on(),
         source_file_path=PDF_FIXTURE,
         source_url=SOURCE_URL,
         stdout=output,

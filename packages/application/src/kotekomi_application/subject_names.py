@@ -5,7 +5,11 @@ from itertools import pairwise
 
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import children_by_head, dependency_subtree
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    dependency_subtree,
+    source_exact_range,
+)
 
 _HONORIFICS = frozenset({"mr", "mrs", "ms", "mx", "miss", "dr", "prof"})
 
@@ -16,6 +20,50 @@ def is_honorific(token: EventEntityLinguisticToken) -> bool:
         and token.part_of_speech in {"PROPN", "NOUN"}
         and token.text.casefold().removesuffix(".") in _HONORIFICS
     )
+
+
+def _named_descriptors(
+    head: EventEntityLinguisticToken, tokens: Iterable[EventEntityLinguisticToken]
+) -> tuple[EventEntityLinguisticToken, ...]:
+    return tuple(
+        token
+        for token in tokens
+        if token.head_token_id == head.token_id
+        and token.sentence_id == head.sentence_id
+        and token.dependency_relation in {"nmod:desc", "appos"}
+    )
+
+
+def named_descriptor_range(
+    source: str, name: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> SourceRange | None:
+    """Project one retained parser descriptor, not its semantic kind.
+
+    The caller supplies an independently selected named occurrence. No title
+    vocabulary, employer, or actor/participant inference is made here.
+    """
+    selected = tuple(t for t in tokens if name.start <= t.start < t.end <= name.end)
+    if source_exact_range(source, selected, tokens) != name:
+        return None
+    selected_ids = {t.token_id for t in selected}
+    heads = tuple(t for t in selected if t.head_token_id not in selected_ids)
+    if len(heads) != 1 or heads[0].part_of_speech != "PROPN":
+        return None
+    (head,) = heads
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    descriptors = _named_descriptors(head, sentence)
+    if len(descriptors) != 1:
+        return None
+    (descriptor,) = descriptors
+    branch = tuple(
+        t
+        for t in dependency_subtree(descriptor, children_by_head(sentence))
+        if t.dependency_relation != "punct"
+    )
+    value = source_exact_range(source, branch, sentence)
+    if value is None or not (value.end <= name.start or name.end <= value.start):
+        return None
+    return value
 
 
 def name_after_subject_title(
@@ -39,8 +87,8 @@ def name_after_subject_title(
     prefix, name_suffix = words[:head_index], words[head_index + 1 :]
     titles = [
         token
-        for token in prefix
-        if token.dependency_relation == "nmod:desc" and token.head_token_id == head.token_id
+        for token in _named_descriptors(head, prefix)
+        if token.dependency_relation == "nmod:desc"
     ]
     if (
         len(titles) != 1

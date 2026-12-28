@@ -2366,6 +2366,26 @@ class Assertion(DomainModel):
 
         has_object_entity = self.object_entity_id is not None
         has_object_value = self.object_value is not None
+        if "role_title" in self.qualifiers:
+            title = self.qualifiers["role_title"]
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not self.subject_entity_id
+                or not str(self.subject_entity_id).startswith("act_")
+                or (
+                    self.object_entity_id is not None
+                    and not str(self.object_entity_id).startswith("org_")
+                )
+                or (self.object_entity_id is None and self.object_value != title)
+                or self.assertion_type is not AssertionType.SOURCE_CLAIM
+                or self.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+                or not self.source_ids
+                or not self.evidence_target_ids
+            ):
+                raise ValueError(
+                    "A role assignment requires a person, literal title and exact source."
+                )
         if any(key.startswith("recipient_") for key in self.qualifiers):
             q = self.qualifiers
             start = q.get("recipient_start")
@@ -2536,6 +2556,8 @@ class ProposedAssertion(DomainModel):
     def validate_proposed_assertion_rules(self) -> Self:
         """Apply Assertion's intrinsic rules without inventing accepted-state metadata."""
 
+        if (self.relation_label == "role assignment") != ("role_title" in self.qualifiers):
+            raise ValueError("A role assignment must retain its typed role title.")
         Assertion(
             id=self.id,
             assertion_type=self.assertion_type,
