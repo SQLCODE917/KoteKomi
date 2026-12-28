@@ -32,20 +32,19 @@ from kotekomi_domain import (
     SourceLineageRelation,
 )
 
-type AcceptedCanonicalRecord = (
+type AcceptedGraphRecord = (
     Entity
     | Actor
     | Organization
     | Place
     | Event
-    | Source
-    | Document
-    | SourceLineageRelation
-    | EvidenceTarget
     | Assertion
     | Relationship
     | Outcome
     | ArgumentEdge
+)
+type AcceptedCanonicalRecord = (
+    AcceptedGraphRecord | Source | Document | SourceLineageRelation | EvidenceTarget
 )
 
 

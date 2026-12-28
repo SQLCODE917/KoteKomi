@@ -67,6 +67,7 @@ def _start(repository: FakeRepository, ids: FakeIdFactory, clock: FakeClock) -> 
             requested_path="raw/example.pdf",
             display_filename="example.pdf",
             requested_source_url="https://example.test/source",
+            accepted_graph_base_sha256="a" * 64,
         ),
         repository,
         ids,
@@ -96,6 +97,7 @@ def test_start_and_capture_persist_one_complete_run() -> None:
     assert started.status is IngestionRunStatus.RUNNING
     assert completed.status is IngestionRunStatus.CAPTURED
     assert completed.representation_id == "rep_fixture"
+    assert started.accepted_graph_base_sha256 == completed.accepted_graph_base_sha256 == "a" * 64
 
 
 def test_error_completion_preserves_safe_typed_failure() -> None:

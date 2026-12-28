@@ -2402,6 +2402,7 @@ class IngestionRun(DomainModel):
     provenance_activity_id: ProvenanceActivityId | None = None
     analysis_run_id: AnalysisRunId | None = None
     ingestion_change_set_id: IngestionChangeSetId | None = None
+    accepted_graph_base_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     failure_stage: IngestionFailureStage | None = None
     failure_code: IngestionFailureCode | None = None
     safe_failure_message: NonEmptyStr | None = None

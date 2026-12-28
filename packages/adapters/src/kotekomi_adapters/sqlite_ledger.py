@@ -14,6 +14,7 @@ from typing import TypeVar
 
 from kotekomi_application import (
     AcceptedCanonicalRecord,
+    AcceptedGraphRecord,
     BundleCommitDisposition,
     BundleCommitOutcome,
     LedgerInitResult,
@@ -395,20 +396,23 @@ PROVENANCE_ACTIVITY_SPEC = RecordSpec("provenance_activities", ProvenanceActivit
 PROPOSED_CHANGE_SPEC = RecordSpec("proposed_changes", ProposedChange)
 BRIEFING_SPEC = RecordSpec("briefings", Briefing)
 
-ACCEPTED_CANONICAL_RECORD_SPECS = (
+ACCEPTED_GRAPH_RECORD_SPECS = (
     ENTITY_SPEC,
     ACTOR_SPEC,
     ORGANIZATION_SPEC,
     PLACE_SPEC,
     EVENT_SPEC,
-    SOURCE_SPEC,
-    DOCUMENT_SPEC,
-    SOURCE_LINEAGE_RELATION_SPEC,
-    EVIDENCE_TARGET_SPEC,
     ASSERTION_SPEC,
     RELATIONSHIP_SPEC,
     OUTCOME_SPEC,
     ARGUMENT_EDGE_SPEC,
+)
+ACCEPTED_CANONICAL_RECORD_SPECS = (
+    *ACCEPTED_GRAPH_RECORD_SPECS,
+    SOURCE_SPEC,
+    DOCUMENT_SPEC,
+    SOURCE_LINEAGE_RELATION_SPEC,
+    EVIDENCE_TARGET_SPEC,
 )
 
 REQUIRED_LEDGER_TABLES = (
@@ -717,6 +721,12 @@ class SQLiteLedgerRepository:
         ).fetchall()
         return tuple(spec.model_type.model_validate_json(str(row[0])) for row in rows)
 
+    def list_accepted_graph_records(self) -> tuple[AcceptedGraphRecord, ...]:
+        records: list[AcceptedGraphRecord] = []
+        for spec in ACCEPTED_GRAPH_RECORD_SPECS:
+            records.extend(self._list(spec))
+        return tuple(sorted(records, key=lambda record: record.id))
+
     def list_accepted_canonical_records(self) -> tuple[AcceptedCanonicalRecord, ...]:
         records: list[AcceptedCanonicalRecord] = []
         for spec in ACCEPTED_CANONICAL_RECORD_SPECS:
@@ -833,6 +843,12 @@ class SQLiteLedgerRepository:
         return IngestionChangeSet.model_validate_json(str(row[0])) if row is not None else None
 
     def complete_ingestion_run_if_running(self, record: IngestionRun) -> bool:
+        current = self.get_ingestion_run(record.id)
+        if (
+            current is not None
+            and current.accepted_graph_base_sha256 != record.accepted_graph_base_sha256
+        ):
+            raise ValueError("An IngestionRun cannot change its accepted graph base pin.")
         self._validate_ingestion_run_references(record)
         payload = canonical_record_json(record)
         cursor = self._connection.execute(

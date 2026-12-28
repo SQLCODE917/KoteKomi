@@ -43,6 +43,7 @@ from kotekomi_application import (
     normalize_source_url,
     start_ingestion_run,
 )
+from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
     HybridParagraphStageProgress,
@@ -220,13 +221,17 @@ def run_user_ingestion(
         return UserIngestionResult(2)
 
     clock = UtcIngestionRunClock()
+    archive_store = LocalArchiveStore(config.archive_path)
     try:
+        archive_store.initialize()
         with sqlite_ledger_transaction(config.ledger_path) as repository:
+            accepted_base_sha256 = pin_accepted_graph_base(repository, archive_store)
             run = start_ingestion_run(
                 input=StartIngestionRunInput(
                     requested_path=str(source_file_path),
                     display_filename=display_filename,
                     requested_source_url=source_url,
+                    accepted_graph_base_sha256=accepted_base_sha256,
                 ),
                 repository=repository,
                 id_factory=(
@@ -236,24 +241,19 @@ def run_user_ingestion(
                 ),
                 clock=clock,
             )
-    except (OSError, ValueError):
-        print("Unable to start the ingestion run.", file=err)
+    except ValueError as error:
+        print(
+            f"Unable to start the ingestion run: accepted graph base validation failed ({error}).",
+            file=err,
+        )
+        return UserIngestionResult(1)
+    except (OSError, sqlite3.Error):
+        print(
+            "Unable to start the ingestion run: accepted graph base or storage unavailable.",
+            file=err,
+        )
         return UserIngestionResult(1)
     print(f"Ingestion run: {run.id}", file=out)
-
-    archive_store = LocalArchiveStore(config.archive_path)
-    try:
-        archive_store.initialize()
-    except OSError:
-        return _record_user_ingestion_error(
-            ledger_path=config.ledger_path,
-            stderr=err,
-            run=run,
-            clock=clock,
-            failure_stage=IngestionFailureStage.ARCHIVE,
-            failure_code=IngestionFailureCode.ARCHIVE_INITIALIZATION_FAILED,
-            safe_failure_message="Unable to initialize the local Archive.",
-        )
 
     if source_file_path.suffix.lower() not in {".pdf", ".md", ".txt"}:
         return _record_user_ingestion_error(

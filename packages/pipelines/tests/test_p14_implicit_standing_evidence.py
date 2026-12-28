@@ -819,6 +819,33 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert accepted.subject_identity == link.subject_identity
         actual_claim = ledger.get_assertion(claim.id)
         assert actual_claim is not None
+        # Pin an actual reviewed Event and Assertion, not a constructed graph.
+        from kotekomi_application.accepted_graph_base import (
+            build_accepted_graph_base,
+            load_accepted_graph_base,
+            pin_accepted_graph_base,
+        )
+
+        digest = pin_accepted_graph_base(ledger, archive)
+        base = load_accepted_graph_base(digest, archive)
+        assert base == build_accepted_graph_base(ledger)
+        assert actual_claim in base.records
+        assert ledger.get_event(link.event_id) in base.records
+        assert {row.evidence_target_id for row in base.assertion_evidence_links} == set(
+            actual_claim.evidence_target_ids
+        )
+        assert len(base.validation_attempts) == len(base.assertion_evidence_links)
+        assert {row.id for row in base.evidence_targets}.issuperset(
+            actual_claim.evidence_target_ids
+        )
+        assert all(
+            ledger.get_provenance_activity(row.id) == row for row in base.provenance_activities
+        )
+        assert pin_accepted_graph_base(ledger, archive) == digest
+        with monkeypatch.context() as tamper:
+            tamper.setattr(ledger, "list_accepted_graph_records", lambda: (actual_claim,))
+            with pytest.raises(ValueError, match="dangling graph reference"):
+                build_accepted_graph_base(ledger)
         edited_body = actual_claim.model_dump(mode="json")
         edited_body.pop("provenance_activity_ids")
         event_record = ledger.get_event(link.event_id)
