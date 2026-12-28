@@ -84,6 +84,9 @@ Normal GLiNER loading uses its managed model and tokenizer files with local-only
 Normal ReFinED loading uses its managed Python environment with downloads disabled.
 
 Normal Stanza analysis uses its managed English EWT files with downloads disabled.
+HP-4 retains native XPOS and UD feature strings with the exact Source token and the versioned metadata policy.
+These annotations supply evidence about syntax and form, not a semantic decision about realized occurrence.
+Historical traces that lack these fields remain exact; KoteKomi does not reconstruct them.
 
 Normal QANom analysis uses its managed classifier and lexical files with local-only loading.
 
@@ -116,8 +119,11 @@ without asking the specialist again. Unsupported, omitted or unreconciled trigge
 roles remain in the source-bound candidate evidence. HP-6 uses named occurrence
 authority and retained predicate/argument spans to bind one exact literal statement;
 source order, complete coverage, and quotation closure are checked before the
-existing presentation, support, and NLI judgments. Temporal and manner evidence
-are carried forward verbatim. If neither existing source binding nor the specialist
+existing presentation, support, and NLI judgments. Temporal and manner evidence travel verbatim.
+The retained parser can corroborate the exact attachment of the native temporal span to the outer predicate.
+Presentation still requires the exact bound time; a mismatched returned selector holds rather than changing the Source span.
+Literal predicate auxiliaries and their native morphology remain candidate evidence until occurrence authority is established.
+If neither existing source binding nor the specialist
 provides a complete object, one uniquely locatable remaining literal object may
 receive the existing bounded role selector; only its exact source selection is
 eligible for qualification. Missing multiple roles, competing spans, or absent
@@ -127,12 +133,10 @@ can nominate a role assignment. It retains the exact title and separately bound
 organization (only when the named organization is source-explicit), through the
 existing standing-fact qualification and NLI. Held and pending use the same role
 evidence and existing source-review view; no candidate becomes an accepted edge.
-Candidate geometry does not establish semantic
-roles or constitute qualified Assertions. A missing or malformed configured worker reports
+Candidate geometry does not establish semantic roles or constitute qualified Assertions.
+A missing or malformed configured worker reports
 an automatic-extraction failure rather than silently reusing a specialist-off
 Paragraph Receipt. The local worker's offline settings are not an OS network sandbox.
-
-
 
 The [Model Resource readiness TDD](../2026-09-04-specialized-model-resource-readiness.md)
 defines the complete contract.

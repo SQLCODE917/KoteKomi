@@ -12,7 +12,7 @@ qpdf can repair only a source whose original bytes have a complete page inventor
 
 KoteKomi blocks a source with no original page inventory before a repaired derivative can reach Docling.
 
-Their output must not rewrite, supplement, or validate individual characters in authoritative text.
+Their output must not rewrite or supplement authoritative text. Native link geometry can bind an existing exact Source span; it cannot repair missing text.
 
 KoteKomi must reject a representation that loses a required source-text anchor.
 
@@ -75,6 +75,26 @@ It would make the accepted representation depend on unrecorded agreement between
 It would also make retrieval and `ContextManifest` output differ from the primary representation.
 
 The rejection gate keeps the defect visible and keeps one producer responsible for authoritative text.
+
+## Native source references
+
+QPDF retains the PDF-authored link object and its destination.
+PDFium supplies the visible text inside the native annotation rectangle.
+KoteKomi binds that text only to a unique exact Docling span wholly inside its Source region.
+
+A supported named citation requires the authored name, exact visible marker, destination page, and unique printed bibliography label.
+Raw destination coordinates remain metadata, not verified target-region geometry.
+The typed DocumentReference preserves both Source endpoints; ambiguous bindings remain held.
+
+For a verified citation target, KoteKomi retains each distinct authored HTTP(S) annotation whose visible text binds uniquely inside that bibliography node.
+Keep the literal URL, annotation, Source range and region separately for each witness.
+Reuse the same target evidence when multiple markers identify it.
+An ambiguous, overlapping, unsupported or outside-scope link remains unattached to a citation target.
+KoteKomi does not normalize, choose a preferred link, fetch the destination or establish its truth.
+
+The Viewer can show this Source-owned evidence before semantic reference resolution.
+Role closure can account for an independently typed whole citation marker outside literal argument ranges.
+It cannot remove a Source character, alter a quotation, or treat a citation as semantic entailment.
 
 ## Current local intake fixture
 

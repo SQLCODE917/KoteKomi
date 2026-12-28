@@ -53,6 +53,8 @@ A GitHub Actions secret applies only to jobs that explicitly receive it.
 
 Use `runtime_profile = "fixture"` only for deterministic local checks.
 A fixture run uses deterministic analyzer and model responses.
+To enable the optional local HanLP specialist, use the explicit [runtime configuration](agent/model-runtime.md#optional-predicate-and-argument-specialist).
+The specialist uses preinstalled pinned assets and does not download models during ingestion.
 
 ## 2. Fresh ingestion
 
@@ -74,24 +76,24 @@ Add `--plain` for ANSI-free output. Without a terminal, the command selects plai
 `--paragraph <n>` selects the displayed paragraph by its one-based ordinal.
 Fresh ingestion processes the whole Source.
 
-Ordinary ingestion also attempts a narrow direct Source Event admission.
-One exact realized regular-past main-clause Event with a complete source-bound subject,
-predicate, object and any explicit time can propose an Assertion after the existing
-complete-proposition support and NLI checks. The subject must resolve to an eligible exact
-named candidate. The pending Assertion uses the existing document reconciliation.
-Ambiguous identities, missing content, modal, quoted, subordinate and unsupported qualifier
-constructions remain reviewable holds; no Event or Assertion is accepted automatically.
-This does not enable the optional governed frame classification.
+Ordinary ingestion first reuses an eligible exact direct Source Event interpretation.
+With the optional specialist, native role receipts can bind additional complete literal Events and source-described role assignments.
+The subject must resolve to an eligible exact named candidate.
+Presentation, complete-Proposition Source support and NLI must qualify that same meaning before the document reconciliation proposes an Assertion.
+A closed quoted or prospective reported object can be evidence of the outer Event, not a separate realized inner action.
+Ambiguous identity, incomplete content, unresolved presentation or unsupported qualifier leave a visible hold.
+Native morphology and role geometry alone are not semantic authority.
+This does not enable the optional governed frame classification or accept an Assertion.
 
 For a bounded replay of one retained HP-4 Preview, the existing semantic command offers
 `extraction build-event-semantics --preview-id <htp_...> --direct-source-assertions`.
 It uses the same direct admission and may request local model inference. A standalone
 preview or HP-7 submission is not a new whole-Document ingestion.
-`--delay <seconds>` sets the pause between stored phase results.
 
-All three interfaces persist the same semantic outcome: extraction, the coverage report,
-and one composition record per Event. A composition failure reports one diagnostic line on
-the error stream and never changes the ingestion exit code.
+Terminal and Live Ingestion persist the same semantic outcome: extraction, the coverage report,
+and one composition record per Event. Saved Replay opens that state without ingestion.
+A composition failure can leave the Source capture successful with exit code zero.
+Inspect the typed Run, coverage report and composition outcomes rather than treating exit zero as complete intelligence.
 
 ## 3. Durable output paths
 
@@ -155,14 +157,17 @@ Press `a` to select a composed Assertion; when none exists, it selects a held Ev
 Press `n` or `p` to cycle through all visible annotations, including composition.
 Press `8` to hide or show the Assertions layer.
 Selecting an Assertion highlights its subject, Event trigger, and object together in the source text.
-The inspector shows the accepted subject name, reviewed predicate, object, Assertion state, proposal review state, and evidence IDs.
+The inspector shows the selected source-bound subject, predicate, object, Assertion state, proposal review state, and evidence IDs.
 A proposed Assertion with a pending ProposedChange remains distinct from an accepted Assertion.
 Press `c` to copy the visible records, including composition IDs, linked spans, review handles, and the outcome file path and digest.
 Hidden composition records are excluded from the copied summary.
 
-Click an underlined Source span to inspect its completed stage's Archive evidence.
+Click an underlined Source span to inspect its owning evidence.
 When evidence overlaps, choose its source-attached annotation label or use **n** and **p**.
-The inspector shows the IngestionRun, exact TextView range, artifact identity, and digest as soon as the stage publishes its validated result.
+The inspector shows the IngestionRun, exact TextView range, and validated evidence identity and digest.
+A native PDF citation is visible from Source capture before HP-2 completes.
+Its exact marker links to the bibliography node and every supported authored outgoing URL as inert Source evidence, without opening the URL.
+The native role candidates show their exact source spans and parser metadata, separately from pending and accepted Assertions.
 Document completion still waits for coverage and closure.
 
 To reopen a stage witness, press **c** while it is selected and save the copied JSON to a file.
@@ -172,7 +177,10 @@ After the Run commits that paragraph's receipt link, reopen the witness with:
 uv run kotekomi-live-replay --state-root <state-root> --witness-summary witness.json
 ```
 
-Replay checks the selected record, exact TextView range, and artifact against the copied Run's receipt.
+Replay checks the selected record and exact TextView range against the copied Run.
+A semantic witness requires its completed stage and Archive digest.
+A native Source reference instead requires its immutable Source bundle and reference digests.
+Saved replay can reopen that Source witness after the Run commits the first matching paragraph receipt.
 
 To see which Source regions HP-1 left out of the saved context for a completed Run's paragraph:
 
