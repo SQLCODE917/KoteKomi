@@ -37,6 +37,7 @@ from kotekomi_application.document_proposal_replay import (
     DocumentReplayLedger,
     plan_document_replay_supersessions,
 )
+from kotekomi_application.event_participants import matches_reviewed_event
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -935,12 +936,23 @@ def project_qualified_event_subject_links(
     archive: DocumentEntityReconciliationArchive,
 ) -> tuple[QualifiedEventSubjectLink, ...]:
     """Read one committed Plan's exact direct Event subjects; never change its review records."""
-    proof = _replay_document_plan(plan_id, ledger, archive)
+    return _project_qualified_event_subject_links(
+        _replay_document_plan(plan_id, ledger, archive), ledger, archive
+    )
+
+
+def _project_qualified_event_subject_links(
+    proof: _ReplayedDocumentPlan,
+    ledger: QualifiedEventSubjectLedger,
+    archive: DocumentEntityReconciliationArchive,
+) -> tuple[QualifiedEventSubjectLink, ...]:
+    """Project already verified Plan evidence at its committed Ledger boundary."""
     plan = proof.plan
     activity = ledger.get_provenance_activity(plan.provenance_activity_id)
     if (
         activity is None
         or activity.activity_type != DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+        or activity.agent != HYBRID_PROPOSAL_AGENT
         or activity.input_ids != (plan.parent_preview_id,)
         or activity.output_ids != tuple(change.id for change in plan.proposed_changes)
     ):
@@ -1089,9 +1101,17 @@ def project_qualified_event_subject_links(
             or not isinstance(attempt_id := direct_support.get("validation_attempt_id"), str)
         ):
             raise ValueError("Qualified Event subject lacks its validated direct support.")
-        status, reason = _qualified_event_link_status(
-            claim, event, assertion_row, event_row, subject_row, ledger
-        )
+        if event_row.proposed_json != event_change.proposed_json:
+            # _committed_change admitted only the already authenticated human
+            # participant delta. Preserve it, but do not extend the older proof.
+            status, reason = (
+                QualifiedEventSubjectLinkStatus.HELD,
+                "reviewed_endpoint_differs_from_plan",
+            )
+        else:
+            status, reason = _qualified_event_link_status(
+                claim, event, assertion_row, event_row, subject_row, ledger
+            )
         result.append(
             QualifiedEventSubjectLink(
                 event_id=event.id,
@@ -1131,18 +1151,14 @@ def _committed_change(
     planned: PlannedProposedChange, ledger: QualifiedEventSubjectLedger
 ) -> ProposedChange:
     row = ledger.get_proposed_change(planned.id)
-    if row is None or (
-        row.id,
-        row.source_id,
-        row.document_id,
-        row.provenance_activity_id,
-        row.proposed_json,
-    ) != (
-        planned.id,
-        planned.source_id,
-        planned.document_id,
-        planned.provenance_activity_id,
-        planned.proposed_json,
+    if (
+        row is None
+        or (row.id, row.source_id, row.document_id, row.provenance_activity_id)
+        != (planned.id, planned.source_id, planned.document_id, planned.provenance_activity_id)
+        or (
+            row.proposed_json != planned.proposed_json
+            and not matches_reviewed_event(row, planned.proposed_json, ledger)
+        )
     ):
         raise ValueError("Qualified Event link differs from the committed Plan proposal.")
     return row

@@ -150,8 +150,11 @@ marks a link accepted only when the unchanged approved Assertion (including its
 exact qualified relation label), Event, and subject exist as matching accepted
 Ledger records. Rejected, superseded, edited, missing or changed review evidence
 remains held; independent validation of edited bindings is a separate concern.
-The Application owner is `project_qualified_event_subject_links`; it reuses one
-cold Plan replay for all links.
+The existing authenticated human Event participant delta also holds the original
+link without changing or reinterpreting that review. The Application owner is
+`project_qualified_event_subject_links`; it reuses one cold Plan replay for all
+links and projects internally from that verified Plan. A live caller can later
+reuse the verified Plan boundary without a second cold document rebuild.
 
 ## Confidence Dimensions
 
