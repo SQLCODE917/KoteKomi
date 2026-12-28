@@ -166,7 +166,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
             if isinstance(morphology, list)
             else ""
         )
-        entries["hp6_event_semantics"].append(
+        entries[record.stage].append(
             (
                 record.spans[0],
                 label,

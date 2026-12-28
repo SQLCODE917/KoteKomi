@@ -68,8 +68,9 @@ from kotekomi_application.ingestion_event_inputs import (
 )
 from kotekomi_application.predicate_argument_receipt import (
     CORE_PREDICATE_ROLES,
+    PREDICATE_ARGUMENT_OBSERVATION_STAGE,
     PREDICATE_ARGUMENT_STAGE,
-    replay_predicate_argument_trace,
+    replay_predicate_argument_stage_evidence,
 )
 from kotekomi_application.source_ranges import SourceRange, document_reference_sha256
 
@@ -864,10 +865,10 @@ class ParagraphInput:
 
 def _native_role_records(
     parent: HybridEventTriggerPreview,
-    semantics: HybridEventSemanticsPreview,
+    semantics: HybridEventSemanticsPreview | None,
     profile: ParagraphAnnotationProfile,
     mentions: tuple[InspectionRecord, ...],
-    start_index: int,
+    start_indices: Mapping[str, int],
 ) -> tuple[InspectionRecord, ...]:
     """Project existing source-local receipts; neither qualify nor publish their roles."""
     rows: list[InspectionRecord] = []
@@ -885,13 +886,21 @@ def _native_role_records(
             **({"ud_features": t.ud_features} if t.ud_features is not None else {}),
         }
 
-    for trace in semantics.traces:
-        if trace.stage_id != PREDICATE_ARGUMENT_STAGE:
-            continue
-        segment = by_segment.get(trace.source_segment_id)
-        if segment is None:
-            raise ValueError("Native role receipt refers to an unknown source segment.")
-        receipt = replay_predicate_argument_trace(trace, parent, segment.text)
+    indices = dict(start_indices)
+    for evidence in replay_predicate_argument_stage_evidence(
+        parent,
+        {key: segment.text for key, segment in by_segment.items()},
+        derived_traces=tuple(t for t in semantics.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
+        if semantics is not None
+        else None,
+    ):
+        receipt = evidence.receipt
+        observation, derived = evidence.observation, evidence.derived
+        segment = by_segment[receipt.source_segment_id]
+        stage = "hp4_event_triggers" if observation else "hp6_event_semantics"
+        trace = observation or derived
+        assert trace is not None
+        frame_prefix = f"{trace.id}:sentence:{receipt.sentence_id}" if observation else trace.id
         if receipt.linguistic_trace_id not in linguistic:
             evidence = event_entity_linguistic_evidence_from_trace(
                 by_trace[receipt.linguistic_trace_id], source_text=segment.text
@@ -909,16 +918,19 @@ def _native_role_records(
             return result
 
         for frame_index, frame in enumerate(receipt.frames):
-            frame_id = f"{trace.id}:frame:{frame_index}"
+            frame_id = f"{frame_prefix}:frame:{frame_index}"
             predicate_spans = tuple(span(r.source_range) for r in frame.roles if r.label == "PRED")
             trigger_ids = {t.trigger_id for t in profile.triggers if t.head_span in predicate_spans}
             event_ids = {
-                e.id for e in semantics.source_grounded_events if e.trigger_id in trigger_ids
+                e.id
+                for e in (semantics.source_grounded_events if semantics else ())
+                if e.trigger_id in trigger_ids
             }
             assessments = tuple(
                 a
-                for a in semantics.direct_assessments
-                if a.predicate_argument_trace_id == trace.id
+                for a in (semantics.direct_assessments if semantics else ())
+                if derived is not None
+                and a.predicate_argument_trace_id == derived.id
                 and a.source_grounded_event_id in event_ids
             )
             for role_index, role in enumerate(frame.roles):
@@ -997,7 +1009,7 @@ def _native_role_records(
                             ],
                             "auxiliary_role_diagnostics": [
                                 reason
-                                for reason in semantics.diagnostics
+                                for reason in (semantics.diagnostics if semantics else ())
                                 if any(
                                     reason == f"direct_auxiliary_actuality_held:{event_id}"
                                     for event_id in event_ids
@@ -1014,6 +1026,8 @@ def _native_role_records(
                         }
                         for a in assessments
                     ],
+                    **({"source_observation_trace_id": observation.id} if observation else {}),
+                    **({"derived_receipt_trace_id": derived.id} if observation and derived else {}),
                     "model_fingerprint": receipt.model_fingerprint,
                     "raw_result_sha256": receipt.raw_result_sha256,
                 }
@@ -1034,16 +1048,25 @@ def _native_role_records(
                 )
                 rows.append(
                     InspectionRecord(
-                        f"hp6_event_semantics:{start_index + len(rows)}",
-                        "hp6_event_semantics",
+                        f"{stage}:{indices[stage]}",
+                        stage,
                         f"{frame_id}:role:{role_index}",
                         "PredicateArgumentRoleCandidate",
                         spans,
                         data,
-                        (*sorted(event_ids), *(m.record_id for m in inner_mentions)),
-                        (trace.id, receipt.linguistic_trace_id),
+                        (
+                            *sorted(trigger_ids if observation else ()),
+                            *sorted(event_ids),
+                            *(m.record_id for m in inner_mentions),
+                        ),
+                        (
+                            trace.id,
+                            receipt.linguistic_trace_id,
+                            *((derived.id,) if observation and derived else ()),
+                        ),
                     )
                 )
+                indices[stage] += 1
     return tuple(rows)
 
 
@@ -1215,18 +1238,24 @@ def inspection_records(
                     if e.event_subject_id == event.event_subject_id
                 ),
             )
-        if any(t.stage_id == PREDICATE_ARGUMENT_STAGE for t in hp6.traces):
-            if hp4 is None:
-                raise ValueError("Native role inspection requires its retained HP4 parent.")
-            rows.extend(
-                _native_role_records(
-                    hp4,
-                    hp6,
-                    profile,
-                    tuple(r for r in rows if r.record_type == "MentionCandidate"),
-                    sum(r.stage == "hp6_event_semantics" for r in rows),
-                )
+    if (
+        hp4 is not None
+        and any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in hp4.traces)
+    ) or (hp6 is not None and any(t.stage_id == PREDICATE_ARGUMENT_STAGE for t in hp6.traces)):
+        if hp4 is None:
+            raise ValueError("Native role inspection requires its retained HP4 parent.")
+        rows.extend(
+            _native_role_records(
+                hp4,
+                hp6,
+                profile,
+                tuple(r for r in rows if r.record_type == "MentionCandidate"),
+                {
+                    stage: sum(r.stage == stage for r in rows)
+                    for stage in ("hp4_event_triggers", "hp6_event_semantics")
+                },
             )
+        )
     hp7 = _stage(outputs, HybridStageId.HP7_PROPOSAL_PLAN, HybridProposalPlan)
     if hp7 is not None:
         for decision, item in zip(hp7.decisions, profile.proposal_plan, strict=True):

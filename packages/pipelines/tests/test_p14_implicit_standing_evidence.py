@@ -1004,6 +1004,86 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     assert all(
         paragraph.text[span.start : span.end] == span.text for r in native for span in r.spans
     )
+    # The ordinary HP4 observation already owns these exact roles. The live
+    # reader must show them before HP6, then retain the same candidate identity.
+    early_outputs = {
+        stage: output
+        for stage, output in paragraph.stage_outputs.items()
+        if stage in {"hp1_mentions", "hp2_references", "hp3_grounding", "hp4_event_triggers"}
+    }
+    early = build_profile(
+        text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=early_outputs,
+        bundle=paragraph.bundle,
+    )
+    early_roles = tuple(
+        r for r in early.records if r.record_type == "PredicateArgumentRoleCandidate"
+    )
+    assert len(early_roles) == len(native) == 3
+    assert [(r.record_id, r.spans, r.stage) for r in early_roles] == [
+        (r.record_id, r.spans, "hp4_event_triggers") for r in native
+    ]
+    assert all(r.stage == "hp4_event_triggers" for r in early_roles)
+    assert all(r.data["native_assessments"] == [] for r in early_roles)
+    assert "hp6_event_semantics" not in early.present_stages
+    early_annotations = {a.key: a for a in profile_annotations(early)}
+    assert all(r.key in early_annotations for r in early_roles)
+    if case == "prefix":
+        from kotekomi_application.ingestion_debug_summary import (
+            SnapshotOperation,
+            build_debug_summary,
+            resolve_copied_witness,
+        )
+        from kotekomi_application.ingestion_inspection import ParagraphSnapshot
+
+        assert paragraph.context is not None
+        full = replace(profile, artifacts=paragraph.artifacts)
+        early = replace(
+            early,
+            artifacts=tuple(a for a in paragraph.artifacts if a.stage in early_outputs),
+        )
+        selected = early_roles[0]
+        summary = build_debug_summary(
+            early,
+            ordinal=paragraph.ordinal,
+            paragraph_status="processing",
+            operation=SnapshotOperation(
+                mode="ingestion",
+                status="running",
+                ingestion_run_id=paragraph.context.ingestion_run_id,
+            ),
+            visible_stages={selected.stage},
+            selected_key=selected.key,
+            context=replace(paragraph.context, receipt_id=None),
+        )
+        projection = {
+            paragraph.ordinal: ParagraphSnapshot(
+                paragraph.ordinal,
+                1,
+                full,
+                paragraph.status,
+                context=paragraph.context,
+            )
+        }
+        current = next(r for r in native if r.record_id == selected.record_id)
+        assert resolve_copied_witness(summary, (paragraph,), projections=projection) == (
+            paragraph.ordinal,
+            current,
+        )
+        for field, change in (
+            ("trace_ids", ("xst_" + "0" * 24,)),
+            ("data", {**selected.data, "raw_result_sha256": "0" * 64}),
+        ):
+            records = tuple(
+                r.model_copy(update={field: change}) if r.record_id == selected.record_id else r
+                for r in summary.records[selected.stage]
+            )
+            forged_summary = summary.model_copy(update={"records": {selected.stage: records}})
+            with pytest.raises(ValueError, match="copied witness"):
+                resolve_copied_witness(forged_summary, (paragraph,), projections=projection)
     subject_role = next(r for r in native if r.data["role_label"] == "ARG0")
     assert subject_role.data["value_head"] is not None
     if case == "prefix":
@@ -1065,6 +1145,18 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                 paragraph_node_id=paragraph.paragraph_node_id,
                 node_start_char=paragraph.node_start_char,
                 stage_outputs={**paragraph.stage_outputs, "hp6_event_semantics": changed},
+                bundle=paragraph.bundle,
+            )
+        missing = preview.model_copy(
+            update={"traces": tuple(t for t in preview.traces if t.id != native_trace.id)}
+        )
+        with pytest.raises(ValueError, match="earlier native observations"):
+            build_profile(
+                text=paragraph.text,
+                representation_id=paragraph.representation_id,
+                paragraph_node_id=paragraph.paragraph_node_id,
+                node_start_char=paragraph.node_start_char,
+                stage_outputs={**paragraph.stage_outputs, "hp6_event_semantics": missing},
                 bundle=paragraph.bundle,
             )
     if case == "prefix":

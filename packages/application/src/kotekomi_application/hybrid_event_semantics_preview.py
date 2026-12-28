@@ -171,7 +171,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentReceipt,
     predicate_argument_trace,
     receipts_from_predicate_argument_observations,
-    replay_predicate_argument_trace,
+    replay_predicate_argument_stage_evidence,
 )
 from kotekomi_application.semantic_proposition import (
     NATIVE_LITERAL_ROLE_POLICIES,
@@ -1513,36 +1513,13 @@ def load_hybrid_event_semantics_with_trigger(
     verified_candidates: list[PredicateArgumentCandidate] = []
     if receipt_traces or has_observations:
         context = _load_context(parent.id, ledger, archive)
-        for trace in receipt_traces:
-            segment = context.segments.get(trace.source_segment_id)
-            if segment is None:
-                raise ValueError("Predicate argument trace references a foreign Source segment.")
-            verified_candidates.append(
-                (
-                    trace,
-                    replay_predicate_argument_trace(
-                        trace, parent, segment.support_target.exact_text
-                    ),
-                )
-            )
-        receipts = tuple(receipt for _, receipt in verified_candidates)
-        _require_distinct_predicate_windows(receipts)
-        if has_observations:
-            expected_receipts = receipts_from_predicate_argument_observations(
-                parent,
-                {
-                    key: segment.support_target.exact_text
-                    for key, segment in context.segments.items()
-                },
-            )
-
-            def keyed(
-                items: tuple[PredicateArgumentReceipt, ...],
-            ) -> dict[tuple[str, str], PredicateArgumentReceipt]:
-                return {(r.source_segment_id, r.sentence_id): r for r in items}
-
-            if keyed(receipts) != keyed(expected_receipts):
-                raise ValueError("HP-6 predicate receipts differ from earlier native observations.")
+        for item in replay_predicate_argument_stage_evidence(
+            parent,
+            {key: segment.support_target.exact_text for key, segment in context.segments.items()},
+            derived_traces=receipt_traces,
+        ):
+            assert item.derived is not None
+            verified_candidates.append((item.derived, item.receipt))
     trigger_by_id = {item.id: item for item in parent.triggers}
     for source_event in preview.source_grounded_events:
         trigger = trigger_by_id.get(source_event.trigger_id)

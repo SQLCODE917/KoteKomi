@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Annotated, Literal, Protocol, cast
 
 from kotekomi_domain.models import JsonValue
@@ -295,12 +296,19 @@ def observe_predicate_arguments(
     return observations
 
 
-def receipts_from_predicate_argument_observations(
+@dataclass(frozen=True)
+class PredicateArgumentStageEvidence:
+    receipt: PredicateArgumentReceipt
+    observation: ExtractionStageTrace | None = None
+    derived: ExtractionStageTrace | None = None
+
+
+def _observed_predicate_arguments(
     parent: HybridEventTriggerPreview,
     sources: Mapping[str, str],
-) -> tuple[PredicateArgumentReceipt, ...]:
+) -> tuple[PredicateArgumentStageEvidence, ...]:
     """Cold-project the one earlier native observation onto the retained HP-4 parent."""
-    receipts: list[PredicateArgumentReceipt] = []
+    receipts: list[PredicateArgumentStageEvidence] = []
     linguistic_by_id = {t.id: t for t in parent.traces if t.stage_id == "linguistic_analysis"}
     consumed: set[str] = set()
     for trace in parent.traces:
@@ -327,12 +335,30 @@ def receipts_from_predicate_argument_observations(
                 "Native predicate observation differs from retained Source and geometry."
             )
         receipts.extend(
-            _project_receipt(parent, linguistic, window, fingerprint, output)
+            PredicateArgumentStageEvidence(
+                _project_receipt(parent, linguistic, window, fingerprint, output),
+                observation=trace,
+            )
             for window, output in zip(windows, outputs, strict=True)
         )
     if consumed and consumed != set(linguistic_by_id):
         raise ValueError("Native predicate observations omit retained linguistic evidence.")
+    if consumed and len({t.source_segment_id for t in linguistic_by_id.values()}) != len(
+        linguistic_by_id
+    ):
+        raise ValueError("Predicate argument receipt requires one retained linguistic trace.")
+    if len(
+        {(item.receipt.source_segment_id, item.receipt.sentence_id) for item in receipts}
+    ) != len(receipts):
+        raise ValueError("Predicate argument receipts repeat a Source sentence window.")
     return tuple(receipts)
+
+
+def receipts_from_predicate_argument_observations(
+    parent: HybridEventTriggerPreview,
+    sources: Mapping[str, str],
+) -> tuple[PredicateArgumentReceipt, ...]:
+    return tuple(item.receipt for item in _observed_predicate_arguments(parent, sources))
 
 
 def validate_predicate_argument_policy(
@@ -423,6 +449,12 @@ def predicate_argument_trace(
     )
     if receipt != expected:
         raise ValueError("Predicate argument receipt differs from retained Source and lineage.")
+    return _trace_for_verified_receipt(receipt, parent)
+
+
+def _trace_for_verified_receipt(
+    receipt: PredicateArgumentReceipt, parent: HybridEventTriggerPreview
+) -> ExtractionStageTrace:
     ready = any(frame.status == "complete" for frame in receipt.frames)
     return build_extraction_stage_trace(
         trace_run_id=f"predicate_arguments:{parent.id}:{receipt.source_segment_id}:{receipt.sentence_id}",
@@ -457,3 +489,66 @@ def replay_predicate_argument_trace(
     if trace != predicate_argument_trace(receipt, parent, source_text):
         raise ValueError("Predicate argument trace differs from retained Source and lineage.")
     return receipt
+
+
+def replay_predicate_argument_stage_evidence(
+    parent: HybridEventTriggerPreview,
+    sources: Mapping[str, str],
+    *,
+    derived_traces: tuple[ExtractionStageTrace, ...] | None,
+) -> tuple[PredicateArgumentStageEvidence, ...]:
+    """Read actual HP4 observations, and join HP6 only when its output exists.
+
+    Reuse exact HP4 role projection for current receipts. Legacy HP6-only
+    archives retain their independent source replay. Never create a stage
+    output merely to make a live candidate visible.
+    """
+    observed = _observed_predicate_arguments(parent, sources)
+    if derived_traces is None:
+        return observed
+    by_window = {
+        (item.receipt.source_segment_id, item.receipt.sentence_id): item for item in observed
+    }
+    verified: list[PredicateArgumentStageEvidence] = []
+    seen: set[tuple[str, str]] = set()
+    for trace in derived_traces:
+        if trace.source_segment_id not in sources:
+            raise ValueError("Predicate argument trace references a foreign Source segment.")
+        receipt = PredicateArgumentReceipt.model_validate_json(
+            json.dumps(trace.output.get("receipt"))
+        )
+        key = (receipt.source_segment_id, receipt.sentence_id)
+        if key in seen:
+            raise ValueError("Predicate argument receipts repeat a Source sentence window.")
+        seen.add(key)
+        earlier = by_window.get(key)
+        if observed:
+            if earlier is None or earlier.receipt != receipt:
+                raise ValueError(
+                    "Predicate argument trace differs; HP-6 predicate receipts differ "
+                    "from earlier native observations."
+                )
+            if trace != _trace_for_verified_receipt(earlier.receipt, parent):
+                raise ValueError(
+                    "Predicate argument trace differs from retained Source and lineage."
+                )
+        else:
+            receipt = replay_predicate_argument_trace(
+                trace, parent, sources[trace.source_segment_id]
+            )
+        verified.append(
+            PredicateArgumentStageEvidence(receipt, earlier.observation if earlier else None, trace)
+        )
+    if observed and seen != set(by_window):
+        raise ValueError(
+            "Predicate argument trace differs; HP-6 predicate receipts differ "
+            "from earlier native observations."
+        )
+    if observed:
+        # Archive order of the derived wrappers can differ. The same live
+        # source observation order remains authoritative for candidate display.
+        by_verified_window = {
+            (item.receipt.source_segment_id, item.receipt.sentence_id): item for item in verified
+        }
+        return tuple(by_verified_window[key] for key in by_window)
+    return tuple(verified)

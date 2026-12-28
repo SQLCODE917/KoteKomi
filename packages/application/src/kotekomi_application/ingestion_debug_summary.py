@@ -165,6 +165,7 @@ def resolve_copied_witness(
         raise ValueError("The copied summary must identify one witness and its IngestionRun.")
     ((stage, record),) = selected
     source_owned = record.record_type == "DocumentReference" and stage == "hp2_references"
+    native_role = record.record_type == "PredicateArgumentRoleCandidate"
     source = summary.source
     paragraph = next(
         (item for item in paragraphs if item.paragraph_node_id == source.paragraph_node_id), None
@@ -239,7 +240,11 @@ def resolve_copied_witness(
         (
             item
             for item in profile.records
-            if item.stage == stage and item.record_id == record.record_id
+            if (
+                _matches_native_role_witness(stage, record, item, profile)
+                if native_role
+                else item.stage == stage and item.record_id == record.record_id
+            )
         ),
         None,
     )
@@ -261,6 +266,52 @@ def resolve_copied_witness(
     ):
         raise ValueError("The copied witness or its exact TextView range is unavailable.")
     return paragraph.ordinal, witness
+
+
+def _matches_native_role_witness(
+    stage: str, record: DebugRecord, item: InspectionRecord, profile: ParagraphAnnotationProfile
+) -> bool:
+    """Resolve the same verified role before HP6 and old HP6-only copy IDs.
+
+    Dynamic later assessments may be absent from an earlier copy. The exact
+    native frame, token spans, source/receipt lineage and copied evidence
+    must otherwise match; unrelated stages retain the normal completed gate.
+    """
+    if item.record_type != record.record_type:
+        return False
+    expected_data = dict(item.data)
+    expected_traces = item.trace_ids
+    expected_related = item.related_ids
+    expected_id = item.record_id
+    derived = expected_data.get("derived_receipt_trace_id")
+    if stage == "hp6_event_semantics" and item.stage == "hp4_event_triggers":
+        if not isinstance(derived, str) or len(expected_traces) != 3:
+            return False
+        # Older Viewers placed this very same, already validated role at HP6.
+        suffix = item.record_id.rsplit(":frame:", 1)[1]
+        expected_id = f"{derived}:frame:{suffix}"
+        expected_data["frame_id"] = expected_id.rsplit(":role:", 1)[0]
+        expected_data.pop("source_observation_trace_id")
+        expected_data.pop("derived_receipt_trace_id")
+        expected_traces = (derived, item.trace_ids[1])
+        trigger_ids = {trigger.trigger_id for trigger in profile.triggers}
+        expected_related = tuple(i for i in expected_related if i not in trigger_ids)
+    elif stage != item.stage:
+        return False
+    elif stage == "hp4_event_triggers" and "derived_receipt_trace_id" not in record.data:
+        expected_data.pop("derived_receipt_trace_id", None)
+        expected_data["native_assessments"] = []
+        if "auxiliary_role_diagnostics" in expected_data:
+            expected_data["auxiliary_role_diagnostics"] = []
+        expected_traces = item.trace_ids[:2]
+        event_ids = {event.event_id for event in profile.events}
+        expected_related = tuple(i for i in expected_related if i not in event_ids)
+    return (
+        expected_id == record.record_id
+        and expected_data == record.data
+        and expected_traces == record.trace_ids
+        and expected_related == record.related_ids
+    )
 
 
 def phase_statuses(
