@@ -258,9 +258,16 @@ class _DirectDependencyLinguisticAnalyzer:
 
 
 class _EvaluationDependencyLinguisticAnalyzer:
+    def __init__(self, *, nested_time: bool = False) -> None:
+        self.nested_time = nested_time
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
-        predicate = "announced" if "announced" in request.source_text else "saw"
+        predicate = next(
+            item
+            for item in ("announced", "announce", "saw")
+            if item in {o.text for o in occurrences}
+        )
         token_ids = {item.text: f"t{ordinal}" for ordinal, item in enumerate(occurrences, 1)}
         return LinguisticAnalysis(
             source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
@@ -275,7 +282,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     text=item.text,
                     start=item.start,
                     end=item.end,
-                    lemma=("announce" if predicate == "announced" else "see")
+                    lemma=("announce" if predicate in ("announced", "announce") else "see")
                     if item.text == predicate
                     else item.text.casefold(),
                     part_of_speech=(
@@ -285,6 +292,12 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "regulation"
                         else UniversalPartOfSpeech.ADVERB
                         if item.text == "publicly"
+                        else UniversalPartOfSpeech.AUXILIARY
+                        if item.text in ("has", "would")
+                        else UniversalPartOfSpeech.ADPOSITION
+                        if item.text == "In"
+                        else UniversalPartOfSpeech.NUMERAL
+                        if item.text == "2026"
                         else UniversalPartOfSpeech.PROPER_NOUN
                     ),
                     dependency_relation=(
@@ -294,9 +307,25 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "regulation"
                         else "advmod"
                         if item.text == "publicly"
+                        else "aux"
+                        if item.text in ("has", "would")
+                        else "case"
+                        if item.text == "In"
+                        else "nmod:unmarked"
+                        if item.text == "2026"
+                        else ("nmod" if self.nested_time else "obl")
+                        if item.text == "April"
                         else "nsubj"
                     ),
-                    head_token_id=None if item.text == predicate else token_ids[predicate],
+                    head_token_id=(
+                        None
+                        if item.text == predicate
+                        else token_ids["April"]
+                        if item.text in ("In", "2026")
+                        else token_ids["regulation"]
+                        if item.text == "April" and self.nested_time
+                        else token_ids[predicate]
+                    ),
                 )
                 for item in occurrences
             ),
@@ -3010,22 +3039,31 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
 
 
 @pytest.mark.parametrize(
-    ("missing_arguments", "manner", "gap_selection"),
+    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode"),
     [
-        (False, False, None),
-        (False, True, None),
-        (True, False, None),
-        (False, True, "o4"),
-        (False, True, "o1"),
-        (False, True, "absent"),
-        (False, False, "known"),
-        (False, False, "known_complete"),
+        (False, False, None, None, None),
+        (False, True, None, None, None),
+        (True, False, None, None, None),
+        (False, True, "o4", None, None),
+        (False, True, "o1", None, None),
+        (False, True, "absent", None, None),
+        (False, False, "known", None, None),
+        (False, False, "known_complete", None, None),
+        (False, True, None, "has", None),
+        (False, True, None, "would", None),
+        (False, True, None, None, "owned"),
+        (False, True, None, None, "nested"),
+        (False, True, None, None, "conflicting"),
+        (False, True, None, None, "malformed"),
+        (False, True, None, "has", "owned"),
     ],
 )
 def test_native_observations_are_carried_once_and_never_invent_participants(
     missing_arguments: bool,
     manner: bool,
     gap_selection: str | None,
+    auxiliary: str | None,
+    time_mode: str | None,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3041,17 +3079,30 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     source = (
         "The council postponed the vote yesterday"
         if missing_arguments
+        else "Ramos has publicly announced regulation"
+        if auxiliary == "has"
+        else "Ramos would publicly announce regulation"
+        if auxiliary == "would"
         else "Ramos publicly saw regulation"
         if manner
         else "Ramos announced regulation"
         if gap_selection in ("known", "known_complete")
         else "Ramos saw regulation"
     )
+    if time_mode is not None:
+        source = "In April 2026 " + source
     mentions = () if missing_arguments else (("Ramos", "person"),)
     runtime = _Runtime(
         mentions=mentions,
         trigger_output=b"event: o3 | postpone\n"
         if missing_arguments
+        else (
+            f"event: o{5 + int(manner) + int(auxiliary is not None)} | "
+            f"{'announce' if auxiliary else 'see'}\n"
+        ).encode()
+        if time_mode is not None
+        else b"event: o4 | announce\n"
+        if auxiliary is not None
         else b"event: o3 | see\n"
         if manner
         else b"event: o2 | announce\n"
@@ -3061,9 +3112,18 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             (
                 b"polarity: affirmed\nmodality: prospective\nattribution: source_narrator\n"
                 if gap_selection == "known_complete"
+                else b"polarity: affirmed\nmodality: hypothetical\nattribution: source_narrator\n"
+                if auxiliary == "would"
                 else b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
             )
             + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
+            + (
+                b"qualifier: time | at | o4\n"
+                if time_mode == "conflicting"
+                else b"qualifier: time | at | April 2026\n"
+                if time_mode == "malformed"
+                else b""
+            )
         ),
     )
 
@@ -3083,16 +3143,34 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                     PredicateRoleInterval(label="ARGM-TMP", start=5, end=6),
                 )
             else:
-                offset = int(manner)
+                offset = int(manner) + int(auxiliary is not None)
+                prefix = 3 if time_mode is not None else 0
                 roles = (
-                    PredicateRoleInterval(label="ARG1", start=0, end=1),
-                    PredicateRoleInterval(label="PRED", start=1 + offset, end=2 + offset),
+                    *((PredicateRoleInterval(label="ARGM-TMP", start=0, end=3),) if prefix else ()),
+                    PredicateRoleInterval(label="ARG1", start=prefix, end=prefix + 1),
+                    PredicateRoleInterval(
+                        label="PRED", start=prefix + 1 + offset, end=prefix + 2 + offset
+                    ),
                     *(
-                        (PredicateRoleInterval(label="ARG2", start=2 + offset, end=3 + offset),)
+                        (
+                            PredicateRoleInterval(
+                                label="ARG2", start=prefix + 2 + offset, end=prefix + 3 + offset
+                            ),
+                        )
                         if gap_selection in (None, "known_complete")
                         else ()
                     ),
-                    *((PredicateRoleInterval(label="ARGM-MNR", start=1, end=2),) if manner else ()),
+                    *(
+                        (
+                            PredicateRoleInterval(
+                                label="ARGM-MNR",
+                                start=prefix + 1 + int(auxiliary is not None),
+                                end=prefix + 2 + int(auxiliary is not None),
+                            ),
+                        )
+                        if manner
+                        else ()
+                    ),
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
@@ -3103,7 +3181,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         runtime,
         linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
         if missing_arguments
-        else _EvaluationDependencyLinguisticAnalyzer(),
+        else _EvaluationDependencyLinguisticAnalyzer(nested_time=time_mode == "nested"),
         predicate_argument_proposer=provider,
     )
     (observation,) = tuple(
@@ -3124,14 +3202,80 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assertions = tuple(
         p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
     )
-    expected = not missing_arguments and gap_selection in (None, "o4", "known", "known_complete")
+    expected = (
+        not missing_arguments
+        and auxiliary != "would"
+        and time_mode in (None, "owned")
+        and gap_selection in (None, "o4", "known", "known_complete")
+    )
     assert sum(
         r.task_type == "hybrid_event_role_selection" for r in runtime.requests[before:]
     ) == int(gap_selection not in (None, "known", "known_complete"))
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
+    if auxiliary is not None:
+        assert (
+            sum(r.task_type == "hybrid_event_presentation" for r in runtime.requests[before:]) == 1
+        )
+        assert sum(
+            r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
+        ) == int(auxiliary == "has")
+        if auxiliary == "has":
+            (assessment,) = result.preview.direct_assessments
+            assert tuple(r.text for r in assessment.bound.predicate_auxiliaries) == ("has",)
+            assert assessment.proposition.text == source
+            claim = assertions[0].proposed_json["record"]
+            assert isinstance(claim, dict)
+            qualifiers = claim["qualifiers"]
+            assert isinstance(qualifiers, dict)
+            assert qualifiers["predicate_auxiliaries"] == ["has"]
+    if time_mode is not None:
+        (request,) = [
+            r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
+        ]
+        assert (b"fixed outer-event time" in request.rendered_input) == (time_mode != "nested")
+        if time_mode == "owned":
+            (assessment,) = result.preview.direct_assessments
+            assert (
+                assessment.bound.time is not None and assessment.bound.time.text == "In April 2026"
+            )
+            assert assessment.bound.time_attachment_token_id == "t2"
+            assert assessment.proposition.text == source
+            claim = assertions[0].proposed_json["record"]
+            assert isinstance(claim, dict)
+            qualifiers = claim["qualifiers"]
+            assert isinstance(qualifiers, dict) and qualifiers["time"] == "In April 2026"
+        else:
+            assert not any(
+                r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
+            )
     assert load_hybrid_event_semantics_preview(result.preview.id, ledger, archive) == result.preview
     assert provider.calls == 1 and not ledger.accepted_state_called
+    if time_mode == "owned" or auxiliary == "has":
+        (assessment,) = result.preview.direct_assessments
+        mutations: list[dict[str, object]] = []
+        if time_mode == "owned":
+            mutations.append({"time_attachment_token_id": "t1"})
+        if auxiliary == "has":
+            mutations.append({"predicate_auxiliaries": ()})
+        for changed in mutations:
+            altered = assessment.model_copy(
+                update={"bound": assessment.bound.model_copy(update=changed)}
+            )
+            fields = {
+                name: getattr(result.preview, name) for name in type(result.preview).model_fields
+            }
+            forged = build_hybrid_event_semantics_preview(
+                **{**fields, "direct_assessments": (altered,)}
+            )
+            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+            archive.put_hybrid_event_semantics_preview(
+                forged, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError, match="Specialist direct assessment differs from retained source roles"
+            ):
+                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if manner and expected:
         (assessment,) = result.preview.direct_assessments
         assert assessment.bound.manner is not None

@@ -86,7 +86,8 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v2"
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v3"
+NATIVE_LITERAL_ROLE_POLICIES = ("native_literal_roles_v2", NATIVE_LITERAL_ROLE_POLICY_ID)
 
 
 class DirectSourceEvent(BaseModel):
@@ -101,6 +102,10 @@ class DirectSourceEvent(BaseModel):
     object: SourceRange
     time: SourceRange | None = None
     manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
+    time_attachment_token_id: Annotated[str, Field(pattern=r"^t[1-9][0-9]*$")] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     statement: SourceRange
 
     @model_validator(mode="after")
@@ -115,6 +120,7 @@ class DirectSourceEvent(BaseModel):
             (
                 self.subject,
                 self.predicate,
+                *self.predicate_auxiliaries,
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
@@ -123,6 +129,13 @@ class DirectSourceEvent(BaseModel):
         )
         if (
             not contains(self.subject, self.subject_name)
+            or (self.time_attachment_token_id is not None and self.time is None)
+            or self.predicate_auxiliaries
+            != tuple(sorted(self.predicate_auxiliaries, key=lambda r: r.start))
+            or any(
+                not self.subject.end <= r.start < r.end <= self.predicate.start
+                for r in self.predicate_auxiliaries
+            )
             or not all(contains(self.statement, part) for part in parts)
             or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
             or self.statement.start != parts[0].start

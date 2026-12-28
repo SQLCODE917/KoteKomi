@@ -1077,6 +1077,8 @@ def _direct_event_assertion_change(
         qualifiers["time"] = bound.time.text
     if bound.manner is not None:
         qualifiers["manner"] = bound.manner.text
+    if bound.predicate_auxiliaries:
+        qualifiers["predicate_auxiliaries"] = [r.text for r in bound.predicate_auxiliaries]
     assertion = ProposedAssertion(
         id=_id(
             "ast",

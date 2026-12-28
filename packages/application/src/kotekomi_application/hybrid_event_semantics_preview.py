@@ -174,6 +174,7 @@ from kotekomi_application.predicate_argument_receipt import (
     replay_predicate_argument_trace,
 )
 from kotekomi_application.semantic_proposition import (
+    NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
@@ -2834,6 +2835,11 @@ def _role_selection_task_input(
     )
     if literal is not None:
         lines.extend((f"subject | {literal.subject.text}", f"predicate | {literal.predicate.text}"))
+        if literal.predicate_auxiliaries:
+            lines.append(
+                "predicate auxiliaries | "
+                + " | ".join(r.text for r in literal.predicate_auxiliaries)
+            )
         if literal.time:
             lines.append(f"time | {literal.time.text}")
         if literal.manner:
@@ -2925,8 +2931,20 @@ def _event_presentation_task_input(
         )
     elif literal is not None:
         lines.extend((f"subject | {literal.subject.text}", f"object | {literal.object.text}"))
+        if literal.predicate_auxiliaries:
+            lines.append(
+                "predicate auxiliaries | "
+                + " | ".join(r.text for r in literal.predicate_auxiliaries)
+            )
         if literal.time is not None:
-            lines.append(f"time | {literal.time.text}")
+            lines.append(
+                f"time | {literal.time.text}"
+                + (
+                    " | fixed outer-event time; no selector"
+                    if literal.time_attachment_token_id
+                    else ""
+                )
+            )
         if literal.manner is not None:
             lines.append(f"manner | {literal.manner.text}")
     else:
@@ -2997,6 +3015,10 @@ def _literal_presentation_supported(
         return False
     if bound.time is None:
         return not presentation.qualifiers
+    if bound.time_attachment_token_id is not None and not presentation.qualifiers:
+        # This scope was already established by independent source roles and
+        # dependency geometry. The model is not asked to echo its selector.
+        return True
     if len(presentation.qualifiers) != 1:
         return False
     qualifier = presentation.qualifiers[0]
@@ -3021,7 +3043,7 @@ def _specialist_literal_candidate(
     if source_event.scope_prerequisite is not None:
         return None
     text = segment.support_target.exact_text
-    if binding_policy not in (None, NATIVE_LITERAL_ROLE_POLICY_ID):
+    if binding_policy is not None and binding_policy not in NATIVE_LITERAL_ROLE_POLICIES:
         raise ValueError("Unknown specialist direct binding policy.")
     names = _direct_name_candidates(context, source_event, trigger) if binding_policy else None
     named_subjects = (
@@ -3048,6 +3070,7 @@ def _specialist_literal_candidate(
             trigger_span=(trigger.head_start, trigger.head_end),
             named_subjects=named_subjects,
             missing_object_candidate=missing_object_candidate,
+            carry_source_context=binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID,
         )
         if bound is None:
             continue

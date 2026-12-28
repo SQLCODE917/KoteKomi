@@ -303,3 +303,55 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
         assert result.manner is not None and result.manner.text == "publicly"
         assert result.object.text == source[tokens[4].start : tokens[9].end]
         assert result.statement.text == source
+
+
+@pytest.mark.parametrize("case", ("actual", "modal", "negated", "passive", "foreign", "legacy"))
+def test_native_auxiliary_context_is_exact_evidence_not_a_realization_decision(case: str) -> None:
+    extra = int(case == "negated")
+    head_index = 4 + extra
+    specification = (
+        ("Mira", "Mira", "PROPN", "nsubj:pass" if case == "passive" else "nsubj", head_index),
+        (
+            "would" if case == "modal" else "has",
+            "would" if case == "modal" else "have",
+            "AUX",
+            "aux:pass" if case == "passive" else "aux",
+            1 if case == "foreign" else head_index,
+        ),
+        *((("not", "not", "ADV", "advmod", head_index),) if extra else ()),
+        ("publicly", "publicly", "ADV", "advmod", head_index),
+        ("praised", "praise", "VERB", "root", None),
+        ("the", "the", "DET", "det", head_index + 2),
+        ("plan", "plan", "NOUN", "obj", head_index),
+    )
+    source, tokens = _sentence(specification)
+    roles = (
+        ("ARG0", 0, 1),
+        ("ARGM-MNR", 2 + extra, 3 + extra),
+        ("PRED", 3 + extra, 4 + extra),
+        ("ARG1", 4 + extra, 6 + extra),
+    )
+    receipt = _native_receipt(source, tokens, roles)
+    name = SourceRange(start=tokens[0].start, end=tokens[0].end, text=tokens[0].text)
+    head = tokens[head_index - 1]
+    value = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(name,),
+        carry_source_context=case != "legacy",
+    )
+    if case not in ("actual", "modal"):
+        assert value is None
+        return
+    assert value is not None and value.statement.text == source
+    assert value.predicate_auxiliaries == (
+        SourceRange(start=tokens[1].start, end=tokens[1].end, text=tokens[1].text),
+    )
+    assert DirectSourceEvent.model_validate_json(value.model_dump_json()) == value
+    assert value.manner is not None
+    # A source range cannot be retagged to overlap the manner.
+    forged = value.model_copy(update={"predicate_auxiliaries": (value.manner,)})
+    with pytest.raises(ValueError, match="Direct Source Event ranges disagree"):
+        DirectSourceEvent.model_validate_json(forged.model_dump_json())

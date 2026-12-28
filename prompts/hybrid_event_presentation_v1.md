@@ -5,7 +5,7 @@ Choose `source_narrator` when the document states the target event directly.
 Choose a supplied candidate label or source-occurrence range only when that party supplies the target event as reported content.
 Choose `unresolved` when attribution cannot be determined from the supplied source.
 Do not confuse a speaker inside one role target with the source presentation of the outer event.
-Add a time qualifier only when a supplied source-occurrence range qualifies the target event.
+Add a time qualifier for a target-event time not marked fixed, using the supplied source-occurrence range.
 Use `before`, `during`, `after`, or `at` for each time qualifier.
 Add a place qualifier only when a supplied source-occurrence range names the target event place.
 Do not add a qualifier that belongs only to a nearby or nested event.

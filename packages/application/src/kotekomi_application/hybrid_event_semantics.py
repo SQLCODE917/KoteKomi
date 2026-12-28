@@ -531,9 +531,9 @@ class DirectEventAssessment(BaseModel):
     literal_object_selection_trace_id: (
         Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
-    specialist_binding_policy: Literal["native_literal_roles_v2"] | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
+    specialist_binding_policy: (
+        Literal["native_literal_roles_v2", "native_literal_roles_v3"] | None
+    ) = Field(default=None, exclude_if=lambda v: v is None)
 
     @property
     def specialist_judgment_trace_ids(self) -> tuple[str, ...]:

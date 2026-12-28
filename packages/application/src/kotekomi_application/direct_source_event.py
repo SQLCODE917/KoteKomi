@@ -31,7 +31,13 @@ from kotekomi_application.source_grounded_selection import (
 )
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.subject_names import name_after_subject_title
-from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    dependency_subtree,
+    direct_dependents,
+    source_exact_range,
+    trigger_head_token,
+)
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -170,6 +176,8 @@ def _assemble_literal_event(
     time: SourceRange | None,
     *,
     manner: SourceRange | None = None,
+    predicate_auxiliaries: tuple[SourceRange, ...] = (),
+    time_attachment_token_id: str | None = None,
     single_line: bool = False,
 ) -> DirectSourceEvent | None:
     """One exact coverage/order invariant for both parser and specialist role sources."""
@@ -179,6 +187,7 @@ def _assemble_literal_event(
             (
                 subject,
                 predicate,
+                *predicate_auxiliaries,
                 object_range,
                 *((time,) if time else ()),
                 *((manner,) if manner else ()),
@@ -207,6 +216,8 @@ def _assemble_literal_event(
         object=object_range,
         time=time,
         manner=manner,
+        predicate_auxiliaries=predicate_auxiliaries,
+        time_attachment_token_id=time_attachment_token_id,
         statement=statement,
     )
 
@@ -242,6 +253,28 @@ def _literal_role_span(
     )
 
 
+def _exact_time_attachment(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    time: SourceRange,
+) -> str | None:
+    """Confirm one native temporal role with the parser's exact outer attachment."""
+    children = children_by_head(tokens)
+    matches: list[str] = []
+    for dependent in direct_dependents(head, tokens):
+        if dependent.dependency_relation not in {"obl", "advmod", "obl:tmod"}:
+            continue
+        subtree = tuple(
+            t
+            for t in dependency_subtree(dependent, children)
+            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
+        )
+        if source_exact_range(source_text, subtree, tokens) == time:
+            matches.append(dependent.token_id)
+    return matches[0] if len(matches) == 1 else None
+
+
 def bind_complete_predicate_arguments(
     *,
     receipt: PredicateArgumentReceipt,
@@ -250,6 +283,7 @@ def bind_complete_predicate_arguments(
     trigger_span: tuple[int, int],
     named_subjects: tuple[SourceRange, ...] | None = None,
     missing_object_candidate: bool = False,
+    carry_source_context: bool = False,
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
 
@@ -342,10 +376,37 @@ def bind_complete_predicate_arguments(
     manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
     if (time_ranges and time is None) or (manner_ranges and manner is None):
         return None
+    # The native model supplies temporal role semantics; the independent
+    # retained parser can prove its exact attachment to this predicate. Only
+    # agreement on a complete source interval resolves the scope.
+    time_attachment_token_id = (
+        _exact_time_attachment(source_text, sentence, head, time)
+        if current and carry_source_context and time is not None
+        else None
+    )
+    # Preserve parser-supplied auxiliaries literally, never interpret their
+    # tense/modality as semantic fact here. The presentation gate still decides.
+    predicate_auxiliaries = (
+        tuple(
+            SourceRange(start=t.start, end=t.end, text=t.text)
+            for t in direct_dependents(head, sentence)
+            if t.part_of_speech == "AUX"
+            and t.dependency_relation == "aux"
+            and subject.end <= t.start < t.end <= head.start
+        )
+        if current and carry_source_context
+        else ()
+    )
     if missing_object_candidate:
         if not current or objects:
             return None
-        known = (subject, predicate, *((time,) if time else ()), *((manner,) if manner else ()))
+        known = (
+            subject,
+            predicate,
+            *predicate_auxiliaries,
+            *((time,) if time else ()),
+            *((manner,) if manner else ()),
+        )
         # Only source intervals left uncovered by every supplied role are candidates.
         # The same coverage/order/quotation checks below still apply; do not infer
         # that these words really fill the role until the bounded selector says so.
@@ -372,5 +433,7 @@ def bind_complete_predicate_arguments(
         object_range,
         time,
         manner=manner,
+        predicate_auxiliaries=predicate_auxiliaries,
+        time_attachment_token_id=time_attachment_token_id,
         single_line=True,
     )
