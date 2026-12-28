@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
@@ -215,7 +214,7 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
     assert bundle.references == refs and baseline.text_views == bundle.text_views
     assert baseline.nodes == bundle.nodes and baseline.source_regions == bundle.source_regions
     assert DocumentRepresentationBundle.model_validate_json(bundle.model_dump_json()) == bundle
-    from kotekomi_adapters.extraction_view.render import profile_annotations
+    from kotekomi_adapters.extraction_view.render import profile_annotations, render_live_block
     from kotekomi_application.ingestion_inspection import build_profile
     from kotekomi_application.source_ranges import citation_markers_for_evidence
 
@@ -283,13 +282,15 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
     assert not profile.references and "hp2_references" not in profile.present_stages
     (record,) = profile.records
     assert record.record_type == "DocumentReference" and record.record_id == ref.id
-    (annotation,) = profile_annotations(
-        replace(profile, present_stages=frozenset({"hp2_references"}))
-    )
+    (annotation,) = profile_annotations(profile)
     assert (
         annotation.span.text == "[1]"
         and "Source link, not a semantic assertion" in annotation.details
     )
+    live = render_live_block(profile, ())
+    assert "Source link, not a semantic assertion" in live
+    assert "hp2_references" not in live.splitlines()[0]
+    assert not profile.present_stages
 
     for field, value in (
         ("source_sha256", "f" * 64),

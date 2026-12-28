@@ -89,7 +89,8 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 (),
             )
         )
-    for item in (*profile.references, *profile.source_citations):
+    reference_decisions = profile.references if "hp2_references" in profile.present_stages else ()
+    for item in (*reference_decisions, *profile.source_citations):
         targets = (
             "\n".join(
                 f'"{target.text}" · node {target.node_id} · TextView {target.text_view_id} '
@@ -192,7 +193,9 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
     records = {r.key: r for r in profile.records}
     result: list[Annotation] = []
     for stage in STAGE_ORDER:
-        if stage not in profile.present_stages:
+        if stage not in profile.present_stages and not (
+            stage == "hp2_references" and profile.source_citations
+        ):
             continue
         for index, (span, label, details, related) in enumerate(entries[stage]):
             for anchor in (span, *related):
@@ -427,12 +430,21 @@ def render_annotated_paragraph(
     reveal_stages: Collection[str] | None = None,
     *,
     width: int = 100,
+    show_available_source_citations: bool = False,
 ) -> str:
     revealed = set(INSPECTION_LAYERS) if reveal_stages is None else set(reveal_stages)
     lines = ["stages: " + " ".join(stage for stage in STAGE_ORDER if stage in revealed), ""]
-    lines.extend(row.text.plain for row in annotated_rows(profile, revealed, width, color=False))
+    visible = set(revealed)
+    if (
+        show_available_source_citations
+        and profile.source_citations
+        and "hp2_references" not in profile.present_stages
+    ):
+        # Source links already exist; showing them does not mark HP-2 as run.
+        visible.add("hp2_references")
+    lines.extend(row.text.plain for row in annotated_rows(profile, visible, width, color=False))
     for item in profile_annotations(profile):
-        if item.stage in revealed:
+        if item.stage in visible:
             lines.extend(
                 (
                     "",
@@ -446,4 +458,6 @@ def render_annotated_paragraph(
 def render_live_block(
     profile: ParagraphAnnotationProfile, completed_stages: Collection[str]
 ) -> str:
-    return render_annotated_paragraph(profile, {*completed_stages, COMPOSITION_LAYER})
+    return render_annotated_paragraph(
+        profile, {*completed_stages, COMPOSITION_LAYER}, show_available_source_citations=True
+    )
