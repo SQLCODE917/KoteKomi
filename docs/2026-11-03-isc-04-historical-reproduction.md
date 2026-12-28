@@ -1,5 +1,8 @@
 # TDD: Separate Historical Reproduction from Current Regressions
 
+> Historical R18 record. The live experiment and development-only regression fixtures have been retired from the current tree. Reproduce its sealed report offline using [the pinned historical runner](../scripts/run_r18_historical_reproduction.sh) at `c46d5e6c15b81412ad86961d8306edce7e47554a`. The implementation and evidence are retained in Git; commands below describe that historical checkout, not today's product.
+
+
 - Status: Accepted
 - Deliverable: ISC-04
 - Parent: [Ingestion Stabilization](2026-11-03-ingestion-stabilization-agile-package.md)

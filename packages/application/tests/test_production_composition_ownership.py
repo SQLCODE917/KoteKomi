@@ -55,6 +55,7 @@ def test_default_exports_do_not_load_historical_experiment_modules() -> None:
     import kotekomi_application as application
 
     assert not hasattr(application, "complete_deterministic_residual_composition")
+    assert not hasattr(application, "run_discrimination_attempt")
     assert hasattr(application, "construct_inspectable_assertion")
     assert hasattr(application, "SourceRange")
 
