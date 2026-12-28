@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID = "semantic_reference_candidate_validation_text_v1"
+
 
 class SemanticReferenceCandidateVerdict(StrEnum):
     """A model's bounded judgment about one supplied antecedent candidate."""

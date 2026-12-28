@@ -19,6 +19,7 @@ from kotekomi_domain import (
     IngestionChangeSet,
     IngestionChangeSetOrigin,
     IngestionRun,
+    ModelRunStatus,
     PlannedAnalysisItem,
 )
 from kotekomi_domain.models import JsonValue
@@ -30,8 +31,11 @@ from kotekomi_application.analysis_coverage import (
     load_frozen_analysis_plan,
 )
 from kotekomi_application.context_planning import (
+    PARAGRAPH_SEGMENT_V2,
     PARAGRAPH_SEGMENT_V3,
     AnalysisUnitPlanningInput,
+    ContextManifest,
+    load_context_manifest,
     paragraph_source_segments,
     plan_analysis_units_for_bundle,
 )
@@ -46,10 +50,16 @@ from kotekomi_application.document_entity_reconciliation import (
     publish_reconciled_document_proposal_plan,
     submit_reconciled_document_proposal_plan,
 )
-from kotekomi_application.extraction_stage_trace import ExtractionStageStatus
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    NAMED_SOURCE_CONTEXT_TASK_TYPE,
+    HybridReferencePreview,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
+    named_source_context_task_input,
+    named_source_judgment_targets,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
@@ -59,6 +69,7 @@ from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
+    HybridExtractionPreview,
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
@@ -88,6 +99,10 @@ from kotekomi_application.predicate_argument_receipt import (
     validate_predicate_argument_policy,
 )
 from kotekomi_application.semantic_proposition import NATIVE_LITERAL_ROLE_POLICIES
+from kotekomi_application.semantic_reference_validation_model_output import (
+    SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
+    parse_semantic_reference_candidate_validation_output,
+)
 
 HYBRID_DOCUMENT_POLICY_ID = "hybrid_document_pipeline_v1"
 HYBRID_DOCUMENT_TASK_TYPE = "hybrid_document_paragraph"
@@ -288,6 +303,27 @@ class HybridParagraphReceipt(BaseModel):
         return self
 
 
+class StaticMentionReceiptBinding(BaseModel):
+    """The first verified paragraph receipt carrying HP1 for exact static Work."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    schema_version: Literal["static_mention_receipt_binding_v1"] = (
+        "static_mention_receipt_binding_v1"
+    )
+    id: Annotated[str, Field(pattern=r"^hmb_[a-f0-9]{64}$")]
+    work_input_fingerprint: Annotated[str, Field(pattern=_SHA256)]
+    receipt_id: Annotated[str, Field(pattern=r"^hpr_[a-f0-9]{24}$")]
+    receipt_sha256: Annotated[str, Field(pattern=_SHA256)]
+    mention_preview_id: str
+    mention_preview_sha256: Annotated[str, Field(pattern=_SHA256)]
+
+    @model_validator(mode="after")
+    def validate_contract(self) -> StaticMentionReceiptBinding:
+        if self.id != static_mention_receipt_binding_id(self.work_input_fingerprint):
+            raise ValueError("Static mention binding identity differs from its Work.")
+        return self
+
+
 @dataclass(frozen=True)
 class IngestionParagraphCheckpoint:
     """The Ledger link from one running ingestion to its validated Archive receipt."""
@@ -425,6 +461,14 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
     ) -> ArchivePutOutcome: ...
 
     def read_hybrid_paragraph_receipt(self, receipt_id: str) -> bytes: ...
+
+    def put_static_mention_receipt_binding(
+        self, binding: StaticMentionReceiptBinding, payload: bytes, expected_sha256: str
+    ) -> ArchivePutOutcome: ...
+
+    def read_static_mention_receipt_binding(self, binding_id: str) -> bytes: ...
+
+    def read_model_run_output(self, model_run_id: str) -> bytes: ...
 
     def put_hybrid_document_coverage_report(
         self,
@@ -700,6 +744,285 @@ def _read_bound_hybrid_paragraph_receipt(
     ), digest
 
 
+def static_mention_receipt_binding_id(work_input_fingerprint: str) -> str:
+    return "hmb_" + work_input_fingerprint
+
+
+def static_mention_receipt_binding_from_bytes(payload: bytes) -> StaticMentionReceiptBinding:
+    return _parse_canonical(payload, StaticMentionReceiptBinding, "Static mention receipt binding")
+
+
+def _static_mention_stage(validated: ValidatedHybridParagraphReceipt) -> HybridParagraphStageRecord:
+    stage = validated.receipt.stages[0]
+    if (
+        stage.stage_id is not HybridStageId.HP1_MENTIONS
+        or stage.output_id is None
+        or stage.output_sha256 is None
+    ):
+        raise ValueError("Static mention binding requires verified HP1 evidence.")
+    return stage
+
+
+def verify_static_mention_execution(
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    validated: ValidatedHybridParagraphReceipt,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> None:
+    """Verify the actual HP1 evidence before reusing it across context variants."""
+    preview = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
+    if not isinstance(preview, HybridExtractionPreview):
+        raise ValueError("Static mention receipt lacks its verified HP1 preview.")
+    error = "Static HP1 evidence differs from its exact source or execution policy."
+    pins = {(p.kind, p.identity): p.sha256 for p in manifest.pins}
+    if (
+        validated.receipt.input_fingerprint != work.input_fingerprint
+        or preview.representation_id != manifest.representation_id
+        or preview.paragraph_node_id != work.paragraph_node_id
+        or pins.get(("policy", preview.policy_id))
+        != hashlib.sha256(preview.policy_id.encode()).hexdigest()
+        or pins.get(("prompt", "hybrid_mention_ontology_card_v1")) != preview.ontology_card_sha256
+    ):
+        raise ValueError(error)
+    segments = {
+        hybrid_source_segment_id(manifest.representation_id, work.paragraph_node_id, segment): (
+            segment.exact_text,
+            hashlib.sha256(segment.exact_text.encode()).hexdigest(),
+        )
+        for segment in paragraph_source_segments(validated.source_text, PARAGRAPH_SEGMENT_V2)
+    }
+    for candidate in preview.candidates:
+        source = segments.get(candidate.source_segment_id)
+        if (
+            source is None
+            or candidate.source_text_sha256 != source[1]
+            or candidate.end > len(source[0])
+            or source[0][candidate.start : candidate.end] != candidate.text
+        ):
+            raise ValueError(error)
+    if any(
+        trace.source_segment_id not in segments
+        or segments[trace.source_segment_id][1] != trace.source_text_sha256
+        for trace in preview.traces
+    ):
+        raise ValueError(error)
+    execution_ids = {item for trace in preview.traces for item in trace.execution_record_ids}
+    if not set((*preview.extraction_task_ids, *preview.model_run_ids)).issubset(execution_ids):
+        raise ValueError(error)
+    traces_by_run: dict[str, list[ExtractionStageTrace]] = {}
+    trace_error = "Static HP1 output differs from its exact retained HP1 execution trace."
+    for trace in preview.traces:
+        if not any(item.startswith("ext_") for item in trace.execution_record_ids):
+            continue
+        if (
+            len(trace.execution_record_ids) != 2
+            or trace.execution_record_ids[0] not in preview.extraction_task_ids
+            or trace.execution_record_ids[1] not in preview.model_run_ids
+        ):
+            raise ValueError(trace_error)
+        traces_by_run.setdefault(trace.execution_record_ids[1], []).append(trace)
+    contexts: dict[str, ContextManifest] = {}
+
+    def context_for(context_id: str) -> ContextManifest:
+        if context_id not in contexts:
+            context = load_context_manifest(context_id, ledger, verified_bundle=validated.bundle)
+            if (
+                context.representation_id != manifest.representation_id
+                or context.analysis_unit_payload.get("focus_node_ids") != [work.paragraph_node_id]
+                or context.tokenizer_id != manifest.model_identity.get("tokenizer_id")
+                or context.model_context_limit != manifest.model_identity.get("context_tokens")
+                or context.reserved_output_tokens
+                != manifest.model_identity.get("reserved_output_tokens")
+                or context.safety_margin_tokens
+                != manifest.model_identity.get("safety_margin_tokens")
+                or pins.get(("prompt", context.prompt_id)) != context.prompt_digest
+                or pins.get(("schema", context.schema_id)) != context.schema_digest
+            ):
+                raise ValueError(error)
+            contexts[context_id] = context
+        return contexts[context_id]
+
+    context_for(preview.context_manifest_id)
+    task_ids: set[str] = set()
+    for run_id in preview.model_run_ids:
+        run = ledger.get_model_run(run_id)
+        if run is None:
+            raise ValueError(error)
+        task = ledger.get_extraction_task(run.extraction_task_id)
+        if (
+            task is None
+            or run.id != run_id
+            or task.task_fingerprint != run.task_fingerprint
+            or task.execution_spec_digest != run.execution_spec_digest
+            or task.id not in preview.extraction_task_ids
+        ):
+            raise ValueError(error)
+        task_ids.add(task.id)
+        traces = traces_by_run.get(run.id, [])
+        authoritative = {
+            trace.id
+            for trace in traces
+            if trace.stage_id
+            in {"mention_proposal", "mention_interpretation", "mention_boundary_adjudication"}
+        }
+        if not authoritative:
+            raise ValueError(trace_error)
+        for trace in traces:
+            if (
+                trace.execution_record_ids != (task.id, run.id)
+                or trace.output.get("model_run_status") != run.status.value
+                or trace.output.get("model_run_id", run.id) != run.id
+            ):
+                raise ValueError(trace_error)
+            if trace.stage_id == "mention_interpretation_reuse":
+                original_trace_id = trace.output.get("reused_from_trace_id")
+                if not isinstance(original_trace_id, str) or original_trace_id not in authoritative:
+                    raise ValueError(trace_error)
+                continue
+            if (
+                trace.id not in authoritative
+                or "raw_output_sha256" not in trace.output
+                or trace.output.get("raw_output_sha256") != run.output_digest
+            ):
+                raise ValueError(trace_error)
+            if run.execution_receipt is not None:
+                visible = trace.input.get("model_visible_input")
+                if not isinstance(visible, str) or hashlib.sha256(visible.encode()).hexdigest() != (
+                    run.execution_receipt.get("rendered_input_digest")
+                ):
+                    raise ValueError(trace_error)
+            elif run.output_digest is not None:
+                raise ValueError(trace_error)
+        context = context_for(task.context_manifest_id)
+        if task.context_manifest_digest != context.manifest_digest:
+            raise ValueError(error)
+        if task.prompt_id == "hybrid_gliner_labels_v1":
+            if (
+                task.schema_id != "hybrid_mention_proposal_batch_v1"
+                or run.runtime_identity != "in_process:gliner"
+                or run.prompt_digest
+                != _digest(
+                    {"type_hints": manifest.mention_proposer_identity.get("requested_kinds")}
+                )
+                or run.schema_digest != hashlib.sha256(task.schema_id.encode()).hexdigest()
+            ):
+                raise ValueError(error)
+            if run.status is ModelRunStatus.SUCCEEDED and any(
+                run.model_identity.get(key) != manifest.mention_proposer_identity.get(pin_key)
+                for key, pin_key in (
+                    ("name", "model_id"),
+                    ("proposer_id", "producer_id"),
+                    ("revision", "model_revision"),
+                )
+            ):
+                raise ValueError(error)
+        elif (
+            task.prompt_id != context.prompt_id
+            or task.schema_id != context.schema_id
+            or run.prompt_digest != context.prompt_digest
+            or run.schema_digest != context.schema_digest
+            or any(
+                run.model_identity.get(key) != manifest.model_identity.get(key)
+                for key in ("name", "weights_digest", "runtime", "tokenizer_id")
+            )
+            or run.generation_parameters != manifest.generation_parameters
+        ):
+            raise ValueError(error)
+        if (
+            run.output_digest is not None
+            and hashlib.sha256(archive.read_model_run_output(run.id)).hexdigest()
+            != run.output_digest
+        ):
+            raise ValueError(error)
+    if task_ids != set(preview.extraction_task_ids):
+        raise ValueError(error)
+
+
+def read_static_mention_receipt(
+    *,
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    include_legacy: bool = True,
+) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
+    """Use existing verified v1 or first variant; no standalone HP1 cache."""
+    binding_id = static_mention_receipt_binding_id(work.input_fingerprint)
+    try:
+        raw = archive.read_static_mention_receipt_binding(binding_id)
+    except FileNotFoundError:
+        loaded = (
+            read_validated_hybrid_paragraph_receipt(
+                manifest=manifest, work=work, ledger=ledger, archive=archive
+            )
+            if include_legacy
+            else None
+        )
+        if loaded is not None:
+            verify_static_mention_execution(manifest, work, loaded[0], ledger, archive)
+        return loaded
+    binding = static_mention_receipt_binding_from_bytes(raw)
+    if binding.id != binding_id or binding.work_input_fingerprint != work.input_fingerprint:
+        raise ValueError("Static mention binding belongs to different Work.")
+    loaded = _read_bound_hybrid_paragraph_receipt(
+        manifest,
+        work,
+        binding.receipt_id,
+        ledger,
+        archive,
+        expected_sha256=binding.receipt_sha256,
+    )
+    if loaded is None:
+        raise ValueError("Static mention binding lost its verified paragraph receipt.")
+    validated, digest = loaded
+    stage = _static_mention_stage(validated)
+    if (stage.output_id, stage.output_sha256) != (
+        binding.mention_preview_id,
+        binding.mention_preview_sha256,
+    ):
+        raise ValueError("Static mention binding differs from its verified HP1 stage.")
+    verify_static_mention_execution(manifest, work, validated, ledger, archive)
+    return validated, digest
+
+
+def bind_static_mention_receipt(
+    validated: ValidatedHybridParagraphReceipt,
+    receipt_sha256: str,
+    archive: HybridDocumentArchive,
+) -> StaticMentionReceiptBinding:
+    """Retain the first fully verified stage; never replace prior HP1 authority."""
+    receipt = validated.receipt
+    stage = _static_mention_stage(validated)
+    assert stage.output_id is not None and stage.output_sha256 is not None
+    binding_id = static_mention_receipt_binding_id(receipt.input_fingerprint)
+    try:
+        existing = archive.read_static_mention_receipt_binding(binding_id)
+    except FileNotFoundError:
+        binding = StaticMentionReceiptBinding(
+            id=binding_id,
+            work_input_fingerprint=receipt.input_fingerprint,
+            receipt_id=receipt.id,
+            receipt_sha256=receipt_sha256,
+            mention_preview_id=stage.output_id,
+            mention_preview_sha256=stage.output_sha256,
+        )
+        payload = (_canonical_json(binding.model_dump(mode="json")) + "\n").encode()
+        archive.put_static_mention_receipt_binding(
+            binding, payload, hashlib.sha256(payload).hexdigest()
+        )
+        return binding
+    binding = static_mention_receipt_binding_from_bytes(existing)
+    if (
+        binding.id != binding_id
+        or binding.work_input_fingerprint != receipt.input_fingerprint
+        or (binding.mention_preview_id, binding.mention_preview_sha256)
+        != (stage.output_id, stage.output_sha256)
+    ):
+        raise ValueError("Static mention binding cannot replace verified HP1 evidence.")
+    return binding
+
+
 def validate_native_linguistic_metadata_policy(
     pins: tuple[HybridPolicyPin, ...], hp4: HybridEventTriggerPreview
 ) -> None:
@@ -769,6 +1092,119 @@ def validate_event_trigger_route_policy(
         raise ValueError("Paragraph Receipt deterministic Event route segment coverage is invalid.")
 
 
+def verify_named_source_decisions(
+    preview: HybridReferencePreview,
+    manifest: HybridPipelinePolicyManifest,
+    bundle: DocumentRepresentationBundle,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> None:
+    """Reopen exact named-source local task, trace and actual bounded verdict."""
+    packet = preview.named_source_context
+    eligible = named_source_judgment_targets(packet, preview.reference_decisions)
+    expected_targets = {target.mention_id for target in eligible}
+    actual_targets = {decision.target_mention_id for decision in preview.named_source_decisions}
+    expected_traces = {decision.trace_id for decision in preview.named_source_decisions}
+    actual_traces = {
+        trace.id for trace in preview.traces if trace.stage_id == NAMED_SOURCE_CONTEXT_TASK_TYPE
+    }
+    if (
+        expected_targets != actual_targets
+        or len(preview.named_source_decisions) != len(expected_targets)
+        or expected_traces != actual_traces
+        or len(expected_traces) != len(expected_targets)
+    ):
+        raise ValueError("Paragraph Receipt lacks exact named source judgment coverage.")
+    if packet is None or not eligible:
+        return
+    error = "Named source judgment differs from its exact retained execution."
+    targets = {target.mention_id: target for target in packet.targets}
+    traces = {trace.id: trace for trace in preview.traces}
+    pins = {(pin.kind, pin.identity): pin.sha256 for pin in manifest.pins}
+    contexts: dict[str, ContextManifest] = {}
+    for decision in preview.named_source_decisions:
+        target = targets[decision.target_mention_id]
+        prior = next(
+            entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
+        )
+        local_input = named_source_context_task_input(target, prior)
+        task = ledger.get_extraction_task(decision.extraction_task_id)
+        run = ledger.get_model_run(decision.model_run_id)
+        trace = traces[decision.trace_id]
+        if (
+            task is None
+            or run is None
+            or task.task_type != NAMED_SOURCE_CONTEXT_TASK_TYPE
+            or task.input_candidate_ids != (target.mention_id, prior.mention_id)
+            or task.context_manifest_payload.get("task_local_input_digest")
+            != hashlib.sha256(local_input).hexdigest()
+            or run.extraction_task_id != task.id
+            or run.task_fingerprint != task.task_fingerprint
+            or run.execution_spec_digest != task.execution_spec_digest
+            or run.status != decision.model_status
+            or run.output_digest != decision.raw_output_sha256
+            or trace.stage_id != NAMED_SOURCE_CONTEXT_TASK_TYPE
+            or trace.source_segment_id != target.source_segment_id
+            or trace.source_text_sha256 != target.source_text_sha256
+            or trace.input_record_ids != tuple(sorted(task.input_candidate_ids))
+            or trace.execution_record_ids != (task.id, run.id)
+            or trace.configuration.get("packet_sha256") != packet.semantic_packet_sha256
+            or trace.output.get("raw_output_sha256") != run.output_digest
+            or trace.output.get("model_run_status") != run.status.value
+            or trace.output.get("verdict") != (decision.verdict.value if decision.verdict else None)
+            or trace.output.get("reason") != decision.reason
+            or trace.status
+            != (
+                ExtractionStageStatus.COMPLETED
+                if decision.verdict is not None
+                else ExtractionStageStatus.BLOCKED
+            )
+        ):
+            raise ValueError(error)
+        if task.context_manifest_id not in contexts:
+            contexts[task.context_manifest_id] = load_context_manifest(
+                task.context_manifest_id, ledger, verified_bundle=bundle
+            )
+        context = contexts[task.context_manifest_id]
+        rendered = context.rendered_input + b"\n\n[task]\n" + local_input
+        if (
+            context.analysis_unit_payload.get("focus_node_ids") != [target.span.node_id]
+            or context.prompt_id != NAMED_SOURCE_CONTEXT_PROMPT_ID
+            or task.prompt_id != context.prompt_id
+            or task.schema_id != context.schema_id
+            or context.schema_id != SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID
+            or task.context_manifest_digest != context.manifest_digest
+            or pins.get(("prompt", context.prompt_id)) != context.prompt_digest
+            or pins.get(("schema", context.schema_id)) != context.schema_digest
+            or run.prompt_digest != context.prompt_digest
+            or run.schema_digest != context.schema_digest
+            or any(
+                run.model_identity.get(key) != manifest.model_identity.get(key)
+                for key in ("name", "weights_digest", "runtime", "tokenizer_id")
+            )
+            or run.generation_parameters != manifest.generation_parameters
+            or trace.input.get("model_visible_input") != rendered.decode()
+            or (
+                run.execution_receipt is not None
+                and run.execution_receipt.get("rendered_input_digest")
+                != hashlib.sha256(rendered).hexdigest()
+            )
+        ):
+            raise ValueError(error)
+        if run.output_digest is not None:
+            raw = archive.read_model_run_output(run.id)
+            if hashlib.sha256(raw).hexdigest() != run.output_digest:
+                raise ValueError(error)
+            if run.status is ModelRunStatus.SUCCEEDED:
+                if run.execution_receipt is None:
+                    raise ValueError(error)
+                verdict = parse_semantic_reference_candidate_validation_output(raw)
+                if verdict.verdict != decision.verdict or verdict.reason != decision.reason:
+                    raise ValueError(error)
+        elif run.status is ModelRunStatus.SUCCEEDED:
+            raise ValueError(error)
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -829,6 +1265,30 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
     _validate_stage_lineage(receipt, outputs)
+    named_pin = tuple(
+        pin for pin in manifest.pins if pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
+    )
+    hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
+    named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
+    if named_pin:
+        if tuple((pin.kind, pin.sha256) for pin in named_pin) != (
+            ("policy", hashlib.sha256(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()).hexdigest()),
+        ):
+            raise ValueError("Named source context policy is invalid.")
+        expected = (
+            HybridParagraphContextPacket(
+                work_input_fingerprint=work.input_fingerprint,
+                semantic_packet_sha256=named.semantic_packet_sha256,
+            )
+            if named is not None
+            else None
+        )
+        if receipt.context_packet != expected:
+            raise ValueError("Named source context receipt differs from its HP2 packet.")
+        if isinstance(hp2, HybridReferencePreview):
+            verify_named_source_decisions(hp2, manifest, bundle, ledger, archive)
+    elif named is not None:
+        raise ValueError("Named source context lacks its pinned policy.")
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     if isinstance(hp4, HybridEventTriggerPreview):

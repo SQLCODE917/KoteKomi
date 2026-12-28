@@ -72,15 +72,24 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageDisposition,
     HybridStageId,
     IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+    bind_static_mention_receipt,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
     close_hybrid_document_ingestion,
     hybrid_stage_output_status,
     plan_hybrid_document,
     publish_hybrid_paragraph_receipt,
+    read_static_mention_receipt,
     read_validated_hybrid_paragraph_receipt,
+    verify_static_mention_execution,
 )
-from kotekomi_application.hybrid_document_references import HYBRID_REFERENCE_POLICY_ID
+from kotekomi_application.hybrid_document_references import (
+    HYBRID_REFERENCE_POLICY_ID,
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
+    NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    NamedSourceContextPacket,
+)
 from kotekomi_application.hybrid_entity_grounding import (
     HYBRID_ENTITY_GROUNDING_POLICY_ID,
     EntityLinkerIdentity,
@@ -139,6 +148,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_SCHEMA_ID,
     HYBRID_MENTION_PREVIEW_POLICY_ID,
     PROPOSER_CONTEXTUAL_KINDS,
+    HybridExtractionPreview,
     HybridPreviewStatus,
 )
 from kotekomi_application.hybrid_mention_preview import (
@@ -154,7 +164,6 @@ from kotekomi_application.hybrid_proposed_changes import (
 )
 from kotekomi_application.hybrid_reference_preview import (
     SEMANTIC_REFERENCE_CHALLENGE_SCHEMA_ID,
-    SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
     HybridReferencePreviewCommand,
     HybridReferencePreviewResult,
     run_hybrid_reference_preview,
@@ -213,6 +222,7 @@ from kotekomi_application.semantic_reference_challenge_model_output import (
     semantic_reference_challenge_schema_bytes,
 )
 from kotekomi_application.semantic_reference_validation_model_output import (
+    SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
     semantic_reference_candidate_validation_schema_bytes,
 )
 from kotekomi_application.semantic_references import (
@@ -613,9 +623,10 @@ def run_hybrid_document_ingestion(
     paragraph_context_packet: Callable[[HybridParagraphWork], HybridParagraphContextPacket | None]
     | None = None,
     model_run_id_factory: ModelRunIdFactory,
+    named_source_context_requested: bool = False,
 ) -> HybridDocumentIngestionResult:
     """Run or replay every paragraph route before document reconciliation."""
-    prompts = _prompt_bytes()
+    prompts = _prompt_bytes(named_source_context_requested=named_source_context_requested)
     runtime = build_model_task_runtime(config.model_execution)
     profile = ContextModelProfile(
         config.model_execution.profile_name or "lm-studio",
@@ -637,25 +648,94 @@ def run_hybrid_document_ingestion(
                     profile=profile,
                     generation=generation,
                     native_metadata_policy=resources.native_metadata_policy,
+                    named_source_context_requested=named_source_context_requested,
                 ),
                 ledger,
                 archive,
             )
+            named_bundle = None
+            if named_source_context_requested:
+                if paragraph_context_packet is not None:
+                    raise ValueError("Named source context owns the paragraph packet selection.")
+                graph_fold.enable_named_source_context()
+                named_bundle = ledger.get_document_representation_bundle(
+                    plan.manifest.representation_id
+                )
+                if named_bundle is None:
+                    raise ValueError(
+                        "Named source context requires the exact Source representation."
+                    )
         reused_count = 0
         total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
+            static_mention_receipt = None
+            prepared_mentions = None
+            named_source_context = None
             context_packet = paragraph_context_packet(work) if paragraph_context_packet else None
-            with sqlite_ledger_transaction(config.ledger_path) as ledger:
-                checked = read_validated_hybrid_paragraph_receipt(
-                    manifest=plan.manifest,
-                    work=work,
-                    ledger=ledger,
-                    archive=archive,
-                    context_packet=context_packet,
-                )
+            if named_bundle is not None:
+                with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                    static_mention_receipt = read_static_mention_receipt(
+                        manifest=plan.manifest,
+                        work=work,
+                        ledger=ledger,
+                        archive=archive,
+                    )
+                if static_mention_receipt is None:
+                    prepared_mentions = _prepare_paragraph_mentions(
+                        config=config,
+                        plan=plan,
+                        work=work,
+                        archive=archive,
+                        resources=resources,
+                        model_run_id_factory=model_run_id_factory,
+                        prompts=prompts,
+                        profile=profile,
+                        generation=generation,
+                    )
+                    hp1, hp1_digest = prepared_mentions.preview, prepared_mentions.sha256
+                else:
+                    previous = static_mention_receipt[0]
+                    hp1 = previous.stage_outputs[HybridStageId.HP1_MENTIONS]
+                    hp1_digest = previous.receipt.stages[0].output_sha256
+                    if not isinstance(hp1, HybridExtractionPreview) or hp1_digest is None:
+                        raise ValueError(
+                            "Named source context requires the exact HP1 preview and digest."
+                        )
+                if hp1.terminal_status is not HybridPreviewStatus.BLOCKED:
+                    named_source_context = graph_fold.named_source_context_packet(
+                        hp1, hp1_digest, named_bundle, work.ordinal, input.source_id
+                    )
+                if named_source_context is not None:
+                    context_packet = HybridParagraphContextPacket(
+                        work_input_fingerprint=work.input_fingerprint,
+                        semantic_packet_sha256=named_source_context.semantic_packet_sha256,
+                    )
+            if (
+                static_mention_receipt is not None
+                and static_mention_receipt[0].receipt.context_packet == context_packet
+            ):
+                checked = static_mention_receipt
+            else:
+                with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                    checked = read_validated_hybrid_paragraph_receipt(
+                        manifest=plan.manifest,
+                        work=work,
+                        ledger=ledger,
+                        archive=archive,
+                        context_packet=context_packet,
+                    )
             reused = checked is not None
             published_digest = None
             if not reused:
+                if named_bundle is None:
+                    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                        static_mention_receipt = read_static_mention_receipt(
+                            manifest=plan.manifest,
+                            work=work,
+                            ledger=ledger,
+                            archive=archive,
+                            include_legacy=context_packet is not None,
+                        )
                 receipt = _run_paragraph(
                     config=config,
                     plan=plan,
@@ -669,6 +749,9 @@ def run_hybrid_document_ingestion(
                     stage_progress=stage_progress,
                     total=total,
                     context_packet=context_packet,
+                    prior_mentions=static_mention_receipt[0] if static_mention_receipt else None,
+                    prepared_mentions=prepared_mentions,
+                    named_source_context=named_source_context,
                 )
                 published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
@@ -686,6 +769,12 @@ def run_hybrid_document_ingestion(
                         )
                 validated, receipt_digest = checked
                 receipt = validated.receipt
+                if not reused and context_packet is not None:
+                    if static_mention_receipt is None:
+                        verify_static_mention_execution(
+                            plan.manifest, work, validated, ledger, archive
+                        )
+                    bind_static_mention_receipt(validated, receipt_digest, archive)
                 checkpoint = IngestionParagraphCheckpoint(
                     input.ingestion_run_id,
                     work.ordinal,
@@ -803,33 +892,21 @@ def _emit_stage_progress(
     )
 
 
-def _run_paragraph(
+def _prepare_paragraph_mentions(
     *,
     config: PipelineConfig,
     plan: HybridDocumentPlan,
-    work_ordinal: int,
+    work: HybridParagraphWork,
     archive: LocalArchiveStore,
     resources: _RuntimeResources,
     model_run_id_factory: ModelRunIdFactory,
     prompts: dict[str, bytes],
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
-    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
-    total: int = 1,
-    context_packet: HybridParagraphContextPacket | None = None,
-) -> HybridParagraphReceipt:
+) -> HybridMentionPreviewResult:
     manifest = plan.manifest
-    work = manifest.work_items[work_ordinal]
-    _emit_stage_progress(
-        stage_progress,
-        ordinal=work_ordinal,
-        total=total,
-        representation_id=manifest.representation_id,
-        paragraph_node_id=work.paragraph_node_id,
-    )
-    stages: list[HybridParagraphStageRecord] = []
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        hp1 = run_hybrid_mention_preview(
+        return run_hybrid_mention_preview(
             command=HybridMentionPreviewCommand(
                 representation_id=manifest.representation_id,
                 paragraph_node_id=work.paragraph_node_id,
@@ -849,7 +926,60 @@ def _run_paragraph(
             interpretation_prompt_bytes=prompts[f"{HYBRID_MENTION_INTERPRETATION_PROMPT_ID}.md"],
             ontology_card_bytes=prompts["hybrid_mention_ontology_card_v1.md"],
         )
-    stages.append(_stage(HybridStageId.HP1_MENTIONS, hp1))
+
+
+def _run_paragraph(
+    *,
+    config: PipelineConfig,
+    plan: HybridDocumentPlan,
+    work_ordinal: int,
+    archive: LocalArchiveStore,
+    resources: _RuntimeResources,
+    model_run_id_factory: ModelRunIdFactory,
+    prompts: dict[str, bytes],
+    profile: ContextModelProfile,
+    generation: tuple[ExecutionSetting, ...],
+    stage_progress: Callable[[HybridParagraphStageProgress], None] | None = None,
+    total: int = 1,
+    context_packet: HybridParagraphContextPacket | None = None,
+    prior_mentions: ValidatedHybridParagraphReceipt | None = None,
+    prepared_mentions: HybridMentionPreviewResult | None = None,
+    named_source_context: NamedSourceContextPacket | None = None,
+) -> HybridParagraphReceipt:
+    manifest = plan.manifest
+    work = manifest.work_items[work_ordinal]
+    _emit_stage_progress(
+        stage_progress,
+        ordinal=work_ordinal,
+        total=total,
+        representation_id=manifest.representation_id,
+        paragraph_node_id=work.paragraph_node_id,
+    )
+    stages: list[HybridParagraphStageRecord] = []
+    if prior_mentions is None:
+        hp1 = prepared_mentions or _prepare_paragraph_mentions(
+            config=config,
+            plan=plan,
+            work=work,
+            archive=archive,
+            resources=resources,
+            model_run_id_factory=model_run_id_factory,
+            prompts=prompts,
+            profile=profile,
+            generation=generation,
+        )
+        hp1_preview = hp1.preview
+        stages.append(_stage(HybridStageId.HP1_MENTIONS, hp1))
+    else:
+        hp1_output = prior_mentions.stage_outputs[HybridStageId.HP1_MENTIONS]
+        if not isinstance(hp1_output, HybridExtractionPreview):
+            raise ValueError("Static Work is missing its verified HP1 preview.")
+        hp1_preview = hp1_output
+        stages.append(
+            prior_mentions.receipt.stages[0].model_copy(
+                update={"disposition": HybridStageDisposition.REUSED}
+            )
+        )
     _emit_stage_progress(
         stage_progress,
         ordinal=work_ordinal,
@@ -857,21 +987,21 @@ def _run_paragraph(
         representation_id=manifest.representation_id,
         paragraph_node_id=work.paragraph_node_id,
         stage=stages[-1],
-        stage_output=hp1.preview,
+        stage_output=hp1_preview,
     )
-    if hp1.preview.terminal_status is HybridPreviewStatus.BLOCKED:
+    if hp1_preview.terminal_status is HybridPreviewStatus.BLOCKED:
         stages.extend(_not_run_stages(HybridStageId.HP1_MENTIONS, "blocked"))
         return build_hybrid_paragraph_receipt(
             plan=plan,
             work=work,
-            context_manifest_id=hp1.preview.context_manifest_id,
+            context_manifest_id=hp1_preview.context_manifest_id,
             context_packet=context_packet,
             stages=tuple(stages),
         )
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
         hp2 = run_hybrid_reference_preview(
-            command=HybridReferencePreviewCommand(hp1.preview.id, profile, generation),
+            command=HybridReferencePreviewCommand(hp1_preview.id, profile, generation),
             ledger=ledger,
             archive=archive,
             coreference_proposer=resources.coreference,
@@ -880,6 +1010,8 @@ def _run_paragraph(
             model_run_id_factory=model_run_id_factory,
             challenge_prompt_bytes=prompts["semantic_reference_challenge_v4.md"],
             validation_prompt_bytes=prompts["semantic_reference_candidate_validation_v1.md"],
+            named_source_context=named_source_context,
+            named_source_prompt_bytes=prompts.get(f"{NAMED_SOURCE_CONTEXT_PROMPT_ID}.md"),
         )
     stages.append(_stage(HybridStageId.HP2_REFERENCES, hp2))
     _emit_stage_progress(
@@ -974,7 +1106,7 @@ def _run_paragraph(
     return build_hybrid_paragraph_receipt(
         plan=plan,
         work=work,
-        context_manifest_id=hp1.preview.context_manifest_id,
+        context_manifest_id=hp1_preview.context_manifest_id,
         context_packet=context_packet,
         stages=tuple(stages),
         proposed_change_ids=tuple(item.id for item in hp10.plan.proposed_changes),
@@ -1120,6 +1252,7 @@ def _policy_input(
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
     native_metadata_policy: str | None,
+    named_source_context_requested: bool = False,
 ) -> HybridPolicyManifestInput:
     identity = runtime.configured_identity
     pins = [
@@ -1195,6 +1328,14 @@ def _policy_input(
             ),
         )
     )
+    if named_source_context_requested:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NAMED_SOURCE_CONTEXT_POLICY_ID,
+                sha256=_sha(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()),
+            )
+        )
     if native_metadata_policy is not None:
         pins.append(
             HybridPolicyPin(
@@ -1307,9 +1448,14 @@ def _entity_linker_identity(config: PipelineConfig) -> EntityLinkerIdentity:
     )
 
 
-def _prompt_bytes() -> dict[str, bytes]:
+def _prompt_bytes(*, named_source_context_requested: bool = False) -> dict[str, bytes]:
     root = Path(__file__).resolve().parents[4] / "prompts"
-    return {name: (root / name).read_bytes() for name in _PROMPT_NAMES}
+    names = (
+        (*_PROMPT_NAMES, f"{NAMED_SOURCE_CONTEXT_PROMPT_ID}.md")
+        if named_source_context_requested
+        else _PROMPT_NAMES
+    )
+    return {name: (root / name).read_bytes() for name in names}
 
 
 def _sha(payload: bytes) -> str:

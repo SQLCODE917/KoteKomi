@@ -53,6 +53,7 @@ from kotekomi_application.extraction_stage_trace import (
     _trace_id,  # pyright: ignore[reportPrivateUsage]
     extraction_stage_trace_from_json,
 )
+from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_proposed_changes import replay_hybrid_proposal_plan
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactDisposition,
@@ -79,6 +80,7 @@ from kotekomi_domain import (
     IngestionChangeSetOrigin,
     IngestionFailureCode,
     IngestionRunStatus,
+    ModelRun,
     ModelRunStatus,
     PdfPageAccountingBundle,
     ProcessingAttemptStatus,
@@ -1694,6 +1696,13 @@ def test_user_ingestion_selects_contextual_receipts_without_changing_static_work
             )
             completed.append((first, report, len(ledger.list_model_runs())))
     a, b, a_again, legacy = completed
+    # Context-only misses must not re-run HP1 or choose new local mention IDs.
+    assert all(
+        item[0].receipt.stages[0].output_id == baseline_receipt.stages[0].output_id
+        and item[0].receipt.stages[0].output_sha256 == baseline_receipt.stages[0].output_sha256
+        for item in (a, b, a_again)
+    )
+    assert all(item[0].receipt.stages[0].disposition.value == "reused" for item in (a, b))
     assert a[0].receipt.id != b[0].receipt.id
     assert a[0].receipt.id == a_again[0].receipt.id
     assert legacy[0].receipt == baseline_receipt
@@ -1796,6 +1805,163 @@ def test_user_ingestion_selects_contextual_receipts_without_changing_static_work
         assert load_hybrid_document_coverage_report(a[1].id, ledger, archive) == a[1]
         assert load_hybrid_document_coverage_report(b[1].id, ledger, archive) == b[1]
         assert not ledger.list_assertions()
+
+
+def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridParagraphContextPacket,
+        HybridParagraphWork,
+        load_hybrid_pipeline_policy_manifest,
+        read_static_mention_receipt,
+        static_mention_receipt_binding_from_bytes,
+        static_mention_receipt_binding_id,
+    )
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+
+    config = write_fixture_ingestion_config(tmp_path)
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    fixture = FIXTURE_PATH.with_name("took-charge.pdf")
+    completed: list[HybridParagraphProgress] = []
+    for tag in ("first-context", "changed-context", None):
+        progress: list[HybridParagraphProgress] = []
+
+        def select(
+            work: HybridParagraphWork, tag: str | None = tag
+        ) -> HybridParagraphContextPacket | None:
+            if tag is None or work.ordinal:
+                return None
+            return HybridParagraphContextPacket(
+                work_input_fingerprint=work.input_fingerprint,
+                semantic_packet_sha256=hashlib.sha256(tag.encode()).hexdigest(),
+            )
+
+        err = StringIO()
+        assert (
+            ingest_user_file(
+                config_path=config,
+                source_file_path=fixture,
+                source_url="https://example.test/first-context",
+                paragraph_context_packet=select,
+                paragraph_progress=progress.append,
+                stdout=StringIO(),
+                stderr=err,
+            )
+            == 0
+        ), err.getvalue()
+        completed.append(progress[0])
+    a, b, v1 = completed
+    assert len({x.receipt.id for x in completed}) == 3
+    assert len({x.receipt.stages[0].output_id for x in completed}) == 1
+    assert len({x.receipt.stages[0].output_sha256 for x in completed}) == 1
+    assert a.receipt.stages[0].disposition.value == "created"
+    assert (
+        b.receipt.stages[0].disposition.value == v1.receipt.stages[0].disposition.value == "reused"
+    )
+    assert not any(x.receipt_reused for x in completed)
+    manifest = load_hybrid_pipeline_policy_manifest(a.receipt.policy_manifest_id, archive)
+    work = manifest.work_items[0]
+    binding_id = static_mention_receipt_binding_id(work.input_fingerprint)
+    binding_bytes = archive.read_static_mention_receipt_binding(binding_id)
+    binding = static_mention_receipt_binding_from_bytes(binding_bytes)
+    assert binding.receipt_id == a.receipt.id
+    assert binding.receipt_sha256 == a.checkpoint.receipt_sha256
+    assert binding.mention_preview_id == a.receipt.stages[0].output_id
+    assert binding.mention_preview_sha256 == a.receipt.stages[0].output_sha256
+    with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
+        original = read_static_mention_receipt(
+            manifest=manifest, work=work, ledger=ledger, archive=archive
+        )
+        assert original is not None and original[0].receipt == a.receipt
+        hp1 = original[0].stage_outputs[a.receipt.stages[0].stage_id]
+        assert isinstance(hp1, HybridExtractionPreview)
+        for case, update in (
+            (
+                "different Work",
+                {
+                    "id": static_mention_receipt_binding_id("0" * 64),
+                    "work_input_fingerprint": "0" * 64,
+                },
+            ),
+            ("no longer matches", {"receipt_sha256": "0" * 64}),
+            ("differs from its verified HP1", {"mention_preview_id": "hxp_" + "0" * 24}),
+        ):
+            forged = binding.model_copy(update=update)
+            raw = (
+                json.dumps(
+                    forged.model_dump(mode="json"),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode()
+
+            def binding_overlay(_id: str, raw: bytes = raw) -> bytes:
+                return raw
+
+            with monkeypatch.context() as patch:
+                patch.setattr(archive, "read_static_mention_receipt_binding", binding_overlay)
+                with pytest.raises(ValueError, match=case):
+                    read_static_mention_receipt(
+                        manifest=manifest, work=work, ledger=ledger, archive=archive
+                    )
+
+        model_id = next(
+            model_id
+            for model_id in hp1.model_run_ids
+            if (run := ledger.get_model_run(model_id)) is not None
+            and run.runtime_identity != "in_process:gliner"
+        )
+        read_run = ledger.get_model_run
+        run = read_run(model_id)
+        assert run is not None
+        changed = run.model_copy(
+            update={"model_identity": {**run.model_identity, "name": "foreign-fixture-model"}}
+        )
+
+        def foreign_run(record_id: str) -> ModelRun | None:
+            return changed if record_id == model_id else read_run(record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "get_model_run", foreign_run)
+            with pytest.raises(ValueError, match="exact source or execution policy"):
+                read_static_mention_receipt(
+                    manifest=manifest, work=work, ledger=ledger, archive=archive
+                )
+        # A genuine foreign response with a matching edited row hash is still
+        # not the original model response retained in the HP1 trace.
+        foreign = next(
+            item
+            for item in ledger.list_model_runs()
+            if item.id != run.id
+            and item.runtime_identity == run.runtime_identity
+            and item.output_digest is not None
+            and item.output_digest != run.output_digest
+        )
+        foreign_raw = archive.read_model_run_output(foreign.id)
+        assert hashlib.sha256(foreign_raw).hexdigest() == foreign.output_digest
+        rewritten = run.model_copy(update={"output_digest": foreign.output_digest})
+        read_raw = archive.read_model_run_output
+        target_id = run.id
+
+        def substituted_run(record_id: str) -> ModelRun | None:
+            return rewritten if record_id == target_id else read_run(record_id)
+
+        def substituted_raw(record_id: str) -> bytes:
+            return foreign_raw if record_id == target_id else read_raw(record_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "get_model_run", substituted_run)
+            patch.setattr(archive, "read_model_run_output", substituted_raw)
+            with pytest.raises(ValueError, match="exact retained HP1 execution trace"):
+                read_static_mention_receipt(
+                    manifest=manifest, work=work, ledger=ledger, archive=archive
+                )
+        assert not ledger.list_assertions()
+    assert archive.read_static_mention_receipt_binding(binding_id) == binding_bytes
 
 
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(

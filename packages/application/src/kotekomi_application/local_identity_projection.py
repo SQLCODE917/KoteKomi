@@ -9,7 +9,12 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
 
-from kotekomi_domain import IdentityOccurrenceKind, ProposedChange
+from kotekomi_domain import (
+    DocumentRepresentationBundle,
+    EvidenceTarget,
+    IdentityOccurrenceKind,
+    ProposedChange,
+)
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -32,8 +37,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     ValidatedHybridParagraphReceipt,
     canonical_hybrid_paragraph_receipt_bytes,
+    load_hybrid_pipeline_policy_manifest,
 )
 from kotekomi_application.hybrid_document_references import (
+    NAMED_SOURCE_CONTEXT_POLICY_ID,
     HybridReferencePreview,
     ReferenceDecision,
     ReferenceKind,
@@ -50,7 +57,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
 )
 from kotekomi_application.ingestion_inspection_reader import (
     RunningInspectionLedger,
-    load_committed_paragraph_receipts,
+    load_committed_paragraph_receipt_bindings,
 )
 from kotekomi_application.ingestion_observability import (
     IngestionObservabilityArchive,
@@ -77,6 +84,7 @@ class LocalIdentityAuthority(StrEnum):
     PROVISIONAL = "provisional"
     ACCEPTED_OCCURRENCE = "accepted_occurrence"
     EXPLICIT_SOURCE_ALIAS = "explicit_source_alias"
+    CONTEXTUAL_NAMED_REFERENCE = "contextual_named_reference"
     HELD = "held"
 
 
@@ -99,7 +107,7 @@ class LocalIdentityRedirect(BaseModel):
 
     from_entity_id: str
     to_entity_id: str
-    basis: Literal["accepted_occurrence", "explicit_source_alias"]
+    basis: Literal["accepted_occurrence", "explicit_source_alias", "contextual_named_reference"]
     evidence_target_id: str | None = None
     accepted_occurrence_id: str | None = None
     authority_activity_id: str | None = None
@@ -107,6 +115,9 @@ class LocalIdentityRedirect(BaseModel):
     reference_decision_id: str | None = None
     alias_declaration_id: str | None = None
     available_by_paragraph_ordinal: int | None = None
+    contextual_named_trace_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class LocalRoleReferenceWitness(BaseModel):
@@ -224,8 +235,32 @@ def _project_local_identity_authority(
     identity_ledger: IdentityOccurrenceReadLedger,
     authority_view: Literal["current_ledger_state", "pinned_accepted_base"],
 ) -> LocalIdentityProjection:
-    receipts = load_committed_paragraph_receipts(ingestion_run_id, ledger, archive)
-    projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+    bindings = load_committed_paragraph_receipt_bindings(ingestion_run_id, ledger, archive)
+    receipts = tuple(validated for _, validated in bindings)
+    named = bool(receipts) and any(
+        pin.kind == "policy" and pin.identity == NAMED_SOURCE_CONTEXT_POLICY_ID
+        for pin in load_hybrid_pipeline_policy_manifest(
+            receipts[0].receipt.policy_manifest_id, archive
+        ).pins
+    )
+    if named:
+        if authority_view != "pinned_accepted_base":
+            raise ValueError("The latest-state named source identity view is not yet supported.")
+        # Same already validated receipt chain; no second cold semantic replay.
+        from kotekomi_application.committed_graph_delta import (
+            CommittedGraphArchive,
+            CommittedGraphLedger,
+            _replay_committed_graph_bindings,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        projection = _replay_committed_graph_bindings(
+            ingestion_run_id,
+            cast(CommittedGraphLedger, ledger),
+            cast(CommittedGraphArchive, archive),
+            bindings,
+        ).identities
+    else:
+        projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
     preview_id, legacy = _read_legacy_candidate_mappings(
         ingestion_run_id, receipts, projection, ledger, archive
     )
@@ -382,12 +417,37 @@ class LocalIdentityFold:
         self._seen: dict[str, LocalIdentityAppend] = {}
         self._scope: tuple[str, str, str] | None = None
 
+    def has_exact_actor_authority(
+        self,
+        source_id: str,
+        bundle: DocumentRepresentationBundle,
+        span: ReferenceSpan,
+    ) -> bool:
+        view = next(item for item in bundle.text_views if item.id == span.text_view_id)
+        target = _source_occurrence_target(
+            source_id=source_id,
+            document_id=bundle.representation.document_id,
+            representation_id=span.representation_id,
+            text_view_id=span.text_view_id,
+            text_view_digest=view.content_digest,
+            start=span.start_char,
+            end=span.end_char,
+            text=span.text,
+            node_id=span.node_id,
+        )
+        try:
+            return self._accepted.read(target, IdentityOccurrenceKind.ACTOR) is not None
+        except IdentityOccurrenceHold:
+            # Conflict or wrong kind is already a deterministic hold, not a model task.
+            return True
+
     def prepare(
         self,
         validated: ValidatedHybridParagraphReceipt,
         receipt_digest: str,
         *,
         ordinal: int | None = None,
+        named_context_verified: bool = False,
     ) -> LocalIdentityAppend:
         receipt = validated.receipt
         prior = self._seen.get(receipt.id)
@@ -447,19 +507,16 @@ class LocalIdentityFold:
                 receipt.representation_id, member.record_type, mention_id
             )
             view = views[location.text_view_id]
-            target = build_identity_occurrence_evidence_target(
-                {
-                    "source_id": selector.source_id,
-                    "document_id": selector.document_id,
-                    "representation_id": location.representation_id,
-                    "text_view_id": location.text_view_id,
-                    "text_view_digest": view.content_digest,
-                    "start_char": location.start_char,
-                    "end_char": location.end_char,
-                    "exact_text": selector.exact_text,
-                    "node_id": validated.node.id,
-                    "normalization_policy": IDENTITY_OCCURRENCE_NORMALIZATION_POLICY,
-                }
+            target = _source_occurrence_target(
+                source_id=selector.source_id,
+                document_id=selector.document_id,
+                representation_id=location.representation_id,
+                text_view_id=location.text_view_id,
+                text_view_digest=view.content_digest,
+                start=location.start_char,
+                end=location.end_char,
+                text=selector.exact_text,
+                node_id=validated.node.id,
             )
             kind = (
                 IdentityOccurrenceKind.ACTOR
@@ -542,6 +599,50 @@ class LocalIdentityFold:
                             "authority": LocalIdentityAuthority.EXPLICIT_SOURCE_ALIAS,
                             "current_entity_id": target.current_entity_id,
                             "display_name": target.display_name,
+                        }
+                    )
+            if named_context_verified and references.named_source_context is not None:
+                targets = {
+                    entry.mention_id: entry for entry in references.named_source_context.targets
+                }
+                for decision in references.named_source_decisions:
+                    if decision.verdict is None or decision.verdict.value != "supported":
+                        continue
+                    row = mentions.get(decision.target_mention_id)
+                    if row is None or row.authority is not LocalIdentityAuthority.PROVISIONAL:
+                        continue
+                    target = targets[decision.target_mention_id]
+                    prior = next(
+                        entry
+                        for entry in target.candidates
+                        if entry.mention_id == decision.prior_mention_id
+                    )
+                    earlier = self._mentions.get(prior.mention_id)
+                    if (
+                        row.occurrence.record_type != "Actor"
+                        or earlier is None
+                        or earlier.occurrence.record_type != "Actor"
+                        or earlier.provisional_entity_id != prior.provisional_entity_id
+                        or earlier.current_entity_id != prior.current_entity_id
+                        or earlier.paragraph_ordinal >= row.paragraph_ordinal
+                        or _mention_span_key(row) != _span_key(target.span)
+                        or _mention_span_key(earlier) != _span_key(prior.span)
+                    ):
+                        raise ValueError(
+                            "Named context does not bind exact prior/current source occurrences."
+                        )
+                    redirects[row.provisional_entity_id] = LocalIdentityRedirect(
+                        from_entity_id=row.provisional_entity_id,
+                        to_entity_id=earlier.provisional_entity_id,
+                        basis="contextual_named_reference",
+                        contextual_named_trace_id=decision.trace_id,
+                        available_by_paragraph_ordinal=row.paragraph_ordinal,
+                    )
+                    mentions[row.mention_id] = row.model_copy(
+                        update={
+                            "authority": LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
+                            "current_entity_id": earlier.current_entity_id,
+                            "display_name": earlier.display_name,
                         }
                     )
             # Existing exact qualified outer proposition context, never a new
@@ -632,9 +733,38 @@ class LocalIdentityFold:
             receipt_ids=tuple(item.receipt_id for item in self._applied),
             mentions=tuple(self._mentions.values()),
             redirects=tuple(r for r in redirects if r.basis == "accepted_occurrence")
-            + tuple(r for r in redirects if r.basis == "explicit_source_alias"),
+            + tuple(r for r in redirects if r.basis == "explicit_source_alias")
+            + tuple(r for r in redirects if r.basis == "contextual_named_reference"),
             role_reference_witnesses=tuple(self._witnesses),
         )
+
+
+def _source_occurrence_target(
+    *,
+    source_id: str,
+    document_id: str,
+    representation_id: str,
+    text_view_id: str,
+    text_view_digest: str,
+    start: int,
+    end: int,
+    text: str,
+    node_id: str,
+) -> EvidenceTarget:
+    return build_identity_occurrence_evidence_target(
+        {
+            "source_id": source_id,
+            "document_id": document_id,
+            "representation_id": representation_id,
+            "text_view_id": text_view_id,
+            "text_view_digest": text_view_digest,
+            "start_char": start,
+            "end_char": end,
+            "exact_text": text,
+            "node_id": node_id,
+            "normalization_policy": IDENTITY_OCCURRENCE_NORMALIZATION_POLICY,
+        }
+    )
 
 
 def _fold_local_identity_receipts(
