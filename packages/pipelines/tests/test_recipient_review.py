@@ -193,6 +193,33 @@ def test_review_recipient(
         assert proposal.id == before.id and matches_reviewed_event(
             proposal, before.proposed_json, ledger
         )
+        # The graph read boundary admits only this authenticated reviewer delta,
+        # not a new machine-qualified participant claim or arbitrary row change.
+        from kotekomi_application.document_entity_reconciliation import _committed_change
+        from kotekomi_application.hybrid_proposed_changes import PlannedProposedChange
+        from kotekomi_domain import ProposedChange
+
+        assert before.source_id and before.document_id and before.provenance_activity_id
+        planned = PlannedProposedChange(
+            id=before.id,
+            source_id=before.source_id,
+            document_id=before.document_id,
+            provenance_activity_id=before.provenance_activity_id,
+            proposed_json=before.proposed_json,
+        )
+        assert _committed_change(planned, ledger) == proposal
+        forged_body = dict(proposal.proposed_json)
+        forged_body["stable_label"] = "evt_" + "f" * 24
+        forged = proposal.model_copy(update={"proposed_json": forged_body})
+        lookup = ledger.get_proposed_change
+
+        def forged_lookup(record_id: str) -> ProposedChange | None:
+            return forged if record_id == forged.id else lookup(record_id)
+
+        with monkeypatch.context() as tamper:
+            tamper.setattr(ledger, "get_proposed_change", forged_lookup)
+            with pytest.raises(ValueError, match="committed Plan proposal"):
+                _committed_change(planned, ledger)
         event = Event.model_validate_json(json.dumps(proposal.proposed_json["record"]))
         assert event.participant_actor_ids == (review.subject_identity_id,)
         assert event.participant_organization_ids == (review.recipient.identity_id,)
