@@ -736,6 +736,67 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         if not supported:
             assert not direct
             return
+        # HP10 rewraps the independently qualified HP7 bodies; rehashing a
+        # copied plan and its receipt cannot change or omit those facts.
+        from kotekomi_application.hybrid_standing_facts import (
+            _planned_change,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        hp10 = next(item for item in receipt.stages if item.stage_id.value == "hp10_standing_facts")
+        assert hp10.output_id is not None
+        original_plan = load_standing_fact_plan(hp10.output_id, ledger, archive)
+        (original_direct,) = (
+            item
+            for item in original_plan.proposed_changes
+            if isinstance(lineage := item.proposed_json.get("hybrid_lineage"), dict)
+            and "direct_event_complete_proposition_id" in lineage
+        )
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        (work,) = manifest.work_items
+        for tamper in ("change", "omit", "duplicate"):
+            body = json.loads(json.dumps(original_direct.proposed_json))
+            body["record"]["relation_label"] = "misreported"
+            forged_change = _planned_change(
+                original_plan.provenance_activity_id,
+                original_direct.source_id,
+                original_direct.document_id,
+                body,
+            )
+            changes = [
+                item
+                for item in original_plan.proposed_changes
+                if tamper == "duplicate" or item.id != original_direct.id
+            ]
+            if tamper != "omit":
+                changes.append(forged_change)
+            payload = original_plan.model_dump(mode="json", exclude={"id"})
+            payload["proposed_changes"] = [
+                item.model_dump(mode="json") for item in sorted(changes, key=lambda item: item.id)
+            ]
+            forged_plan = StandingFactPlan.model_validate_json(
+                json.dumps({"id": _content_id("sfp", payload), **payload})
+            )
+            forged_bytes = canonical_standing_fact_plan_bytes(forged_plan)
+            forged_sha = sha256(forged_bytes).hexdigest()
+            archive.put_standing_fact_plan(forged_plan, forged_bytes, forged_sha)
+            forged_receipt = receipt.model_copy(
+                update={
+                    "stages": tuple(
+                        item.model_copy(
+                            update={"output_id": forged_plan.id, "output_sha256": forged_sha}
+                        )
+                        if item == hp10
+                        else item
+                        for item in receipt.stages
+                    ),
+                    "proposed_change_ids": tuple(sorted(item.id for item in changes)),
+                }
+            )
+            with pytest.raises(
+                ValueError, match="HP-10 (carried parent proposal|repeats one record identity)"
+            ):
+                validate_hybrid_paragraph_receipt(forged_receipt, manifest, work, ledger, archive)
+        assert load_standing_fact_plan(original_plan.id, ledger, archive) == original_plan
         (proposal,) = direct
         claim = ProposedAssertion.model_validate_json(json.dumps(proposal.proposed_json["record"]))
         assert proposal.review_status is ReviewStatus.PENDING

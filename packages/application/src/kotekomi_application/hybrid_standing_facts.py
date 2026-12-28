@@ -1280,6 +1280,13 @@ def load_standing_fact_plan(
     implicit = tuple(t for t in plan.traces if t.stage_id == IMPLICIT_PRODUCT_EVIDENCE_STAGE)
     if implicit and implicit != _implicit_product_traces(context):
         raise ValueError("Standing Fact implicit product evidence is stale.")
+    # HP10 may add qualified standing facts, but it may never reinterpret
+    # or drop the already replayed HP7 proposal bodies. Use the exact writer
+    # rewrap, including source/document scope and provenance, not just IDs.
+    carried = _rewrapped_parent_changes(context.parent_plan, plan.provenance_activity_id)
+    changes_by_id = {item.id: item for item in plan.proposed_changes}
+    if any(changes_by_id.get(expected.id) != expected for expected in carried.values()):
+        raise ValueError("HP-10 carried parent proposal differs from verified HP-7.")
     _validate_qualification_bindings(plan, context, ledger)
     _validate_rebound_relations(plan, context)
     drafts_by_id = {draft.id: draft for draft in plan.drafts}
