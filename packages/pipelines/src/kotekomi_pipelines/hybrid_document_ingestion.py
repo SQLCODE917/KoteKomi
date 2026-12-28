@@ -525,6 +525,15 @@ class _RuntimeResources:
         return self._linguistic_analyzer
 
     @property
+    def native_metadata_policy(self) -> str | None:
+        # The selected local linguistic adapter owns its metadata policy, not
+        # the unrelated generative transport. Its lazy constructor loads no model.
+        policy = getattr(self.linguistic_analyzer, "native_metadata_policy", None)
+        if policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID):
+            raise ValueError("Configured linguistic adapter has an unsupported metadata policy.")
+        return policy
+
+    @property
     def nominalization_analyzer(self) -> NominalizationAnalyzer:
         if self._nominalization_analyzer is None:
             if self._config.model_execution.adapter == "fixture":
@@ -607,23 +616,24 @@ def run_hybrid_document_ingestion(
         256,
     )
     generation = generation_parameters(config.model_execution)
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        plan = plan_hybrid_document(
-            _policy_input(
-                input.representation_id,
-                config,
-                runtime,
-                prompts,
-                profile=profile,
-                generation=generation,
-            ),
-            ledger,
-            archive,
-        )
     resources = _RuntimeResources(config, runtime)
-    reused_count = 0
-    total = len(plan.manifest.work_items)
     try:
+        with sqlite_ledger_transaction(config.ledger_path) as ledger:
+            plan = plan_hybrid_document(
+                _policy_input(
+                    input.representation_id,
+                    config,
+                    runtime,
+                    prompts,
+                    profile=profile,
+                    generation=generation,
+                    native_metadata_policy=resources.native_metadata_policy,
+                ),
+                ledger,
+                archive,
+            )
+        reused_count = 0
+        total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
                 checked = read_validated_hybrid_paragraph_receipt(
@@ -1080,6 +1090,7 @@ def _policy_input(
     *,
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
+    native_metadata_policy: str | None,
 ) -> HybridPolicyManifestInput:
     identity = runtime.configured_identity
     pins = [
@@ -1155,12 +1166,12 @@ def _policy_input(
             ),
         )
     )
-    if config.model_execution.adapter != "fixture":
+    if native_metadata_policy is not None:
         pins.append(
             HybridPolicyPin(
                 kind="policy",
-                identity=NATIVE_TOKEN_METADATA_POLICY_ID,
-                sha256=_sha(NATIVE_TOKEN_METADATA_POLICY_ID.encode()),
+                identity=native_metadata_policy,
+                sha256=_sha(native_metadata_policy.encode()),
             )
         )
     if config.hanlp is not None:

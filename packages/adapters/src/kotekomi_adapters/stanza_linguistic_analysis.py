@@ -50,6 +50,8 @@ class _StanzaPipeline(Protocol):
 class StanzaLinguisticAnalyzer:
     """Map one pinned Stanza EWT result into Application Layer DTOs."""
 
+    native_metadata_policy = NATIVE_TOKEN_METADATA_POLICY_ID
+
     def __init__(
         self,
         *,
@@ -113,7 +115,7 @@ class StanzaLinguisticAnalyzer:
             model_version=STANZA_MODEL_VERSION,
             resource_identity=self._resource_identity,
             tokens=tuple(tokens),
-            native_metadata_policy=NATIVE_TOKEN_METADATA_POLICY_ID,
+            native_metadata_policy=self.native_metadata_policy,
         )
 
 
