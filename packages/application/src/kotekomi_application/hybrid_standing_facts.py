@@ -670,6 +670,68 @@ class StandingFactPlan(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class QualifiedStandingFactMember:
+    """One exact qualified HP-10 assertion member, shared by read consumers."""
+
+    plan_id: str
+    draft: StandingFactDraft
+    qualification: StandingFactQualification
+    proposition: CompleteProposition
+    proposition_decision: PropositionDecision
+    assertion: PlannedProposedChange
+
+
+def qualified_standing_fact_members(
+    plan: StandingFactPlan,
+) -> tuple[QualifiedStandingFactMember, ...]:
+    """Select already qualified source facts; no new qualification or identity decision."""
+    drafts = {draft.id: draft for draft in plan.drafts}
+    changes = {change.id: change for change in plan.proposed_changes}
+    qualifications = {qualification.id: qualification for qualification in plan.qualifications}
+    propositions = {proposition.subject_record_id: proposition for proposition in plan.propositions}
+    decisions = {decision.id: decision for decision in plan.proposition_decisions}
+    members: list[QualifiedStandingFactMember] = []
+    for decision in plan.decisions:
+        if decision.disposition is not StandingFactDisposition.PROPOSED:
+            continue
+        draft = drafts[decision.draft_id]
+        assertions = tuple(
+            changes[item]
+            for item in decision.proposed_change_ids
+            if changes[item].proposed_json.get("record_type") == "Assertion"
+        )
+        qualification = qualifications.get(decision.qualification_id or "")
+        proposition = propositions.get(draft.id)
+        semantic = decisions.get(decision.proposition_decision_id or "")
+        if (
+            len(assertions) != 1
+            or qualification is None
+            or proposition is None
+            or semantic is None
+            or qualification.outcome is not StandingFactQualificationOutcome.SUPPORTED_STANDING_FACT
+            or semantic.disposition is not PropositionDisposition.SUPPORTED
+            or qualification.proposition_id != proposition.id
+            or semantic.proposition_id != proposition.id
+            or proposition.kind is not PropositionKind.STANDING_ASSERTION
+        ):
+            raise ValueError("Standing Fact member lacks its exact qualified HP10 proof.")
+        (assertion,) = assertions
+        lineage = assertion.proposed_json.get("hybrid_lineage")
+        if (
+            not isinstance(lineage, dict)
+            or lineage.get("hp10_standing_fact_draft_id") != draft.id
+            or lineage.get("standing_fact_complete_proposition_id") != proposition.id
+        ):
+            raise ValueError("Standing Fact member differs from its qualified Assertion.")
+        members.append(
+            QualifiedStandingFactMember(
+                plan.id, draft, qualification, proposition, semantic, assertion
+            )
+        )
+    return tuple(members)
+
+
 class HybridStandingFactLedger(
     HybridProposalLedger,
     StagedExtractionLedger,

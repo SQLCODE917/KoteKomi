@@ -14,6 +14,7 @@ from kotekomi_domain import (
     Event,
     EventMention,
     EvidenceTarget,
+    EvidenceValidationAttemptStatus,
     ProposedAssertion,
     canonical_evidence_target_digest,
 )
@@ -61,7 +62,13 @@ from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
     pinned_text_evidence_selector,
 )
-from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.hybrid_standing_facts import (
+    HYBRID_STANDING_FACT_EVIDENCE_VALIDATOR,
+    QualifiedStandingFactMember,
+    StandingFactPlan,
+    build_standing_fact_assertion,
+    qualified_standing_fact_members,
+)
 from kotekomi_application.ingestion_inspection_reader import (
     RunningInspectionLedger,
     load_committed_paragraph_receipt_bindings,
@@ -191,6 +198,40 @@ class QualifiedAuthoredQuoteNeighborhood(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
+class QualifiedStandingFactEndpoint(BaseModel):
+    """An exact literal or a source-local entity occurrence, never a guessed alias."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    span: SourceRange
+    mention_id: str | None
+    record_id: str | None
+    provisional_entity_id: str | None
+    binding_status: Literal["literal", "exact_occurrence", "identity_held"]
+
+
+class QualifiedStandingFactNeighborhood(BaseModel):
+    """Original committed HP10 standing report, not a later accepted relationship."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    assertion_proposal_id: str
+    complete_proposition_id: str
+    qualification_id: str
+    proposition_decision_id: str
+    draft_id: str
+    source_plan_id: str
+    relation_label: str
+    subject: QualifiedStandingFactEndpoint
+    object: QualifiedStandingFactEndpoint
+    relation_expression: SourceRange | None
+    role_title: SourceRange | None
+    evidence_target_id: str
+    evidence_validation_attempt_id: str
+    source_context: ProposalEvidenceSelector
+    epistemic_scope: EpistemicScope
+    attribution_basis: AttributionBasis
+    status: Literal["qualified_pending"] = "qualified_pending"
+
+
 class CommittedGraphDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     schema_version: Literal["committed_graph_delta_v1"] = "committed_graph_delta_v1"
@@ -220,6 +261,7 @@ class CommittedGraphPrefix(BaseModel):
     identities: LocalIdentityProjection
     qualified_event_neighborhoods: tuple[QualifiedEventNeighborhood, ...]
     qualified_authored_quote_neighborhoods: tuple[QualifiedAuthoredQuoteNeighborhood, ...] = ()
+    qualified_standing_fact_neighborhoods: tuple[QualifiedStandingFactNeighborhood, ...] = ()
 
 
 class CommittedGraphArchive(AcceptedGraphBaseArchive, IngestionObservabilityArchive, Protocol):
@@ -267,11 +309,13 @@ class CommittedGraphFold:
         self._deltas: list[CommittedGraphDelta] = []
         self._qualified_event_neighborhoods: list[QualifiedEventNeighborhood] = []
         self._qualified_authored_quote_neighborhoods: list[QualifiedAuthoredQuoteNeighborhood] = []
+        self._qualified_standing_fact_neighborhoods: list[QualifiedStandingFactNeighborhood] = []
         self._prepared_neighborhoods: (
             tuple[
                 CommittedGraphDelta,
                 tuple[QualifiedEventNeighborhood, ...],
                 tuple[QualifiedAuthoredQuoteNeighborhood, ...],
+                tuple[QualifiedStandingFactNeighborhood, ...],
             ]
             | None
         ) = None
@@ -391,8 +435,15 @@ class CommittedGraphFold:
             ordinal=checkpoint.ordinal,
             named_context_verified=self._named_context is not None,
         )
+        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+        qualified_facts = (
+            qualified_standing_fact_members(plan) if isinstance(plan, StandingFactPlan) else ()
+        )
         if self._named_context is not None:
-            self._prepared_named = (identity, self._named_context.prepare(identity, validated))
+            self._prepared_named = (
+                identity,
+                self._named_context.prepare(identity, validated, qualified_facts),
+            )
         stages = tuple(
             GraphDeltaStageReference(
                 stage=stage,
@@ -400,7 +451,6 @@ class CommittedGraphFold:
             )
             for stage in receipt.stages
         )
-        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
         plan_stage = HybridStageId.HP10_STANDING_FACTS
         if not isinstance(plan, StandingFactPlan):
             plan = validated.stage_outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
@@ -410,6 +460,9 @@ class CommittedGraphFold:
         edges, neighborhoods = _qualified_subject_edges(plan, identity, ledger, semantics)
         quote_neighborhoods = _project_qualified_authored_quote_neighborhoods(
             plan, semantics, self._deltas[-1] if self._deltas else None, receipt.id, ledger
+        )
+        standing_neighborhoods = _project_qualified_standing_fact_neighborhoods(
+            qualified_facts, identity, ledger
         )
         delta = CommittedGraphDelta(
             ingestion_run_id=self._run_id,
@@ -431,7 +484,12 @@ class CommittedGraphFold:
             event_drafts=events,
             qualified_subject_edges=edges,
         )
-        self._prepared_neighborhoods = (delta, neighborhoods, quote_neighborhoods)
+        self._prepared_neighborhoods = (
+            delta,
+            neighborhoods,
+            quote_neighborhoods,
+            standing_neighborhoods,
+        )
         return delta
 
     def apply(self, delta: CommittedGraphDelta, sha256: str) -> None:
@@ -472,6 +530,7 @@ class CommittedGraphFold:
         self._deltas.append(delta)
         self._qualified_event_neighborhoods.extend(prepared[1])
         self._qualified_authored_quote_neighborhoods.extend(prepared[2])
+        self._qualified_standing_fact_neighborhoods.extend(prepared[3])
         self._prepared_neighborhoods = None
 
     def snapshot(self) -> CommittedGraphPrefix:
@@ -488,6 +547,9 @@ class CommittedGraphFold:
             qualified_event_neighborhoods=tuple(self._qualified_event_neighborhoods),
             qualified_authored_quote_neighborhoods=tuple(
                 self._qualified_authored_quote_neighborhoods
+            ),
+            qualified_standing_fact_neighborhoods=tuple(
+                self._qualified_standing_fact_neighborhoods
             ),
         )
 
@@ -832,6 +894,149 @@ def _project_qualified_authored_quote_neighborhoods(
             attribution_basis=claim.attribution_basis,
         ),
     )
+
+
+def _standing_source_range(
+    target: EvidenceTarget, start: int | None, end: int | None, text: str | None
+) -> SourceRange:
+    if start is None or end is None or text is None:
+        raise ValueError("Standing Fact graph lacks its exact source role.")
+    return _absolute_source_range(target, SourceRange(start=start, end=end, text=text))
+
+
+def _project_qualified_standing_fact_neighborhoods(
+    qualified_facts: tuple[QualifiedStandingFactMember, ...],
+    identity: LocalIdentityAppend,
+    ledger: CommittedGraphLedger,
+) -> tuple[QualifiedStandingFactNeighborhood, ...]:
+    """Read exact qualified HP10 roles through this committed local identity append."""
+    mentions = {row.mention_id: row for row in identity.mentions}
+    result: list[QualifiedStandingFactNeighborhood] = []
+    for member in qualified_facts:
+        draft, change = member.draft, member.assertion
+        claim = ProposedAssertion.model_validate_json(json.dumps(change.proposed_json["record"]))
+        target = ledger.get_evidence_target(member.proposition.evidence_target_id)
+        if target is None or (
+            target.source_id,
+            target.document_id,
+            target.representation_id,
+            target.node_ids,
+        ) != (
+            change.source_id,
+            change.document_id,
+            identity.representation_id,
+            (identity.paragraph_node_id,),
+        ):
+            raise ValueError("Standing Fact graph lacks its exact source EvidenceTarget.")
+        links = change.proposed_json.get("evidence_links")
+        if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
+            raise ValueError("Standing Fact graph lacks its exact evidence link.")
+        link = links[0]
+        attempt_id = link.get("validation_attempt_id")
+        attempt = (
+            ledger.get_evidence_validation_attempt(attempt_id)
+            if isinstance(attempt_id, str)
+            else None
+        )
+        if (
+            attempt is None
+            or attempt.evidence_target_id != target.id
+            or attempt.target_digest != canonical_evidence_target_digest(target)
+            or attempt.validator_version != HYBRID_STANDING_FACT_EVIDENCE_VALIDATOR
+            or attempt.status is not EvidenceValidationAttemptStatus.SUCCEEDED
+            or link
+            != {
+                "evidence_target_id": target.id,
+                "validation_attempt_id": attempt.id,
+                "role": "direct_support",
+                "polarity": "supports",
+                "necessity": "required",
+            }
+        ):
+            raise ValueError("Standing Fact graph differs from its exact support evidence.")
+        expected = build_standing_fact_assertion(
+            draft=draft,
+            representation_id=identity.representation_id,
+            subject_entity_id=claim.subject_entity_id,
+            object_entity_id=claim.object_entity_id,
+            source_id=target.source_id,
+            evidence_target_id=target.id,
+        )
+        if claim != expected:
+            raise ValueError("Standing Fact graph differs from its exact qualified Assertion.")
+
+        def endpoint(
+            span: SourceRange, candidate_id: str | None, record_id: str | None
+        ) -> QualifiedStandingFactEndpoint:
+            if (candidate_id is None) != (record_id is None):
+                raise ValueError("Standing Fact graph entity differs from its exact source role.")
+            row = mentions.get(candidate_id) if candidate_id else None
+            if row is not None:
+                location = row.occurrence.evidence.location
+                if (
+                    row.occurrence.original_record_id != record_id
+                    or location.representation_id != identity.representation_id
+                    or (location.start_char, location.end_char) != (span.start, span.end)
+                    or row.occurrence.evidence.exact_text != span.text
+                ):
+                    raise ValueError(
+                        "Standing Fact graph entity differs from its exact occurrence."
+                    )
+            # Some reference-bound facts need an earlier antecedent. Preserve
+            # the qualified original record and literal witness without making
+            # up a local endpoint when this append has no exact occurrence.
+            return QualifiedStandingFactEndpoint(
+                span=span,
+                mention_id=candidate_id,
+                record_id=record_id if row is not None else None,
+                provisional_entity_id=row.provisional_entity_id if row else None,
+                binding_status=(
+                    "exact_occurrence" if row else "identity_held" if candidate_id else "literal"
+                ),
+            )
+
+        role = draft.role_assignment
+        result.append(
+            QualifiedStandingFactNeighborhood(
+                assertion_proposal_id=change.id,
+                complete_proposition_id=member.proposition.id,
+                qualification_id=member.qualification.id,
+                proposition_decision_id=member.proposition_decision.id,
+                draft_id=draft.id,
+                source_plan_id=member.plan_id,
+                relation_label=claim.relation_label,
+                subject=endpoint(
+                    _standing_source_range(
+                        target, draft.subject_start, draft.subject_end, draft.subject_text
+                    ),
+                    draft.subject_candidate_id,
+                    claim.subject_entity_id,
+                ),
+                object=endpoint(
+                    _standing_source_range(
+                        target, draft.object_start, draft.object_end, draft.object_text
+                    ),
+                    draft.object_candidate_id,
+                    claim.object_entity_id,
+                ),
+                relation_expression=(
+                    _standing_source_range(
+                        target, draft.relation_start, draft.relation_end, draft.relation_label
+                    )
+                    if draft.relation_start is not None
+                    else None
+                ),
+                role_title=_absolute_source_range(target, role.title) if role else None,
+                evidence_target_id=target.id,
+                evidence_validation_attempt_id=attempt.id,
+                source_context=ProposalEvidenceSelector.model_validate_json(
+                    json.dumps(pinned_text_evidence_selector(target))
+                ),
+                epistemic_scope=claim.epistemic_scope,
+                attribution_basis=claim.attribution_basis,
+            )
+        )
+    return tuple(result)
 
 
 def open_committed_graph_fold(

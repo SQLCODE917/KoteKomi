@@ -15,7 +15,6 @@ from kotekomi_application.document_entity_reconciliation import (
     terminal_entity_name_match,
 )
 from kotekomi_application.hybrid_document_orchestration import (
-    HybridStageId,
     ValidatedHybridParagraphReceipt,
 )
 from kotekomi_application.hybrid_document_references import (
@@ -39,7 +38,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     Referentiality,
     hybrid_source_segment_id,
 )
-from kotekomi_application.hybrid_standing_facts import StandingFactDisposition, StandingFactPlan
+from kotekomi_application.hybrid_standing_facts import QualifiedStandingFactMember
 from kotekomi_application.local_identity_projection import LocalIdentityAppend
 
 _MAX_CANDIDATES = 4
@@ -55,49 +54,33 @@ class NamedSourceContextIndex:
         self._by_terminal: dict[str, list[NamedSourceContextCandidate]] = defaultdict(list)
 
     def prepare(
-        self, append: LocalIdentityAppend, validated: ValidatedHybridParagraphReceipt
+        self,
+        append: LocalIdentityAppend,
+        validated: ValidatedHybridParagraphReceipt,
+        qualified_facts: tuple[QualifiedStandingFactMember, ...],
     ) -> tuple[NamedSourceContextCandidate, ...]:
         additions: list[NamedSourceContextCandidate] = []
-        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
         roles: dict[str, list[QualifiedNamedRoleWitness]] = defaultdict(list)
-        if isinstance(plan, StandingFactPlan):
-            drafts = {d.id: d for d in plan.drafts}
-            changes = {c.id: c for c in plan.proposed_changes}
-            for decision in plan.decisions:
-                draft = drafts[decision.draft_id]
-                if (
-                    decision.disposition is not StandingFactDisposition.PROPOSED
-                    or draft.role_assignment is None
-                    or draft.subject_candidate_id is None
-                ):
-                    continue
-                assertions = tuple(
-                    changes[item]
-                    for item in decision.proposed_change_ids
-                    if changes[item].proposed_json.get("record_type") == "Assertion"
+        for member in qualified_facts:
+            draft = member.draft
+            if draft.role_assignment is None or draft.subject_candidate_id is None:
+                continue
+            roles[draft.subject_candidate_id].append(
+                QualifiedNamedRoleWitness(
+                    plan_id=member.plan_id,
+                    draft_id=draft.id,
+                    qualification_id=member.qualification.id,
+                    proposition_decision_id=member.proposition_decision.id,
+                    assertion_proposal_id=member.assertion.id,
+                    source_segment_id=draft.source_segment_id,
+                    source_text_sha256=draft.role_assignment.source_text_sha256,
+                    title=draft.role_assignment.title,
+                    organization=draft.role_assignment.organization,
+                    description=draft.role_assignment.description,
+                    linguistic_trace_id=draft.role_assignment.linguistic_trace_id,
+                    predicate_argument_trace_id=draft.role_assignment.predicate_argument_trace_id,
                 )
-                if (
-                    len(assertions) != 1
-                    or decision.qualification_id is None
-                    or decision.proposition_decision_id is None
-                ):
-                    raise ValueError("Named context qualified role lacks its exact HP10 proof.")
-                roles[draft.subject_candidate_id].append(
-                    QualifiedNamedRoleWitness(
-                        plan_id=plan.id,
-                        draft_id=draft.id,
-                        qualification_id=decision.qualification_id,
-                        proposition_decision_id=decision.proposition_decision_id,
-                        assertion_proposal_id=assertions[0].id,
-                        source_segment_id=draft.source_segment_id,
-                        source_text_sha256=draft.role_assignment.source_text_sha256,
-                        title=draft.role_assignment.title,
-                        organization=draft.role_assignment.organization,
-                        description=draft.role_assignment.description,
-                        linguistic_trace_id=draft.role_assignment.linguistic_trace_id,
-                        predicate_argument_trace_id=draft.role_assignment.predicate_argument_trace_id,
-                    )
-                )
+            )
         views = {v.id: v for v in validated.bundle.text_views}
         redirects = {r.from_entity_id: r for r in append.redirects}
         for row in append.mentions:

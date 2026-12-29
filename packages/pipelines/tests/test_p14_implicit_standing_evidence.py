@@ -429,6 +429,59 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             )
         }
         assert set(claims) == {"classification", "associated with"}
+        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+
+        graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
+        standing = {
+            item.relation_label: item for item in graph.qualified_standing_fact_neighborhoods
+        }
+        assert set(standing) == {"classification", "associated with"}
+        class_neighborhood = standing["classification"]
+        association_neighborhood = standing["associated with"]
+        assert class_neighborhood.subject == association_neighborhood.subject
+        assert class_neighborhood.subject.span.text == "Beacon"
+        assert class_neighborhood.subject.provisional_entity_id is not None
+        assert class_neighborhood.object.span.text == "a rail operator"
+        assert class_neighborhood.object.provisional_entity_id is None
+        assert class_neighborhood.object.record_id is None
+        assert class_neighborhood.object.binding_status == "literal"
+        assert class_neighborhood.subject.binding_status == "exact_occurrence"
+        assert class_neighborhood.relation_expression is None
+        assert association_neighborhood.relation_expression is not None
+        assert association_neighborhood.relation_expression.text == "associated with"
+        assert association_neighborhood.object.span.text == "Riley"
+        assert association_neighborhood.object.provisional_entity_id is not None
+        assert association_neighborhood.object.binding_status == "exact_occurrence"
+        assert class_neighborhood.role_title is association_neighborhood.role_title is None
+        # A qualified source report is not authority to guess a missing local
+        # role binding. Remove only the exact retained object member in this
+        # disposable read control; the literal witness remains intact.
+        from kotekomi_application.committed_graph_delta import (
+            _project_qualified_standing_fact_neighborhoods,  # pyright: ignore[reportPrivateUsage]
+        )
+        from kotekomi_application.hybrid_standing_facts import qualified_standing_fact_members
+
+        (delta,) = graph.deltas
+        identity_without_object = delta.identity.model_copy(
+            update={
+                "mentions": tuple(
+                    row
+                    for row in delta.identity.mentions
+                    if row.mention_id != association_neighborhood.object.mention_id
+                )
+            }
+        )
+        held = {
+            item.relation_label: item
+            for item in _project_qualified_standing_fact_neighborhoods(
+                qualified_standing_fact_members(plan), identity_without_object, ledger
+            )
+        }
+        assert held["classification"] == class_neighborhood
+        assert held["associated with"].object.span == association_neighborhood.object.span
+        assert held["associated with"].object.binding_status == "identity_held"
+        assert held["associated with"].object.record_id is None
+        assert held["associated with"].object.provisional_entity_id is None
         cls, class_record = claims["classification"]
         assert cls.review_status is ReviewStatus.PENDING and not ledger.list_assertions()
         assert class_record.object_value == "a rail operator"
@@ -590,7 +643,19 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     )
     queue = json.loads(capsys.readouterr().out)
     assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
+    from datetime import UTC, datetime
+
+    from kotekomi_application import ReviewProposedChangeInput
+    from kotekomi_application.proposed_change_review import reject_proposed_change
+
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(cls.id, "fixture-review", datetime.now(UTC)), ledger
+        )
+        reviewed = ledger.get_proposed_change(cls.id)
+        assert reviewed is not None and reviewed.review_status is ReviewStatus.REJECTED
+        # Commit-time graph remains historical; no new truth or review authority.
+        assert read_committed_graph_prefix(ingestion.id, ledger, archive) == graph
         assert not ledger.list_assertions()
 
 
@@ -1909,6 +1974,82 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         proposed = expected_title is not None and case not in ("neutral", "non_role")
         assert len(pending) == int(proposed)
         assert not ledger.list_assertions()
+        from kotekomi_application.committed_graph_delta import (
+            open_committed_graph_fold,
+            read_committed_graph_prefix,
+        )
+        from kotekomi_application.hybrid_document_orchestration import HybridStageId
+        from kotekomi_application.ingestion_inspection_reader import (
+            load_committed_paragraph_receipt_bindings,
+        )
+
+        graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
+        role_neighborhoods = [
+            item
+            for item in graph.qualified_standing_fact_neighborhoods
+            if item.relation_label == "role assignment"
+        ]
+        assert len(role_neighborhoods) == int(proposed)
+        if proposed:
+            (neighborhood,) = role_neighborhoods
+            assert neighborhood.subject.span.text == "Mira"
+            assert neighborhood.subject.provisional_entity_id is not None
+            assert neighborhood.role_title is not None
+            assert neighborhood.role_title.text == expected_title
+            assert neighborhood.relation_expression is None
+            if case == "postposed":
+                assert neighborhood.object.span.text == expected_title
+                assert neighborhood.object.provisional_entity_id is None
+                assert neighborhood.object.record_id is None
+                assert neighborhood.object.binding_status == "literal"
+            else:
+                assert neighborhood.object.span.text == "Northstar"
+                assert neighborhood.object.provisional_entity_id is not None
+            assert neighborhood.status == "qualified_pending"
+            assert neighborhood.epistemic_scope.value == "source_report"
+            if case == "prefix":
+                ((durable_checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                    ingestion.id, ledger, archive
+                )
+                assert ingestion.source_id is not None
+                fold = open_committed_graph_fold(ingestion.id, ledger, archive)
+                assert not fold.snapshot().qualified_standing_fact_neighborhoods
+                (proposal,) = [
+                    change
+                    for change in plan.proposed_changes
+                    if change.id == neighborhood.assertion_proposal_id
+                ]
+                body = json.loads(json.dumps(proposal.proposed_json))
+                body["record"]["qualifiers"]["role_title"] = "invented title"
+                altered = proposal.model_copy(update={"proposed_json": body})
+                bad_plan = plan.model_copy(
+                    update={
+                        "proposed_changes": tuple(
+                            altered if change.id == proposal.id else change
+                            for change in plan.proposed_changes
+                        )
+                    }
+                )
+                forged = replace(
+                    validated,
+                    stage_outputs={
+                        **validated.stage_outputs,
+                        HybridStageId.HP10_STANDING_FACTS: bad_plan,
+                    },
+                )
+                with pytest.raises(ValueError, match="Standing Fact"):
+                    fold.prepare(
+                        durable_checkpoint, forged, source_id=ingestion.source_id, ledger=ledger
+                    )
+                delta = fold.prepare(
+                    durable_checkpoint, validated, source_id=ingestion.source_id, ledger=ledger
+                )
+                assert not fold.snapshot().qualified_standing_fact_neighborhoods
+                assert durable_checkpoint.graph_delta_sha256 is not None
+                fold.apply(delta, durable_checkpoint.graph_delta_sha256)
+                assert fold.snapshot() == graph
+                fold.apply(delta, durable_checkpoint.graph_delta_sha256)
+                assert fold.snapshot() == graph
         if drafts:
             (draft,) = drafts
             proof = draft.role_assignment

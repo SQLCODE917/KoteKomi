@@ -306,6 +306,22 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_qualified_subject_edges", "bind_direct_event_subject")
     calls("_qualified_subject_edges", "_project_qualified_event_neighborhood")
     calls("_project_qualified_authored_quote_neighborhoods", "_absolute_source_range")
+    calls("_project_qualified_standing_fact_neighborhoods", "build_standing_fact_assertion")
+    owner("qualified_standing_fact_members")
+    graph_fold = ast.parse((roots[0] / "committed_graph_delta.py").read_text())
+    (graph_prepare,) = [
+        method
+        for node in graph_fold.body
+        if isinstance(node, ast.ClassDef) and node.name == "CommittedGraphFold"
+        for method in node.body
+        if isinstance(method, ast.FunctionDef) and method.name == "prepare"
+    ]
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "qualified_standing_fact_members"
+        for node in ast.walk(graph_prepare)
+    )
     calls("run_hybrid_mention_preview", "build_context_manifest")
     calls("create_analysis_unit_from_retrieval_selection", "_dependency_nodes_for_focus")
     calls("_dependency_nodes_for_focus", "authored_quote_predecessor")
