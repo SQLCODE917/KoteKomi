@@ -392,7 +392,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for node in ast.walk(review_dispatch[0])
     ), "Follow every graph review command to the same CLI transport."
     calls("_review_patch_command", "create_review_patch_command_service")
-    for method in ("board", "list", "show", "next", "plan", "edit", "commit"):
+    for method in ("board", "list", "show", "next", "plan", "plan_held", "edit", "commit"):
         calls("_review_patch_command", method)
     cmd_tree = ast.parse((roots[0] / "graph_patch_review_commands.py").read_text())
     (service_class,) = [
@@ -404,8 +404,10 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     for method, callee in (
         ("board", "build_review_patch_board"),
         ("plan", "plan_review_patch"),
+        ("plan_held", "prepare_held_review_patch"),
         ("edit", "preview_review_patch_edit"),
         ("commit", "commit_review_patch"),
+        ("commit", "commit_held_review_patch"),
     ):
         assert any(
             isinstance(node, ast.Call)
@@ -413,14 +415,46 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
             and node.func.id == callee
             for node in ast.walk(methods[method])
         ), f"Follow {method} transport-independent review command to {callee}."
-    workspace_calls = tuple(
-        node.func.attr
+    # The held selection needs the same owned read session as the board.
+    # Do not permit a second board build in a separate show/selection call.
+    (owned_workspace,) = [
+        node
+        for node in methods["workspace"].body
+        if isinstance(node, ast.FunctionDef) and node.name == "workspace"
+    ]
+    workspace_board_calls = [
+        node
         for node in ast.walk(methods["workspace"])
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "board"
+        and (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "build_review_patch_board"
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "board"
+        )
+    ]
+    assert len(workspace_board_calls) == 1, "One workspace refresh consumes one verified board."
+    assert ast.unparse(workspace_board_calls[0]) == (
+        "build_review_patch_board(request.ingestion_run_id, session.ledger, self._archive)"
     )
-    assert workspace_calls == ("board",), "One workspace refresh consumes one verified board."
+    assert any(
+        isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "board"
+        and node.value is workspace_board_calls[0]
+        for node in owned_workspace.body
+    )
+    for exact_call in (
+        "_queue(board)",
+        "_selection(board, request.patch_id, session.held_choices)",
+    ):
+        assert any(
+            isinstance(node, ast.Call) and ast.unparse(node) == exact_call
+            for node in ast.walk(owned_workspace)
+        )
+    assert any(
+        isinstance(node, ast.Call) and ast.unparse(node) == "self._run(False, workspace)"
+        for node in ast.walk(methods["workspace"])
+    ), "Build and project the same board inside one shared read session."
     ui_branches = [
         node
         for node in ast.walk(cli)
@@ -448,7 +482,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for node in handler.body
         if isinstance(node, ast.FunctionDef) and node.name == "do_POST"
     ]
-    for method in ("workspace", "plan", "edit", "commit"):
+    for method in ("workspace", "plan", "plan_held", "edit", "commit"):
         assert any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -495,6 +529,26 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("commit_review_patch", "apply_prepared_proposed_change_acceptance")
     calls("commit_review_patch", "reject_proposed_change")
     calls("commit_review_patch", "save_review_patch_decision_receipt")
+    calls("create_review_patch_command_service", "read_held_event_choices")
+    calls("create_review_patch_command_service", "stage_held_event_construction")
+    calls("prepare_held_review_patch", "read_verified_review_source")
+    calls("prepare_held_review_patch", "selected_held_event")
+    calls("prepare_held_review_patch", "stage")
+    calls("stage_held_event_construction", "_record_review_packet_decision")
+    calls("stage_held_event_construction", "_recompose_review_packet")
+    calls("stage_held_event_construction", "prepare_proposed_change_approval")
+    calls("stage_held_event_construction", "require_pending_record_absence")
+    calls("prepare_held_review_patch", "require_pending_record_absence")
+    calls("_prepare_selected_review_patch", "require_pending_record_absence")
+    calls("prepare_held_review_patch", "reviewed_event_subject_body")
+    calls("resolve_review_patch_edits", "reviewed_event_subject_body")
+    calls("prepare_held_review_patch", "prepare_proposed_change_edit")
+    calls("commit_held_review_patch", "prepare_held_review_patch")
+    calls("commit_held_review_patch", "apply_prepared_proposed_change_acceptance")
+    calls("commit_held_review_patch", "reject_proposed_change")
+    calls("commit_held_review_patch", "save_review_patch_decision_receipt")
+    calls("commit_held_review_patch", "_prior_exact_receipt")
+    calls("commit_review_patch", "_prior_exact_receipt")
     calls("prepare_proposed_change_approval", "_validate_accepted_record_references")
     calls("prepare_proposed_change_approval", "_prepared_assertion_evidence_links")
     calls("build_review_patch_board", "read_verified_review_source")
