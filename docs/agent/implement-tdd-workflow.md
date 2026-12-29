@@ -33,7 +33,7 @@ No separate codebase map or investigation report is required.
 Make the smallest behavior-preserving refactor along the affected command path whenever code is touched.
 Keep a focused executable architecture check proving that an exact command/domain search key locates one semantic owner and that the actual callers reach it.
 Reuse an existing check when it already protects the feature; test discoverability and ownership, not total grep matches, file counts or arbitrary line limits.
-Carry forward a typed value already verified within the same operation and keep independent checks at trust boundaries.
+Carry forward a typed value already verified within the same operation and keep independent checks at trust boundaries: a changed versioned decision must bind the manifest pin, retained outcome and its actual originating trace, including held or failed outcomes, while preserving exact historical replay.
 Reuse [fixture setup](testing.md#purpose) for cases with the same starting state and keep each case isolated.
 Retain checks for distinct failures. Compare repeated reads, calls, or fixture setup time before and after.
 Leave already-aligned code alone and record larger or riskier corrections in the existing tracker.
