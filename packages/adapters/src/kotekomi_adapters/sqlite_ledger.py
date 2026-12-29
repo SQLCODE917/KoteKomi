@@ -2469,6 +2469,23 @@ class SQLiteLedgerRepository:
     def list_provenance_activities(self) -> tuple[ProvenanceActivity, ...]:
         return self._list(PROVENANCE_ACTIVITY_SPEC)
 
+    def list_provenance_activities_for_input(
+        self, record_id: str
+    ) -> tuple[ProvenanceActivity, ...]:
+        """Read only activities explicitly naming this record as an input."""
+        rows = self._connection.execute(
+            """
+            SELECT activity.payload_json FROM provenance_activities AS activity
+            WHERE EXISTS (
+                SELECT 1 FROM json_each(activity.payload_json, '$.input_ids')
+                WHERE value = ?
+            )
+            ORDER BY activity.id
+            """,
+            (record_id,),
+        ).fetchall()
+        return tuple(ProvenanceActivity.model_validate_json(str(row[0])) for row in rows)
+
     def list_provenance_activities_by_ids(
         self, record_ids: tuple[str, ...]
     ) -> tuple[ProvenanceActivity, ...]:

@@ -536,14 +536,23 @@ def _review_proposed_change_result_to_json(
     }
 
 
-def approve_proposed_change(
+@dataclass(frozen=True)
+class PreparedProposedChangeApproval:
+    accepted_record: AcceptedReviewRecord
+    evidence_links: tuple[AssertionEvidenceLink, ...]
+    provenance_activity: ProvenanceActivity
+    reviewed_change: ProposedChange
+    superseded_assertion: Assertion | None
+
+
+def prepare_proposed_change_approval(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
-) -> ReviewProposedChangeResult:
+) -> PreparedProposedChangeApproval:
+    """Validate and build the exact existing approval without writing."""
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
     if review_input.validate_acceptance is not None:
         review_input.validate_acceptance(proposed_change)
-    record_type = _proposal_record_type(proposed_change)
     provenance_activity_id = deterministic_review_provenance_activity_id(
         proposed_change_id=proposed_change.id,
         activity_type=APPROVED_ACTIVITY_TYPE,
@@ -593,6 +602,21 @@ def approve_proposed_change(
             update={"output_ids": (*provenance_activity.output_ids, superseded_assertion.id)}
         )
 
+    return PreparedProposedChangeApproval(
+        accepted_record, evidence_links, provenance_activity, reviewed_change, superseded_assertion
+    )
+
+
+def approve_proposed_change(
+    review_input: ReviewProposedChangeInput,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> ReviewProposedChangeResult:
+    prepared = prepare_proposed_change_approval(review_input, ledger_repository)
+    accepted_record = prepared.accepted_record
+    evidence_links = prepared.evidence_links
+    provenance_activity = prepared.provenance_activity
+    reviewed_change = prepared.reviewed_change
+    superseded_assertion = prepared.superseded_assertion
     if isinstance(accepted_record, Assertion):
         ledger_repository.commit_reviewed_assertion_acceptance(
             assertion=accepted_record,
@@ -607,11 +631,11 @@ def approve_proposed_change(
         ledger_repository.save_proposed_change(reviewed_change)
 
     return ReviewProposedChangeResult(
-        proposed_change_id=proposed_change.id,
+        proposed_change_id=reviewed_change.id,
         review_status=ReviewStatus.APPROVED,
         provenance_activity_id=provenance_activity.id,
-        accepted_record_id=accepted_record_id,
-        accepted_record_type=record_type,
+        accepted_record_id=accepted_record.id,
+        accepted_record_type=_proposal_record_type(reviewed_change),
         assertion_evidence_link_ids=tuple(link.id for link in evidence_links),
         superseded_assertion_id=(
             superseded_assertion.id if superseded_assertion is not None else None
@@ -904,6 +928,13 @@ def _accepted_record_from_json(
     reviewed_at: datetime,
     canonical_predicate: str | None,
 ) -> AcceptedReviewRecord:
+    # Source-bound proposals often omit bookkeeping timestamps. The human
+    # decision time owns them, not an incidental wall-clock parse during replay.
+    if record_type in {"Actor", "Organization", "Event", "Relationship", "Outcome", "ArgumentEdge"}:
+        record_json = dict(record_json)
+        record_json.setdefault("created_at", reviewed_at.isoformat())
+        if record_type != "ArgumentEdge":
+            record_json.setdefault("updated_at", reviewed_at.isoformat())
     if record_type == "Actor":
         return Actor.model_validate_json(json.dumps(record_json))
     if record_type == "Organization":

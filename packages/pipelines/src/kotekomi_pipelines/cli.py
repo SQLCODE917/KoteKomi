@@ -737,6 +737,39 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
         print(board.model_dump_json(indent=2))
         return 0
 
+    if args.command == "review" and args.review_command == "plan":
+        from kotekomi_application.graph_patch_review_plan import (
+            ReviewPatchPlanInput,
+            plan_review_patch,
+        )
+
+        config = load_config(
+            config_path=args.config,
+            ledger_path_override=args.ledger_path,
+            archive_path_override=args.archive_path,
+        )
+        if not config.ledger_path.is_file():
+            raise ValueError("A review plan requires an existing Ledger.")
+        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
+            plan = plan_review_patch(
+                ReviewPatchPlanInput(
+                    ingestion_run_id=args.ingestion_run_id,
+                    patch_id=args.patch_id,
+                    proof_proposal_id=args.proof_proposal_id,
+                    expected_revision_sha256=args.revision,
+                    reviewer=args.reviewer,
+                    reviewed_at=datetime.fromisoformat(args.reviewed_at),
+                    canonical_predicate=args.canonical_predicate,
+                ),
+                ledger_repository,
+                LocalArchiveStore(config.archive_path),
+                validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
+            )
+        print(plan.model_dump_json(indent=2))
+        return 0
+
     if args.command == "review" and args.review_command == "list":
         config = load_config(
             config_path=args.config,
@@ -1551,6 +1584,18 @@ def build_parser() -> argparse.ArgumentParser:
     board_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     board_parser.add_argument("--ledger-path", type=Path, default=None)
     board_parser.add_argument("--archive-path", type=Path, default=None)
+    plan_parser = review_subparsers.add_parser(
+        "plan", help="Prepare one explicit source-root approval without changing the Ledger."
+    )
+    plan_parser.add_argument("--run", dest="ingestion_run_id", required=True)
+    plan_parser.add_argument("--patch", dest="patch_id", required=True)
+    plan_parser.add_argument("--proof", dest="proof_proposal_id", required=True)
+    plan_parser.add_argument("--revision", required=True)
+    plan_parser.add_argument("--reviewer", required=True)
+    plan_parser.add_argument("--reviewed-at", required=True)
+    plan_parser.add_argument("--canonical-predicate", required=True)
+    plan_parser.add_argument("--ledger-path", type=Path, default=None)
+    plan_parser.add_argument("--archive-path", type=Path, default=None)
     list_parser = review_subparsers.add_parser(
         "list",
         help="List ProposedChange records awaiting review.",

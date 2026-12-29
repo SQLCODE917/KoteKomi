@@ -445,6 +445,57 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         assert set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids)
         assert len({member.proposal_id for member in board.members}) == len(board.members)
         assert not ledger.list_assertions()
+        from datetime import UTC, datetime
+
+        from kotekomi_application.graph_patch_review_plan import (
+            ReviewPatchPlanInput,
+            plan_review_patch,
+        )
+
+        chosen = patches[0]
+        proof = chosen.proofs[0]
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=ingestion.id,
+            patch_id=chosen.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture",
+            reviewed_at=datetime(2026, 12, 29, tzinfo=UTC),
+            canonical_predicate="fixture_predicate",
+        )
+        plan_validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        preview = plan_review_patch(request, ledger, archive, plan_validator)
+        assert preview == plan_review_patch(request, ledger, archive, plan_validator)
+        assert preview.operations[-1].proposal_id == proof.proposal_id
+        assert {op.proposal_id for op in preview.operations} == {
+            proof.proposal_id,
+            *proof.dependency_proposal_ids,
+        }
+        assert all(op.action == "approve" for op in preview.operations)
+        assert preview.read_preconditions
+        assert any(read.value_sha256 is None for read in preview.read_preconditions)
+        assert any(
+            read.method == "get_evidence_validation_attempt" for read in preview.read_preconditions
+        )
+        assert all(op.current_review_status == ReviewStatus.PENDING for op in preview.operations)
+        assert not ledger.list_actors() and not ledger.list_organizations()
+        with pytest.raises(ValueError, match="exact active source proof"):
+            plan_review_patch(
+                request.model_copy(update={"proof_proposal_id": patches[1].proofs[0].proposal_id}),
+                ledger,
+                archive,
+                plan_validator,
+            )
+        assert not ledger.list_assertions()
+        with pytest.raises(ValueError, match="revision"):
+            plan_review_patch(
+                request.model_copy(update={"expected_revision_sha256": "0" * 64}),
+                ledger,
+                archive,
+                plan_validator,
+            )
         # Pure projection controls: new proofs may share the exact semantic
         # root, but no inferred approval transfer or cross-source clustering.
         from kotekomi_application.document_entity_reconciliation import document_proposed_change_id
@@ -767,10 +818,80 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     )
     queue = json.loads(capsys.readouterr().out)
     assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
+    ledger_digest = sha256((state / "kotekomi.db").read_bytes()).hexdigest()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "plan",
+                "--run",
+                ingestion.id,
+                "--patch",
+                request.patch_id,
+                "--proof",
+                request.proof_proposal_id,
+                "--revision",
+                request.expected_revision_sha256,
+                "--reviewer",
+                request.reviewer,
+                "--reviewed-at",
+                request.reviewed_at.isoformat(),
+                "--canonical-predicate",
+                request.canonical_predicate,
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == preview.model_dump(mode="json")
+    assert sha256((state / "kotekomi.db").read_bytes()).hexdigest() == ledger_digest
     from datetime import UTC, datetime
 
     from kotekomi_application import ReviewProposedChangeInput
-    from kotekomi_application.proposed_change_review import reject_proposed_change
+    from kotekomi_application.proposed_change_review import (
+        approve_proposed_change,
+        reject_proposed_change,
+    )
+
+    # Establish an already-approved shared prerequisite with the existing
+    # ordinary acceptance command, only in this disposable test Ledger.
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        approval = approve_proposed_change(
+            ReviewProposedChangeInput(shared, "fixture-prior", datetime.now(UTC)), ledger
+        )
+        plan_validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        reused_board = build_review_patch_board(ingestion.id, ledger, archive)
+        request2 = request.model_copy(
+            update={"expected_revision_sha256": reused_board.revision_sha256}
+        )
+        with pytest.raises(ValueError, match="revision"):
+            plan_review_patch(request, ledger, archive, plan_validator)
+        reused = plan_review_patch(request2, ledger, archive, plan_validator)
+        (reuse,) = [op for op in reused.operations if op.action == "reuse_accepted"]
+        assert reuse.proposal_id == shared
+        assert reuse.approval_provenance.id == approval.provenance_activity_id
+        assert reuse.proposed_transition is None
+        assert not ledger.list_assertions()
+        assert any(
+            read.method == "list_provenance_activities_for_input"
+            for read in reused.read_preconditions
+        )
+        # Change accepted dependency body without changing its old approval receipt.
+        record = ledger.get_organization(reuse.record_id)
+        assert record is not None
+        ledger.save_organization(record.model_copy(update={"name": "Different organization"}))
+        changed = build_review_patch_board(ingestion.id, ledger, archive)
+        with pytest.raises(ValueError, match="original typed record"):
+            plan_review_patch(
+                request2.model_copy(update={"expected_revision_sha256": changed.revision_sha256}),
+                ledger,
+                archive,
+                plan_validator,
+            )
+        ledger.save_organization(record)
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         reject_proposed_change(

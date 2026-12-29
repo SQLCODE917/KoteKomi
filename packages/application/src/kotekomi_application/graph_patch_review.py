@@ -119,6 +119,7 @@ class ReviewPatchBoard(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    revision_sha256: str = ""
     ingestion_run_id: str
     change_set_id: str
     change_set_sha256: str
@@ -134,6 +135,10 @@ class ReviewPatchBoard(BaseModel):
 
     @model_validator(mode="after")
     def validate_membership(self) -> Self:
+        revision = _sha(self.model_dump(mode="json", exclude={"revision_sha256"}))
+        if self.revision_sha256 and self.revision_sha256 != revision:
+            raise ValueError("Review board revision differs from exact board content.")
+        object.__setattr__(self, "revision_sha256", revision)
         ids = {member.proposal_id for member in self.members}
         if (self.current_head_sha256 is not None) != (self.current_head_status == "available"):
             raise ValueError("Current head revision and status disagree.")

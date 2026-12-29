@@ -1,0 +1,445 @@
+"""Prepare one explicit source-root review decision without changing the Ledger."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime
+from typing import Literal, Protocol, Self, cast
+
+from kotekomi_domain import (
+    AssertionEvidenceLink,
+    EventConstructionReview,
+    EvidenceTarget,
+    IdentityOccurrence,
+    ProposedChange,
+    ProvenanceActivity,
+    ReviewStatus,
+)
+from kotekomi_domain.models import JsonValue
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.graph_patch_review import (
+    ReviewPatchLedger,
+    ReviewPatchMember,
+    ReviewPatchProof,
+    _sha,  # pyright: ignore[reportPrivateUsage]
+    build_review_patch_board,
+)
+from kotekomi_application.proposed_change_review import (
+    APPROVED_ACTIVITY_TYPE,
+    PreparedProposedChangeApproval,
+    ProposalAcceptanceValidator,
+    ProposedChangeReviewLedger,
+    ReviewProposedChangeInput,
+    deterministic_review_provenance_activity_id,
+    prepare_proposed_change_approval,
+)
+from kotekomi_application.review_queue_packet import (
+    proposed_record_from_json,
+    review_record_references,
+)
+
+
+class ReviewPatchPlanLedger(ReviewPatchLedger, ProposedChangeReviewLedger, Protocol):
+    def list_provenance_activities_for_input(
+        self, record_id: str
+    ) -> tuple[ProvenanceActivity, ...]: ...
+    def get_assertion_evidence_link(self, record_id: str) -> AssertionEvidenceLink | None: ...
+
+
+class ReviewPatchPlanInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+    patch_id: str
+    proof_proposal_id: str
+    expected_revision_sha256: str
+    reviewer: str
+    reviewed_at: datetime
+    canonical_predicate: str
+
+
+class ReviewReadPrecondition(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    method: str
+    arguments: tuple[str, ...]
+    # None means a required absent record, never unknown data.
+    value_sha256: str | None
+
+
+class ReviewPlanOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    proposal_id: str
+    action: Literal["approve", "reuse_accepted"]
+    record_type: str
+    record_id: str
+    exact_proposed_body_sha256: str
+    current_proposed_body_sha256: str
+    current_review_status: ReviewStatus
+    current_updated_at: datetime
+    record_before_sha256: str | None
+    accepted_record: dict[str, JsonValue]
+    approval_provenance: ProvenanceActivity
+    proposed_transition: ProposedChange | None
+    evidence_links: tuple[AssertionEvidenceLink, ...] = ()
+    superseded_assertion: dict[str, JsonValue] | None = None
+
+
+class ReviewPatchPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    revision_sha256: str = ""
+    request: ReviewPatchPlanInput
+    pinned_base_sha256: str
+    current_head_sha256: str
+    hp9_plan_sha256: str
+    committed_delta_sha256s: tuple[str, ...]
+    selected_proof: ReviewPatchProof
+    operations: tuple[ReviewPlanOperation, ...]
+    # Acceptance preparation reads only; source publication validation is
+    # separately bound to the exact immutable HP9/delta/board proof. The write
+    # owner must repeat both validators in the committing transaction.
+    read_preconditions: tuple[ReviewReadPrecondition, ...]
+    requires_source_publication_revalidation: Literal[True] = True
+
+    @model_validator(mode="after")
+    def validate_revision(self) -> Self:
+        ids = tuple(operation.proposal_id for operation in self.operations)
+        expected = {self.selected_proof.proposal_id, *self.selected_proof.dependency_proposal_ids}
+        if (
+            not ids
+            or len(set(ids)) != len(ids)
+            or set(ids) != expected
+            or ids[-1] != self.request.proof_proposal_id
+            or self.selected_proof.proposal_id != self.request.proof_proposal_id
+            or self.operations[-1].action != "approve"
+        ):
+            raise ValueError("Review plan operations differ from the selected proof closure.")
+        if any(
+            (operation.action == "approve") != (operation.proposed_transition is not None)
+            for operation in self.operations
+        ):
+            raise ValueError("Review plan has an invalid approval/reuse transition.")
+        read_keys = {(read.method, read.arguments) for read in self.read_preconditions}
+        if len(read_keys) != len(self.read_preconditions):
+            raise ValueError("Review plan repeats a read precondition.")
+        revision = _sha(self.model_dump(mode="json", exclude={"revision_sha256"}))
+        if self.revision_sha256 and self.revision_sha256 != revision:
+            raise ValueError("Review plan revision differs from exact plan content.")
+        object.__setattr__(self, "revision_sha256", revision)
+        return self
+
+
+_RECORD_GETTERS: dict[str, str] = {
+    "Actor": "get_actor",
+    "Organization": "get_organization",
+    "Event": "get_event",
+    "Assertion": "get_assertion",
+    "Entity": "get_entity",
+    "Place": "get_place",
+    "EvidenceTarget": "get_evidence_target",
+    "Relationship": "get_relationship",
+    "Outcome": "get_outcome",
+    "ArgumentEdge": "get_argument_edge",
+}
+_CONTEXT_GETTERS = {
+    "act": "get_actor",
+    "org": "get_organization",
+    "evt": "get_event",
+    "ast": "get_assertion",
+    "ent": "get_entity",
+    "plc": "get_place",
+    "etg": "get_evidence_target",
+    "rel": "get_relationship",
+    "out": "get_outcome",
+    "arg": "get_argument_edge",
+}
+
+
+def _record_body(value: BaseModel) -> dict[str, JsonValue]:
+    return cast(dict[str, JsonValue], value.model_dump(mode="json"))
+
+
+def _read_value(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, tuple):
+        return [_read_value(item) for item in cast(tuple[object, ...], value)]
+    if value is None:
+        return None
+    raise TypeError("Review preparation requires a typed record read.")
+
+
+class _ApprovalReadOverlay:
+    """Only existing reads, plus typed, in-memory accepted previews in DAG order."""
+
+    def __init__(self, ledger: ReviewPatchPlanLedger) -> None:
+        self._ledger = ledger
+        self.reads: dict[tuple[str, tuple[str, ...]], ReviewReadPrecondition] = {}
+        self.staged: dict[tuple[str, str], BaseModel] = {}
+
+    def read(self, method: str, *args: str) -> object:
+        if not (method.startswith("get_") or method.startswith("list_")):
+            raise ValueError("Review plan cannot invoke a write.")
+        if len(args) == 1 and (staged := self.staged.get((method, args[0]))) is not None:
+            return staged
+        call = cast(Callable[..., object], getattr(self._ledger, method))
+        result = call(*args)
+        value = _read_value(result)
+        key = (method, args)
+        precondition = ReviewReadPrecondition(
+            method=method, arguments=args, value_sha256=None if value is None else _sha(value)
+        )
+        if key in self.reads and precondition != self.reads[key]:
+            raise ValueError("Review read changed during planning.")
+        self.reads[key] = precondition
+        return result
+
+    # Structural runtime review protocols require real methods, not dynamic
+    # fallback, for the exact quotation and recipient proof reads.
+    def get_event_construction_review(self, record_id: str) -> EventConstructionReview | None:
+        return cast(
+            EventConstructionReview | None, self.read("get_event_construction_review", record_id)
+        )
+
+    def get_evidence_target(self, record_id: str) -> EvidenceTarget | None:
+        return cast(EvidenceTarget | None, self.read("get_evidence_target", record_id))
+
+    def get_identity_occurrence(self, record_id: str) -> IdentityOccurrence | None:
+        return cast(IdentityOccurrence | None, self.read("get_identity_occurrence", record_id))
+
+    def __getattr__(self, name: str) -> Callable[..., object]:
+        if not (name.startswith("get_") or name.startswith("list_")):
+            raise AttributeError(name)
+        return lambda *args: self.read(name, *args)
+
+    def stage(self, prepared: PreparedProposedChangeApproval, record_type: str) -> None:
+        record = prepared.accepted_record
+        self.staged[(_RECORD_GETTERS[record_type], record.id)] = record
+        self.staged[("get_provenance_activity", prepared.provenance_activity.id)] = (
+            prepared.provenance_activity
+        )
+
+
+def _ordered_members(
+    root: ReviewPatchMember, dependencies: tuple[ReviewPatchMember, ...]
+) -> tuple[ReviewPatchMember, ...]:
+    by_record = {member.record_id: member for member in dependencies}
+    if len(by_record) != len(dependencies):
+        raise ValueError("Selected proof has competing prerequisite records.")
+    ordered: list[ReviewPatchMember] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def visit(member: ReviewPatchMember) -> None:
+        if member.proposal_id in visited:
+            return
+        if member.proposal_id in visiting:
+            raise ValueError("Review patch dependency cycle.")
+        visiting.add(member.proposal_id)
+        raw = member.proposed_body.get("record")
+        if not isinstance(raw, dict):
+            raise ValueError("Review patch is missing a typed record.")
+        record = proposed_record_from_json(record_type=member.record_type, record_json=raw)
+        for _, record_id in review_record_references(record):
+            if dependency := by_record.get(record_id):
+                visit(dependency)
+        visiting.remove(member.proposal_id)
+        visited.add(member.proposal_id)
+        ordered.append(member)
+
+    # Source-qualified Event may be an explicit prerequisite even when not a
+    # typed Assertion reference; use only the selected proof's exact closure.
+    for member in sorted(dependencies, key=lambda item: item.proposal_id):
+        visit(member)
+    visit(root)
+    return tuple(ordered)
+
+
+def _reuse_approved_dependency(
+    member: ReviewPatchMember,
+    current: ProposedChange,
+    accepted: object,
+    overlay: _ApprovalReadOverlay,
+) -> ProvenanceActivity:
+    original = member.proposed_body.get("record")
+    if (
+        member.record_type not in {"Actor", "Organization", "Event"}
+        or not isinstance(original, dict)
+        or not isinstance(accepted, BaseModel)
+        or current.review_status != ReviewStatus.APPROVED
+        or current.proposed_json != member.proposed_body
+    ):
+        raise ValueError("Selected prerequisite does not have exact approved reuse authority.")
+    # Legacy approval could generate absent bookkeeping timestamps during
+    # typed parse. Compare every supplied source field and the exact accepted
+    # metadata, never substitute a timestamp that the original actually supplied.
+    if current.accepted_json is None:
+        raise ValueError("Approved prerequisite lacks an accepted transition.")
+    retained = dict(original)
+    for field in ("created_at", "updated_at"):
+        if field not in retained and field in current.accepted_json:
+            retained[field] = current.accepted_json[field]
+    typed = proposed_record_from_json(record_type=member.record_type, record_json=retained)
+    if (
+        current.accepted_json != _record_body(typed)
+        or _record_body(accepted) != current.accepted_json
+    ):
+        raise ValueError("Approved prerequisite does not match its original typed record.")
+    # Prior approval reviewer is not recorded directly on ProposedChange.
+    # Match the exact existing approval activity; never infer from accepted ID.
+    activities = cast(
+        tuple[ProvenanceActivity, ...],
+        overlay.read("list_provenance_activities_for_input", current.id),
+    )
+    matching = [
+        activity
+        for activity in activities
+        if activity.activity_type == APPROVED_ACTIVITY_TYPE
+        and activity.input_ids == (current.id,)
+        and activity.output_ids == (member.record_id,)
+        and activity.occurred_at == current.updated_at
+        and activity.id
+        == deterministic_review_provenance_activity_id(
+            proposed_change_id=current.id,
+            activity_type=APPROVED_ACTIVITY_TYPE,
+            reviewer=activity.agent or "",
+        )
+    ]
+    if len(matching) != 1:
+        raise ValueError("Approved prerequisite lacks its exact approval provenance.")
+    return matching[0]
+
+
+def plan_review_patch(
+    request: ReviewPatchPlanInput,
+    ledger: ReviewPatchPlanLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ProposalAcceptanceValidator,
+) -> ReviewPatchPlan:
+    """Reopen the current board, select one exact proof, and prepare a dry run."""
+    if not request.reviewer.strip() or not request.canonical_predicate.strip():
+        raise ValueError("Review plan requires reviewer and canonical predicate.")
+    if request.reviewed_at.utcoffset() is None:
+        raise ValueError("Review plan requires a timezone-aware review timestamp.")
+    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
+    if board.revision_sha256 != request.expected_revision_sha256:
+        raise ValueError("Review patch board revision is stale.")
+    if board.current_head_sha256 is None:
+        raise ValueError("Review patch needs an available current accepted graph head.")
+    patch = next((item for item in board.patches if item.id == request.patch_id), None)
+    if patch is None:
+        raise ValueError("Review patch not found.")
+    proof = next(
+        (item for item in patch.proofs if item.proposal_id == request.proof_proposal_id), None
+    )
+    if proof is None or proof.status == "history":
+        raise ValueError("Select an exact active source proof.")
+    members = {member.proposal_id: member for member in board.members}
+    root = members[proof.proposal_id]
+    if root.review_status != ReviewStatus.PENDING:
+        raise ValueError("Selected proof is no longer pending.")
+    dependencies = tuple(members[proposal_id] for proposal_id in proof.dependency_proposal_ids)
+    approved = {
+        f"dependency_approved:{member.proposal_id}"
+        for member in dependencies
+        if member.review_status == ReviewStatus.APPROVED
+    }
+    if set(proof.blocked_reasons) - approved:
+        raise ValueError("Selected proof is held: " + ", ".join(proof.blocked_reasons))
+
+    overlay = _ApprovalReadOverlay(ledger)
+    for record in board.accepted_context:
+        record_id = record.get("id")
+        if not isinstance(record_id, str) or record_id not in proof.accepted_context_record_ids:
+            continue
+        method = _CONTEXT_GETTERS.get(record_id.partition("_")[0])
+        if method is None or _read_value(overlay.read(method, record_id)) != record:
+            raise ValueError("Selected accepted context changed from its pinned version.")
+
+    operations: list[ReviewPlanOperation] = []
+    for member in _ordered_members(root, dependencies):
+        current = cast(
+            ProposedChange | None, overlay.read("get_proposed_change", member.proposal_id)
+        )
+        if (
+            current is None
+            or current.review_status != member.review_status
+            or current.updated_at != member.current_updated_at
+            or current.proposed_json != member.proposed_body
+            or _sha(current.proposed_json) != member.current_body_sha256
+        ):
+            raise ValueError("Selected member changed since source-qualified preview.")
+        getter = _RECORD_GETTERS.get(member.record_type)
+        if getter is None:
+            raise ValueError("Selected record type has no acceptance preparation owner.")
+        before = overlay.read(getter, member.record_id)
+        before_sha = None if before is None else _sha(_read_value(before))
+        validate_acceptance(current)
+        if current.review_status == ReviewStatus.APPROVED and member != root:
+            provenance = _reuse_approved_dependency(member, current, before, overlay)
+            assert current.accepted_json is not None
+            operation = ReviewPlanOperation(
+                proposal_id=member.proposal_id,
+                action="reuse_accepted",
+                record_type=member.record_type,
+                record_id=member.record_id,
+                exact_proposed_body_sha256=member.proposed_body_sha256,
+                current_proposed_body_sha256=member.current_body_sha256,
+                current_review_status=current.review_status,
+                current_updated_at=current.updated_at,
+                record_before_sha256=before_sha,
+                accepted_record=current.accepted_json,
+                approval_provenance=provenance,
+                proposed_transition=None,
+            )
+        elif current.review_status == ReviewStatus.PENDING:
+            if before is not None:
+                raise ValueError(
+                    "Pending member already has an accepted record; reconciliation required."
+                )
+            prepared = prepare_proposed_change_approval(
+                ReviewProposedChangeInput(
+                    current.id,
+                    request.reviewer,
+                    request.reviewed_at,
+                    canonical_predicate=request.canonical_predicate if member == root else None,
+                ),
+                cast(ProposedChangeReviewLedger, overlay),
+            )
+            if overlay.read("get_provenance_activity", prepared.provenance_activity.id) is not None:
+                raise ValueError("Prepared approval provenance already exists.")
+            for link in prepared.evidence_links:
+                if overlay.read("get_assertion_evidence_link", link.id) is not None:
+                    raise ValueError("Prepared assertion evidence link already exists.")
+            overlay.stage(prepared, member.record_type)
+            operation = ReviewPlanOperation(
+                proposal_id=member.proposal_id,
+                action="approve",
+                record_type=member.record_type,
+                record_id=member.record_id,
+                exact_proposed_body_sha256=member.proposed_body_sha256,
+                current_proposed_body_sha256=member.current_body_sha256,
+                current_review_status=current.review_status,
+                current_updated_at=current.updated_at,
+                record_before_sha256=before_sha,
+                accepted_record=_record_body(prepared.accepted_record),
+                approval_provenance=prepared.provenance_activity,
+                proposed_transition=prepared.reviewed_change,
+                evidence_links=prepared.evidence_links,
+                superseded_assertion=_record_body(prepared.superseded_assertion)
+                if prepared.superseded_assertion
+                else None,
+            )
+        else:
+            raise ValueError("Selected prerequisite is not safely actionable.")
+        operations.append(operation)
+    return ReviewPatchPlan(
+        request=request,
+        pinned_base_sha256=board.pinned_base_sha256,
+        current_head_sha256=board.current_head_sha256,
+        hp9_plan_sha256=board.hp9_plan_sha256,
+        committed_delta_sha256s=board.committed_delta_sha256s,
+        selected_proof=proof,
+        operations=tuple(operations),
+        read_preconditions=tuple(overlay.reads[key] for key in sorted(overlay.reads)),
+    )
