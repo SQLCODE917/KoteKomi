@@ -258,6 +258,7 @@ def run_review_next_decision(
             dry_run=True,
             review_result=None,
         )
+    _require_legacy_blind_reviewable(next_result.item.proposed_change_id, ledger_repository)
     result = _run_review_decision(
         review_input=review_input,
         proposed_change_id=next_result.item.proposed_change_id,
@@ -428,13 +429,38 @@ def _validate_review_drain_input(review_input: ReviewDrainInput) -> None:
         raise ValueError("Review Drain limit must be zero or greater.")
 
 
+def _require_legacy_blind_reviewable(
+    proposal_id: str, ledger_repository: ReviewNextDecisionLedger
+) -> None:
+    # Import the existing HP9 publication owner lazily: that module already
+    # uses review acceptance provenance. No second membership or source graph.
+    from kotekomi_application.document_entity_reconciliation import DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+
+    change = ledger_repository.get_proposed_change(proposal_id)
+    if change is None:
+        raise ValueError("Selected legacy proposal is no longer available.")
+    activity = (
+        ledger_repository.get_provenance_activity(change.provenance_activity_id)
+        if change.provenance_activity_id
+        else None
+    )
+    lineage = change.proposed_json.get("identity_reconciliation")
+    if (activity is not None and activity.activity_type == DOCUMENT_PROPOSAL_ACTIVITY_TYPE) or (
+        isinstance(lineage, dict) and isinstance(lineage.get("preview_id"), str)
+    ):
+        raise ValueError(
+            "An exact displayed graph patch is required; use review board, plan and commit. "
+            "Legacy manual held review requires an explicit proposal ID."
+        )
+
+
 def validate_review_drain_selection(
     review_input: ReviewDrainInput,
     ledger_repository: ReviewNextDecisionLedger,
 ) -> None:
-    """Reject bulk approval before any selected Assertion can be mutated."""
+    """Reject blind graph mutations before any selected row can be changed."""
 
-    if review_input.decision is not ReviewNextDecision.APPROVE:
+    if review_input.dry_run and review_input.decision is not ReviewNextDecision.APPROVE:
         return
     queue = list_review_queue(
         ReviewQueueInput(
@@ -445,7 +471,12 @@ def validate_review_drain_selection(
         ledger_repository,
     )
     selected = queue.items if review_input.limit is None else queue.items[: review_input.limit]
-    if any(item.record_type == "Assertion" for item in selected):
+    if not review_input.dry_run:
+        for item in selected:
+            _require_legacy_blind_reviewable(item.proposed_change_id, ledger_repository)
+    if review_input.decision is ReviewNextDecision.APPROVE and any(
+        item.record_type == "Assertion" for item in selected
+    ):
         raise ValueError(
             "Review Drain approval requires individual canonical predicate decisions for Assertion."
         )

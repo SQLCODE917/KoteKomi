@@ -376,32 +376,63 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("bind_committed_graph_delta", "prepare")
     calls("read_committed_graph_prefix", "load_committed_paragraph_receipt_bindings")
     calls("read_committed_graph_prefix", "_replay_committed_graph_bindings")
-    review_board_branches = [
+    review_dispatch = [
         node
         for node in ast.walk(cli)
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'board'"
+        and isinstance(node.test, ast.BoolOp)
+        and "args.review_command in" in ast.unparse(node.test)
+        and "edit-plan" in ast.unparse(node.test)
     ]
-    assert len(review_board_branches) == 1
+    assert len(review_dispatch) == 1
     assert any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "build_review_patch_board"
-        for node in ast.walk(review_board_branches[0])
-    ), "Follow review board dispatch to the one committed graph patch owner."
-    review_plan_branches = [
+        and node.func.id == "_review_patch_command"
+        for node in ast.walk(review_dispatch[0])
+    ), "Follow every graph review command to the same CLI transport."
+    calls("_review_patch_command", "create_review_patch_command_service")
+    for method in ("board", "list", "show", "next", "plan", "edit", "commit"):
+        calls("_review_patch_command", method)
+    cmd_tree = ast.parse((roots[0] / "graph_patch_review_commands.py").read_text())
+    (service_class,) = [
         node
-        for node in ast.walk(cli)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'plan'"
+        for node in cmd_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ReviewPatchCommandService"
     ]
-    assert len(review_plan_branches) == 1
+    methods = {node.name: node for node in service_class.body if isinstance(node, ast.FunctionDef)}
+    for method, callee in (
+        ("board", "build_review_patch_board"),
+        ("plan", "plan_review_patch"),
+        ("edit", "preview_review_patch_edit"),
+        ("commit", "commit_review_patch"),
+    ):
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+            for node in ast.walk(methods[method])
+        ), f"Follow {method} transport-independent review command to {callee}."
+    calls("create_review_patch_command_service", "sqlite_ledger_transaction")
     assert any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "plan_review_patch"
-        for node in ast.walk(review_plan_branches[0])
-    ), "Follow review plan dispatch to the one source-bound preparation owner."
+        and node.func.id == "sqlite_ledger_transaction"
+        and any(
+            keyword.arg == "immediate" and ast.unparse(keyword.value) == "write"
+            for keyword in node.keywords
+        )
+        for node in ast.walk(owner("create_review_patch_command_service"))
+    ), "Review write uses the same owning immediate transaction across transports."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_run"
+        and ast.unparse(node.args[0]) == "True"
+        for node in ast.walk(methods["commit"])
+    )
+    calls("run_review_next_decision", "_require_legacy_blind_reviewable")
+    calls("validate_review_drain_selection", "_require_legacy_blind_reviewable")
     calls("plan_review_patch", "prepare_review_patch")
     calls("prepare_review_patch", "build_review_patch_board")
     calls("prepare_review_patch", "_prepare_review_patch_for_board")
@@ -409,48 +440,11 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_prepare_selected_review_patch", "prepare_proposed_change_approval")
     calls("_prepare_selected_review_patch", "prepare_proposed_change_edit")
     calls("_prepare_review_patch_for_board", "resolve_review_patch_edits")
-    edit_branches = [
-        node
-        for node in ast.walk(cli)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test)
-        == "args.command == 'review' and args.review_command == 'edit-plan'"
-    ]
-    assert len(edit_branches) == 1
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "preview_review_patch_edit"
-        for node in ast.walk(edit_branches[0])
-    ), "Follow typed review edit preview to the same plan preparation and commit."
     calls("preview_review_patch_edit", "prepare_review_patch")
     calls("edit_proposed_change", "prepare_proposed_change_edit")
     calls("edit_proposed_change", "apply_prepared_proposed_change_acceptance")
     calls("approve_proposed_change", "prepare_proposed_change_approval")
     calls("approve_proposed_change", "apply_prepared_proposed_change_acceptance")
-    commit_branches = [
-        node
-        for node in ast.walk(cli)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'commit'"
-    ]
-    assert len(commit_branches) == 1
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "commit_review_patch"
-        for node in ast.walk(commit_branches[0])
-    ), "Follow exact review commit to its one transaction-owned decision path."
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "sqlite_ledger_transaction"
-        and any(
-            keyword.arg == "immediate" and ast.unparse(keyword.value) == "True"
-            for keyword in node.keywords
-        )
-        for node in ast.walk(commit_branches[0])
-    ), "Review commit must acquire the owning writer transaction before re-preparation."
     calls("commit_review_patch", "prepare_review_patch_for_commit")
     calls("prepare_review_patch_for_commit", "build_review_patch_board")
     calls("prepare_review_patch_for_commit", "_prepare_review_patch_for_board")

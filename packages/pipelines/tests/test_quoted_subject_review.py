@@ -183,6 +183,16 @@ def _assert_atomic_quote_patch_review(
     from shutil import copyfile
 
     from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchEditCommandInput,
+        ReviewPatchNext,
+        ReviewPatchQueue,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+        ReviewPatchView,
+    )
     from kotekomi_application.graph_patch_review_commit import (
         ReviewPatchCommitInput,
         ReviewPatchDecisionReceipt,
@@ -193,9 +203,11 @@ def _assert_atomic_quote_patch_review(
         ReviewPatchPlanInput,
         plan_review_patch,
     )
+    from kotekomi_pipelines.config import load_config
     from kotekomi_pipelines.event_review_workflow import (
         validate_event_proposal_acceptance,
     )
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
     original_db = tmp_path / "state/kotekomi.db"
     copy_db = tmp_path / "patch-commit.db"
@@ -212,6 +224,102 @@ def _assert_atomic_quote_patch_review(
     copyfile(original_db, unrelated_db)
     copyfile(original_db, unrelated_edit_db)
     copyfile(original_db, same_head_db)
+    service = create_review_patch_command_service(
+        load_config(
+            config_path=config,
+            ledger_path_override=copy_db,
+            archive_path_override=tmp_path / "state/archive",
+        )
+    )
+    view_request = ReviewPatchRunInput(ingestion_run_id=board.ingestion_run_id)
+    queue = service.list(view_request)
+    assert queue.revision_sha256 == board.revision_sha256
+    assert sum(queue.member_counts.values()) == len(board.members)
+    show_request = ReviewPatchShowInput(
+        ingestion_run_id=board.ingestion_run_id, patch_id=report_patch.id
+    )
+    view = service.show(show_request)
+    assert view.patch == report_patch
+    assert {m.proposal_id for m in view.members} == {
+        *report_patch.root_proposal_ids,
+        *report_patch.dependency_proposal_ids,
+    }
+    choices = view.proof_choices[0].edit_choices
+    assert choices is not None and choices.subject_connection is not None
+    with pytest.raises(ReviewPatchCommandError) as missing:
+        service.show(
+            ReviewPatchShowInput(ingestion_run_id=board.ingestion_run_id, patch_id="grp_foreign")
+        )
+    assert missing.value.failure.code == "not_found"
+    next_view = service.next(view_request)
+    assert next_view.selection == view
+    before_views = hashlib.sha256(copy_db.read_bytes()).hexdigest()
+    for args, dto, expected in (
+        (["--list"], ReviewPatchQueue, queue),
+        (["--patch", report_patch.id], ReviewPatchView, view),
+        (["--next"], ReviewPatchNext, next_view),
+    ):
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(config),
+                    "review",
+                    "board",
+                    "--run",
+                    board.ingestion_run_id,
+                    "--ledger-path",
+                    str(copy_db),
+                    "--archive-path",
+                    str(tmp_path / "state/archive"),
+                    *args,
+                ]
+            )
+            == 0
+        )
+        assert dto.model_validate_json(capsys.readouterr().out) == expected
+    assert hashlib.sha256(copy_db.read_bytes()).hexdigest() == before_views
+    with pytest.raises(ValueError, match="exact displayed graph patch"):
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "run-next",
+                "--decision",
+                "approve",
+                "--reviewer",
+                "legacy-blind",
+                "--canonical-predicate",
+                "wrote",
+                "--ledger-path",
+                str(copy_db),
+            ]
+        )
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "drain",
+                "--decision",
+                "reject",
+                "--reviewer",
+                "legacy-blind",
+                "--reason",
+                "no bulk graph changes",
+                "--format",
+                "json",
+                "--ledger-path",
+                str(copy_db),
+            ]
+        )
+        == 0
+    )
+    drained = json.loads(capsys.readouterr().out)
+    assert drained["executed_count"] == 0 and drained["stopped_reason"] == "validation_failed"
+    assert hashlib.sha256(copy_db.read_bytes()).hexdigest() == before_views
     request = ReviewPatchPlanInput(
         ingestion_run_id=board.ingestion_run_id,
         patch_id=report_patch.id,
@@ -241,6 +349,10 @@ def _assert_atomic_quote_patch_review(
             validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied),
         )
         assert alternative_preview.revision_sha256 != preview.revision_sha256
+        assert service.plan(request) == preview
+        with pytest.raises(ReviewPatchCommandError) as stale:
+            service.plan(request.model_copy(update={"expected_revision_sha256": "f" * 64}))
+        assert stale.value.failure.code == "review_conflict"
         from kotekomi_application.graph_patch_review_edits import (
             ReviewLabelEdit,
             ReviewPatchEditInput,
@@ -265,6 +377,9 @@ def _assert_atomic_quote_patch_review(
         assert connection is not None
         validator = validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied)
         revised = preview_review_patch_edit(preview, edit, copied, archive, validator)
+        assert (
+            service.edit(ReviewPatchEditCommandInput(original_plan=preview, edit=edit)) == revised
+        )
         edited_ops = {op.proposal_id: op for op in revised.operations}
         assert edited_ops[event_op.proposal_id].action == "edit"
         assert edited_ops[event_op.proposal_id].accepted_record["participant_actor_ids"] == [
@@ -578,6 +693,10 @@ def _assert_atomic_quote_patch_review(
         return ReviewPatchDecisionReceipt.model_validate_json(capsys.readouterr().out)
 
     assert cli_decision(copy_db, decision) == receipt
+    assert (
+        service.commit(ReviewPatchCommitCommandInput(displayed_plan=preview, decision=decision))
+        == receipt
+    )
     edit_path = tmp_path / "human-edit.json"
     edit_path.write_text(edit.model_dump_json(), encoding="utf-8")
     edited_before = hashlib.sha256(edited_db.read_bytes()).hexdigest()

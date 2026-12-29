@@ -467,6 +467,20 @@ def prepare_review_patch_for_commit(
     )
 
 
+def review_proof_preflight_blockers(
+    proof: ReviewPatchProof, root: ReviewPatchMember, dependencies: tuple[ReviewPatchMember, ...]
+) -> tuple[str, ...]:
+    """Only exact approved-dependency reuse may proceed to explicit preflight."""
+    if root.review_status != ReviewStatus.PENDING or proof.status == "history":
+        return ("selected_proof_not_pending",)
+    approved = {
+        f"dependency_approved:{member.proposal_id}"
+        for member in dependencies
+        if member.review_status == ReviewStatus.APPROVED
+    }
+    return tuple(sorted(set(proof.blocked_reasons) - approved))
+
+
 def _prepare_review_patch_for_board(
     request: ReviewPatchPlanInput,
     board: ReviewPatchBoard,
@@ -496,12 +510,7 @@ def _prepare_review_patch_for_board(
     if root.review_status != ReviewStatus.PENDING:
         raise ValueError("Selected proof is no longer pending.")
     dependencies = tuple(members[proposal_id] for proposal_id in proof.dependency_proposal_ids)
-    approved = {
-        f"dependency_approved:{member.proposal_id}"
-        for member in dependencies
-        if member.review_status == ReviewStatus.APPROVED
-    }
-    if set(proof.blocked_reasons) - approved:
+    if review_proof_preflight_blockers(proof, root, dependencies):
         raise ValueError("Selected proof is held: " + ", ".join(proof.blocked_reasons))
 
     base_request = request.model_copy(update={"edit": None})

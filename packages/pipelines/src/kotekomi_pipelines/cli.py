@@ -720,122 +720,8 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
     if args.command == "review" and args.review_command == "recompose":
         return _review_recompose(args)
 
-    if args.command == "review" and args.review_command == "board":
-        from kotekomi_application.graph_patch_review import build_review_patch_board
-
-        config = load_config(
-            config_path=args.config,
-            ledger_path_override=args.ledger_path,
-            archive_path_override=args.archive_path,
-        )
-        if not config.ledger_path.is_file():
-            raise ValueError("A review board requires an existing Ledger.")
-        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
-            board = build_review_patch_board(
-                args.ingestion_run_id, ledger_repository, LocalArchiveStore(config.archive_path)
-            )
-        print(board.model_dump_json(indent=2))
-        return 0
-
-    if args.command == "review" and args.review_command == "plan":
-        from kotekomi_application.graph_patch_review_plan import (
-            ReviewPatchPlanInput,
-            plan_review_patch,
-        )
-
-        config = load_config(
-            config_path=args.config,
-            ledger_path_override=args.ledger_path,
-            archive_path_override=args.archive_path,
-        )
-        if not config.ledger_path.is_file():
-            raise ValueError("A review plan requires an existing Ledger.")
-        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
-            plan = plan_review_patch(
-                ReviewPatchPlanInput(
-                    ingestion_run_id=args.ingestion_run_id,
-                    patch_id=args.patch_id,
-                    proof_proposal_id=args.proof_proposal_id,
-                    expected_revision_sha256=args.revision,
-                    reviewer=args.reviewer,
-                    reviewed_at=datetime.fromisoformat(args.reviewed_at),
-                    canonical_predicate=args.canonical_predicate,
-                ),
-                ledger_repository,
-                LocalArchiveStore(config.archive_path),
-                validate_event_proposal_acceptance(
-                    config.ledger_path, config.archive_path, ledger_repository
-                ),
-            )
-        print(plan.model_dump_json(indent=2))
-        return 0
-
-    if args.command == "review" and args.review_command == "edit-plan":
-        from kotekomi_application.graph_patch_review_edits import ReviewPatchEditInput
-        from kotekomi_application.graph_patch_review_plan import (
-            ReviewPatchPlan,
-            preview_review_patch_edit,
-        )
-
-        config = load_config(
-            config_path=args.config,
-            ledger_path_override=args.ledger_path,
-            archive_path_override=args.archive_path,
-        )
-        if not config.ledger_path.is_file():
-            raise ValueError("A review edit preview requires an existing Ledger.")
-        original = ReviewPatchPlan.model_validate_json(args.plan.read_text(encoding="utf-8"))
-        edit = ReviewPatchEditInput.model_validate_json(args.edit.read_text(encoding="utf-8"))
-        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
-            revised = preview_review_patch_edit(
-                original,
-                edit,
-                ledger_repository,
-                LocalArchiveStore(config.archive_path),
-                validate_event_proposal_acceptance(
-                    config.ledger_path, config.archive_path, ledger_repository
-                ),
-            )
-        print(revised.model_dump_json(indent=2))
-        return 0
-
-    if args.command == "review" and args.review_command == "commit":
-        from kotekomi_application.graph_patch_review_commit import (
-            ReviewPatchCommitInput,
-            commit_review_patch,
-        )
-        from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan
-
-        config = load_config(
-            config_path=args.config,
-            ledger_path_override=args.ledger_path,
-            archive_path_override=args.archive_path,
-        )
-        if not config.ledger_path.is_file():
-            raise ValueError("A review commit requires an existing Ledger.")
-        reviewed_plan = ReviewPatchPlan.model_validate_json(args.plan.read_text(encoding="utf-8"))
-        decision = ReviewPatchCommitInput(
-            patch_id=args.patch_id,
-            proof_proposal_id=args.proof_proposal_id,
-            expected_board_revision_sha256=args.revision,
-            expected_plan_revision_sha256=args.plan_revision,
-            decision=args.decision,
-            reason=args.reason,
-        )
-        with sqlite_ledger_transaction(
-            config.ledger_path, create=False, immediate=True
-        ) as ledger_repository:
-            receipt = commit_review_patch(
-                decision,
-                reviewed_plan,
-                ledger_repository,
-                LocalArchiveStore(config.archive_path),
-                validate_event_proposal_acceptance(
-                    config.ledger_path, config.archive_path, ledger_repository
-                ),
-            )
-        print(receipt.model_dump_json(indent=2))
-        return 0
+    if args.command == "review" and args.review_command in {"board", "plan", "edit-plan", "commit"}:
+        return _review_patch_command(args)
 
     if args.command == "review" and args.review_command == "list":
         config = load_config(
@@ -1651,6 +1537,17 @@ def build_parser() -> argparse.ArgumentParser:
     board_parser.add_argument("--run", dest="ingestion_run_id", required=True)
     board_parser.add_argument("--ledger-path", type=Path, default=None)
     board_parser.add_argument("--archive-path", type=Path, default=None)
+    board_view = board_parser.add_mutually_exclusive_group()
+    board_view.add_argument(
+        "--list", dest="list_patches", action="store_true", help="Compact review patch queue."
+    )
+    board_view.add_argument("--patch", dest="patch_id", help="Show one exact graph patch.")
+    board_view.add_argument(
+        "--next",
+        dest="next_patch",
+        action="store_true",
+        help="Show next patch for explicit review; never decide it.",
+    )
     plan_parser = review_subparsers.add_parser(
         "plan", help="Prepare one explicit source-root approval without changing the Ledger."
     )
@@ -1685,7 +1582,7 @@ def build_parser() -> argparse.ArgumentParser:
     commit_parser.add_argument("--archive-path", type=Path, default=None)
     list_parser = review_subparsers.add_parser(
         "list",
-        help="List ProposedChange records awaiting review.",
+        help="Legacy raw proposal queue; use review board --list for graph patches.",
     )
     list_parser.add_argument("--review-status", default=ReviewStatus.PENDING.value)
     list_parser.add_argument("--record-type", default=None)
@@ -1705,7 +1602,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     next_parser = review_subparsers.add_parser(
         "next",
-        help="Show the next ProposedChange review packet.",
+        help="Legacy raw proposal packet; use review board --next for graph patches.",
     )
     next_parser.add_argument("--record-type", default=None)
     next_parser.add_argument("--source-id", default=None)
@@ -1719,7 +1616,7 @@ def build_parser() -> argparse.ArgumentParser:
     next_parser.add_argument("--ledger-path", type=Path, default=None)
     run_next_review_parser = review_subparsers.add_parser(
         "run-next",
-        help="Apply one explicit decision to the next ProposedChange.",
+        help="Legacy queue decision; graph patches require an exact displayed plan.",
     )
     run_next_review_parser.add_argument(
         "--decision",
@@ -1743,7 +1640,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_next_review_parser.add_argument("--ledger-path", type=Path, default=None)
     drain_review_parser = review_subparsers.add_parser(
         "drain",
-        help="Apply one explicit decision repeatedly to the Review Queue.",
+        help="Legacy bulk queue decision; graph patches require exact displayed plans.",
     )
     drain_review_parser.add_argument(
         "--decision",
@@ -1768,7 +1665,7 @@ def build_parser() -> argparse.ArgumentParser:
     drain_review_parser.add_argument("--ledger-path", type=Path, default=None)
     show_parser = review_subparsers.add_parser(
         "show",
-        help="Show one ProposedChange review packet.",
+        help="Legacy exact-ID raw proposal packet; use review board --patch for graph review.",
     )
     show_parser.add_argument("--proposed-change-id", required=True)
     show_parser.add_argument(
@@ -1801,7 +1698,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--ledger-path", type=Path, default=None)
     approve_parser = review_subparsers.add_parser(
         "approve",
-        help="Approve one pending ProposedChange.",
+        help="Legacy exact-ID approval for manual review; prefer a reviewed graph patch.",
     )
     approve_parser.add_argument("--proposed-change-id", required=True)
     approve_parser.add_argument("--reviewer", required=True)
@@ -1809,7 +1706,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser.add_argument("--ledger-path", type=Path, default=None)
     reject_parser = review_subparsers.add_parser(
         "reject",
-        help="Reject one pending ProposedChange.",
+        help="Legacy exact-ID rejection for manual review; prefer a reviewed graph patch.",
     )
     reject_parser.add_argument("--proposed-change-id", required=True)
     reject_parser.add_argument("--reviewer", required=True)
@@ -1817,7 +1714,7 @@ def build_parser() -> argparse.ArgumentParser:
     reject_parser.add_argument("--ledger-path", type=Path, default=None)
     edit_parser = review_subparsers.add_parser(
         "edit",
-        help="Approve one pending ProposedChange with corrected accepted record JSON.",
+        help="Legacy exact-ID edit for manual review; prefer review edit-plan and commit.",
     )
     edit_parser.add_argument("--proposed-change-id", required=True)
     edit_parser.add_argument("--reviewer", required=True)
@@ -3712,6 +3609,84 @@ def show_next_reviewed_proposed_change(
             ledger_path_override=ledger_path_override,
         )
     )
+    return 0
+
+
+def _review_patch_command(args: argparse.Namespace) -> int:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommitCommandInput,
+        ReviewPatchEditCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
+    from kotekomi_application.graph_patch_review_edits import ReviewPatchEditInput
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan, ReviewPatchPlanInput
+    from pydantic import BaseModel
+
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    config = load_config(
+        config_path=args.config,
+        ledger_path_override=args.ledger_path,
+        archive_path_override=args.archive_path,
+    )
+    service = create_review_patch_command_service(config)
+    result: BaseModel
+    if args.review_command == "board":
+        request = ReviewPatchRunInput(ingestion_run_id=args.ingestion_run_id)
+        if args.list_patches:
+            result = service.list(request)
+        elif args.patch_id:
+            result = service.show(
+                ReviewPatchShowInput(ingestion_run_id=args.ingestion_run_id, patch_id=args.patch_id)
+            )
+        elif args.next_patch:
+            result = service.next(request)
+        else:
+            result = service.board(request)
+    elif args.review_command == "plan":
+        result = service.plan(
+            ReviewPatchPlanInput(
+                ingestion_run_id=args.ingestion_run_id,
+                patch_id=args.patch_id,
+                proof_proposal_id=args.proof_proposal_id,
+                expected_revision_sha256=args.revision,
+                reviewer=args.reviewer,
+                reviewed_at=datetime.fromisoformat(args.reviewed_at),
+                canonical_predicate=args.canonical_predicate,
+            )
+        )
+    elif args.review_command == "edit-plan":
+        result = service.edit(
+            ReviewPatchEditCommandInput(
+                original_plan=ReviewPatchPlan.model_validate_json(
+                    args.plan.read_text(encoding="utf-8")
+                ),
+                edit=ReviewPatchEditInput.model_validate_json(
+                    args.edit.read_text(encoding="utf-8")
+                ),
+            )
+        )
+    elif args.review_command == "commit":
+        result = service.commit(
+            ReviewPatchCommitCommandInput(
+                displayed_plan=ReviewPatchPlan.model_validate_json(
+                    args.plan.read_text(encoding="utf-8")
+                ),
+                decision=ReviewPatchCommitInput(
+                    patch_id=args.patch_id,
+                    proof_proposal_id=args.proof_proposal_id,
+                    expected_board_revision_sha256=args.revision,
+                    expected_plan_revision_sha256=args.plan_revision,
+                    decision=args.decision,
+                    reason=args.reason,
+                ),
+            )
+        )
+    else:
+        raise ValueError("Unknown review patch command.")
+    print(result.model_dump_json(indent=2))
     return 0
 
 

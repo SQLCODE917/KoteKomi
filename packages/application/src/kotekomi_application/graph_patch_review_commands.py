@@ -1,0 +1,312 @@
+"""Transport-independent source-root review commands and exact display DTOs."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import Literal
+
+from kotekomi_domain.models import JsonValue
+from pydantic import BaseModel, ConfigDict
+
+from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.graph_patch_review import (
+    ReviewPatch,
+    ReviewPatchBoard,
+    ReviewPatchMember,
+    ReviewPatchProof,
+    build_review_patch_board,
+)
+from kotekomi_application.graph_patch_review_commit import (
+    ReviewPatchCommitInput,
+    ReviewPatchCommitLedger,
+    ReviewPatchDecisionReceipt,
+    commit_review_patch,
+)
+from kotekomi_application.graph_patch_review_edits import (
+    ReviewPatchEditChoices,
+    ReviewPatchEditInput,
+    review_patch_edit_choices,
+)
+from kotekomi_application.graph_patch_review_plan import (
+    ReviewPatchPlan,
+    ReviewPatchPlanInput,
+    plan_review_patch,
+    preview_review_patch_edit,
+    review_proof_preflight_blockers,
+)
+from kotekomi_application.proposed_change_review import ProposalAcceptanceValidator
+
+
+class ReviewPatchRunInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+
+
+class ReviewPatchShowInput(ReviewPatchRunInput):
+    patch_id: str
+
+
+class ReviewPatchEditCommandInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    original_plan: ReviewPatchPlan
+    edit: ReviewPatchEditInput
+
+
+class ReviewPatchCommitCommandInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    displayed_plan: ReviewPatchPlan
+    decision: ReviewPatchCommitInput
+
+
+class ReviewPatchProofChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    proof_proposal_id: str
+    status: Literal["ready", "held", "history"]
+    preflight_eligible: bool
+    blocked_reasons: tuple[str, ...]
+    edit_choices: ReviewPatchEditChoices | None
+
+
+class ReviewPatchQueueItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    patch_id: str
+    source_kind: str
+    status: Literal["ready", "held", "history"]
+    source_preview: str
+    relation_label: str
+    proof_count: int
+    preflight_proof_ids: tuple[str, ...]
+
+
+class ReviewPatchQueue(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+    revision_sha256: str
+    current_head_sha256: str | None
+    current_head_status: str
+    member_counts: dict[str, int]
+    patch_counts: dict[str, int]
+    items: tuple[ReviewPatchQueueItem, ...]
+
+
+class ReviewPatchView(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+    revision_sha256: str
+    pinned_base_sha256: str
+    current_head_sha256: str | None
+    current_head_status: str
+    patch: ReviewPatch
+    members: tuple[ReviewPatchMember, ...]
+    accepted_context: tuple[dict[str, JsonValue], ...]
+    proof_choices: tuple[ReviewPatchProofChoice, ...]
+
+
+class ReviewPatchNext(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    ingestion_run_id: str
+    revision_sha256: str
+    selection: ReviewPatchView | None
+
+
+class ReviewPatchCommandFailure(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    code: Literal["not_found", "review_conflict", "storage_unavailable"]
+    message: str
+
+
+class ReviewPatchCommandError(ValueError):
+    """Expected command failure; transports can render it without parsing messages."""
+
+    def __init__(
+        self, code: Literal["not_found", "review_conflict", "storage_unavailable"], message: str
+    ) -> None:
+        super().__init__(message)
+        self.failure = ReviewPatchCommandFailure(code=code, message=message)
+
+
+def _preflight_eligible(
+    board: ReviewPatchBoard, proof: ReviewPatchProof, members: dict[str, ReviewPatchMember]
+) -> bool:
+    return board.current_head_sha256 is not None and not review_proof_preflight_blockers(
+        proof,
+        members[proof.proposal_id],
+        tuple(members[pid] for pid in proof.dependency_proposal_ids),
+    )
+
+
+def _proof_choices(
+    board: ReviewPatchBoard, patch: ReviewPatch, members: dict[str, ReviewPatchMember]
+) -> tuple[ReviewPatchProofChoice, ...]:
+    choices: list[ReviewPatchProofChoice] = []
+    for proof in patch.proofs:
+        root = members[proof.proposal_id]
+        dependencies = tuple(members[pid] for pid in proof.dependency_proposal_ids)
+        eligible = _preflight_eligible(board, proof, members)
+        choices.append(
+            ReviewPatchProofChoice(
+                proof_proposal_id=proof.proposal_id,
+                status=proof.status,
+                preflight_eligible=eligible,
+                blocked_reasons=proof.blocked_reasons,
+                edit_choices=review_patch_edit_choices(proof, root, dependencies)
+                if eligible
+                else None,
+            )
+        )
+    return tuple(choices)
+
+
+def _show(
+    board: ReviewPatchBoard, patch: ReviewPatch, members: dict[str, ReviewPatchMember]
+) -> ReviewPatchView:
+    wanted = {*patch.root_proposal_ids, *patch.dependency_proposal_ids}
+    return ReviewPatchView(
+        ingestion_run_id=board.ingestion_run_id,
+        revision_sha256=board.revision_sha256,
+        pinned_base_sha256=board.pinned_base_sha256,
+        current_head_sha256=board.current_head_sha256,
+        current_head_status=board.current_head_status,
+        patch=patch,
+        members=tuple(member for member in board.members if member.proposal_id in wanted),
+        accepted_context=tuple(
+            record
+            for record in board.accepted_context
+            if record.get("id") in patch.accepted_context_record_ids
+        ),
+        proof_choices=_proof_choices(board, patch, members),
+    )
+
+
+def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
+    members = {member.proposal_id: member for member in board.members}
+    items: list[ReviewPatchQueueItem] = []
+    for patch in board.patches:
+        root = members[patch.root_proposal_ids[0]].proposed_body.get("record")
+        relation = root.get("relation_label") if isinstance(root, dict) else None
+        items.append(
+            ReviewPatchQueueItem(
+                patch_id=patch.id,
+                source_kind=patch.source_kind,
+                status=patch.status,
+                source_preview=patch.source_contexts[0].exact_text[:120]
+                if patch.source_contexts
+                else "",
+                relation_label=relation if isinstance(relation, str) else "",
+                proof_count=len(patch.proofs),
+                preflight_proof_ids=tuple(
+                    proof.proposal_id
+                    for proof in patch.proofs
+                    if _preflight_eligible(board, proof, members)
+                ),
+            )
+        )
+    return ReviewPatchQueue(
+        ingestion_run_id=board.ingestion_run_id,
+        revision_sha256=board.revision_sha256,
+        current_head_sha256=board.current_head_sha256,
+        current_head_status=board.current_head_status,
+        member_counts=dict(Counter(member.disposition for member in board.members)),
+        patch_counts=dict(Counter(patch.status for patch in board.patches)),
+        items=tuple(items),
+    )
+
+
+@dataclass(frozen=True)
+class ReviewPatchCommandSession:
+    ledger: ReviewPatchCommitLedger
+    validate_acceptance: ProposalAcceptanceValidator
+
+
+type ReviewPatchSessionFactory = Callable[[bool], AbstractContextManager[ReviewPatchCommandSession]]
+
+
+class ReviewPatchCommandService:
+    """One typed command surface; the injected session owns the actual transaction."""
+
+    def __init__(self, session: ReviewPatchSessionFactory, archive: CommittedGraphArchive) -> None:
+        self._session = session
+        self._archive = archive
+
+    def _run[T](self, write: bool, operation: Callable[[ReviewPatchCommandSession], T]) -> T:
+        try:
+            with self._session(write) as session:
+                return operation(session)
+        except ReviewPatchCommandError:
+            raise
+        except ValueError as error:
+            raise ReviewPatchCommandError("review_conflict", str(error)) from error
+        except OSError as error:
+            raise ReviewPatchCommandError("storage_unavailable", str(error)) from error
+
+    def board(self, request: ReviewPatchRunInput) -> ReviewPatchBoard:
+        return self._run(
+            False,
+            lambda session: build_review_patch_board(
+                request.ingestion_run_id, session.ledger, self._archive
+            ),
+        )
+
+    def list(self, request: ReviewPatchRunInput) -> ReviewPatchQueue:
+        return _queue(self.board(request))
+
+    def show(self, request: ReviewPatchShowInput) -> ReviewPatchView:
+        board = self.board(request)
+        patch = next((patch for patch in board.patches if patch.id == request.patch_id), None)
+        if patch is None:
+            raise ReviewPatchCommandError("not_found", "Review patch not found in this ingestion.")
+        return _show(board, patch, {member.proposal_id: member for member in board.members})
+
+    def next(self, request: ReviewPatchRunInput) -> ReviewPatchNext:
+        board = self.board(request)
+        members = {member.proposal_id: member for member in board.members}
+        # A pending held variant with approved dependency needs explicit plan
+        # reuse verification. It is a preflight candidate, never an auto decision.
+        selected = next(
+            (
+                patch
+                for patch in board.patches
+                if any(_preflight_eligible(board, proof, members) for proof in patch.proofs)
+            ),
+            None,
+        )
+        return ReviewPatchNext(
+            ingestion_run_id=board.ingestion_run_id,
+            revision_sha256=board.revision_sha256,
+            selection=_show(board, selected, members) if selected else None,
+        )
+
+    def plan(self, request: ReviewPatchPlanInput) -> ReviewPatchPlan:
+        return self._run(
+            False,
+            lambda session: plan_review_patch(
+                request, session.ledger, self._archive, session.validate_acceptance
+            ),
+        )
+
+    def edit(self, request: ReviewPatchEditCommandInput) -> ReviewPatchPlan:
+        return self._run(
+            False,
+            lambda session: preview_review_patch_edit(
+                request.original_plan,
+                request.edit,
+                session.ledger,
+                self._archive,
+                session.validate_acceptance,
+            ),
+        )
+
+    def commit(self, request: ReviewPatchCommitCommandInput) -> ReviewPatchDecisionReceipt:
+        return self._run(
+            True,
+            lambda session: commit_review_patch(
+                request.decision,
+                request.displayed_plan,
+                session.ledger,
+                self._archive,
+                session.validate_acceptance,
+            ),
+        )
