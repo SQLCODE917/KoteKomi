@@ -264,7 +264,9 @@ def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Co
 def worker_with_slow_docling_cleanup(
     request: IngestionProcessRequest, connection: Connection
 ) -> None:
-    from kotekomi_adapters.docling_pdf_parser import _DOCLING_WORKER_CLIENTS
+    from kotekomi_adapters.docling_pdf_parser import (
+        _DOCLING_WORKER_CLIENTS,  # pyright: ignore[reportPrivateUsage]
+    )
     from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     # Exercise the actual registered process client, without loading Docling or a model.
@@ -301,7 +303,7 @@ def worker_with_failed_docling_cleanup(
     def fail_cleanup() -> None:
         raise OSError("controlled close failure")
 
-    ingestion_worker.close_docling_workers = fail_cleanup
+    setattr(ingestion_worker, "close_docling_workers", fail_cleanup)
     ingestion_worker.run_ingestion_worker(request, connection)
 
 
