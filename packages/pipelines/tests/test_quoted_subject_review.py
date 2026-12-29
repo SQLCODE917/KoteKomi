@@ -34,6 +34,7 @@ from kotekomi_application import (
     read_briefing_citation_registry,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.graph_patch_review import ReviewPatch, ReviewPatchBoard
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.proposed_change_review import (
     approve_proposed_change,
@@ -169,6 +170,229 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
+def _assert_atomic_quote_patch_review(
+    tmp_path: Path,
+    config: Path,
+    archive: LocalArchiveStore,
+    board: ReviewPatchBoard,
+    report_patch: ReviewPatch,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from shutil import copyfile
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+        commit_review_patch,
+    )
+    from kotekomi_application.graph_patch_review_plan import (
+        ReviewPatchPlan,
+        ReviewPatchPlanInput,
+        plan_review_patch,
+    )
+    from kotekomi_pipelines.event_review_workflow import (
+        validate_event_proposal_acceptance,
+    )
+
+    original_db = tmp_path / "state/kotekomi.db"
+    copy_db = tmp_path / "patch-commit.db"
+    rejected_db = tmp_path / "patch-reject.db"
+    stale_db = tmp_path / "patch-stale.db"
+    copyfile(original_db, copy_db)
+    copyfile(original_db, rejected_db)
+    copyfile(original_db, stale_db)
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=board.ingestion_run_id,
+        patch_id=report_patch.id,
+        proof_proposal_id=report_patch.proofs[0].proposal_id,
+        expected_revision_sha256=board.revision_sha256,
+        reviewer="fixture-patch",
+        reviewed_at=NOW,
+        canonical_predicate="wrote",
+    )
+    with sqlite_ledger_transaction(copy_db, create=False) as copied:
+        preview = plan_review_patch(
+            request,
+            copied,
+            archive,
+            validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied),
+        )
+        assert {operation.record_type for operation in preview.operations} == {
+            "Actor",
+            "Event",
+            "Assertion",
+        }
+        alternative_request = request.model_copy(update={"reviewer": "different reviewer"})
+        alternative_preview = plan_review_patch(
+            alternative_request,
+            copied,
+            archive,
+            validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied),
+        )
+        assert alternative_preview.revision_sha256 != preview.revision_sha256
+        prior_proposals = copied.list_proposed_changes()
+        prior_activities = copied.list_provenance_activities()
+        prior_links = copied.list_assertion_evidence_links()
+    decision = ReviewPatchCommitInput(
+        patch_id=request.patch_id,
+        proof_proposal_id=request.proof_proposal_id,
+        expected_board_revision_sha256=request.expected_revision_sha256,
+        expected_plan_revision_sha256=preview.revision_sha256,
+        decision="approve",
+        reason="source reviewed",
+    )
+
+    def execute(
+        db: Path, selected: ReviewPatchCommitInput, shown: ReviewPatchPlan = preview
+    ) -> ReviewPatchDecisionReceipt:
+        with sqlite_ledger_transaction(db, create=False, immediate=True) as copied:
+            return commit_review_patch(
+                selected,
+                shown,
+                copied,
+                archive,
+                validate_event_proposal_acceptance(db, tmp_path / "state/archive", copied),
+            )
+
+    previous_accept = SQLiteLedgerRepository.commit_reviewed_assertion_acceptance
+
+    def fail_last(copied: SQLiteLedgerRepository, **kwargs: Any) -> None:
+        assert copied.list_actors() and copied.list_events()
+        previous_accept(copied, **kwargs)
+        raise RuntimeError("fault after final Assertion write")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(SQLiteLedgerRepository, "commit_reviewed_assertion_acceptance", fail_last)
+        with pytest.raises(RuntimeError, match="fault after final"):
+            execute(copy_db, decision)
+    with sqlite_ledger_transaction(copy_db, create=False) as copied:
+        assert copied.list_proposed_changes() == prior_proposals
+        assert copied.list_provenance_activities() == prior_activities
+        assert copied.list_assertion_evidence_links() == prior_links
+        assert (
+            not copied.list_actors() and not copied.list_events() and not copied.list_assertions()
+        )
+        assert not copied.list_review_patch_decision_receipts()
+    previous_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_receipt(copied: SQLiteLedgerRepository, value: ReviewPatchDecisionReceipt) -> None:
+        previous_receipt(copied, value)
+        assert copied.list_review_patch_decision_receipts() == (value,)
+        raise RuntimeError("fault after receipt write")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_receipt)
+        with pytest.raises(RuntimeError, match="fault after receipt"):
+            execute(copy_db, decision)
+    with sqlite_ledger_transaction(copy_db, create=False) as copied:
+        assert copied.list_proposed_changes() == prior_proposals
+        assert copied.list_provenance_activities() == prior_activities
+        assert copied.list_assertion_evidence_links() == prior_links
+        assert (
+            not copied.list_actors() and not copied.list_events() and not copied.list_assertions()
+        )
+        assert not copied.list_review_patch_decision_receipts()
+
+    # A real independent prior approval changes the board. The
+    # old patch revision cannot apply even if the prerequisite is now accepted.
+    dep = next(op for op in preview.operations if op.record_type == "Actor")
+    with sqlite_ledger_transaction(stale_db, create=False, immediate=True) as copied:
+        approve_proposed_change(
+            ReviewProposedChangeInput(dep.proposal_id, "earlier reviewer", NOW), copied
+        )
+        before_stale = copied.list_proposed_changes()
+        before_stale_provenance = copied.list_provenance_activities()
+    with pytest.raises(ValueError, match="revision is stale"):
+        execute(stale_db, decision)
+    with sqlite_ledger_transaction(stale_db, create=False) as copied:
+        assert copied.list_proposed_changes() == before_stale
+        assert copied.list_provenance_activities() == before_stale_provenance
+        assert (
+            len(copied.list_actors()) == 1
+            and not copied.list_events()
+            and not copied.list_assertions()
+        )
+        assert not copied.list_review_patch_decision_receipts()
+
+    # Two separately opened SQLite writer transactions receive
+    # precisely the same receipt, never duplicate the decision.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_commit = pool.submit(execute, copy_db, decision)
+        second_commit = pool.submit(execute, copy_db, decision)
+        receipt = first_commit.result()
+        assert second_commit.result() == receipt
+    assert execute(copy_db, decision) == receipt
+    plan_path = tmp_path / "reviewed-plan.json"
+    plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
+
+    def cli_decision(db: Path, selected: ReviewPatchCommitInput) -> ReviewPatchDecisionReceipt:
+        argv = [
+            "--config",
+            str(config),
+            "review",
+            "commit",
+            "--plan",
+            str(plan_path),
+            "--patch",
+            selected.patch_id,
+            "--proof",
+            selected.proof_proposal_id,
+            "--revision",
+            selected.expected_board_revision_sha256,
+            "--plan-revision",
+            selected.expected_plan_revision_sha256,
+            "--decision",
+            selected.decision,
+            "--ledger-path",
+            str(db),
+            "--archive-path",
+            str(tmp_path / "state/archive"),
+        ]
+        if selected.reason is not None:
+            argv.extend(("--reason", selected.reason))
+        assert cli.main(argv) == 0
+        return ReviewPatchDecisionReceipt.model_validate_json(capsys.readouterr().out)
+
+    assert cli_decision(copy_db, decision) == receipt
+    with pytest.raises(ValueError, match="conflict"):
+        execute(copy_db, decision.model_copy(update={"reason": "different reason"}))
+    with pytest.raises(ValueError, match="conflict"):
+        execute(
+            copy_db,
+            decision.model_copy(
+                update={"expected_plan_revision_sha256": alternative_preview.revision_sha256}
+            ),
+            alternative_preview,
+        )
+    with sqlite_ledger_transaction(copy_db, create=False) as copied:
+        assert (
+            len(copied.list_actors())
+            == len(copied.list_events())
+            == len(copied.list_assertions())
+            == 1
+        )
+        assert len(copied.list_assertion_evidence_links()) - len(prior_links) == 2
+        assert copied.list_review_patch_decision_receipts() == (receipt,)
+    reject = decision.model_copy(update={"decision": "reject", "reason": "not accepted"})
+    rejected = cli_decision(rejected_db, reject)
+    assert execute(rejected_db, reject) == rejected
+    with sqlite_ledger_transaction(rejected_db, create=False) as copied:
+        assert (
+            not copied.list_actors() and not copied.list_events() and not copied.list_assertions()
+        )
+        assert copied.list_assertion_evidence_links() == prior_links
+        changed = [
+            after.id
+            for before, after in zip(prior_proposals, copied.list_proposed_changes(), strict=True)
+            if after != before
+        ]
+        assert changed == [request.proof_proposal_id]
+        assert copied.list_review_patch_decision_receipts() == (rejected,)
+
+
 @pytest.mark.parametrize(
     "case",
     (
@@ -185,7 +409,10 @@ class QuotationPdfParser(FixturePdfParser):
     ),
 )
 def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from kotekomi_application import ModelTaskRequest, ModelTaskResponse
     from kotekomi_application.context_planning import (
@@ -680,6 +907,10 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             (report_patch,) = report_patches
             assert len(report_patch.root_proposal_ids) == 1
             assert len(report_patch.dependency_proposal_ids) >= 2
+            if case == "native":
+                _assert_atomic_quote_patch_review(
+                    tmp_path, config, archive, board, report_patch, monkeypatch, capsys
+                )
             from kotekomi_application.graph_patch_review import (
                 _project_board,  # pyright: ignore[reportPrivateUsage]
             )

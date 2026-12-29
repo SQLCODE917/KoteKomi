@@ -612,6 +612,14 @@ def approve_proposed_change(
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
     prepared = prepare_proposed_change_approval(review_input, ledger_repository)
+    return apply_prepared_proposed_change_approval(prepared, ledger_repository)
+
+
+def apply_prepared_proposed_change_approval(
+    prepared: PreparedProposedChangeApproval,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> ReviewProposedChangeResult:
+    """Apply once in the owning transaction after exact approval preparation."""
     accepted_record = prepared.accepted_record
     evidence_links = prepared.evidence_links
     provenance_activity = prepared.provenance_activity

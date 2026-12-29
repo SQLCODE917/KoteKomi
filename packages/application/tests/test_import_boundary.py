@@ -402,9 +402,38 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         and node.func.id == "plan_review_patch"
         for node in ast.walk(review_plan_branches[0])
     ), "Follow review plan dispatch to the one source-bound preparation owner."
-    calls("plan_review_patch", "build_review_patch_board")
-    calls("plan_review_patch", "prepare_proposed_change_approval")
+    calls("plan_review_patch", "prepare_review_patch")
+    calls("prepare_review_patch", "build_review_patch_board")
+    calls("prepare_review_patch", "prepare_proposed_change_approval")
     calls("approve_proposed_change", "prepare_proposed_change_approval")
+    calls("approve_proposed_change", "apply_prepared_proposed_change_approval")
+    commit_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'commit'"
+    ]
+    assert len(commit_branches) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "commit_review_patch"
+        for node in ast.walk(commit_branches[0])
+    ), "Follow exact review commit to its one transaction-owned decision path."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "sqlite_ledger_transaction"
+        and any(
+            keyword.arg == "immediate" and ast.unparse(keyword.value) == "True"
+            for keyword in node.keywords
+        )
+        for node in ast.walk(commit_branches[0])
+    ), "Review commit must acquire the owning writer transaction before re-preparation."
+    calls("commit_review_patch", "prepare_review_patch")
+    calls("commit_review_patch", "apply_prepared_proposed_change_approval")
+    calls("commit_review_patch", "reject_proposed_change")
+    calls("commit_review_patch", "save_review_patch_decision_receipt")
     calls("prepare_proposed_change_approval", "_validate_accepted_record_references")
     calls("prepare_proposed_change_approval", "_prepared_assertion_evidence_links")
     calls("build_review_patch_board", "load_committed_paragraph_receipt_bindings")

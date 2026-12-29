@@ -21,6 +21,7 @@ from kotekomi_application import (
     ProcessingTaskDisposition,
 )
 from kotekomi_application.accepted_graph_base import AcceptedGraphBase, build_accepted_graph_base
+from kotekomi_application.graph_patch_review_commit import ReviewPatchDecisionReceipt
 from kotekomi_application.grounded_candidates import GroundedCandidateBatchCommit
 from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
@@ -143,6 +144,7 @@ IMMUTABLE_TABLES = frozenset(
         "pdf_page_extraction_statuses",
         "pdf_transformation_artifacts",
         "provenance_activities",
+        "review_patch_decision_receipts",
         "evidence_targets",
         "evidence_validation_attempts",
         "processing_task_fingerprints",
@@ -396,6 +398,9 @@ RELATIONSHIP_SPEC = RecordSpec("relationships", Relationship)
 OUTCOME_SPEC = RecordSpec("outcomes", Outcome)
 ARGUMENT_EDGE_SPEC = RecordSpec("argument_edges", ArgumentEdge)
 PROVENANCE_ACTIVITY_SPEC = RecordSpec("provenance_activities", ProvenanceActivity)
+REVIEW_PATCH_DECISION_SPEC = RecordSpec(
+    "review_patch_decision_receipts", ReviewPatchDecisionReceipt
+)
 PROPOSED_CHANGE_SPEC = RecordSpec("proposed_changes", ProposedChange)
 BRIEFING_SPEC = RecordSpec("briefings", Briefing)
 
@@ -473,6 +478,7 @@ REQUIRED_LEDGER_TABLES = (
     "outcomes",
     "argument_edges",
     "provenance_activities",
+    "review_patch_decision_receipts",
     "proposed_changes",
     "raw_blobs",
     "source_captures",
@@ -564,11 +570,11 @@ class SQLiteLedgerInitializer:
 
 @contextmanager
 def sqlite_ledger_transaction(
-    ledger_path: Path, *, create: bool = True
+    ledger_path: Path, *, create: bool = True, immediate: bool = False
 ) -> Generator[SQLiteLedgerRepository]:
     connection = _connect(ledger_path, create=create)
     try:
-        connection.execute("BEGIN")
+        connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield SQLiteLedgerRepository(connection)
         connection.commit()
     except Exception:
@@ -2490,6 +2496,24 @@ class SQLiteLedgerRepository:
         self, record_ids: tuple[str, ...]
     ) -> tuple[ProvenanceActivity, ...]:
         return self._get_by_ids(PROVENANCE_ACTIVITY_SPEC, record_ids)
+
+    def get_review_patch_decision_receipt(
+        self, record_id: str
+    ) -> ReviewPatchDecisionReceipt | None:
+        try:
+            return self._get(REVIEW_PATCH_DECISION_SPEC, record_id)
+        except sqlite3.OperationalError as error:
+            if "no such table: review_patch_decision_receipts" in str(error):
+                raise ValueError(
+                    "Review commit requires Ledger migration 016; run ledger init."
+                ) from error
+            raise
+
+    def save_review_patch_decision_receipt(self, receipt: ReviewPatchDecisionReceipt) -> None:
+        self._save(REVIEW_PATCH_DECISION_SPEC, receipt)
+
+    def list_review_patch_decision_receipts(self) -> tuple[ReviewPatchDecisionReceipt, ...]:
+        return self._list(REVIEW_PATCH_DECISION_SPEC)
 
     def save_proposed_change(self, record: ProposedChange) -> None:
         self._save(PROPOSED_CHANGE_SPEC, record)

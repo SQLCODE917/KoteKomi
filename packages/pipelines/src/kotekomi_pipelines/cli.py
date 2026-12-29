@@ -770,6 +770,44 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
         print(plan.model_dump_json(indent=2))
         return 0
 
+    if args.command == "review" and args.review_command == "commit":
+        from kotekomi_application.graph_patch_review_commit import (
+            ReviewPatchCommitInput,
+            commit_review_patch,
+        )
+        from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan
+
+        config = load_config(
+            config_path=args.config,
+            ledger_path_override=args.ledger_path,
+            archive_path_override=args.archive_path,
+        )
+        if not config.ledger_path.is_file():
+            raise ValueError("A review commit requires an existing Ledger.")
+        reviewed_plan = ReviewPatchPlan.model_validate_json(args.plan.read_text(encoding="utf-8"))
+        decision = ReviewPatchCommitInput(
+            patch_id=args.patch_id,
+            proof_proposal_id=args.proof_proposal_id,
+            expected_board_revision_sha256=args.revision,
+            expected_plan_revision_sha256=args.plan_revision,
+            decision=args.decision,
+            reason=args.reason,
+        )
+        with sqlite_ledger_transaction(
+            config.ledger_path, create=False, immediate=True
+        ) as ledger_repository:
+            receipt = commit_review_patch(
+                decision,
+                reviewed_plan,
+                ledger_repository,
+                LocalArchiveStore(config.archive_path),
+                validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
+            )
+        print(receipt.model_dump_json(indent=2))
+        return 0
+
     if args.command == "review" and args.review_command == "list":
         config = load_config(
             config_path=args.config,
@@ -1596,6 +1634,18 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--canonical-predicate", required=True)
     plan_parser.add_argument("--ledger-path", type=Path, default=None)
     plan_parser.add_argument("--archive-path", type=Path, default=None)
+    commit_parser = review_subparsers.add_parser(
+        "commit", help="Commit one exact reviewed patch; reject affects only the selected proof."
+    )
+    commit_parser.add_argument("--plan", type=Path, required=True)
+    commit_parser.add_argument("--patch", dest="patch_id", required=True)
+    commit_parser.add_argument("--proof", dest="proof_proposal_id", required=True)
+    commit_parser.add_argument("--revision", required=True)
+    commit_parser.add_argument("--plan-revision", required=True)
+    commit_parser.add_argument("--decision", choices=("approve", "reject"), required=True)
+    commit_parser.add_argument("--reason", default=None)
+    commit_parser.add_argument("--ledger-path", type=Path, default=None)
+    commit_parser.add_argument("--archive-path", type=Path, default=None)
     list_parser = review_subparsers.add_parser(
         "list",
         help="List ProposedChange records awaiting review.",

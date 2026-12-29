@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 
@@ -310,12 +311,27 @@ def _reuse_approved_dependency(
     return matching[0]
 
 
+@dataclass(frozen=True)
+class PreparedReviewPatch:
+    plan: ReviewPatchPlan
+    approvals: tuple[PreparedProposedChangeApproval, ...]
+
+
 def plan_review_patch(
     request: ReviewPatchPlanInput,
     ledger: ReviewPatchPlanLedger,
     archive: CommittedGraphArchive,
     validate_acceptance: ProposalAcceptanceValidator,
 ) -> ReviewPatchPlan:
+    return prepare_review_patch(request, ledger, archive, validate_acceptance).plan
+
+
+def prepare_review_patch(
+    request: ReviewPatchPlanInput,
+    ledger: ReviewPatchPlanLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ProposalAcceptanceValidator,
+) -> PreparedReviewPatch:
     """Reopen the current board, select one exact proof, and prepare a dry run."""
     if not request.reviewer.strip() or not request.canonical_predicate.strip():
         raise ValueError("Review plan requires reviewer and canonical predicate.")
@@ -357,6 +373,7 @@ def plan_review_patch(
             raise ValueError("Selected accepted context changed from its pinned version.")
 
     operations: list[ReviewPlanOperation] = []
+    approvals: list[PreparedProposedChangeApproval] = []
     for member in _ordered_members(root, dependencies):
         current = cast(
             ProposedChange | None, overlay.read("get_proposed_change", member.proposal_id)
@@ -412,6 +429,7 @@ def plan_review_patch(
                 if overlay.read("get_assertion_evidence_link", link.id) is not None:
                     raise ValueError("Prepared assertion evidence link already exists.")
             overlay.stage(prepared, member.record_type)
+            approvals.append(prepared)
             operation = ReviewPlanOperation(
                 proposal_id=member.proposal_id,
                 action="approve",
@@ -433,7 +451,7 @@ def plan_review_patch(
         else:
             raise ValueError("Selected prerequisite is not safely actionable.")
         operations.append(operation)
-    return ReviewPatchPlan(
+    plan = ReviewPatchPlan(
         request=request,
         pinned_base_sha256=board.pinned_base_sha256,
         current_head_sha256=board.current_head_sha256,
@@ -443,3 +461,4 @@ def plan_review_patch(
         operations=tuple(operations),
         read_preconditions=tuple(overlay.reads[key] for key in sorted(overlay.reads)),
     )
+    return PreparedReviewPatch(plan, tuple(approvals))
