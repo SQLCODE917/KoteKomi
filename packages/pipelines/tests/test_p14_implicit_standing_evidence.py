@@ -461,6 +461,25 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         )
         from kotekomi_application.hybrid_standing_facts import qualified_standing_fact_members
 
+        qualified = qualified_standing_fact_members(plan)
+        for member in qualified:
+            for substitute in (None, "cpr_" + "f" * 24):
+                body = json.loads(json.dumps(member.assertion.proposed_json))
+                if substitute is None:
+                    body["hybrid_lineage"].pop("standing_fact_complete_proposition_id")
+                else:
+                    body["hybrid_lineage"]["standing_fact_complete_proposition_id"] = substitute
+                altered = member.assertion.model_copy(update={"proposed_json": body})
+                bad_plan = plan.model_copy(
+                    update={
+                        "proposed_changes": tuple(
+                            altered if item.id == member.assertion.id else item
+                            for item in plan.proposed_changes
+                        )
+                    }
+                )
+                with pytest.raises(ValueError, match="Standing Fact member differs"):
+                    qualified_standing_fact_members(bad_plan)
         (delta,) = graph.deltas
         identity_without_object = delta.identity.model_copy(
             update={

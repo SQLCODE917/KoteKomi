@@ -721,7 +721,11 @@ def qualified_standing_fact_members(
         if (
             not isinstance(lineage, dict)
             or lineage.get("hp10_standing_fact_draft_id") != draft.id
-            or lineage.get("standing_fact_complete_proposition_id") != proposition.id
+            or (
+                lineage.get("standing_fact_complete_proposition_id") != proposition.id
+                if _standing_fact_proposition_lineage_required(draft)
+                else "standing_fact_complete_proposition_id" in lineage
+            )
         ):
             raise ValueError("Standing Fact member differs from its qualified Assertion.")
         members.append(
@@ -2613,7 +2617,8 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
             semantic.disposition is not PropositionDisposition.SUPPORTED
             or len(pending) != 1
             or pending[0].get("record") != assertion.model_dump(mode="json", exclude_none=True)
-            or pending[0].get("hybrid_lineage") != _assertion_lineage(draft, context, proposition)
+            or pending[0].get("hybrid_lineage")
+            != _standing_fact_assertion_lineage(draft, context, proposition)
         ):
             raise ValueError("Rebound Standing Fact judges and pending Assertion disagree.")
 
@@ -2923,7 +2928,7 @@ def _validate_standing_fact_publication(
         evidence_target_id=target.id,
     )
     if (
-        lineage != _assertion_lineage(draft, context, proposition)
+        lineage != _standing_fact_assertion_lineage(draft, context, proposition)
         or binding.get("stable_label") != assertion.id
         or binding.get("record") != assertion.model_dump(mode="json", exclude_none=True)
     ):
@@ -3343,7 +3348,7 @@ def _standing_fact_changes(
     assertion_json = cast(
         dict[str, JsonValue], assertion.model_dump(mode="json", exclude_none=True)
     )
-    lineage = _assertion_lineage(draft, context, proposition)
+    lineage = _standing_fact_assertion_lineage(draft, context, proposition)
     additions[assertion.id] = _planned_change(
         provenance_activity_id,
         context.source_id,
@@ -3790,11 +3795,16 @@ def _candidate_evidence_json(
     }
 
 
-def _assertion_lineage(
+def _standing_fact_proposition_lineage_required(draft: StandingFactDraft) -> bool:
+    """Retain the existing source-derived/rebound assertion byte contract."""
+    return draft.rebound_relation_selector is not None or draft.implicit_source_fact is not None
+
+
+def _standing_fact_assertion_lineage(
     draft: StandingFactDraft, context: _SourceContext, proposition: CompleteProposition
 ) -> dict[str, JsonValue]:
     lineage = _lineage_json(draft, context)
-    if draft.rebound_relation_selector is not None or draft.implicit_source_fact is not None:
+    if _standing_fact_proposition_lineage_required(draft):
         lineage["standing_fact_complete_proposition_id"] = proposition.id
     return lineage
 

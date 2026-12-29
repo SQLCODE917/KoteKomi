@@ -412,6 +412,44 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
+        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+        from kotekomi_application.hybrid_standing_facts import qualified_standing_fact_members
+
+        (member,) = qualified_standing_fact_members(plan)
+        assert member.draft.id == independent.draft_id
+        assert member.draft.rebound_relation_selector is None
+        assert member.draft.implicit_source_fact is None
+        assertion_lineage = member.assertion.proposed_json["hybrid_lineage"]
+        assert isinstance(assertion_lineage, dict)
+        assert "standing_fact_complete_proposition_id" not in assertion_lineage
+        (neighborhood,) = read_committed_graph_prefix(
+            ingestion.id, ledger, archive
+        ).qualified_standing_fact_neighborhoods
+        assert neighborhood.complete_proposition_id == member.proposition.id
+        assert neighborhood.subject.span.text == "The plan"
+        assert neighborhood.object.span.text == "River Hall"
+        assert (
+            neighborhood.subject.binding_status == neighborhood.object.binding_status == "literal"
+        )
+        assert neighborhood.relation_expression is not None
+        assert neighborhood.relation_expression.text == "is available at"
+        # An explicit non-rebound record must not gain an execution marker
+        # that its historical writer never used, even if it names the right proposition.
+        forged_body = json.loads(json.dumps(member.assertion.proposed_json))
+        forged_body["hybrid_lineage"]["standing_fact_complete_proposition_id"] = (
+            member.proposition.id
+        )
+        forged = member.assertion.model_copy(update={"proposed_json": forged_body})
+        forged_plan = plan.model_copy(
+            update={
+                "proposed_changes": tuple(
+                    forged if item.id == member.assertion.id else item
+                    for item in plan.proposed_changes
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="Standing Fact member differs"):
+            qualified_standing_fact_members(forged_plan)
         preview_reads: list[tuple[str, str]] = []
 
         class ObservedPreviewArchive(LocalArchiveStore):

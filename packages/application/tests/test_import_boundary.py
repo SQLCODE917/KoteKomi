@@ -308,6 +308,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_project_qualified_authored_quote_neighborhoods", "_absolute_source_range")
     calls("_project_qualified_standing_fact_neighborhoods", "build_standing_fact_assertion")
     owner("qualified_standing_fact_members")
+    calls("qualified_standing_fact_members", "_standing_fact_proposition_lineage_required")
+    calls("_standing_fact_assertion_lineage", "_standing_fact_proposition_lineage_required")
     graph_fold = ast.parse((roots[0] / "committed_graph_delta.py").read_text())
     (graph_prepare,) = [
         method
