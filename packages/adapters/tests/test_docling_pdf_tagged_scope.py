@@ -15,7 +15,11 @@ from kotekomi_adapters.docling_pdf_parser import (
     _PageGeometry,
     build_docling_representation_bundle,
 )
-from kotekomi_adapters.docling_pdf_tagged_scope import TaggedParagraphGlyphPage, tagged_rows
+from kotekomi_adapters.docling_pdf_tagged_scope import (
+    TaggedParagraphGlyphPage,
+    _tagged_block_ids,
+    tagged_rows,
+)
 from kotekomi_application import PdfParseInput
 from kotekomi_domain import Document
 
@@ -158,6 +162,9 @@ def test_only_exact_source_tagged_split_headers_are_recorded(control: str) -> No
         "duplicate_glyph",
         "other_block_text",
         "table_cell",
+        "multi_page_cell",
+        "existing_body",
+        "same_text_other_page",
     ],
 )
 def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
@@ -176,6 +183,7 @@ def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
     blocks = (("authored_p", (1, 2, 3)),)
     items = (candidate, true_footer)
     page = 1
+    geometry = (_PageGeometry(1, 200, 200, 0),)
     table_mcids: frozenset[int] = frozenset[int]()
     if control == "untagged":
         blocks = ()
@@ -203,14 +211,69 @@ def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
         marks = (*marks, _glyph(3, 4, "continued", 30, 160))
     elif control == "table_cell":
         table_mcids = frozenset({2})
+    elif control == "multi_page_cell":
+        paragraph = {
+            "kind": "element",
+            "type": "/P",
+            "id": "authored_p",
+            "kids": [{"kind": "mcid", "page_no": 1, "mcid": m} for m in (1, 2, 3)],
+        }
+        structure = PdfStructure.model_validate(
+            {
+                "marked": True,
+                "elements": [
+                    {
+                        "type": "/Table",
+                        "kids": [
+                            {
+                                "kind": "element",
+                                "type": "/TR",
+                                "id": "row",
+                                "kids": [
+                                    {
+                                        "kind": "element",
+                                        "type": "/TD",
+                                        "id": "cell",
+                                        "kids": [
+                                            paragraph,
+                                            {"kind": "mcid", "page_no": 2, "mcid": 8},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        cells, paragraphs, table_mcids_by_page = _tagged_block_ids(structure)
+        assert not cells[1]  # The strict partition correctly cannot split this cell.
+        blocks = tuple(paragraphs[1])
+        table_mcids = frozenset(table_mcids_by_page[1])
+        assert table_mcids == {1, 2, 3}
+    elif control == "existing_body":
+        items = (*items, replace(candidate, node_type="paragraph"))
+    elif control == "same_text_other_page":
+        geometry = (*geometry, _PageGeometry(2, 200, 200, 0))
+        items = (
+            *items,
+            replace(candidate, node_type="paragraph", regions=(replace(bounds, page_number=2),)),
+        )
     result = _finalize_layout_items(
         items,
-        (_PageGeometry(1, 200, 200, 0),),
+        geometry,
         tagged_paragraph_glyph_pages={page: TaggedParagraphGlyphPage(blocks, marks, table_mcids)},
     )
-    assert [item.node_type for item in result if item.text == candidate.text] == (
-        ["paragraph"]
-        if control == "valid"
-        else ["furniture"] * (2 if control == "duplicate" else 1)
-    )
+    expected = {
+        "valid": ["paragraph"],
+        "duplicate": ["furniture", "furniture"],
+        "existing_body": ["furniture", "paragraph"],
+        "same_text_other_page": ["paragraph", "paragraph"],
+    }.get(control, ["furniture"])
+    assert sorted(item.node_type for item in result if item.text == candidate.text) == expected
+    if control == "same_text_other_page":
+        assert [item.regions[0].page_number for item in result if item.text == candidate.text] == [
+            1,
+            2,
+        ]
     assert [item for item in result if item.text == true_footer.text] == [true_footer]

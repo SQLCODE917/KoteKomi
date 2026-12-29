@@ -201,14 +201,23 @@ def _block_mcids(element: PdfStructureElement) -> tuple[int, tuple[int, ...]] | 
     return page, tuple(dict.fromkeys(ref.mcid for ref in refs))
 
 
-def _tagged_block_ids(structure: PdfStructure | None) -> tuple[_BlockIdsByPage, _BlockIdsByPage]:
+def _tagged_block_ids(
+    structure: PdfStructure | None,
+) -> tuple[_BlockIdsByPage, _BlockIdsByPage, dict[int, set[int]]]:
     cells: _BlockIdsByPage = defaultdict(list)
     paragraphs: _BlockIdsByPage = defaultdict(list)
+    table_mcids: dict[int, set[int]] = defaultdict(set)
     if structure is not None and structure.marked:
         for block in structure.iter_elements():
+            role = _standard_role(structure, block)
+            # Exclusion is exact source membership, not the stricter
+            # single-page block eligibility required for table partitioning.
+            if role in {"TH", "TD"}:
+                for ref in _cell_refs(block):
+                    if ref.page_no is not None and ref.page_no > 0:
+                        table_mcids[ref.page_no].add(ref.mcid)
             if not block.id:
                 continue
-            role = _standard_role(structure, block)
             if role == "P" and (paragraph := _block_mcids(block)) is not None:
                 page, mcids = paragraph
                 paragraphs[page].append((block.id, mcids))
@@ -222,7 +231,7 @@ def _tagged_block_ids(structure: PdfStructure | None) -> tuple[_BlockIdsByPage, 
                 if (cell := _block_mcids(node)) is not None:
                     page, mcids = cell
                     cells[page].append((block.id, mcids))
-    return cells, paragraphs
+    return cells, paragraphs, table_mcids
 
 
 def _unique_block_marks(
@@ -261,7 +270,7 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
         if structure is not None:
             for row in tagged_rows(structure):
                 rows_by_page[row.page].append(row)
-        cells_by_page, paragraphs_by_page = _tagged_block_ids(structure)
+        cells_by_page, paragraphs_by_page, table_mcids_by_page = _tagged_block_ids(structure)
         self.tagged_cell_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] = {}
@@ -290,7 +299,7 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                     self.tagged_paragraph_glyph_pages[number] = TaggedParagraphGlyphPage(
                         tuple(paragraphs),
                         marks,
-                        frozenset(mcid for _, mcids in cells for mcid in mcids),
+                        frozenset(table_mcids_by_page.get(number, ())),
                     )
             yield page
 
