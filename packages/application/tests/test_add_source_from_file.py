@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,6 +32,8 @@ from kotekomi_domain import (
     DocumentRepresentation,
     DocumentRepresentationBundle,
     DocumentRevisionRelation,
+    IngestionRun,
+    IngestionRunStatus,
     ParseQualityReport,
     PdfPageAccountingBundle,
     PdfPageInventoryDisposition,
@@ -878,6 +881,138 @@ def test_deposited_pdf_retry_reuses_capture_across_equivalent_local_paths() -> N
     assert capture.request_metadata["local_file_path"] == absolute_path
     assert provenance.input_ids == (source_url, absolute_path)
     assert len(ledger.source_captures) == 1
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["no-run", "path", "filename", "uri", "capture-metadata", "capture-provenance"],
+)
+def test_deposited_pdf_relocation_refuses_unproved_capture_retry(
+    mismatch: str,
+) -> None:
+    archive = FakeArchiveStore()
+    ledger = FakeLedgerRepository()
+    original = AuthoritativePdfCaptureRequest(
+        local_file_path="raw/article.pdf",
+        filename="article.pdf",
+        raw_bytes=b"%PDF-1.7\nfixture",
+        source_url="https://example.test/wiki/article",
+        ingested_at=NOW,
+        build_identity=BUILD_IDENTITY,
+    )
+    commit_authoritative_pdf_capture(original, archive, ledger, BlockingPdfParser())
+    moved = replace(
+        original,
+        local_file_path="moved/article-renamed.pdf",
+        filename="article-renamed.pdf",
+        ingested_at=NOW.replace(hour=13),
+    )
+    run = IngestionRun(
+        id="igr_retry",
+        status=IngestionRunStatus.RUNNING,
+        requested_path=moved.local_file_path,
+        display_filename=moved.filename,
+        requested_source_url=moved.source_url,
+        started_at=moved.ingested_at,
+        accepted_graph_base_sha256="a" * 64,
+    )
+    if mismatch == "path":
+        run = run.model_copy(update={"requested_path": original.local_file_path})
+    elif mismatch == "filename":
+        run = run.model_copy(update={"display_filename": original.filename})
+    elif mismatch == "uri":
+        run = run.model_copy(update={"requested_source_url": "https://example.test/other"})
+    elif mismatch == "capture-metadata":
+        (capture,) = ledger.source_captures.values()
+        ledger.source_captures[capture.id] = capture.model_copy(
+            update={"request_metadata": capture.request_metadata | {"foreign": "metadata"}}
+        )
+    elif mismatch == "capture-provenance":
+        capture_activity = next(
+            item
+            for item in ledger.provenance_activities.values()
+            if item.activity_type == "deposited_source_capture"
+        )
+        ledger.provenance_activities[capture_activity.id] = capture_activity.model_copy(
+            update={"input_ids": (original.source_url, "/foreign.pdf")}
+        )
+    captures = dict(ledger.source_captures)
+    provenance = dict(ledger.provenance_activities)
+    parser = BlockingPdfParser()
+    expected = (
+        "original capture provenance disagrees"
+        if mismatch == "capture-provenance"
+        else "Capture idempotency conflict"
+    )
+    with pytest.raises(ValueError, match=expected):
+        commit_authoritative_pdf_capture(
+            moved,
+            archive,
+            ledger,
+            parser,
+            ingestion_run=None if mismatch == "no-run" else run,
+        )
+    assert parser.received_bytes is None
+    assert ledger.source_captures == captures
+    assert ledger.provenance_activities == provenance
+
+
+def test_deposited_pdf_relocation_preserves_committed_revision_and_distinct_sources() -> None:
+    archive = FakeArchiveStore()
+    ledger = FakeLedgerRepository()
+    original = AuthoritativePdfCaptureRequest(
+        local_file_path="raw/article.pdf",
+        filename="article.pdf",
+        raw_bytes=b"%PDF-1.7\nfirst",
+        source_url="https://example.test/wiki/article",
+        ingested_at=NOW,
+        build_identity=BUILD_IDENTITY,
+    )
+    first = commit_authoritative_pdf_capture(original, archive, ledger, BlockingPdfParser())
+    updated = replace(original, raw_bytes=b"%PDF-1.7\nsecond", ingested_at=NOW.replace(hour=13))
+    second = commit_authoritative_pdf_capture(updated, archive, ledger, BlockingPdfParser())
+    moved = replace(
+        updated,
+        local_file_path="moved/article-renamed.pdf",
+        filename="article-renamed.pdf",
+        ingested_at=NOW.replace(hour=14),
+    )
+    run = IngestionRun(
+        id="igr_retry",
+        status=IngestionRunStatus.RUNNING,
+        requested_path=moved.local_file_path,
+        display_filename=moved.filename,
+        requested_source_url=moved.source_url,
+        started_at=moved.ingested_at,
+        accepted_graph_base_sha256="a" * 64,
+    )
+    captures = dict(ledger.source_captures)
+    provenance = dict(ledger.provenance_activities)
+    (relation,) = ledger.document_revision_relations.values()
+    replay = commit_authoritative_pdf_capture(
+        moved, archive, ledger, BlockingPdfParser(), ingestion_run=run
+    )
+    assert replay.document_id == second.document_id != first.document_id
+    assert replay.source_id == second.source_id == first.source_id
+    assert not replay.created
+    assert ledger.source_captures == captures
+    assert all(ledger.provenance_activities[key] == value for key, value in provenance.items())
+    assert tuple(ledger.document_revision_relations.values()) == (relation,)
+    assert (relation.earlier_document_id, relation.later_document_id) == (
+        first.document_id,
+        second.document_id,
+    )
+
+    foreign = commit_authoritative_pdf_capture(
+        replace(moved, source_url="https://example.test/wiki/other"),
+        archive,
+        ledger,
+        BlockingPdfParser(),
+    )
+    assert foreign.source_id != first.source_id
+    assert foreign.document_id != second.document_id
+    assert len(ledger.source_captures) == 3
+    assert len(ledger.document_revision_relations) == 1
 
 
 def test_deposited_pdf_retains_capture_after_a_parser_failure() -> None:

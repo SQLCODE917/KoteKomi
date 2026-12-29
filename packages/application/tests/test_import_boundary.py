@@ -174,6 +174,10 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         and node.func.id == "_finalize_layout_items"
         for node in ast.walk(native_parse)
     ), "Follow the native PDF parser to the actual layout authority."
+    calls("commit_authoritative_pdf_capture", "_reconcile_committed_source_capture")
+    calls("commit_authoritative_capture", "_reconcile_committed_source_capture")
+    calls("_reconcile_committed_source_capture", "capture_source")
+    owner("_reconcile_committed_source_capture")
     calls("commit_authoritative_pdf_capture", "ingest_pdf")
     calls("ingest_pdf", "_build_pdf_page_accounting")
     calls("ingest_pdf", "_archive_pdf_transformation_payloads")

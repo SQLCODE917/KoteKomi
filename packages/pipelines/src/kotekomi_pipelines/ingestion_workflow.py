@@ -334,6 +334,7 @@ def run_user_ingestion(
                     repository,
                     DoclingPdfParser(DoclingPdfParserConfig()),
                     Uuid4ProcessingAttemptIdFactory(),
+                    ingestion_run=run,
                 )
             else:
                 text_capture_result = commit_authoritative_capture(

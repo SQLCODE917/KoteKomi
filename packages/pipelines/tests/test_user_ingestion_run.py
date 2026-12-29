@@ -2032,14 +2032,20 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
     assert archive.read_static_mention_receipt_binding(binding_id) == binding_bytes
 
 
+@pytest.mark.parametrize("relocated", [False, True], ids=["same-path", "relocated"])
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relocated: bool,
 ) -> None:
     config_path = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
     ledger_path = tmp_path / "state" / "kotekomi.db"
     archive_root = tmp_path / "state" / "archive"
+    retry_path = PDF_FIXTURE_PATH
+    if relocated:
+        retry_path = tmp_path / "moved.pdf"
+        shutil.copyfile(PDF_FIXTURE_PATH, retry_path)
     coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
     coverage_bytes = coverage_path.read_bytes()
     report = hybrid_document_coverage_report_from_bytes(coverage_bytes)
@@ -2065,7 +2071,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     assert (
         ingest_user_file(
             config_path=config_path,
-            source_file_path=PDF_FIXTURE_PATH,
+            source_file_path=retry_path,
             source_url=PDF_SOURCE_URL,
             stage_progress=stage_events.append,
             stdout=stdout,
@@ -2093,6 +2099,14 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         assert tuple(item.id for item in repository.list_extraction_tasks()) == first_task_ids
         assert tuple(item.id for item in repository.list_model_runs()) == first_model_run_ids
         runs = repository.list_ingestion_runs()
+        (capture,) = repository.list_source_captures()
+        (capture_provenance,) = (
+            activity
+            for activity in repository.list_provenance_activities()
+            if activity.activity_type == "deposited_source_capture"
+        )
+        (document,) = repository.list_documents()
+        (representation,) = repository.list_document_representations()
         replay_change_sets = tuple(
             repository.get_ingestion_change_set(change_set_id)
             for run in runs
@@ -2108,6 +2122,15 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     }
     assert coverage_path.read_bytes() == coverage_bytes
     assert len(runs) == 2
+    assert all(run.status is IngestionRunStatus.CAPTURED for run in runs)
+    assert {run.requested_path for run in runs} == {str(PDF_FIXTURE_PATH), str(retry_path)}
+    assert capture.request_metadata == {
+        "local_file_path": str(PDF_FIXTURE_PATH.resolve()),
+        "filename": PDF_FIXTURE_PATH.name,
+    }
+    assert capture_provenance.input_ids == (PDF_SOURCE_URL, str(PDF_FIXTURE_PATH.resolve()))
+    assert {run.document_id for run in runs} == {document.id}
+    assert {run.representation_id for run in runs} == {representation.id}
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
 
     paragraph = report.records[0]
