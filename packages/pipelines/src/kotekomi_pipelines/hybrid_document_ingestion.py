@@ -541,13 +541,7 @@ class _RuntimeResources:
     @property
     def linguistic_analyzer(self) -> LinguisticAnalyzer:
         if self._linguistic_analyzer is None:
-            if self._config.model_execution.adapter == "fixture":
-                self._linguistic_analyzer = _FixtureLinguisticAnalyzer()
-            else:
-                self._linguistic_analyzer = StanzaLinguisticAnalyzer(
-                    model_directory=stanza_model_path(self._config.model_resource_root),
-                    resource_identity=stanza_expected_resource_identity(),
-                )
+            self._linguistic_analyzer = build_linguistic_analyzer(self._config)
         return self._linguistic_analyzer
 
     @property
@@ -615,11 +609,14 @@ class _RuntimeResources:
         return self._refined
 
 
-def build_linguistic_analyzer(
-    config: PipelineConfig, runtime: ModelTaskRuntime
-) -> LinguisticAnalyzer:
-    """Build the configured linguistic analyzer for a derived composition pass."""
-    return _RuntimeResources(config, runtime).linguistic_analyzer
+def build_linguistic_analyzer(config: PipelineConfig) -> LinguisticAnalyzer:
+    """Select the configured source analyzer without constructing a generative runtime."""
+    if config.model_execution.adapter == "fixture":
+        return _FixtureLinguisticAnalyzer()
+    return StanzaLinguisticAnalyzer(
+        model_directory=stanza_model_path(config.model_resource_root),
+        resource_identity=stanza_expected_resource_identity(),
+    )
 
 
 def run_hybrid_document_ingestion(

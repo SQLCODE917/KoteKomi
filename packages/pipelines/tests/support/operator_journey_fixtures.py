@@ -279,10 +279,10 @@ def install_ingestion_analysis_fixtures(
     subjects: tuple[str, ...] = (),
 ) -> None:
     """Supply deterministic analyzer and model responses for a fixture ingestion."""
-    from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
+    from kotekomi_pipelines import hybrid_document_ingestion
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
+    monkeypatch.setattr(hybrid_document_ingestion, "_FixtureLinguisticAnalyzer", lambda: analyzer)
     original = FixtureModelTaskRuntime.run_model_task
     verbs = (event_verb,) if isinstance(event_verb, str) else event_verb
 

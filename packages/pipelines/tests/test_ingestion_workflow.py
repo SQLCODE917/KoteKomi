@@ -272,6 +272,27 @@ def test_ingestion_extraction_is_interface_independent(
         assert _extraction_outcomes(tmp_path / name) == baseline, name
 
 
+def test_ordinary_ingestion_uses_one_model_runtime_and_retains_manual_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_pipelines.config import ModelExecutionConfig
+    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
+
+    _install_fixtures(monkeypatch)
+    original = FixtureModelTaskRuntime.__init__
+    constructions: list[ModelExecutionConfig] = []
+
+    def counted(runtime: FixtureModelTaskRuntime, config: ModelExecutionConfig) -> None:
+        constructions.append(config)
+        original(runtime, config)
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "__init__", counted)
+    assert _run_cli(tmp_path) == 0
+    assert _composition_outcomes(tmp_path)
+    assert list((tmp_path / "state" / "token-artifacts").rglob("*.json"))
+    assert len(constructions) == 1
+
+
 def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
     fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:

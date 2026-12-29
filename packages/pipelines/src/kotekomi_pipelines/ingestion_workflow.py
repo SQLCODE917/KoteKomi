@@ -86,7 +86,6 @@ from kotekomi_pipelines.model_resources import (
     inspect_configured_model_resources,
     model_resource_report_text,
 )
-from kotekomi_pipelines.model_runtime import build_model_task_runtime
 
 if TYPE_CHECKING:
     from types import FrameType
@@ -231,9 +230,7 @@ def run_ingestion_workflow(
     if identity is None or config is None:
         raise RuntimeError("Successful ingestion requires a captured Run and its configuration.")
     try:
-        configured_analyzer = analyzer or build_linguistic_analyzer(
-            config, build_model_task_runtime(config.model_execution)
-        )
+        configured_analyzer = analyzer or build_linguistic_analyzer(config)
         records = compose_ingested_run(
             ledger_path=config.ledger_path,
             archive_path=config.archive_path,
