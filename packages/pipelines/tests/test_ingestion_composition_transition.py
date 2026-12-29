@@ -26,6 +26,9 @@ from kotekomi_application import (
     propose_identity_occurrence,
 )
 from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
+from kotekomi_application.parser_constituent_candidate_generation import (
+    build_constituent_candidate_inventory,
+)
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
@@ -367,7 +370,6 @@ def test_recomposition_command_composes_after_approval(tmp_path: Path) -> None:
 def test_compose_paragraph_events_persists_every_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    original_inventory = ingestion_composition_stage.build_constituent_candidate_inventory
     inventory_calls: list[str] = []
 
     def counted_inventory(
@@ -379,7 +381,7 @@ def test_compose_paragraph_events_persists_every_outcome(
         event_expression_end: int,
     ) -> ConstituentCandidateInventory:
         inventory_calls.append(event_id)
-        return original_inventory(
+        return build_constituent_candidate_inventory(
             source_text=source_text,
             event_id=event_id,
             tokens=tokens,
