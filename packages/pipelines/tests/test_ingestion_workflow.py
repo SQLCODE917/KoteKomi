@@ -69,6 +69,38 @@ def test_ingestion_workflow_does_not_import_cli() -> None:
     assert not cli_imports, f"{workflow.name} imports the CLI at lines {cli_imports}"
 
 
+def test_ingestion_literal_object_selection_has_one_live_and_cold_owner() -> None:
+    packages = Path(__file__).resolve().parents[2]
+    application = packages / "application/src/kotekomi_application"
+    pipeline = packages / "pipelines/src/kotekomi_pipelines/hybrid_document_ingestion.py"
+    decision = "_literal_object_selected"
+    owners = [
+        path
+        for path in application.rglob("*.py")
+        if f"def {decision}(" in path.read_text(encoding="utf-8")
+    ]
+    assert owners == [application / "hybrid_event_semantics_preview.py"]
+
+    def calls(path: Path, owner: str, callee: str) -> bool:
+        functions = ast.parse(path.read_text(encoding="utf-8")).body
+        function = next(
+            node for node in functions if isinstance(node, ast.FunctionDef) and node.name == owner
+        )
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+            for node in ast.walk(function)
+        )
+
+    assert calls(pipeline, "run_hybrid_paragraph_composition", "run_hybrid_event_semantics_preview")
+    assert calls(owners[0], "run_hybrid_event_semantics_preview", decision)
+    assert calls(
+        owners[0], "load_hybrid_event_semantics_with_trigger", "_verify_literal_object_selection"
+    )
+    assert calls(owners[0], "_verify_literal_object_selection", decision)
+
+
 class _ChosenAnalyzer(ChosenAnalyzer):
     producer_id = "isc01-analyzer"
     model_id = "isc01-analyzer-model"
@@ -576,21 +608,39 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
         )
 
 
-@pytest.mark.parametrize("legacy_policy", ("hybrid_standing_fact_v7", "hybrid_standing_fact_v8"))
-def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
+@pytest.mark.parametrize(
+    "legacy_policy",
+    ("hybrid_standing_fact_v7", "hybrid_standing_fact_v8", "hybrid_event_semantics_v7"),
+)
+def test_stage_route_policy_invalidates_only_new_ingestion_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_policy: str
 ) -> None:
     from kotekomi_adapters import LocalArchiveStore
-    from kotekomi_application import hybrid_standing_facts
+    from kotekomi_application import (
+        hybrid_event_semantics,
+        hybrid_event_semantics_preview,
+        hybrid_standing_facts,
+    )
     from kotekomi_application.hybrid_document_orchestration import (
         HybridPolicyPin,
         HybridStageId,
         hybrid_paragraph_receipt_from_bytes,
         load_hybrid_pipeline_policy_manifest,
+        validate_event_semantics_route_policy,
         validate_hybrid_paragraph_receipt,
         validate_standing_fact_route_policy,
     )
     from kotekomi_pipelines import hybrid_document_ingestion
+
+    event = legacy_policy.startswith("hybrid_event_semantics_")
+    stage_id = HybridStageId.HP6_EVENT_SEMANTICS if event else HybridStageId.HP10_STANDING_FACTS
+    policy_prefix = legacy_policy.rsplit("v", 1)[0] + "v"
+    current_policy = (
+        hybrid_event_semantics.HYBRID_EVENT_SEMANTICS_POLICY_ID
+        if event
+        else hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
+    )
+    error = "Event semantics route policy" if event else "Standing Fact route policy"
 
     _install_fixtures(monkeypatch)
     state = tmp_path / "state"
@@ -605,21 +655,54 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
                 receipt = hybrid_paragraph_receipt_from_bytes(
                     archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
                 )
-                (stage,) = [
-                    record for record in receipt.stages if record.stage_id == "hp10_standing_facts"
-                ]
+                (stage,) = [record for record in receipt.stages if record.stage_id == stage_id]
                 assert stage.output_id is not None
-                raw = archive.read_standing_fact_plan(stage.output_id)
-                plan = hybrid_standing_facts.load_standing_fact_plan(
-                    stage.output_id, ledger, archive
-                )
-                assert hybrid_standing_facts.canonical_standing_fact_plan_bytes(plan) == raw
-                records.append((receipt.id, plan.policy_id, raw))
+                if event:
+                    raw, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+                    assert (
+                        hybrid_event_semantics_preview.load_hybrid_event_semantics_preview(
+                            stage.output_id, ledger, archive
+                        )
+                        == preview
+                    )
+                    assert (
+                        hybrid_event_semantics.canonical_hybrid_event_semantics_preview_bytes(
+                            preview
+                        )
+                        == raw
+                    )
+                    policy = preview.route_policy_id or legacy_policy
+                else:
+                    raw = archive.read_standing_fact_plan(stage.output_id)
+                    plan = hybrid_standing_facts.load_standing_fact_plan(
+                        stage.output_id, ledger, archive
+                    )
+                    assert hybrid_standing_facts.canonical_standing_fact_plan_bytes(plan) == raw
+                    policy = plan.policy_id
+                records.append((receipt.id, policy, raw))
         return tuple(records)
 
     with monkeypatch.context() as legacy:
-        legacy.setattr(hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
-        legacy.setattr(hybrid_standing_facts, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
+        if event:
+            legacy.setattr(
+                hybrid_document_ingestion, "HYBRID_EVENT_SEMANTICS_POLICY_ID", legacy_policy
+            )
+            common = hybrid_event_semantics_preview._preview_common
+
+            def historical_preview_fields(*args: object, **kwargs: object) -> dict[str, object]:
+                # v7 persisted no explicit route-policy field.
+                fields = common(*args, **kwargs)  # type: ignore[arg-type]
+                fields.pop("route_policy_id")
+                return fields
+
+            legacy.setattr(
+                hybrid_event_semantics_preview, "_preview_common", historical_preview_fields
+            )
+        else:
+            legacy.setattr(
+                hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy
+            )
+            legacy.setattr(hybrid_standing_facts, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
         first = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_before")
     assert first.code() == 0
     original = retained("igr_policy_before")
@@ -631,12 +714,10 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
         snapshot.receipt_reused for snapshot in second.snapshots()
     )
     current = retained("igr_policy_after")
-    assert {policy for _, policy, _ in current} == {
-        hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
-    }
+    assert {policy for _, policy, _ in current} == {current_policy}
     assert {receipt for receipt, _, _ in original}.isdisjoint(receipt for receipt, _, _ in current)
 
-    # Splice genuine persisted HP10 bytes between ordinary manifests in both directions.
+    # Splice genuine persisted stage bytes between ordinary manifests in both directions.
     # The receipt identity and stage digest are valid; Work must still reject another policy.
     old_receipt, new_receipt = (
         hybrid_paragraph_receipt_from_bytes(archive.read_hybrid_paragraph_receipt(rows[0][0]))
@@ -648,42 +729,49 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
             work = next(
                 w for w in manifest.work_items if w.paragraph_node_id == receiving.paragraph_node_id
             )
-            replacement = next(
-                stage
-                for stage in supplying.stages
-                if stage.stage_id == HybridStageId.HP10_STANDING_FACTS
-            )
+            replacement = next(stage for stage in supplying.stages if stage.stage_id == stage_id)
             assert replacement.output_id is not None
-            supplying_plan = hybrid_standing_facts.load_standing_fact_plan(
-                replacement.output_id, ledger, archive
-            )
+            changes = receiving.proposed_change_ids
+            if not event:
+                supplying_plan = hybrid_standing_facts.load_standing_fact_plan(
+                    replacement.output_id, ledger, archive
+                )
+                changes = tuple(sorted(c.id for c in supplying_plan.proposed_changes))
             forged = receiving.model_copy(
                 update={
                     "stages": tuple(
                         replacement if stage.stage_id == replacement.stage_id else stage
                         for stage in receiving.stages
                     ),
-                    "proposed_change_ids": tuple(
-                        sorted(c.id for c in supplying_plan.proposed_changes)
-                    ),
+                    "proposed_change_ids": changes,
                 }
             )
-            with pytest.raises(ValueError, match="Standing Fact route policy"):
+            with pytest.raises(ValueError, match=error):
                 validate_hybrid_paragraph_receipt(forged, manifest, work, ledger, archive)
 
         manifest = load_hybrid_pipeline_policy_manifest(new_receipt.policy_manifest_id, archive)
-        stage = next(
-            stage
-            for stage in new_receipt.stages
-            if stage.stage_id == HybridStageId.HP10_STANDING_FACTS
-        )
+        stage = next(stage for stage in new_receipt.stages if stage.stage_id == stage_id)
         assert stage.output_id is not None
-        hp10 = hybrid_standing_facts.load_standing_fact_plan(stage.output_id, ledger, archive)
+        if event:
+            hp6 = hybrid_event_semantics_preview.load_hybrid_event_semantics_preview(
+                stage.output_id, ledger, archive
+            )
+
+            def validate(pins: tuple[HybridPolicyPin, ...]) -> None:
+                validate_event_semantics_route_policy(pins, hp6)
+        else:
+            hp10 = hybrid_standing_facts.load_standing_fact_plan(stage.output_id, ledger, archive)
+
+            def validate(pins: tuple[HybridPolicyPin, ...]) -> None:
+                validate_standing_fact_route_policy(pins, hp10)
+
         pins = tuple(
-            pin for pin in manifest.pins if pin.identity.startswith("hybrid_standing_fact_v")
+            pin
+            for pin in manifest.pins
+            if pin.identity.startswith(policy_prefix) and pin.kind != "ontology"
         )
         (pin,) = pins
-        validate_standing_fact_route_policy(manifest.pins, hp10)
+        validate(manifest.pins)
         for altered in (
             (),
             (pin, pin),
@@ -691,13 +779,11 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
             (pin.model_copy(update={"sha256": "0" * 64}),),
             (
                 *pins,
-                HybridPolicyPin(
-                    kind="policy", identity="hybrid_standing_fact_v99", sha256="1" * 64
-                ),
+                HybridPolicyPin(kind="policy", identity=policy_prefix + "99", sha256="1" * 64),
             ),
         ):
-            with pytest.raises(ValueError, match="Standing Fact route policy"):
-                validate_standing_fact_route_policy(altered, hp10)
+            with pytest.raises(ValueError, match=error):
+                validate(altered)
 
     third = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_again")
     assert third.code() == 0

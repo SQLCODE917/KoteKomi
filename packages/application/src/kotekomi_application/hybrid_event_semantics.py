@@ -37,7 +37,7 @@ from kotekomi_application.semantic_proposition import (
 )
 from kotekomi_application.source_ranges import SourceRange
 
-HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v7"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = "hybrid_event_semantics_v20"
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
 HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID = "hybrid_event_frame_selection_v1"
@@ -783,6 +783,9 @@ class HybridEventSemanticsPreview(BaseModel):
     parent_preview_sha256: Annotated[str, Field(pattern=_SHA256)]
     representation_id: Annotated[str, Field(min_length=1)]
     paragraph_node_id: Annotated[str, Field(min_length=1)]
+    route_policy_id: Literal["hybrid_event_semantics_v20"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     ontology_profile_id: Literal["hybrid_event_semantics_v4"]
     ontology_profile_sha256: Annotated[str, Field(pattern=_SHA256)]
     frame_selection_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]
@@ -1793,7 +1796,11 @@ def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanti
         payload["authored_quote_attribution"] = attribution.model_dump(mode="json")
     else:
         payload.pop("authored_quote_attribution", None)
-    for name in ("authored_quote_attribution_policy", "authored_quote_support_context_id"):
+    for name in (
+        "authored_quote_attribution_policy",
+        "authored_quote_support_context_id",
+        "route_policy_id",
+    ):
         if payload.get(name) is None:
             payload.pop(name, None)
     normalized = cast(dict[str, JsonValue], _json_copy(payload))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
@@ -745,7 +746,14 @@ def run_hybrid_event_semantics_preview(
                     traces.append(literal_selection_trace)
                     if (
                         role_outcome.model_run.status is not ModelRunStatus.SUCCEEDED
-                        or not _literal_object_selected(selection, bound, local)
+                        or not _literal_object_selected(
+                            selection,
+                            bound,
+                            local,
+                            context.parent.traces,
+                            direct[2],
+                            policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
+                        )
                     ):
                         diagnostics.append(f"direct_object_held:{source_event.id}")
                         continue
@@ -3471,6 +3479,10 @@ def _literal_object_selected(
     proposal: EventSemanticRoleTargetProposal | None,
     literal: DirectSourceEvent,
     local: _LocalInputs,
+    traces: tuple[ExtractionStageTrace, ...],
+    linguistic_trace_id: str,
+    *,
+    policy_id: str | None,
 ) -> bool:
     if proposal is None or proposal.target_selector is None:
         return False
@@ -3478,7 +3490,46 @@ def _literal_object_selected(
         selected = _source_selector_range(proposal.target_selector, local)
     except ValueError:
         return False
-    return selected == literal.object
+    if selected == literal.object:
+        return True
+    target = literal.object
+    if (
+        policy_id != HYBRID_EVENT_SEMANTICS_POLICY_ID
+        or selected.start != target.start
+        or not selected.end < target.end
+        or target.text != local.source_text[target.start : target.end]
+    ):
+        return False
+    # The catalog omits punctuation; only accept a complete native token's
+    # terminal non-occurrence punctuation, never a distinct detached token.
+    # The original bound object (including those characters) stays authoritative.
+    ranges = tuple(
+        local.source_copy.authoritative_range(occurrence.start, occurrence.end)
+        for occurrence in local.occurrences.values()
+    )
+    if any(
+        start < target.end
+        and target.start < end
+        and not selected.start <= start < end <= selected.end
+        for start, end in ranges
+    ):
+        return False
+    trace = next((t for t in traces if t.id == linguistic_trace_id), None)
+    if trace is None:
+        return False
+    tokens = event_entity_linguistic_evidence_from_trace(
+        trace, source_text=local.source_text
+    ).tokens
+    members = tuple(t for t in tokens if t.start < target.end and target.start < t.end)
+    return (
+        bool(members)
+        and members[0].start == target.start
+        and members[-1].start < selected.end < members[-1].end == target.end
+        and all(
+            unicodedata.category(c) == "Po" and c not in ('"', "'")
+            for c in local.source_text[selected.end : target.end]
+        )
+    )
 
 
 def _literal_presentation_input(
@@ -3742,7 +3793,18 @@ def _verify_literal_object_selection(
         trace.input.get("target_role") != "literal.object"
         or trace.input.get("literal_candidate") != assessment.bound.model_dump(mode="json")
         or trace.output.get("parsed_target_proposal") != _model_payload(parsed)
-        or not _literal_object_selected(parsed, assessment.bound, local)
+        or (
+            preview.route_policy_id is not None
+            and trace.configuration.get("policy_id") != preview.route_policy_id
+        )
+        or not _literal_object_selected(
+            parsed,
+            assessment.bound,
+            local,
+            context.parent.traces,
+            assessment.linguistic_trace_id,
+            policy_id=preview.route_policy_id,
+        )
     ):
         raise ValueError(error)
 
@@ -4551,6 +4613,7 @@ def _preview_common(
     return {
         "parent_preview_id": context.parent.id,
         "parent_preview_sha256": parent_sha256,
+        "route_policy_id": HYBRID_EVENT_SEMANTICS_POLICY_ID,
         "representation_id": context.parent.representation_id,
         "paragraph_node_id": context.parent.paragraph_node_id,
         "ontology_profile_id": HYBRID_EVENT_SEMANTICS_V4.id,

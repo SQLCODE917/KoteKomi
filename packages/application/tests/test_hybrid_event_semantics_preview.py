@@ -258,9 +258,16 @@ class _DirectDependencyLinguisticAnalyzer:
 
 
 class _EvaluationDependencyLinguisticAnalyzer:
-    def __init__(self, *, nested_time: bool = False, native_metadata: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        nested_time: bool = False,
+        native_metadata: bool = False,
+        native_object_suffix: str = "",
+    ) -> None:
         self.nested_time = nested_time
         self.native_metadata = native_metadata
+        self.native_object_suffix = native_object_suffix
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
@@ -283,9 +290,11 @@ class _EvaluationDependencyLinguisticAnalyzer:
                 LinguisticToken(
                     token_id=token_ids[item.text],
                     sentence_id="s1",
-                    text=item.text,
+                    text=item.text
+                    + (self.native_object_suffix if item.text == "regulation" else ""),
                     start=item.start,
-                    end=item.end,
+                    end=item.end
+                    + (len(self.native_object_suffix) if item.text == "regulation" else 0),
                     lemma=("announce" if predicate in ("announced", "announce") else "see")
                     if item.text == predicate
                     else "have"
@@ -3213,25 +3222,122 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
 
 
 @pytest.mark.parametrize(
-    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode"),
+    ("suffix", "native_words", "object_text", "selector", "expected"),
     [
-        (False, False, None, None, None),
-        (False, True, None, None, None),
-        (True, False, None, None, None),
-        (False, True, "o4", None, None),
-        (False, True, "o1", None, None),
-        (False, True, "absent", None, None),
-        (False, False, "known", None, None),
-        (False, False, "known_complete", None, None),
-        (False, True, None, "has", None),
-        (False, True, None, "would", None),
-        (False, True, None, "would_wrong_actual", None),
-        (False, True, None, None, "owned"),
-        (False, True, None, None, "unconfirmed_owned"),
-        (False, True, None, None, "nested"),
-        (False, True, None, None, "conflicting"),
-        (False, True, None, None, "malformed"),
-        (False, True, None, "has", "owned"),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme Inc.", "o3-o4", True),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme Inc.", "o3", False),
+        ("Acme Inc.", ("Acme", "Inc", "."), "Acme Inc.", "o3-o4", False),
+        ('Acme Inc."', ("Acme", 'Inc."'), 'Acme Inc."', "o3-o4", False),
+        ("Acme Inc. today", ("Acme", "Inc.", "today"), "Acme Inc.", "o3-o5", False),
+        ("Acme Inc.", ("Acme", "Inc."), "cme Inc.", "o3-o4", False),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme In", "o3-o4", False),
+    ],
+)
+def test_literal_selector_correspondence_preserves_complete_native_scope(
+    suffix: str, native_words: tuple[str, ...], object_text: str, selector: str, expected: bool
+) -> None:
+    from kotekomi_application.context_planning import derive_source_copy_view
+    from kotekomi_application.hybrid_event_semantics import HYBRID_EVENT_SEMANTICS_POLICY_ID
+    from kotekomi_application.hybrid_event_semantics_model_output import (
+        EventSemanticRoleTargetProposal,
+    )
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        _literal_object_selected,  # pyright: ignore[reportPrivateUsage]
+        _LocalInputs,  # pyright: ignore[reportPrivateUsage]
+    )
+    from kotekomi_application.hybrid_event_trigger_preview import (
+        _linguistic_analysis_trace,  # pyright: ignore[reportPrivateUsage]
+    )
+    from kotekomi_application.semantic_proposition import DirectSourceEvent
+    from kotekomi_application.source_ranges import SourceRange
+
+    source = "Pia saw " + suffix
+    tokens: list[LinguisticToken] = []
+    cursor = 0
+    for ordinal, word in enumerate(("Pia", "saw", *native_words), 1):
+        start = source.index(word, cursor)
+        cursor = start + len(word)
+        tokens.append(
+            LinguisticToken(
+                token_id=f"t{ordinal}",
+                sentence_id="s1",
+                text=word,
+                start=start,
+                end=cursor,
+                lemma=word.casefold(),
+                part_of_speech=UniversalPartOfSpeech.VERB
+                if ordinal == 2
+                else UniversalPartOfSpeech.NOUN,
+                dependency_relation="root" if ordinal == 2 else "nsubj" if ordinal == 1 else "obj",
+                head_token_id=None if ordinal == 2 else "t2",
+            )
+        )
+    copy = derive_source_copy_view(source)
+    trace = _linguistic_analysis_trace(
+        trace_run_id="scope-control",
+        source_segment_id="scope",
+        source_text=source,
+        source_copy=copy,
+        input_record_id="scope",
+        analysis=LinguisticAnalysis(
+            hashlib.sha256(source.encode()).hexdigest(),
+            "fixture",
+            "fixture",
+            "1",
+            "a" * 64,
+            tuple(tokens),
+        ),
+    )
+    subject = SourceRange(start=0, end=3, text="Pia")
+    start = source.index(object_text)
+    target = SourceRange(start=start, end=start + len(object_text), text=object_text)
+    bound = DirectSourceEvent(
+        subject=subject,
+        subject_name=subject,
+        predicate=SourceRange(start=4, end=7, text="saw"),
+        predicate_label="see",
+        object=target,
+        statement=SourceRange(start=0, end=target.end, text=source[: target.end]),
+    )
+    local = _LocalInputs(
+        {}, {}, source, copy, {item.occurrence_id: item for item in source_occurrences(copy.text)}
+    )
+    proposal = EventSemanticRoleTargetProposal(selector, "fixture")
+    assert (
+        _literal_object_selected(
+            proposal, bound, local, (trace,), trace.id, policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID
+        )
+        is expected
+    )
+    assert not _literal_object_selected(proposal, bound, local, (trace,), trace.id, policy_id=None)
+    assert not _literal_object_selected(
+        proposal, bound, local, (), trace.id, policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID
+    )
+
+
+@pytest.mark.parametrize(
+    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode", "native_suffix"),
+    [
+        (False, False, None, None, None, ""),
+        (False, True, None, None, None, ""),
+        (True, False, None, None, None, ""),
+        (False, True, "o4", None, None, ""),
+        (False, True, "o1", None, None, ""),
+        (False, True, "absent", None, None, ""),
+        (False, False, "known", None, None, ""),
+        (False, False, "known_complete", None, None, ""),
+        (False, True, None, "has", None, ""),
+        (False, True, None, "would", None, ""),
+        (False, True, None, "would_wrong_actual", None, ""),
+        (False, True, None, None, "owned", ""),
+        (False, True, None, None, "unconfirmed_owned", ""),
+        (False, True, None, None, "nested", ""),
+        (False, True, None, None, "conflicting", ""),
+        (False, True, None, None, "malformed", ""),
+        (False, True, None, "has", "owned", ""),
+        (False, True, "o4", None, None, "."),
+        (False, True, "o1", None, None, "."),
+        (False, True, "absent", None, None, "."),
     ],
 )
 def test_native_observations_are_carried_once_and_never_invent_participants(
@@ -3240,6 +3346,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     gap_selection: str | None,
     auxiliary: str | None,
     time_mode: str | None,
+    native_suffix: str,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3267,6 +3374,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
     if time_mode is not None:
         source = "In April 2026 " + source
+    source += native_suffix
     mentions = () if missing_arguments else (("Ramos", "person"),)
     runtime = _Runtime(
         mentions=mentions,
@@ -3361,7 +3469,9 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
         if missing_arguments
         else _EvaluationDependencyLinguisticAnalyzer(
-            nested_time=time_mode == "nested", native_metadata=metadata
+            nested_time=time_mode == "nested",
+            native_metadata=metadata,
+            native_object_suffix=native_suffix,
         ),
         predicate_argument_proposer=provider,
     )
@@ -3533,6 +3643,21 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     if gap_selection == "o4":
         (assessment,) = result.preview.direct_assessments
         assert assessment.literal_object_selection_trace_id is not None
+        assert assessment.bound.object.text == "regulation" + native_suffix
+        if native_suffix:
+            fields = {
+                name: getattr(result.preview, name) for name in type(result.preview).model_fields
+            }
+            # The exact same new assessment cannot be claimed by an old policy.
+            historical = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": None})
+            payload = canonical_hybrid_event_semantics_preview_bytes(historical)
+            archive.put_hybrid_event_semantics_preview(
+                historical, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError, match="Specialist literal object differs from retained exact selection"
+            ):
+                load_hybrid_event_semantics_preview(historical.id, ledger, archive)
         gap_trace = next(
             t for t in result.preview.traces if t.id == assessment.literal_object_selection_trace_id
         )

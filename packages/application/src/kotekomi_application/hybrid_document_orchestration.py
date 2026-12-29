@@ -1286,6 +1286,37 @@ def validate_standing_fact_route_policy(
         raise ValueError("Paragraph Receipt Standing Fact route policy is invalid.")
 
 
+def validate_event_semantics_route_policy(
+    pins: tuple[HybridPolicyPin, ...], hp6: HybridEventSemanticsPreview
+) -> None:
+    """Bind current literal correspondence to its declared ordinary Work policy."""
+    actual = tuple(
+        pin
+        for pin in pins
+        if pin.identity.startswith("hybrid_event_semantics_v")
+        and not (pin.identity == "hybrid_event_semantics_v4" and pin.kind == "ontology")
+    )
+    if hp6.route_policy_id is None:
+        # Historical Previews had no route policy field. Preserve their exact
+        # reads but never permit a current Work pin to claim a historical output.
+        legacy_ids = {
+            f"hybrid_event_semantics_v{version}"
+            for version in (6, 7, 8, 11, 12, 14, 15, 16, 18, 19)
+        }
+        if len(actual) <= 1 and all(
+            pin.identity in legacy_ids
+            and pin.kind == "policy"
+            and pin.sha256 == hashlib.sha256(pin.identity.encode()).hexdigest()
+            for pin in actual
+        ):
+            return
+    elif tuple((pin.kind, pin.identity, pin.sha256) for pin in actual) == (
+        ("policy", hp6.route_policy_id, hashlib.sha256(hp6.route_policy_id.encode()).hexdigest()),
+    ):
+        return
+    raise ValueError("Paragraph Receipt Event semantics route policy is invalid.")
+
+
 def validate_event_trigger_route_policy(
     pins: tuple[HybridPolicyPin, ...],
     hp4: HybridEventTriggerPreview,
@@ -1539,11 +1570,13 @@ def validate_hybrid_paragraph_receipt(
     hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)
     if isinstance(hp10, StandingFactPlan):
         validate_standing_fact_route_policy(manifest.pins, hp10)
+    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if isinstance(hp6, HybridEventSemanticsPreview):
+        validate_event_semantics_route_policy(manifest.pins, hp6)
     _validate_stage_lineage(receipt, outputs)
     named_policy = named_source_policy(manifest)
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
-    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
     quote = receipt.context_packet.authored_quote if receipt.context_packet else None
     quote_enabled = authored_quote_context_enabled(manifest)
