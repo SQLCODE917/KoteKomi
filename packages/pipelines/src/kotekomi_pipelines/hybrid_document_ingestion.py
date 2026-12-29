@@ -679,7 +679,7 @@ def run_hybrid_document_ingestion(
                     raise ValueError(
                         "Authored quote context requires the exact Source representation."
                     )
-        quote_nodes = (
+        quote_nodes: set[str] = (
             {
                 edge.to_node_id
                 for edge in quote_bundle.edges
