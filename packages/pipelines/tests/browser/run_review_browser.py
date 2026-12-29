@@ -1,0 +1,207 @@
+"""Run the pinned browser contract against ordinary disposable ingestion fixtures."""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast
+
+import pytest
+from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
+from kotekomi_application.graph_patch_review_commit import ReviewPatchDecisionReceipt
+from kotekomi_pipelines.config import load_config
+from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+from packages.pipelines.tests.test_p14_implicit_standing_evidence import (
+    seed_organization_class_association_fixture,
+)
+from packages.pipelines.tests.test_quoted_subject_review import seed_authored_quote_fixture
+
+BROWSER_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BROWSER_DIR.parents[3]
+NODE_VERSION = "v24.22.0"
+
+
+@dataclass(frozen=True)
+class BrowserFixture:
+    config: Path
+    ledger: Path
+    archive: Path
+    run_id: str
+    patches: tuple[str, ...]
+
+
+def _fixture(root: Path, *, quote: bool) -> BrowserFixture:
+    output, errors = StringIO(), StringIO()
+    try:
+        with (
+            pytest.MonkeyPatch.context() as monkeypatch,
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            if quote:
+                config = seed_authored_quote_fixture(root, monkeypatch).config
+            else:
+                config, _ = seed_organization_class_association_fixture(root, monkeypatch)
+        assert not errors.getvalue(), errors.getvalue()
+    except Exception:
+        print(output.getvalue(), errors.getvalue(), file=sys.stderr)
+        raise
+    ledger_path = root / "state/kotekomi.db"
+    archive = root / "state/archive"
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert not ledger.list_assertions() and not ledger.list_review_patch_decision_receipts()
+    service = create_review_patch_command_service(
+        load_config(
+            config_path=config, ledger_path_override=ledger_path, archive_path_override=archive
+        )
+    )
+    queue = service.list(ReviewPatchRunInput(ingestion_run_id=run.id))
+    patches = tuple(item.patch_id for item in queue.items if item.preflight_proof_ids)
+    assert len(patches) == (1 if quote else 2)
+    return BrowserFixture(config, ledger_path, archive, run.id, patches)
+
+
+def _child_environment() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.pop("NODE_PATH", None)
+    packages = REPO_ROOT / "packages"
+    source_paths = [
+        REPO_ROOT,
+        *(p / "src" for p in sorted(packages.iterdir()) if (p / "src").is_dir()),
+    ]
+    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in source_paths)
+    return environment
+
+
+def _browser_result(
+    fixture: BrowserFixture, scenario: str, node: str
+) -> tuple[ReviewPatchDecisionReceipt, ...]:
+    environment = _child_environment()
+    args = [
+        sys.executable,
+        "-B",
+        "-c",
+        "from kotekomi_pipelines.cli import entrypoint; entrypoint()",
+        "--config",
+        str(fixture.config),
+        "review",
+        "ui",
+        "--ingestion-run",
+        fixture.run_id,
+        "--reviewer",
+        "browser-contract-fixture",
+        "--ledger-path",
+        str(fixture.ledger),
+        "--archive-path",
+        str(fixture.archive),
+    ]
+    process = subprocess.Popen(
+        args,
+        cwd=REPO_ROOT,
+        env=environment,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 15)[0], "Review CLI never announced listener"
+        line = process.stdout.readline().strip()
+        assert line.startswith("Review UI: http://127.0.0.1:"), line
+        url = line.removeprefix("Review UI: ")
+        first, last = fixture.patches[0], fixture.patches[-1]
+        completed = subprocess.run(
+            [node, str(BROWSER_DIR / "review-workspace.cjs"), url, first, last, "", scenario],
+            cwd=BROWSER_DIR,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        raw = cast(dict[str, object], json.loads(completed.stdout))
+        values = raw["receipts"]
+        assert isinstance(values, list)
+        receipts = tuple(
+            ReviewPatchDecisionReceipt.model_validate_json(json.dumps(item))
+            for item in cast(list[object], values)
+        )
+        print(f"{scenario}: {len(receipts)} exact browser receipt(s); runtime {raw['runtime']}")
+        return receipts
+    finally:
+        # Stop the listener and join its owned workers before releasing fixture
+        # resources. Timeout escalation reports a failed test, not success.
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+        try:
+            stdout, stderr = process.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        assert process.returncode == 0 and not stdout.strip() and not stderr.strip(), (
+            process.returncode,
+            stdout,
+            stderr,
+        )
+
+
+def _assert_durable(
+    fixture: BrowserFixture, receipts: tuple[ReviewPatchDecisionReceipt, ...], *, quote: bool
+) -> None:
+    with sqlite_ledger_transaction(fixture.ledger, create=False) as ledger:
+        durable = ledger.list_review_patch_decision_receipts()
+        assert {r.receipt_sha256 for r in durable} == {r.receipt_sha256 for r in receipts}
+        assert len(durable) == len(receipts)
+        (assertion,) = ledger.list_assertions()
+        if quote:
+            (receipt,) = receipts
+            assert receipt.commit_input.decision == "approve"
+            assert receipt.review_request.edit is not None
+            assert receipt.review_request.edit.canonical_predicate == "reported"
+            assert receipt.review_request.edit.subject_connection is not None
+            assert receipt.review_request.edit.subject_connection.present
+            (actor,) = ledger.list_actors()
+            (event,) = ledger.list_events()
+            assert event.participant_actor_ids == (actor.id,)
+            assert assertion.predicate == "reported"
+            assert any(result.disposition == "edited" for result in receipt.results)
+        else:
+            approved, rejected = receipts
+            assert approved.commit_input.decision == "approve"
+            assert approved.review_request.edit is None
+            assert rejected.commit_input.decision == "reject"
+            assert rejected.commit_input.patch_id != approved.commit_input.patch_id
+            assert len(rejected.results) == 1 and rejected.results[0].disposition == "rejected"
+
+
+def main() -> None:
+    node = shutil.which("node")
+    assert node is not None, "Install the pinned Node runtime before browser verification."
+    version = subprocess.run([node, "--version"], capture_output=True, text=True, check=True)
+    assert version.stdout.strip() == NODE_VERSION, f"Browser gate requires Node {NODE_VERSION}"
+    os.environ["PYTHONPATH"] = _child_environment()["PYTHONPATH"]
+    os.environ.pop("NODE_PATH", None)
+    with TemporaryDirectory(prefix="kotekomi-browser-") as directory:
+        for quote, scenario in ((False, "responsive-ci"), (True, "quote-ci")):
+            fixture = _fixture(Path(directory) / scenario, quote=quote)
+            receipts = _browser_result(fixture, scenario, node)
+            _assert_durable(fixture, receipts, quote=quote)
+
+
+if __name__ == "__main__":
+    main()

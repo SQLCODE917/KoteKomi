@@ -300,9 +300,10 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
                 load_standing_fact_plan(tampered.id, ledger, archive)
 
 
-def test_organization_class_and_association_publish_as_distinct_pending_assertions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def seed_organization_class_association_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, set[str]]:
+    """Run ordinary deterministic ingestion before any review decision."""
     source = "Mira encouraged Beacon, a rail operator associated with Riley, to open a depot."
     rows = [
         ("Mira", "PROPN", "nsubj", 2),
@@ -385,6 +386,13 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         )
         == 0
     )
+    return config, hypotheses
+
+
+def test_organization_class_and_association_publish_as_distinct_pending_assertions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, hypotheses = seed_organization_class_association_fixture(tmp_path, monkeypatch)
     assert capsys.readouterr().err == ""
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")

@@ -6,7 +6,7 @@
 #     ./scripts/verify.sh
 #
 # The full gate generates JSON Schemas, fails on schema drift, runs Ruff format
-# and Ruff lint, runs Pyright, and runs the complete pytest collection. Extra
+# and Ruff lint, runs Pyright, the complete pytest collection, and the browser contract. Extra
 # arguments pass through to pytest, so `./scripts/verify.sh --junitxml=report.xml`
 # keeps working.
 #
@@ -21,6 +21,8 @@
 #     ./scripts/verify.sh fast-smoke
 #         Schema drift, Ruff and smoke. CI runs typecheck in a separate step.
 #
+#     ./scripts/verify.sh browser
+#         Pinned local browser contract against ordinary deterministic fixtures.
 #     ./scripts/verify.sh shard <name>
 #         One full-suite shard from the shard plan.
 #
@@ -46,6 +48,7 @@
 #     whose plan entry declares `needs_pdf_tools=true`
 #   * Python 3.12 via `astral-sh/setup-uv`
 #   * `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`
+#   * Node 24.22.0 and the browser package npm ci + pinned Chromium for browser/full
 # Local runs must provide the same interpreters and system tools (macOS:
 # `brew install poppler qpdf`, or an equivalent qpdf/poppler install on PATH)
 # for results to stay comparable. This script intentionally does not install
@@ -122,6 +125,16 @@ run_full() {
 
   step "pytest"
   uv run pytest --durations=30 "$@"
+  run_browser
+}
+
+run_browser() {
+  if [ "$#" -ne 0 ]; then
+    printf 'browser mode takes no extra arguments\n' >&2
+    exit 2
+  fi
+  step "pinned review browser contract"
+  uv run python -B -m packages.pipelines.tests.browser.run_review_browser
 }
 
 run_fast() {
@@ -244,15 +257,27 @@ print_shard_plan() {
 }
 
 run_aggregate() {
-  if [ "$#" -lt 2 ]; then
-    printf 'aggregate mode requires <job>=<result> arguments\n' >&2
+  if [ "$#" -ne 3 ]; then
+    printf 'aggregate mode requires fast, shard and browser results\n' >&2
     exit 2
   fi
 
-  local pair job result
+  local pair job result seen=" "
   for pair in "$@"; do
     job="${pair%%=*}"
     result="${pair#*=}"
+    case "$job" in
+      fast|shard|browser) ;;
+      *)
+        printf 'aggregate: unexpected job %s\n' "$job" >&2
+        exit 2
+        ;;
+    esac
+    if [[ "$seen" == *" $job "* ]]; then
+      printf 'aggregate: duplicate job %s\n' "$job" >&2
+      exit 2
+    fi
+    seen="$seen$job "
     if [ "$result" != "success" ]; then
       printf 'aggregate: required job %s reported %s\n' "$job" "${result:-missing}" >&2
       exit 1
@@ -280,6 +305,9 @@ case "$mode" in
   fast-smoke)
     run_schema_and_style_checks
     run_smoke
+    ;;
+  browser)
+    run_browser "$@"
     ;;
   shard)
     run_shard "$@"

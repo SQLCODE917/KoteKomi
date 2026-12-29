@@ -11,13 +11,18 @@ Canonical full verification entry point: run `./scripts/verify.sh` from the
 repository root. This single script is what CI (`.github/workflows/ci.yml`)
 invokes, and it runs the complete gate — JSON Schema generation, the
 `git diff --exit-code -- schemas` drift check, `ruff format --check .`, `ruff check`, `pyright`, and
-`uv run pytest --durations=30` — so a local pass runs the same checks as CI.
+`uv run pytest --durations=30`, and the pinned review browser contract — so a local pass runs the same checks as CI.
 Additional arguments to `./scripts/verify.sh` pass through to pytest for JUnit output or focused diagnostics.
 
 `./scripts/verify.sh fast` runs the same static checks plus the smoke selection
 and installs no platform tooling. The smoke selection covers `packages/briefing/tests`,
 `packages/devtools/tests/unit`, `packages/domain/tests`, and `packages/exporters/tests`; it needs no
 PDF tooling and no live inference, so it returns the first useful CI signal.
+`./scripts/verify.sh browser` runs the review browser contract against deterministic ordinary fixtures.
+Provision it with Node 24.22.0, `npm ci --prefix packages/pipelines/tests/browser --include=dev --ignore-scripts --no-audit --no-fund`
+and `packages/pipelines/tests/browser/node_modules/.bin/playwright install chromium` (on Ubuntu CI,
+`install --with-deps chromium`). Playwright 1.63.0 and its Chromium revision are pinned by the test package lock.
+No browser runtime dependency, private source, live inference or external network is needed during verification.
 `./scripts/verify.sh shard <name>` runs one full-suite shard.
 `./scripts/verify.sh shard-plan` prints the shard plan and smoke selection as JSON.
 `./scripts/verify.sh shard-needs-pdf-tools <name>` prints the plan's PDF tooling requirement.
@@ -31,11 +36,13 @@ that the `journeys` shard selects: `test_operator_journey.py`,
 The smoke selection overlaps the shards on purpose. Each shard installs Poppler
 and qpdf only when its plan entry declares `needs_pdf_tools=true`.
 
-CI runs three jobs. `fast` runs `typecheck` in the **Check Intelligence Viewer compatibility
+CI runs four jobs. `fast` runs `typecheck` in the **Check Intelligence Viewer compatibility
 and repository types** step. It runs schema checks, Ruff and the smoke selection with
 `fast-smoke`. Together these run the same checks as the local `fast` command.
 `shard` runs the matrix `[core, pipelines, journeys]` through `./scripts/verify.sh shard`.
 The `pipelines` shard exercises the installed terminal Viewer and its live evidence.
+The separate `browser` job provisions the locked browser tools and runs the deterministic review
+source, exact approval/edit/rejection, responsive geometry and lost-response contracts with loopback only.
 `verify`
 is the single stable aggregate result: it runs with `if: always()`, needs every
 other job, and fails when a required job is red, cancelled, skipped, missing, or
@@ -354,7 +361,7 @@ The accepted Assertion retains its statement EvidenceTarget.
 - run `./scripts/verify.sh fast` to prove the static and smoke gate passes with no PDF tooling
 - run `./scripts/verify.sh` with no arguments to prove the local full gate still runs schema drift, Ruff, Pyright, and the complete pytest collection
 - run `./scripts/verify.sh shard-plan` to inspect the shard plan and smoke selection
-- run `./scripts/verify.sh aggregate fast=success shard=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
+- run `./scripts/verify.sh aggregate fast=success shard=success browser=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
 - compare summed passed, failed, and skipped counts from each shard log against the baseline run; `-rs` prints every skip reason so execution parity is visible
 
 ## ReFinED contextual type evidence

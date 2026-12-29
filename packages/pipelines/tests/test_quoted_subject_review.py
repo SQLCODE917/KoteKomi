@@ -25,6 +25,8 @@ from kotekomi_application import (
     LinguisticAnalysis,
     LinguisticAnalysisInput,
     LinguisticToken,
+    ModelTaskRequest,
+    ModelTaskResponse,
     PdfParseInput,
     PdfParseResult,
     ReviewProposedChangeInput,
@@ -1243,57 +1245,28 @@ def _assert_atomic_quote_patch_review(
         assert copied.list_review_patch_decision_receipts() == (rejected,)
 
 
-@pytest.mark.parametrize(
-    "case",
-    (
-        "held",
-        "native",
-        "competing",
-        "negative",
-        "nested",
-        "unrelated",
-        "unsupported",
-        "neutral",
-        "nested_quote",
-        "inner_standing",
-    ),
-)
-def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from kotekomi_application import ModelTaskRequest, ModelTaskResponse
-    from kotekomi_application.context_planning import (
-        ContextCandidateRole,
-        ContextManifestInput,
-        ContextManifestStatus,
-        ContextModelProfile,
-        ContextPlanningOutcome,
-        _analysis_unit,
-        _evidence_candidates_for_context,
-        _manifest,
-        _persist_analysis_unit,
-        _persist_outcome,
-        _quote_only_predecessors,
-        _render_context,
-        authored_quote_predecessor,
-        build_context_manifest,
-        load_analysis_unit,
-        load_context_manifest,
-        verify_context_manifest,
-    )
+@dataclass
+class AuthoredQuoteFixture:
+    config: Path
+    paragraphs: tuple[str, str, str]
+    positive: bool
+    support_expected: bool
+    inputs: list[ModelTaskRequest]
+    quote_support_calls: list[ModelTaskRequest]
+    legacy_inner_probe: bool = False
+
+
+def seed_authored_quote_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str = "native"
+) -> AuthoredQuoteFixture:
+    """Run the original ordinary authored-quote fixture up to pending review."""
     from kotekomi_domain import DocumentRepresentationBundle
     from kotekomi_domain.models import (
-        PDF_TAGGED_BLOCKQUOTE_EDGE,
-        DocumentEdgeProvenanceKind,
         canonical_representation_digest,
         pdf_tagged_blockquote_edge,
     )
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    from packages.application.tests.test_context_planning import ExactWhitespaceTokenizer
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         write_fixture_ingestion_config,
     )
@@ -1543,7 +1516,9 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
     original = FixtureModelTaskRuntime.run_model_task
     inputs: list[ModelTaskRequest] = []
     quote_support_calls: list[ModelTaskRequest] = []
-    legacy_inner_probe = False
+    fixture = AuthoredQuoteFixture(
+        config, paragraphs, positive, support_expected, inputs, quote_support_calls
+    )
 
     def observe(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         if task.execution_spec.schema_id == "hybrid_mention_occurrence_selection_text_v1":
@@ -1556,7 +1531,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     ).fetchall() == [(0,)]
             inputs.append(task)
         response = original(runtime, task)
-        if legacy_inner_probe and task.task_type == "hybrid_event_presentation":
+        if fixture.legacy_inner_probe and task.task_type == "hybrid_event_presentation":
             return replace(
                 response,
                 raw_output=(
@@ -1564,7 +1539,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     b"reason: Legacy positive source fixture."
                 ),
             )
-        if legacy_inner_probe and task.task_type == "hybrid_semantic_source_support":
+        if fixture.legacy_inner_probe and task.task_type == "hybrid_semantic_source_support":
             return replace(
                 response,
                 raw_output=b"outcome: directly_supported\nreason: Legacy exact inner source.",
@@ -1634,6 +1609,62 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
     assert result.ingestion_code == 0, err.getvalue()
     assert len(inputs) == 3
     assert len(quote_support_calls) == int(support_expected)
+    return fixture
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "held",
+        "native",
+        "competing",
+        "negative",
+        "nested",
+        "unrelated",
+        "unsupported",
+        "neutral",
+        "nested_quote",
+        "inner_standing",
+    ),
+)
+def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from kotekomi_application.context_planning import (
+        ContextCandidateRole,
+        ContextManifestInput,
+        ContextManifestStatus,
+        ContextModelProfile,
+        ContextPlanningOutcome,
+        _analysis_unit,
+        _evidence_candidates_for_context,
+        _manifest,
+        _persist_analysis_unit,
+        _persist_outcome,
+        _quote_only_predecessors,
+        _render_context,
+        authored_quote_predecessor,
+        build_context_manifest,
+        load_analysis_unit,
+        load_context_manifest,
+        verify_context_manifest,
+    )
+    from kotekomi_domain.models import (
+        PDF_TAGGED_BLOCKQUOTE_EDGE,
+        DocumentEdgeProvenanceKind,
+    )
+    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
+
+    from packages.application.tests.test_context_planning import ExactWhitespaceTokenizer
+
+    fixture = seed_authored_quote_fixture(tmp_path, monkeypatch, case)
+    config, paragraphs = fixture.config, fixture.paragraphs
+    preceding, quote_text, _ = paragraphs
+    positive, support_expected = fixture.positive, fixture.support_expected
+    inputs, quote_support_calls = fixture.inputs, fixture.quote_support_calls
     rejected_quote: ProposedChange | None = None
     with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
         (representation,) = ledger.list_document_representations()
@@ -2305,7 +2336,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 runtime_config.max_output_tokens,
                 256,
             )
-            legacy_inner_probe = True
+            fixture.legacy_inner_probe = True
             try:
                 legacy = run_hybrid_event_semantics_preview(
                     command=HybridEventSemanticsCommand(
@@ -2331,7 +2362,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     nli_runtime=_FixtureNli(),
                 )
             finally:
-                legacy_inner_probe = False
+                fixture.legacy_inner_probe = False
             publish_hybrid_event_semantics_preview(legacy, archive)
             assert (
                 load_hybrid_event_semantics_preview(legacy.preview.id, ledger, archive)

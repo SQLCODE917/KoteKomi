@@ -112,10 +112,40 @@ jobs:
         if: steps.shard_plan.outputs.needs_pdf_tools == 'false'
         run: ./scripts/verify.sh shard "${{ matrix.shard }}"
 
+  browser:
+    name: browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.0"
+          cache: npm
+          cache-dependency-path: packages/pipelines/tests/browser/package-lock.json
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Provision locked browser test tools
+        run: |
+          npm ci --prefix packages/pipelines/tests/browser --include=dev --ignore-scripts --no-audit --no-fund
+          packages/pipelines/tests/browser/node_modules/.bin/playwright install --with-deps chromium
+          uv sync --frozen
+      - name: Run browser contract without external networking
+        shell: bash
+        run: |
+          sudo -n /usr/bin/unshare --net -- /usr/bin/bash -euc '
+            /usr/sbin/ip link set lo up
+            user="$1"
+            shift
+            exec /usr/sbin/runuser -u "$user" -- /usr/bin/env "$@"
+          ' _ "$USER" PATH="$PATH" HOME="$HOME" UV_NO_SYNC=1 UV_OFFLINE=1 CI=true \
+            ./scripts/verify.sh browser
+
   verify:
     name: verify
     if: always()
-    needs: [fast, shard]
+    needs: [fast, shard, browser]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -126,4 +156,5 @@ jobs:
           set -euo pipefail
           ./scripts/verify.sh aggregate \
             "fast=${{ needs.fast.result }}" \
-            "shard=${{ needs.shard.result }}"
+            "shard=${{ needs.shard.result }}" \
+            "browser=${{ needs.browser.result }}"

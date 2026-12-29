@@ -1,6 +1,10 @@
 // Browser contract test; supply the URL of a disposable source-backed review UI.
 const assert = require("node:assert/strict");
+const path = require("node:path");
 const { chromium } = require("playwright");
+assert.equal(require.resolve("playwright/package.json"),path.join(__dirname,"node_modules/playwright/package.json"),
+  "Browser contract must use its own npm ci installation");
+assert.equal(require("playwright/package.json").version,"1.63.0");
 
 async function visiblePoint(page, selector) {
   const control = page.locator(selector);
@@ -90,7 +94,7 @@ async function assertEditPreservation(page, quote) {
   assert.equal(composed.request.edit.base_plan_revision_sha256, original.revision_sha256);
   assert.deepEqual(await page.locator("#graph-diff .operation[data-proposal-id]").evaluateAll(
     nodes => nodes.map(node => node.dataset.proposalId)), composed.operations.map(op => op.proposal_id));
-  return [mapped.revision_sha256, composed.revision_sha256];
+  return {revisions:[mapped.revision_sha256, composed.revision_sha256],plan:composed};
 }
 
 async function commit(page, plan, action) {
@@ -248,6 +252,7 @@ async function assertFrozenRaces(page, plan, initialWorkspace) {
   assert.equal(workspaceCalls, 1, "Only a durable matching receipt may advance the workspace");
   assert(calls.every(body => body === calls[0]), "Exact decision retry body changed");
   assert.equal(await page.locator("#last-receipt").getAttribute("data-receipt"), receipt.receipt_sha256);
+  await page.unroute("**/api/commit");
   return {receipt, requests: calls.length, workspaceCalls, nextPatch: next.patch_id,backendCommitMs,
     offsets:{before,afterConflict,afterLoss}};
 }
@@ -295,7 +300,7 @@ async function assertRepeatedUnicodeProjection(browser, url, first, second) {
   } finally { await page.close(); }
 }
 
-async function responsive(page, browser, url, initial) {
+async function responsive(page, browser, url, initial, rejectNext = false) {
   const desktop = await layout(page, "#prepare");
   const original = await prepare(page);
   const desktopPlan = await layout(page, "#approve");
@@ -328,7 +333,9 @@ async function responsive(page, browser, url, initial) {
   assert.equal(await page.locator("#source-pane .source-block").first().getAttribute("data-selector"), anchor);
   const tabletEdit = await layout(page, "#approve", false);
   const repeated = await assertRepeatedUnicodeProjection(browser,url,initial,second);
-  return {receipt:race.receipt, race:{requests:race.requests,workspaceCalls:race.workspaceCalls,nextPatch:race.nextPatch,backendCommitMs:race.backendCommitMs,offsets:race.offsets},
+  const rejection = rejectNext ? await commit(page,preview,"reject") : null;
+  if (rejectNext) await page.waitForFunction(() => document.querySelector("#selection-title")?.dataset.patchId === "");
+  return {receipt:race.receipt, rejection, race:{requests:race.requests,workspaceCalls:race.workspaceCalls,nextPatch:race.nextPatch,backendCommitMs:race.backendCommitMs,offsets:race.offsets},
     layouts:{desktop,desktopPlan,tablet,tabletEdit},reading,repeated};
 }
 async function longSource(page, quote) {
@@ -359,6 +366,9 @@ async function main() {
   const [url, quote, label, screenshot, scenario = "all"] = process.argv.slice(2);
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
   const browser = await chromium.launch({ headless: true });
+  const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
+  const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
+  assert.equal(runtime.chromium,pinnedChromium.browserVersion,"Chromium is not the locked browser revision");
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(30000);
   const errors = [];
@@ -385,22 +395,31 @@ async function main() {
     assert(await page.locator("#graph-diff .graph-relation").isVisible());
     await assertEvidence(page, initialWorkspace.workspace.selection);
     if (screenshot) await page.screenshot({path:screenshot});
-    if (scenario === "responsive") {
-      const result = await responsive(page,browser,url,initialWorkspace);
+    if (scenario === "responsive" || scenario === "responsive-ci") {
+      const result = await responsive(page,browser,url,initialWorkspace,scenario === "responsive-ci");
       assert.deepEqual(errors, []);
-      console.log(JSON.stringify({receipts:[result.receipt],requests,metrics:result}));
+      const receipts = [result.receipt, result.rejection].filter(Boolean);
+      console.log(JSON.stringify({receipts,requests,metrics:result,runtime}));
+      return;
+    }
+    if (scenario === "quote-ci") {
+      const result = await assertEditPreservation(page,quote);
+      receipts.push(await commit(page,result.plan,"approve"));
+      await page.waitForFunction(() => document.querySelector("#selection-title")?.dataset.patchId === "");
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({receipts,requests,revisions:result.revisions,runtime}));
       return;
     }
     if (scenario === "long-source") {
       const metrics = await longSource(page,quote);
       assert.deepEqual(errors, []);
-      console.log(JSON.stringify({receipts,requests,metrics}));
+      console.log(JSON.stringify({receipts,requests,metrics,runtime}));
       return;
     }
     if (scenario === "edit-preservation") {
-      const revisions = await assertEditPreservation(page, quote);
+      const {revisions} = await assertEditPreservation(page, quote);
       assert.deepEqual(errors, []);
-      console.log(JSON.stringify({receipts, requests, revisions}));
+      console.log(JSON.stringify({receipts, requests, revisions,runtime}));
       return;
     }
     if (scenario === "all") {
@@ -438,7 +457,7 @@ async function main() {
     receipts.push(await commit(page, labelRev, "approve"));
     await page.locator("#prepare").waitFor({state:"visible"});
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({receipts, requests}));
+    console.log(JSON.stringify({receipts, requests,runtime}));
   } finally {
     await browser.close();
   }

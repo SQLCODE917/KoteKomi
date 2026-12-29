@@ -91,7 +91,7 @@ Never rewrite history.
 While the gate remains closed, preserve verified work and continue authorized independent checks.
 Stop or rescope unfinished work only for exhausted limits, missing authority or a real conflict.
 
-Exercise the gate locally with `./scripts/verify.sh aggregate fast=success shard=failure`.
+Exercise the gate locally with `./scripts/verify.sh aggregate fast=success shard=failure browser=success`.
 Expect exit 1 and keep merge blocked.
 This simulation leaves shared checks untouched.
 Use [current PR evidence](implement-tdd-workflow.md#long-checks-and-ci) before recommending merge.
