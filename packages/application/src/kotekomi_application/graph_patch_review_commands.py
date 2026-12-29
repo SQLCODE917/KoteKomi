@@ -49,6 +49,10 @@ class ReviewPatchShowInput(ReviewPatchRunInput):
     patch_id: str
 
 
+class ReviewPatchWorkspaceInput(ReviewPatchRunInput):
+    patch_id: str | None = None
+
+
 class ReviewPatchEditCommandInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     original_plan: ReviewPatchPlan
@@ -109,6 +113,14 @@ class ReviewPatchNext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     ingestion_run_id: str
     revision_sha256: str
+    selection: ReviewPatchView | None
+
+
+class ReviewPatchWorkspace(BaseModel):
+    """Slim queue and exact selection from a single verified board."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    queue: ReviewPatchQueue
     selection: ReviewPatchView | None
 
 
@@ -215,6 +227,25 @@ def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
     )
 
 
+def _selection(board: ReviewPatchBoard, patch_id: str | None) -> ReviewPatchView | None:
+    members = {member.proposal_id: member for member in board.members}
+    if patch_id is not None:
+        selected = next((patch for patch in board.patches if patch.id == patch_id), None)
+        if selected is None:
+            raise ReviewPatchCommandError("not_found", "Review patch not found in this ingestion.")
+    else:
+        # A held variant with an approved dependency needs explicit preflight.
+        selected = next(
+            (
+                patch
+                for patch in board.patches
+                if any(_preflight_eligible(board, proof, members) for proof in patch.proofs)
+            ),
+            None,
+        )
+    return _show(board, selected, members) if selected is not None else None
+
+
 @dataclass(frozen=True)
 class ReviewPatchCommandSession:
     ledger: ReviewPatchCommitLedger
@@ -254,29 +285,22 @@ class ReviewPatchCommandService:
         return _queue(self.board(request))
 
     def show(self, request: ReviewPatchShowInput) -> ReviewPatchView:
-        board = self.board(request)
-        patch = next((patch for patch in board.patches if patch.id == request.patch_id), None)
-        if patch is None:
-            raise ReviewPatchCommandError("not_found", "Review patch not found in this ingestion.")
-        return _show(board, patch, {member.proposal_id: member for member in board.members})
+        selected = _selection(self.board(request), request.patch_id)
+        assert selected is not None
+        return selected
 
     def next(self, request: ReviewPatchRunInput) -> ReviewPatchNext:
         board = self.board(request)
-        members = {member.proposal_id: member for member in board.members}
-        # A pending held variant with approved dependency needs explicit plan
-        # reuse verification. It is a preflight candidate, never an auto decision.
-        selected = next(
-            (
-                patch
-                for patch in board.patches
-                if any(_preflight_eligible(board, proof, members) for proof in patch.proofs)
-            ),
-            None,
-        )
         return ReviewPatchNext(
             ingestion_run_id=board.ingestion_run_id,
             revision_sha256=board.revision_sha256,
-            selection=_show(board, selected, members) if selected else None,
+            selection=_selection(board, None),
+        )
+
+    def workspace(self, request: ReviewPatchWorkspaceInput) -> ReviewPatchWorkspace:
+        board = self.board(request)
+        return ReviewPatchWorkspace(
+            queue=_queue(board), selection=_selection(board, request.patch_id)
         )
 
     def plan(self, request: ReviewPatchPlanInput) -> ReviewPatchPlan:

@@ -35,6 +35,11 @@ from kotekomi_application import (
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.graph_patch_review import ReviewPatch, ReviewPatchBoard
+from kotekomi_application.graph_patch_review_commit import (
+    ReviewPatchCommitInput,
+    ReviewPatchDecisionReceipt,
+)
+from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan
 from kotekomi_application.mention_proposer import MentionProposalBatch, MentionProposalInput
 from kotekomi_application.proposed_change_review import (
     approve_proposed_change,
@@ -170,6 +175,204 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
+def _assert_review_ui_transport(
+    config: Path,
+    db: Path,
+    archive_path: Path,
+    preview: ReviewPatchPlan,
+    revised: ReviewPatchPlan,
+    foreign_reviewer_plan: ReviewPatchPlan,
+    decision: ReviewPatchCommitInput,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.client import HTTPConnection
+    from socket import create_connection
+    from threading import Thread
+
+    from kotekomi_application import graph_patch_review_commands as commands
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommitCommandInput,
+        ReviewPatchEditCommandInput,
+        ReviewPatchWorkspaceInput,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+    from kotekomi_pipelines.review_ui.http import (
+        MAX_REVIEW_BODY_BYTES,
+        ReviewUiServer,
+        ReviewUiWorkspace,
+    )
+
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=db, archive_path_override=archive_path)
+    )
+    expected = service.workspace(
+        ReviewPatchWorkspaceInput(
+            ingestion_run_id=preview.request.ingestion_run_id, patch_id=preview.request.patch_id
+        )
+    )
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    calls = 0
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+
+    real_board = build_review_patch_board
+
+    def count_board(*args: Any, **kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return real_board(*args, **kwargs)
+
+    with ReviewUiServer(
+        service,
+        preview.request.ingestion_run_id,
+        preview.request.reviewer,
+        read_timeout_seconds=0.25,
+    ) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            headers = {
+                "Origin": server.origin,
+                "X-KoteKomi-Review-Session": server.session_nonce,
+                "Content-Type": "application/json",
+            }
+
+            def request(
+                method: str,
+                path: str,
+                body: str | None = None,
+                overrides: dict[str, str] | None = None,
+            ):
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=20)
+                try:
+                    supplied = (
+                        {**headers, **(overrides or {})} if method == "POST" else (overrides or {})
+                    )
+                    connection.request(method, path, body=body, headers=supplied)
+                    response = connection.getresponse()
+                    return response.status, dict(response.getheaders()), response.read()
+                finally:
+                    connection.close()
+
+            status, response_headers, page = request("GET", "/")
+            assert status == 200 and server.session_nonce.encode() in page
+            assert response_headers["Cache-Control"] == "no-store"
+            assert "frame-ancestors 'none'" in response_headers["Content-Security-Policy"]
+            assert request("GET", "/app.js")[0] == 200
+            assert request("GET", "/../ledger.db")[0] == 404
+            assert request("GET", "/", overrides={"Host": "evil.example"})[0] == 403
+            assert (
+                request("POST", "/api/workspace", "{}", {"Origin": "https://evil.example"})[0]
+                == 403
+            )
+            assert (
+                request("POST", "/api/workspace", "{}", {"X-KoteKomi-Review-Session": "wrong"})[0]
+                == 403
+            )
+            assert request("POST", "/api/workspace", "{}", {"Content-Type": "text/plain"})[0] == 415
+            assert request("POST", "/api/workspace", '{"patch_id":null,"patch_id":null}')[0] == 400
+            assert request("POST", "/api/workspace", '{"ingestion_run_id":"foreign"}')[0] == 400
+            assert (
+                request(
+                    "POST",
+                    "/api/workspace",
+                    "{}",
+                    {"Content-Length": str(MAX_REVIEW_BODY_BYTES + 1)},
+                )[0]
+                == 413
+            )
+            assert request("POST", "/api/workspace", '{"patch_id":1e999}')[0] == 400
+            # Reject a duplicate framing header before consuming its body.
+            with create_connection(("127.0.0.1", server.server_port), timeout=3) as duplicate:
+                duplicate.sendall(
+                    (
+                        "POST /api/workspace HTTP/1.1\r\n"
+                        f"Host: {server.expected_host}\r\nOrigin: {server.origin}\r\n"
+                        f"X-KoteKomi-Review-Session: {server.session_nonce}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 2\r\n"
+                        "Content-Length: 2\r\n\r\n{}"
+                    ).encode()
+                )
+                with duplicate.makefile("rb") as response:
+                    assert b"400" in response.readline()
+            # Missing session token cannot use a valid local origin.
+            missing = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                missing.request(
+                    "POST",
+                    "/api/workspace",
+                    body="{}",
+                    headers={
+                        "Origin": server.origin,
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert missing.getresponse().status == 403
+            finally:
+                missing.close()
+            # The body deadline includes a deliberately incomplete request.
+            with create_connection(("127.0.0.1", server.server_port), timeout=3) as slow:
+                slow.sendall(
+                    (
+                        "POST /api/workspace HTTP/1.1\r\n"
+                        f"Host: {server.expected_host}\r\nOrigin: {server.origin}\r\n"
+                        f"X-KoteKomi-Review-Session: {server.session_nonce}\r\n"
+                        "Content-Type: application/json\r\nContent-Length: 10\r\n\r\n{"
+                    ).encode()
+                )
+                assert b"408" in slow.recv(4096).split(b"\r\n", 1)[0]
+            with monkeypatch.context() as trace:
+                trace.setattr(commands, "build_review_patch_board", count_board)
+                status, _, body = request(
+                    "POST", "/api/workspace", json.dumps({"patch_id": preview.request.patch_id})
+                )
+            assert status == 200 and calls == 1
+            assert ReviewUiWorkspace.model_validate_json(body).workspace == expected
+            off_scope = preview.request.model_copy(update={"ingestion_run_id": "igr_foreign"})
+            assert request("POST", "/api/plan", off_scope.model_dump_json())[0] == 403
+
+            def unexpected_failure(*args: Any, **kwargs: Any):
+                raise RuntimeError("private raw diagnostic")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(service, "workspace", unexpected_failure)
+                status, _, body = request("POST", "/api/workspace", "{}")
+            assert status == 500 and b"private raw diagnostic" not in body
+            assert server.first_unexpected_failure == "command:RuntimeError"
+            status, _, body = request("POST", "/api/plan", preview.request.model_dump_json())
+            assert status == 200 and ReviewPatchPlan.model_validate_json(body) == preview
+            assert revised.request.edit is not None
+            edit_request = ReviewPatchEditCommandInput(
+                original_plan=preview, edit=revised.request.edit
+            )
+            status, _, body = request("POST", "/api/edit", edit_request.model_dump_json())
+            assert status == 200 and ReviewPatchPlan.model_validate_json(body) == revised
+            assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+            wrong_decision = decision.model_copy(
+                update={"expected_plan_revision_sha256": foreign_reviewer_plan.revision_sha256}
+            )
+            foreign = ReviewPatchCommitCommandInput(
+                displayed_plan=foreign_reviewer_plan, decision=wrong_decision
+            )
+            assert request("POST", "/api/commit", foreign.model_dump_json())[0] == 403
+            stale = ReviewPatchCommitCommandInput(
+                displayed_plan=preview,
+                decision=decision.model_copy(update={"expected_plan_revision_sha256": "f" * 64}),
+            )
+            assert request("POST", "/api/commit", stale.model_dump_json())[0] == 409
+            assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+            commit = ReviewPatchCommitCommandInput(displayed_plan=preview, decision=decision)
+            status, _, body = request("POST", "/api/commit", commit.model_dump_json())
+            assert status == 200
+            receipt = ReviewPatchDecisionReceipt.model_validate_json(body)
+            assert request("POST", "/api/commit", commit.model_dump_json())[2] == body
+            assert service.commit(commit) == receipt
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
 def _assert_atomic_quote_patch_review(
     tmp_path: Path,
     config: Path,
@@ -214,6 +417,7 @@ def _assert_atomic_quote_patch_review(
     rejected_db = tmp_path / "patch-reject.db"
     stale_db = tmp_path / "patch-stale.db"
     edited_db = tmp_path / "patch-edited.db"
+    ui_db = tmp_path / "patch-http.db"
     unrelated_db = tmp_path / "patch-unrelated.db"
     unrelated_edit_db = tmp_path / "patch-unrelated-edit.db"
     same_head_db = tmp_path / "patch-same-head.db"
@@ -224,6 +428,7 @@ def _assert_atomic_quote_patch_review(
     copyfile(original_db, unrelated_db)
     copyfile(original_db, unrelated_edit_db)
     copyfile(original_db, same_head_db)
+    copyfile(original_db, ui_db)
     service = create_review_patch_command_service(
         load_config(
             config_path=config,
@@ -476,6 +681,17 @@ def _assert_atomic_quote_patch_review(
         expected_plan_revision_sha256=preview.revision_sha256,
         decision="approve",
         reason="source reviewed",
+    )
+
+    _assert_review_ui_transport(
+        config,
+        ui_db,
+        tmp_path / "state/archive",
+        preview,
+        revised,
+        alternative_preview,
+        decision,
+        monkeypatch,
     )
 
     def execute(

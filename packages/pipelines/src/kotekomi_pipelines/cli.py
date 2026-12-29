@@ -720,6 +720,21 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
     if args.command == "review" and args.review_command == "recompose":
         return _review_recompose(args)
 
+    if args.command == "review" and args.review_command == "ui":
+        from kotekomi_pipelines.graph_patch_review_service import (
+            create_review_patch_command_service,
+        )
+        from kotekomi_pipelines.review_ui.http import serve_review_ui
+
+        config = load_config(
+            config_path=args.config,
+            ledger_path_override=args.ledger_path,
+            archive_path_override=args.archive_path,
+        )
+        return serve_review_ui(
+            create_review_patch_command_service(config), args.ingestion_run_id, args.reviewer
+        )
+
     if args.command == "review" and args.review_command in {"board", "plan", "edit-plan", "commit"}:
         return _review_patch_command(args)
 
@@ -1580,6 +1595,13 @@ def build_parser() -> argparse.ArgumentParser:
     commit_parser.add_argument("--reason", default=None)
     commit_parser.add_argument("--ledger-path", type=Path, default=None)
     commit_parser.add_argument("--archive-path", type=Path, default=None)
+    ui_parser = review_subparsers.add_parser(
+        "ui", help="Serve one local-only graph review workspace until interrupted."
+    )
+    ui_parser.add_argument("--run", "--ingestion-run", dest="ingestion_run_id", required=True)
+    ui_parser.add_argument("--reviewer", required=True)
+    ui_parser.add_argument("--ledger-path", type=Path, default=None)
+    ui_parser.add_argument("--archive-path", type=Path, default=None)
     list_parser = review_subparsers.add_parser(
         "list",
         help="Legacy raw proposal queue; use review board --list for graph patches.",

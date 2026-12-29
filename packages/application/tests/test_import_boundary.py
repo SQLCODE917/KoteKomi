@@ -413,6 +413,48 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
             and node.func.id == callee
             for node in ast.walk(methods[method])
         ), f"Follow {method} transport-independent review command to {callee}."
+    workspace_calls = tuple(
+        node.func.attr
+        for node in ast.walk(methods["workspace"])
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "board"
+    )
+    assert workspace_calls == ("board",), "One workspace refresh consumes one verified board."
+    ui_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'ui'"
+    ]
+    assert len(ui_branches) == 1
+    for callee in ("serve_review_ui", "create_review_patch_command_service"):
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+            for node in ast.walk(ui_branches[0])
+        )
+    calls("serve_review_ui", "ReviewUiServer")
+    calls("serve_review_ui", "serve_forever")
+    http_tree = ast.parse((roots[1] / "review_ui/http.py").read_text())
+    (handler,) = [
+        node
+        for node in http_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "_ReviewUiHandler"
+    ]
+    (post,) = [
+        node
+        for node in handler.body
+        if isinstance(node, ast.FunctionDef) and node.name == "do_POST"
+    ]
+    for method in ("workspace", "plan", "edit", "commit"):
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == method
+            for node in ast.walk(post)
+        ), f"Local review transport delegates {method} to the shared command service."
     calls("create_review_patch_command_service", "sqlite_ledger_transaction")
     assert any(
         isinstance(node, ast.Call)

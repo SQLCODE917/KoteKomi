@@ -127,6 +127,10 @@ def test_review_commands_expose_optional_canonical_predicate() -> None:
         ]
     )
 
+    ui = parser.parse_args(
+        ["review", "ui", "--ingestion-run", "igr_review", "--reviewer", "analyst"]
+    )
+    assert ui.ingestion_run_id == "igr_review" and ui.reviewer == "analyst"
     assert approve.canonical_predicate == "has_policy_conflict_with"
     assert run_next.canonical_predicate == "has_policy_conflict_with"
     assert edit.canonical_predicate == "has_policy_conflict_with"
