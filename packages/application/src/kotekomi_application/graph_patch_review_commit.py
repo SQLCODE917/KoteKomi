@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import _sha  # pyright: ignore[reportPrivateUsage]
@@ -13,7 +13,9 @@ from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlan,
     ReviewPatchPlanInput,
     ReviewPatchPlanLedger,
-    prepare_review_patch,
+    ReviewPatchRebaseVerification,
+    prepare_review_patch_for_commit,
+    review_request_intent,
 )
 from kotekomi_application.proposed_change_review import (
     ProposalAcceptanceValidator,
@@ -69,6 +71,9 @@ class ReviewPatchDecisionReceipt(BaseModel):
     hp9_plan_sha256: str
     selected_parent_proposal_id: str
     results: tuple[ReviewPatchDecisionResult, ...]
+    rebase: ReviewPatchRebaseVerification | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_receipt(self) -> Self:
@@ -96,6 +101,16 @@ class ReviewPatchDecisionReceipt(BaseModel):
             != any(result.disposition == "edited" for result in self.results)
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
+        if self.rebase is not None and (
+            self.rebase.reviewed_board_revision_sha256
+            != self.commit_input.expected_board_revision_sha256
+            or self.rebase.reviewed_plan_revision_sha256
+            != self.commit_input.expected_plan_revision_sha256
+            or self.rebase.verified_head_sha256 != self.current_head_before_sha256
+            or review_request_intent(self.rebase.verified_request)
+            != review_request_intent(self.review_request)
+        ):
+            raise ValueError("Review decision receipt differs from exact verified rebase.")
         digest = _sha(self.model_dump(mode="json", exclude={"receipt_sha256"}))
         if self.receipt_sha256 and self.receipt_sha256 != digest:
             raise ValueError("Review decision receipt digest differs from exact content.")
@@ -157,9 +172,7 @@ def commit_review_patch(
         # Exact retry is a receipt read, not a second decision on current graph.
         return prior
 
-    prepared = prepare_review_patch(request, ledger, archive, validate_acceptance)
-    if prepared.plan != displayed_plan:
-        raise ValueError("Review patch plan changed; preview the exact new revision.")
+    prepared = prepare_review_patch_for_commit(displayed_plan, ledger, archive, validate_acceptance)
     results: list[ReviewPatchDecisionResult] = []
     if decision.decision == "reject":
         # Explicitly reject only the selected proof. Other proof alternatives
@@ -221,10 +234,11 @@ def commit_review_patch(
         commit_input=decision,
         review_request=request,
         pinned_base_sha256=displayed_plan.pinned_base_sha256,
-        current_head_before_sha256=displayed_plan.current_head_sha256,
+        current_head_before_sha256=prepared.plan.current_head_sha256,
         hp9_plan_sha256=displayed_plan.hp9_plan_sha256,
         selected_parent_proposal_id=displayed_plan.selected_proof.parent_proposal_id,
         results=tuple(results),
+        rebase=prepared.rebase,
     )
     ledger.save_review_patch_decision_receipt(receipt)
     return receipt

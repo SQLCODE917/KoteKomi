@@ -338,10 +338,66 @@ def _reuse_approved_dependency(
     return matching[0]
 
 
+def review_request_intent(request: ReviewPatchPlanInput) -> dict[str, JsonValue]:
+    """Only display and re-derived edit-origin revisions may change on rebase."""
+    return cast(
+        dict[str, JsonValue],
+        request.model_dump(
+            mode="json",
+            exclude={
+                "expected_revision_sha256": True,
+                "edit": {"base_plan_revision_sha256": True},
+            },
+        ),
+    )
+
+
+def _relevant_review_plan_content(plan: ReviewPatchPlan) -> dict[str, JsonValue]:
+    """Exact selected authority; do not normalize operations, evidence or reads."""
+    return cast(
+        dict[str, JsonValue],
+        plan.model_dump(
+            mode="json",
+            exclude={
+                "revision_sha256": True,
+                "current_head_sha256": True,
+                "request": {
+                    "expected_revision_sha256": True,
+                    "edit": {"base_plan_revision_sha256": True},
+                },
+            },
+        ),
+    )
+
+
+class ReviewPatchRebaseVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    reviewed_head_sha256: str
+    reviewed_board_revision_sha256: str
+    reviewed_plan_revision_sha256: str
+    verified_head_sha256: str
+    verified_board_revision_sha256: str
+    verified_plan_revision_sha256: str
+    verified_request: ReviewPatchPlanInput
+    identical_relevant_content_sha256: str
+
+    @model_validator(mode="after")
+    def validate_rebase(self) -> Self:
+        if (
+            self.reviewed_head_sha256 == self.verified_head_sha256
+            or self.reviewed_board_revision_sha256 == self.verified_board_revision_sha256
+            or self.reviewed_plan_revision_sha256 == self.verified_plan_revision_sha256
+            or self.verified_request.expected_revision_sha256 != self.verified_board_revision_sha256
+        ):
+            raise ValueError("Review rebase must bind a genuinely advanced accepted head.")
+        return self
+
+
 @dataclass(frozen=True)
 class PreparedReviewPatch:
     plan: ReviewPatchPlan
     acceptances: tuple[PreparedProposedChangeAcceptance, ...]
+    rebase: ReviewPatchRebaseVerification | None = None
 
 
 def plan_review_patch(
@@ -360,11 +416,69 @@ def prepare_review_patch(
     validate_acceptance: ProposalAcceptanceValidator,
 ) -> PreparedReviewPatch:
     """Reopen the current board, select one exact proof, and prepare a dry run."""
+    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
+    return _prepare_review_patch_for_board(request, board, ledger, validate_acceptance)
+
+
+def prepare_review_patch_for_commit(
+    displayed_plan: ReviewPatchPlan,
+    ledger: ReviewPatchPlanLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ProposalAcceptanceValidator,
+) -> PreparedReviewPatch:
+    """Regenerate in the owning write transaction; allow only proven unrelated advance."""
+    request = displayed_plan.request
+    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
+    if board.revision_sha256 == request.expected_revision_sha256:
+        prepared = _prepare_review_patch_for_board(request, board, ledger, validate_acceptance)
+        if prepared.plan != displayed_plan:
+            raise ValueError("Review patch plan changed; preview the exact new revision.")
+        return prepared
+    if (
+        board.current_head_sha256 is None
+        or board.current_head_sha256 == displayed_plan.current_head_sha256
+    ):
+        raise ValueError("Review patch board revision is stale; preview the exact new revision.")
+    current_request = request.model_copy(update={"expected_revision_sha256": board.revision_sha256})
+    try:
+        prepared = _prepare_review_patch_for_board(
+            current_request, board, ledger, validate_acceptance, rederive_edit_base=True
+        )
+    except ValueError as error:
+        raise ValueError(f"Review patch board revision is stale: {error}") from error
+    original_content = _relevant_review_plan_content(displayed_plan)
+    if _relevant_review_plan_content(prepared.plan) != original_content:
+        raise ValueError(
+            "Review patch board revision is stale; selected proof, operations or reads changed."
+        )
+    return PreparedReviewPatch(
+        prepared.plan,
+        prepared.acceptances,
+        ReviewPatchRebaseVerification(
+            reviewed_head_sha256=displayed_plan.current_head_sha256,
+            reviewed_board_revision_sha256=request.expected_revision_sha256,
+            reviewed_plan_revision_sha256=displayed_plan.revision_sha256,
+            verified_head_sha256=prepared.plan.current_head_sha256,
+            verified_board_revision_sha256=prepared.plan.request.expected_revision_sha256,
+            verified_plan_revision_sha256=prepared.plan.revision_sha256,
+            verified_request=prepared.plan.request,
+            identical_relevant_content_sha256=_sha(original_content),
+        ),
+    )
+
+
+def _prepare_review_patch_for_board(
+    request: ReviewPatchPlanInput,
+    board: ReviewPatchBoard,
+    ledger: ReviewPatchPlanLedger,
+    validate_acceptance: ProposalAcceptanceValidator,
+    *,
+    rederive_edit_base: bool = False,
+) -> PreparedReviewPatch:
     if not request.reviewer.strip() or not request.canonical_predicate.strip():
         raise ValueError("Review plan requires reviewer and canonical predicate.")
     if request.reviewed_at.utcoffset() is None:
         raise ValueError("Review plan requires a timezone-aware review timestamp.")
-    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
     if board.revision_sha256 != request.expected_revision_sha256:
         raise ValueError("Review patch board revision is stale.")
     if board.current_head_sha256 is None:
@@ -396,8 +510,17 @@ def prepare_review_patch(
     )
     if request.edit is None:
         return original
-    if original.plan.revision_sha256 != request.edit.base_plan_revision_sha256:
+    if rederive_edit_base:
+        request = request.model_copy(
+            update={
+                "edit": request.edit.model_copy(
+                    update={"base_plan_revision_sha256": original.plan.revision_sha256}
+                )
+            }
+        )
+    elif original.plan.revision_sha256 != request.edit.base_plan_revision_sha256:
         raise ValueError("Original review edit plan revision is stale.")
+    assert request.edit is not None
     edits = resolve_review_patch_edits(
         request.edit,
         proof,

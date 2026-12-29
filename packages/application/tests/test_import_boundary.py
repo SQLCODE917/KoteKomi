@@ -404,10 +404,11 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     ), "Follow review plan dispatch to the one source-bound preparation owner."
     calls("plan_review_patch", "prepare_review_patch")
     calls("prepare_review_patch", "build_review_patch_board")
-    calls("prepare_review_patch", "_prepare_selected_review_patch")
+    calls("prepare_review_patch", "_prepare_review_patch_for_board")
+    calls("_prepare_review_patch_for_board", "_prepare_selected_review_patch")
     calls("_prepare_selected_review_patch", "prepare_proposed_change_approval")
     calls("_prepare_selected_review_patch", "prepare_proposed_change_edit")
-    calls("prepare_review_patch", "resolve_review_patch_edits")
+    calls("_prepare_review_patch_for_board", "resolve_review_patch_edits")
     edit_branches = [
         node
         for node in ast.walk(cli)
@@ -450,7 +451,10 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         )
         for node in ast.walk(commit_branches[0])
     ), "Review commit must acquire the owning writer transaction before re-preparation."
-    calls("commit_review_patch", "prepare_review_patch")
+    calls("commit_review_patch", "prepare_review_patch_for_commit")
+    calls("prepare_review_patch_for_commit", "build_review_patch_board")
+    calls("prepare_review_patch_for_commit", "_prepare_review_patch_for_board")
+    calls("prepare_review_patch_for_commit", "_relevant_review_plan_content")
     calls("commit_review_patch", "apply_prepared_proposed_change_acceptance")
     calls("commit_review_patch", "reject_proposed_change")
     calls("commit_review_patch", "save_review_patch_decision_receipt")

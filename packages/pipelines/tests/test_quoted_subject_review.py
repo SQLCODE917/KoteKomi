@@ -202,10 +202,16 @@ def _assert_atomic_quote_patch_review(
     rejected_db = tmp_path / "patch-reject.db"
     stale_db = tmp_path / "patch-stale.db"
     edited_db = tmp_path / "patch-edited.db"
+    unrelated_db = tmp_path / "patch-unrelated.db"
+    unrelated_edit_db = tmp_path / "patch-unrelated-edit.db"
+    same_head_db = tmp_path / "patch-same-head.db"
     copyfile(original_db, copy_db)
     copyfile(original_db, rejected_db)
     copyfile(original_db, stale_db)
     copyfile(original_db, edited_db)
+    copyfile(original_db, unrelated_db)
+    copyfile(original_db, unrelated_edit_db)
+    copyfile(original_db, same_head_db)
     request = ReviewPatchPlanInput(
         ingestion_run_id=board.ingestion_run_id,
         patch_id=report_patch.id,
@@ -368,6 +374,99 @@ def _assert_atomic_quote_patch_review(
                 archive,
                 validate_event_proposal_acceptance(db, tmp_path / "state/archive", copied),
             )
+
+    def advance_unrelated(db: Path, *, approve: bool) -> None:
+        with sqlite_ledger_transaction(db, create=False, immediate=True) as copied:
+            if approve:
+                # Separate synthetic pending record, not a forged member of
+                # this source-qualified HP9 plan. Ordinary single-item approval
+                # establishes the unrelated accepted graph change.
+                independent = ProposedChange(
+                    id="pcg_independent_rebase_fixture",
+                    proposed_json={
+                        "record_type": "Organization",
+                        "stable_label": "org_independent_rebase_fixture",
+                        "record": {
+                            "id": "org_independent_rebase_fixture",
+                            "name": "Independent review fixture",
+                        },
+                    },
+                )
+                copied.save_proposed_change(independent)
+                approve_proposed_change(
+                    ReviewProposedChangeInput(independent.id, "independent reviewer", NOW), copied
+                )
+            else:
+                reject_proposed_change(
+                    ReviewProposedChangeInput(
+                        request.proof_proposal_id, "independent reviewer", NOW
+                    ),
+                    copied,
+                )
+
+    advance_unrelated(unrelated_db, approve=True)
+    # A content-addressed displayed plan whose real acceptance read/absence
+    # differs cannot be rebased merely because the accepted head changed.
+    required_absence = next(
+        read for read in preview.read_preconditions if read.value_sha256 is None
+    )
+    different_reads = tuple(
+        read.model_copy(update={"value_sha256": "f" * 64}) if read == required_absence else read
+        for read in preview.read_preconditions
+    )
+    changed_read_plan = ReviewPatchPlan.model_validate_json(
+        preview.model_copy(
+            update={"revision_sha256": "", "read_preconditions": different_reads}
+        ).model_dump_json()
+    )
+    changed_read_decision = decision.model_copy(
+        update={"expected_plan_revision_sha256": changed_read_plan.revision_sha256}
+    )
+    with pytest.raises(ValueError, match="selected proof, operations or reads changed"):
+        execute(unrelated_db, changed_read_decision, changed_read_plan)
+    rebased = execute(unrelated_db, decision)
+    assert rebased.rebase is not None
+    assert rebased.rebase.reviewed_head_sha256 == preview.current_head_sha256
+    assert rebased.rebase.verified_plan_revision_sha256 != preview.revision_sha256
+    assert rebased.review_request == preview.request
+    assert execute(unrelated_db, decision) == rebased
+    advance_unrelated(unrelated_edit_db, approve=True)
+    edited_rebase_decision = decision.model_copy(
+        update={"expected_plan_revision_sha256": revised.revision_sha256}
+    )
+    assert revised.request.edit is not None
+    changed_intent = revised.request.edit.model_copy(
+        update={"canonical_predicate": "different_mapping"}
+    )
+    changed_edit_plan = ReviewPatchPlan.model_validate_json(
+        revised.model_copy(
+            update={
+                "revision_sha256": "",
+                "request": revised.request.model_copy(update={"edit": changed_intent}),
+            }
+        ).model_dump_json()
+    )
+    with pytest.raises(ValueError, match="selected proof, operations or reads changed"):
+        execute(
+            unrelated_edit_db,
+            edited_rebase_decision.model_copy(
+                update={"expected_plan_revision_sha256": changed_edit_plan.revision_sha256}
+            ),
+            changed_edit_plan,
+        )
+    rebased_edit = execute(unrelated_edit_db, edited_rebase_decision, revised)
+    assert rebased_edit.rebase is not None and rebased_edit.rebase.verified_request.edit is not None
+    assert rebased_edit.review_request == revised.request
+    assert (
+        rebased_edit.rebase.verified_request.edit.base_plan_revision_sha256
+        != edit.base_plan_revision_sha256
+    )
+    assert execute(unrelated_edit_db, edited_rebase_decision, revised) == rebased_edit
+    advance_unrelated(same_head_db, approve=False)
+    with pytest.raises(ValueError, match="revision is stale"):
+        execute(same_head_db, decision)
+    with sqlite_ledger_transaction(same_head_db, create=False) as copied:
+        assert not copied.list_assertions() and not copied.list_review_patch_decision_receipts()
 
     previous_accept = SQLiteLedgerRepository.commit_reviewed_assertion_acceptance
 
