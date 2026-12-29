@@ -1275,6 +1275,17 @@ def validate_native_linguistic_metadata_policy(
         )
 
 
+def validate_standing_fact_route_policy(
+    pins: tuple[HybridPolicyPin, ...], hp10: StandingFactPlan
+) -> None:
+    """Bind the retained Standing Fact Plan to its declared ordinary Work policy."""
+    actual = tuple(pin for pin in pins if pin.identity.startswith("hybrid_standing_fact_v"))
+    if tuple((pin.kind, pin.identity, pin.sha256) for pin in actual) != (
+        ("policy", hp10.policy_id, hashlib.sha256(hp10.policy_id.encode()).hexdigest()),
+    ):
+        raise ValueError("Paragraph Receipt Standing Fact route policy is invalid.")
+
+
 def validate_event_trigger_route_policy(
     pins: tuple[HybridPolicyPin, ...],
     hp4: HybridEventTriggerPreview,
@@ -1525,6 +1536,9 @@ def validate_hybrid_paragraph_receipt(
         if hybrid_stage_output_status(parsed) != stage.terminal_status:
             raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
         outputs[stage.stage_id] = parsed
+    hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)
+    if isinstance(hp10, StandingFactPlan):
+        validate_standing_fact_route_policy(manifest.pins, hp10)
     _validate_stage_lineage(receipt, outputs)
     named_policy = named_source_policy(manifest)
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
@@ -1678,7 +1692,6 @@ def validate_hybrid_paragraph_receipt(
         )
         if replayed_parent.plan != hp7:
             raise ValueError("Paragraph Receipt HP-7 replay changed its Plan.")
-    hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)
     if isinstance(hp10, StandingFactPlan):
         if (
             load_standing_fact_plan(

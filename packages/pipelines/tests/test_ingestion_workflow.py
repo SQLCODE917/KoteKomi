@@ -583,7 +583,12 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
     from kotekomi_adapters import LocalArchiveStore
     from kotekomi_application import hybrid_standing_facts
     from kotekomi_application.hybrid_document_orchestration import (
+        HybridPolicyPin,
+        HybridStageId,
         hybrid_paragraph_receipt_from_bytes,
+        load_hybrid_pipeline_policy_manifest,
+        validate_hybrid_paragraph_receipt,
+        validate_standing_fact_route_policy,
     )
     from kotekomi_pipelines import hybrid_document_ingestion
 
@@ -630,6 +635,69 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
         hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
     }
     assert {receipt for receipt, _, _ in original}.isdisjoint(receipt for receipt, _, _ in current)
+
+    # Splice genuine persisted HP10 bytes between ordinary manifests in both directions.
+    # The receipt identity and stage digest are valid; Work must still reject another policy.
+    old_receipt, new_receipt = (
+        hybrid_paragraph_receipt_from_bytes(archive.read_hybrid_paragraph_receipt(rows[0][0]))
+        for rows in (original, current)
+    )
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        for receiving, supplying in ((new_receipt, old_receipt), (old_receipt, new_receipt)):
+            manifest = load_hybrid_pipeline_policy_manifest(receiving.policy_manifest_id, archive)
+            work = next(
+                w for w in manifest.work_items if w.paragraph_node_id == receiving.paragraph_node_id
+            )
+            replacement = next(
+                stage
+                for stage in supplying.stages
+                if stage.stage_id == HybridStageId.HP10_STANDING_FACTS
+            )
+            assert replacement.output_id is not None
+            supplying_plan = hybrid_standing_facts.load_standing_fact_plan(
+                replacement.output_id, ledger, archive
+            )
+            forged = receiving.model_copy(
+                update={
+                    "stages": tuple(
+                        replacement if stage.stage_id == replacement.stage_id else stage
+                        for stage in receiving.stages
+                    ),
+                    "proposed_change_ids": tuple(
+                        sorted(c.id for c in supplying_plan.proposed_changes)
+                    ),
+                }
+            )
+            with pytest.raises(ValueError, match="Standing Fact route policy"):
+                validate_hybrid_paragraph_receipt(forged, manifest, work, ledger, archive)
+
+        manifest = load_hybrid_pipeline_policy_manifest(new_receipt.policy_manifest_id, archive)
+        stage = next(
+            stage
+            for stage in new_receipt.stages
+            if stage.stage_id == HybridStageId.HP10_STANDING_FACTS
+        )
+        assert stage.output_id is not None
+        hp10 = hybrid_standing_facts.load_standing_fact_plan(stage.output_id, ledger, archive)
+        pins = tuple(
+            pin for pin in manifest.pins if pin.identity.startswith("hybrid_standing_fact_v")
+        )
+        (pin,) = pins
+        validate_standing_fact_route_policy(manifest.pins, hp10)
+        for altered in (
+            (),
+            (pin, pin),
+            (pin.model_copy(update={"kind": "model_resource"}),),
+            (pin.model_copy(update={"sha256": "0" * 64}),),
+            (
+                *pins,
+                HybridPolicyPin(
+                    kind="policy", identity="hybrid_standing_fact_v99", sha256="1" * 64
+                ),
+            ),
+        ):
+            with pytest.raises(ValueError, match="Standing Fact route policy"):
+                validate_standing_fact_route_policy(altered, hp10)
 
     third = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_again")
     assert third.code() == 0
