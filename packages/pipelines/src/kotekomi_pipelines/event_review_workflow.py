@@ -1175,7 +1175,7 @@ def stage_held_event_construction(
         context=context,
         ledger=repository,
     )
-    composition = _recompose_review_packet(context, current_packet, repository, now=now)
+    composition = _recompose_review_packet(context, current_packet, repository, now=now).record
     if composition.assertion is None:
         raise EventConstructionReviewError(f"Event remains held: {composition.hold_reason}")
     require_pending_record_absence(repository.get_assertion(composition.assertion.id))
@@ -1384,10 +1384,17 @@ def recompose_reviewed_event(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
     )
     with sqlite_ledger_transaction(ledger_path) as repository:
-        record = _recompose_review_packet(context, packet, repository, now=now)
-    # The transaction commits the canonical proposal before the derived outcome.
-    CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)
-    return record
+        recomposed = _recompose_review_packet(context, packet, repository, now=now)
+    # The transaction commits the canonical proposal before any eligible derived outcome.
+    if recomposed.publish_derived_outcome:
+        CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(recomposed.record)
+    return recomposed.record
+
+
+@dataclass(frozen=True)
+class _RecomposedReview:
+    record: EventCompositionRecord
+    publish_derived_outcome: bool
 
 
 def _recompose_review_packet(
@@ -1396,8 +1403,8 @@ def _recompose_review_packet(
     repository: SQLiteLedgerRepository,
     *,
     now: datetime,
-) -> EventCompositionRecord:
-    """Recompose through the existing Ledger owner without writing a derived artifact."""
+) -> _RecomposedReview:
+    """Recompose and carry the existing outcome publication decision without writing an artifact."""
     event_id = packet.event_id
     ingestion_run_id = packet.ingestion_run_id
     artifact = context.artifact
@@ -1425,10 +1432,13 @@ def _recompose_review_packet(
             "Reviewed token analysis has changed. Restore the reviewed analysis before recomposing."
         )
     if context.inventory.unrepresented_governed_quotation:
-        return EventCompositionRecord.held(
-            event_id,
-            artifact.source_text_sha256,
-            DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
+        return _RecomposedReview(
+            EventCompositionRecord.held(
+                event_id,
+                artifact.source_text_sha256,
+                DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
+            ),
+            publish_derived_outcome=False,
         )
     title_predecessor = _title_predecessor_proposal(context, packet, review, repository, now=now)
     packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
@@ -1461,7 +1471,7 @@ def _recompose_review_packet(
             supersede_pending_proposed_change(
                 prior_proposal, proposal, now=now, ledger_repository=repository
             )
-    return record
+    return _RecomposedReview(record, publish_derived_outcome=True)
 
 
 def _require_reviewed_statement(
