@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 from kotekomi_domain import (
     HYBRID_EVENT_SEMANTICS_V4,
@@ -35,20 +35,25 @@ from kotekomi_application.context_planning import (
     ContextManifestInput,
     ContextManifestStatus,
     ContextModelProfile,
+    ContextPlanningLedger,
     ContextTokenizer,
+    RetrievalSelectionAnalysisUnitInput,
     SourceCopyView,
     SourceSegment,
     SourceSegmentAnalysisUnitInput,
     authored_quote_predecessor,
     build_context_manifest,
+    create_analysis_unit_from_retrieval_selection,
     create_analysis_unit_from_source_segment,
     derive_source_copy_view,
+    load_context_manifest,
     paragraph_source_segments,
     verify_context_manifest,
 )
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     derive_direct_source_event,
+    literal_source_coverage,
     native_auxiliary_presentation_policy,
 )
 from kotekomi_application.event_entity_connections import (
@@ -74,6 +79,7 @@ from kotekomi_application.hybrid_document_references import (
     hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
+    AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
     HYBRID_EVENT_FRAME_FIT_PROMPT_ID,
     HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID,
@@ -86,6 +92,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
+    AuthoredQuoteAttributionAssessment,
     AuthoredQuoteContextPacket,
     DirectEventAssessment,
     EventArgumentAssignmentDraft,
@@ -178,6 +185,7 @@ from kotekomi_application.predicate_argument_receipt import (
     receipts_from_predicate_argument_observations,
     replay_predicate_argument_stage_evidence,
 )
+from kotekomi_application.quoted_reporting import has_quotation_delimiter
 from kotekomi_application.semantic_proposition import (
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
@@ -223,6 +231,12 @@ from kotekomi_application.staged_model_extraction import (
     TaskSchemaRegistry,
     run_bounded_extraction,
 )
+
+if TYPE_CHECKING:
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridPipelinePolicyManifest,
+        ValidatedHybridParagraphReceipt,
+    )
 
 HYBRID_EVENT_SEMANTICS_EVIDENCE_VALIDATOR = "hybrid_event_semantics_evidence_v1"
 HYBRID_EVENT_SEMANTICS_SOURCE_ALIGNMENT = "exact_then_whitespace_equivalent_unique_v1"
@@ -271,12 +285,33 @@ class HybridEventSemanticsCommand:
     direct_source_assertions_requested: bool = False
     predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = ()
     authored_quote_context: AuthoredQuoteContextPacket | None = None
+    authored_quote_attribution_requested: bool = False
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None
 
 
 @dataclass(frozen=True)
 class HybridEventSemanticsResult:
     preview: HybridEventSemanticsPreview
     sha256: str
+
+
+@dataclass(frozen=True)
+class VerifiedAuthoredQuoteCarrier:
+    event: SourceGroundedEventDraft
+    trigger: EventTriggerDraft
+    carrier: EvidenceTarget
+    quote: EvidenceTarget
+    prior_plan_id: str
+    policy: HybridPipelinePolicyManifest
+    scope_closed: bool
+    citation_reference_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReplayedHybridEventSemantics:
+    preview: HybridEventSemanticsPreview
+    trigger: HybridEventTriggerPreview
+    quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
 
 
 @dataclass(frozen=True)
@@ -475,6 +510,8 @@ def run_hybrid_event_semantics_preview(
 
     if not command.governed_enrichment_requested:
         quote_packet = command.authored_quote_context
+        quote_attribution = None
+        quote_support_context_id = None
         if quote_packet is not None:
             quote_targets, quote_attempts = _authored_quote_evidence(
                 quote_packet,
@@ -486,13 +523,120 @@ def run_hybrid_event_semantics_preview(
             _persist_evidence_records(quote_targets, quote_attempts, ledger)
             evidence_targets.update({target.id: target for target in quote_targets})
             evidence_attempts.update({attempt.id: attempt for attempt in quote_attempts})
-            diagnostics.append(
-                "authored_quote_carrier_held"
-                if quote_packet.candidate is None
-                else "authored_quote_attribution_not_qualified"
-            )
+            if command.authored_quote_attribution_requested:
+                carrier = _verified_authored_quote_carrier(
+                    quote_packet,
+                    context.bundle,
+                    ledger,
+                    archive,
+                    command.verified_quote_predecessor,
+                )
+                if carrier is None or not carrier.scope_closed:
+                    diagnostics.append("authored_quote_carrier_scope_held")
+                else:
+                    unit = create_analysis_unit_from_retrieval_selection(
+                        RetrievalSelectionAnalysisUnitInput(
+                            representation_id=context.parent.representation_id,
+                            focus_node_ids=(context.parent.paragraph_node_id,),
+                            policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
+                            task_type="hybrid_event_semantics_preview",
+                        ),
+                        ledger,
+                    )
+                    support_manifest = _build_manifest(
+                        unit=unit,
+                        profile=command.model_profile,
+                        prompt_id=HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
+                        prompt_bytes=support_prompt_bytes,
+                        schema=support_schema,
+                        ledger=ledger,
+                        tokenizer=tokenizer,
+                        allow_unready=True,
+                    )
+                    quote_support_context_id = support_manifest.id
+                    if _quote_support_context_ready(support_manifest, quote_packet):
+                        proposition, premise = _quote_proposition(quote_packet, carrier)
+                        task_input, outcome = _execute_source_support(
+                            statement=proposition,
+                            context=context,
+                            evidence_target=carrier.carrier,
+                            authored_quote=carrier.quote,
+                            manifest=support_manifest,
+                            command=command,
+                            ledger=ledger,
+                            archive=archive,
+                            model_runtime=model_runtime,
+                            model_run_id_factory=model_run_id_factory,
+                            tokenizer=tokenizer,
+                            registry=registry,
+                            support_prompt_bytes=support_prompt_bytes,
+                            support_schema=support_schema,
+                        )
+                        task_id, run_id = outcome.extraction_task.id, outcome.model_run.id
+                        task_ids.append(task_id)
+                        run_ids.append(run_id)
+                        judgment = _support_judgment(
+                            proposition,
+                            outcome.semantic_support_judgment,
+                            task_id,
+                            run_id,
+                            outcome.model_run.status,
+                        )
+                        observation, decision, error = _challenge_proposition(
+                            proposition, premise, judgment, nli_runtime
+                        )
+                        trace = _support_trace(
+                            statement=proposition,
+                            source_segment_id=carrier.event.source_segment_id,
+                            evidence_target=carrier.carrier,
+                            authored_quote=carrier.quote,
+                            task_input=task_input,
+                            prompt_bytes=support_prompt_bytes,
+                            schema=support_schema,
+                            task_id=task_id,
+                            model_run_id=run_id,
+                            model_status=outcome.model_run.status,
+                            raw_output_sha256=outcome.model_run.output_digest,
+                            judgment=judgment,
+                        )
+                        traces.extend(
+                            (
+                                trace,
+                                _nli_trace(
+                                    proposition=proposition,
+                                    premise=premise,
+                                    source_segment_id=carrier.event.source_segment_id,
+                                    observation=observation,
+                                    decision=decision,
+                                    error=error,
+                                    parent_trace_id=trace.id,
+                                ),
+                            )
+                        )
+                        quote_attribution = AuthoredQuoteAttributionAssessment(
+                            context_sha256=quote_packet.semantic_sha256,
+                            premise_sha256=hashlib.sha256(premise.encode()).hexdigest(),
+                            proposition=proposition,
+                            extraction_task_id=task_id,
+                            model_run_id=run_id,
+                            support_judgment=judgment,
+                            nli_observation=observation,
+                            decision=decision,
+                        )
+                        if decision.disposition is not PropositionDisposition.SUPPORTED:
+                            diagnostics.append("authored_quote_attribution_held")
+                    else:
+                        diagnostics.append("authored_quote_support_context_unavailable")
+            else:
+                diagnostics.append(
+                    "authored_quote_carrier_held"
+                    if quote_packet.candidate is None
+                    else "authored_quote_attribution_not_qualified"
+                )
         direct_assessments: list[DirectEventAssessment] = []
-        if command.direct_source_assertions_requested:
+        if command.direct_source_assertions_requested and not (
+            quote_packet is not None and command.authored_quote_attribution_requested
+        ):
             for source_event in source_grounded_events:
                 trigger = context.triggers[source_event.trigger_id]
                 segment = context.segments[trigger.source_segment_id]
@@ -699,7 +843,7 @@ def run_hybrid_event_semantics_preview(
                 task_input, outcome = _execute_source_support(
                     statement=proposition,
                     context=context,
-                    segment=segment,
+                    evidence_target=segment.support_target,
                     manifest=support_manifest,
                     command=command,
                     ledger=ledger,
@@ -729,7 +873,8 @@ def run_hybrid_event_semantics_preview(
                 )
                 support_trace = _support_trace(
                     statement=proposition,
-                    segment=segment,
+                    source_segment_id=segment.segment_id,
+                    evidence_target=segment.support_target,
                     task_input=task_input,
                     prompt_bytes=support_prompt_bytes,
                     schema=support_schema,
@@ -778,6 +923,12 @@ def run_hybrid_event_semantics_preview(
                         else None,
                     )
                 )
+        if (
+            quote_packet is not None
+            and command.authored_quote_attribution_requested
+            and source_grounded_events
+        ):
+            diagnostics.append("authored_quote_inner_event_scope_held")
         if context.parent.terminal_status is HybridEventTriggerStatus.PARTIAL:
             diagnostics.append("hp4_status:partial")
         preview = build_hybrid_event_semantics_preview(
@@ -785,6 +936,11 @@ def run_hybrid_event_semantics_preview(
             source_grounded_events=source_grounded_events,
             governed_enrichment_requested=False,
             authored_quote_context=quote_packet,
+            authored_quote_attribution=quote_attribution,
+            authored_quote_attribution_policy=AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID
+            if quote_packet is not None and command.authored_quote_attribution_requested
+            else None,
+            authored_quote_support_context_id=quote_support_context_id,
             direct_assessments=tuple(
                 sorted(direct_assessments, key=lambda record: record.source_grounded_event_id)
             ),
@@ -1358,7 +1514,7 @@ def run_hybrid_event_semantics_preview(
             support_input, support_outcome = _execute_source_support(
                 statement=statement,
                 context=context,
-                segment=segment,
+                evidence_target=segment.support_target,
                 manifest=support_manifest,
                 command=command,
                 ledger=ledger,
@@ -1389,7 +1545,8 @@ def run_hybrid_event_semantics_preview(
             traces.append(
                 _support_trace(
                     statement=statement,
-                    segment=segment,
+                    source_segment_id=segment.segment_id,
+                    evidence_target=segment.support_target,
                     task_input=support_input,
                     prompt_bytes=support_prompt_bytes,
                     schema=support_schema,
@@ -1494,16 +1651,17 @@ def load_hybrid_event_semantics_preview(
     archive: HybridEventSemanticsArchive,
 ) -> HybridEventSemanticsPreview:
     """Reload canonical HP-6 evidence and replay every source selector."""
-    preview, _ = load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive)
-    return preview
+    return load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive).preview
 
 
 def load_hybrid_event_semantics_with_trigger(
     preview_id: str,
     ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
-) -> tuple[HybridEventSemanticsPreview, HybridEventTriggerPreview]:
-    """Replay HP-6 evidence and return the HP-4 parent verified in that replay."""
+    *,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
+) -> ReplayedHybridEventSemantics:
+    """Replay HP-6 and carry its exact already verified current and prior carrier proof."""
     _, preview = archive.read_hybrid_event_semantics_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("HP-6 Preview identity does not match its path.")
@@ -1547,6 +1705,19 @@ def load_hybrid_event_semantics_with_trigger(
             attempts.get(attempt.evidence_target_id) != attempt for attempt in quote_attempts
         ):
             raise ValueError("HP-6 authored quote context lacks exact retained EvidenceTargets.")
+    quote_carrier = None
+    if preview.authored_quote_attribution_policy is not None:
+        quote_packet = preview.authored_quote_context
+        assert quote_packet is not None
+        quote_bundle = ledger.get_document_representation_bundle(preview.representation_id)
+        if quote_bundle is None:
+            raise ValueError("Authored quote attribution lacks exact source bundle.")
+        quote_carrier = _verified_authored_quote_carrier(
+            quote_packet, quote_bundle, ledger, archive, verified_quote_predecessor
+        )
+        _verify_authored_quote_attribution(
+            preview, quote_packet, quote_carrier, quote_bundle, ledger, archive
+        )
     receipt_traces = tuple(t for t in preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
     has_observations = any(
         t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in parent.traces
@@ -1659,7 +1830,7 @@ def load_hybrid_event_semantics_with_trigger(
         ):
             raise ValueError("Direct Event requires its exact HP-6 evidence validation attempt.")
         _verify_direct_support_execution(assessment, text, preview, ledger, archive)
-    return preview, parent
+    return ReplayedHybridEventSemantics(preview, parent, quote_carrier)
 
 
 def _verify_direct_support_execution(
@@ -1672,23 +1843,69 @@ def _verify_direct_support_execution(
     """Reopen the actual admission/runtime receipt before a positive direct claim can publish."""
     if assessment.decision.disposition is not PropositionDisposition.SUPPORTED:
         return
-    error = "Direct Event support differs from its retained exact execution."
-    proposition = assessment.proposition
-    task_input = _support_task_input(text, proposition)
-    task, run, raw = _replay_exact_task_output(
+    _verify_semantic_support_execution(
+        assessment,
+        _support_task_input(text, assessment.proposition),
+        preview,
         ledger,
         archive,
-        task_id=assessment.extraction_task_id,
-        run_id=assessment.model_run_id,
-        task_type="hybrid_semantic_source_support",
-        input_id=proposition.id,
-        task_input=task_input,
-        error=error,
+        error="Direct Event support differs from its retained exact execution.",
     )
-    parsed = parse_semantic_support_output(raw)
-    judgment = _support_judgment(proposition, parsed, task.id, run.id, run.status)
-    if judgment is None or judgment != assessment.support_judgment:
-        raise ValueError(error)
+
+
+def _verify_semantic_support_execution(
+    assessment: DirectEventAssessment | AuthoredQuoteAttributionAssessment,
+    task_input: bytes,
+    preview: HybridEventSemanticsPreview,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+    *,
+    error: str,
+    support_context: ContextManifest | None = None,
+    quote_carrier: VerifiedAuthoredQuoteCarrier | None = None,
+    premise: str | None = None,
+) -> None:
+    proposition = assessment.proposition
+    judgment = assessment.support_judgment
+    if judgment is not None:
+        task, run, raw = _replay_exact_task_output(
+            ledger,
+            archive,
+            task_id=assessment.extraction_task_id,
+            run_id=assessment.model_run_id,
+            task_type="hybrid_semantic_source_support",
+            input_id=proposition.id,
+            task_input=task_input,
+            error=error,
+        )
+        parsed = parse_semantic_support_output(raw)
+        if _support_judgment(proposition, parsed, task.id, run.id, run.status) != judgment:
+            raise ValueError(error)
+    else:
+        if not isinstance(ledger, DirectSupportReplayLedger) or not isinstance(
+            archive, DirectSupportReplayArchive
+        ):
+            raise ValueError(error)
+        task = ledger.get_extraction_task(assessment.extraction_task_id)
+        run = ledger.get_model_run(assessment.model_run_id)
+        if (
+            task is None
+            or run is None
+            or task.task_type != "hybrid_semantic_source_support"
+            or task.input_candidate_ids != (proposition.id,)
+            or task.context_manifest_payload.get("task_local_input_digest")
+            != hashlib.sha256(task_input).hexdigest()
+            or run.extraction_task_id != task.id
+            or run.task_fingerprint != task.task_fingerprint
+            or run.status is ModelRunStatus.SUCCEEDED
+        ):
+            raise ValueError(error)
+        if (
+            run.output_digest is not None
+            and hashlib.sha256(archive.read_model_run_output(run.id)).hexdigest()
+            != run.output_digest
+        ):
+            raise ValueError(error)
     support = tuple(
         trace
         for trace in preview.traces
@@ -1706,13 +1923,114 @@ def _verify_direct_support_execution(
         or len(nli) != 1
         or support[0].input.get("model_visible_task") != task_input.decode()
         or support[0].output.get("raw_output_sha256") != run.output_digest
-        or support[0].output.get("support_judgment") != judgment.model_dump(mode="json")
+        or support[0].output.get("support_judgment")
+        != (judgment.model_dump(mode="json") if judgment else None)
         or nli[0].parent_trace_ids != (support[0].id,)
         or nli[0].output.get("decision") != assessment.decision.model_dump(mode="json")
-        or assessment.nli_observation is None
-        or nli[0].output.get("observation") != assessment.nli_observation.model_dump(mode="json")
+        or nli[0].output.get("observation")
+        != (
+            assessment.nli_observation.model_dump(mode="json")
+            if assessment.nli_observation
+            else None
+        )
     ):
         raise ValueError(error)
+    if quote_carrier is not None and (
+        support_context is None
+        or premise is None
+        or task.context_manifest_id != support_context.id
+        or task.context_manifest_digest != support_context.manifest_digest
+        or run.prompt_digest != support_context.prompt_digest
+        or run.schema_digest != support_context.schema_digest
+        or any(
+            run.model_identity.get(key) != quote_carrier.policy.model_identity.get(key)
+            for key in ("name", "weights_digest", "runtime", "tokenizer_id")
+        )
+        or run.generation_parameters != quote_carrier.policy.generation_parameters
+        or (
+            run.status is ModelRunStatus.SUCCEEDED
+            and (
+                run.execution_receipt is None
+                or run.execution_receipt.get("rendered_input_digest")
+                != hashlib.sha256(
+                    support_context.rendered_input + b"\n\n[task]\n" + task_input
+                ).hexdigest()
+            )
+        )
+        or support[0].input.get("evidence_target") != quote_carrier.carrier.model_dump(mode="json")
+        or support[0].input.get("authored_quote_evidence_target")
+        != quote_carrier.quote.model_dump(mode="json")
+        or support[0].input_record_ids
+        != tuple(sorted((proposition.id, quote_carrier.carrier.id, quote_carrier.quote.id)))
+        or support[0].source_segment_id != quote_carrier.event.source_segment_id
+        or support[0].output.get("model_run_status") != run.status.value
+        or nli[0].input.get("premise") != premise
+        or nli[0].input.get("hypothesis") != proposition.text
+        or nli[0].source_text_sha256 != hashlib.sha256(premise.encode()).hexdigest()
+    ):
+        raise ValueError(error)
+
+
+def _verify_authored_quote_attribution(
+    preview: HybridEventSemanticsPreview,
+    packet: AuthoredQuoteContextPacket,
+    carrier: VerifiedAuthoredQuoteCarrier | None,
+    bundle: DocumentRepresentationBundle,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+) -> None:
+    assessment = preview.authored_quote_attribution
+    context_id = preview.authored_quote_support_context_id
+    if carrier is None or not carrier.scope_closed:
+        if assessment is not None or context_id is not None:
+            raise ValueError("Authored quote attribution lacks complete carrier scope.")
+        return
+    pins = {(pin.kind, pin.identity): pin.sha256 for pin in carrier.policy.pins}
+    if (
+        pins.get(("prompt", HYBRID_SEMANTIC_SUPPORT_PROMPT_ID)) != preview.support_prompt_sha256
+        or pins.get(("schema", HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID)) != preview.support_schema_sha256
+    ):
+        raise ValueError("Authored quote support differs from its exact pinned prompt or schema.")
+    if context_id is None:
+        raise ValueError("Authored quote attribution omits its exact support context.")
+    manifest = load_context_manifest(
+        context_id, cast(ContextPlanningLedger, ledger), verified_bundle=bundle
+    )
+    if (
+        manifest.representation_id != packet.representation_id
+        or manifest.analysis_unit_payload.get("focus_node_ids") != [packet.quote_node_id]
+        or manifest.prompt_id != HYBRID_SEMANTIC_SUPPORT_PROMPT_ID
+        or manifest.schema_id != HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID
+        or manifest.prompt_digest != preview.support_prompt_sha256
+        or manifest.schema_digest != preview.support_schema_sha256
+    ):
+        raise ValueError(
+            "Authored quote attribution support context belongs to another source or policy."
+        )
+    if not _quote_support_context_ready(manifest, packet):
+        if assessment is not None:
+            raise ValueError("Authored quote attribution cannot use held source context.")
+        return
+    proposition, premise = _quote_proposition(packet, carrier)
+    if (
+        assessment is None
+        or assessment.proposition != proposition
+        or assessment.premise_sha256 != hashlib.sha256(premise.encode()).hexdigest()
+    ):
+        raise ValueError(
+            "Authored quote attribution omits or changes its exact complete proposition."
+        )
+    _verify_semantic_support_execution(
+        assessment,
+        _support_task_input(carrier.carrier.exact_text, proposition, carrier.quote.exact_text),
+        preview,
+        ledger,
+        archive,
+        error="Authored quote support differs from its exact retained execution.",
+        support_context=manifest,
+        quote_carrier=carrier,
+        premise=premise,
+    )
 
 
 def _replay_exact_task_output(
@@ -2039,6 +2357,117 @@ def _build_segment_evidence(
         ledger,
         target_conflict="HP-6 conflicts with an existing SourceSegment EvidenceTarget.",
         attempt_conflict="HP-6 conflicts with an existing evidence validation attempt.",
+    )
+
+
+def _verified_authored_quote_carrier(
+    packet: AuthoredQuoteContextPacket,
+    bundle: DocumentRepresentationBundle,
+    ledger: EvidenceTargetReplayLedger,
+    archive: HybridEventSemanticsArchive,
+    previous: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
+) -> VerifiedAuthoredQuoteCarrier | None:
+    # Reuse the existing receipt authority; import at the actual cross-stage
+    # boundary to avoid constructing a duplicate HP8 reader.
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridDocumentArchive,
+        HybridDocumentLedger,
+        HybridStageId,
+        verify_archived_authored_quote_predecessor,
+    )
+
+    if not isinstance(ledger, HybridDocumentLedger) or not isinstance(
+        archive, HybridDocumentArchive
+    ):
+        raise ValueError("Authored quote attribution requires exact prior receipt replay ports.")
+    prior, policy = verify_archived_authored_quote_predecessor(
+        packet, bundle, ledger, archive, previous
+    )
+    candidate = packet.candidate
+    if candidate is None:
+        return None
+    hp4 = prior.stage_outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+    hp6 = prior.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if not isinstance(hp4, HybridEventTriggerPreview) or not isinstance(
+        hp6, HybridEventSemanticsPreview
+    ):
+        raise ValueError("Authored quote attribution lacks its exact earlier Event.")
+    event = next(
+        item for item in hp6.source_grounded_events if item.id == candidate.source_grounded_event_id
+    )
+    trigger = next(item for item in hp4.triggers if item.id == event.trigger_id)
+    trace = next(t for t in hp4.traces if t.id == candidate.linguistic_trace_id)
+    carrier = ledger.get_evidence_target(candidate.carrier_evidence_target_id)
+    quote = ledger.get_evidence_target(packet.quote_evidence_target_id)
+    if carrier is None or quote is None:
+        raise ValueError("Authored quote attribution is missing either exact EvidenceTarget.")
+    linguistic = event_entity_linguistic_evidence_from_trace(trace, source_text=carrier.exact_text)
+    uncovered, citations = literal_source_coverage(
+        carrier.exact_text,
+        linguistic.tokens,
+        (candidate.subject, candidate.predicate),
+        citation_markers_for_evidence(bundle, carrier),
+    )
+    closed = (
+        candidate.subject.end <= candidate.predicate.start
+        and not uncovered
+        and not has_quotation_delimiter(carrier.exact_text)
+        and "?" not in carrier.exact_text
+    )
+    prior_plan_id = next(
+        stage.output_id
+        for stage in prior.receipt.stages
+        if stage.stage_id is HybridStageId.HP10_STANDING_FACTS
+    )
+    if prior_plan_id is None:
+        raise ValueError("Authored quote prior subject requires its exact prior HP10 plan.")
+    return VerifiedAuthoredQuoteCarrier(
+        event,
+        trigger,
+        carrier,
+        quote,
+        prior_plan_id,
+        policy,
+        closed,
+        tuple(
+            sorted(
+                {
+                    marker.reference_id
+                    for marker in (*citations, *citation_markers_for_evidence(bundle, quote))
+                }
+            )
+        ),
+    )
+
+
+def _quote_proposition(
+    packet: AuthoredQuoteContextPacket, proof: VerifiedAuthoredQuoteCarrier
+) -> tuple[CompleteProposition, str]:
+    candidate = packet.candidate
+    if candidate is None or not proof.scope_closed:
+        raise ValueError("Authored quote carrier does not close its exact source words.")
+    # Only the exact named speaker and native surface predicate are rendered;
+    # the entire quoted node is literal content, not an additional narrator claim.
+    text = f"{candidate.subject.text} {candidate.predicate.text}: {proof.quote.exact_text}"
+    return (
+        build_complete_proposition(
+            kind=PropositionKind.EVENT,
+            subject_record_id=proof.event.id,
+            text=text,
+            evidence_target_id=proof.carrier.id,
+            authored_quote_evidence_target_id=proof.quote.id,
+        ),
+        proof.carrier.exact_text + "\n\n" + proof.quote.exact_text,
+    )
+
+
+def _quote_support_context_ready(
+    manifest: ContextManifest,
+    packet: AuthoredQuoteContextPacket,
+) -> bool:
+    return manifest.status is ContextManifestStatus.READY and any(
+        item.node_id == packet.prior_node_id and item.reason_code == "authored_quote_predecessor_v1"
+        for item in manifest.selected_candidates
     )
 
 
@@ -3422,7 +3851,8 @@ def _execute_source_support(
     *,
     statement: SemanticStatement | CompleteProposition,
     context: _SourceContext,
-    segment: _SegmentContext,
+    evidence_target: EvidenceTarget,
+    authored_quote: EvidenceTarget | None = None,
     manifest: ContextManifest,
     command: HybridEventSemanticsCommand,
     ledger: HybridEventSemanticsLedger,
@@ -3434,7 +3864,9 @@ def _execute_source_support(
     support_prompt_bytes: bytes,
     support_schema: PinnedTaskSchema,
 ) -> tuple[bytes, BoundedExtractionOutcome]:
-    task_input = _support_task_input(segment.support_target.exact_text, statement)
+    task_input = _support_task_input(
+        evidence_target.exact_text, statement, authored_quote.exact_text if authored_quote else None
+    )
     outcome = run_bounded_extraction(
         BoundedExtractionInput(
             source_id=context.source_id,
@@ -3608,23 +4040,42 @@ def _replay_direct_arguments(
 
 
 def _support_task_input(
-    evidence_text: str, statement: SemanticStatement | CompleteProposition
+    evidence_text: str,
+    statement: SemanticStatement | CompleteProposition,
+    authored_quote_text: str | None = None,
 ) -> bytes:
+    composite = (
+        isinstance(statement, CompleteProposition)
+        and statement.authored_quote_evidence_target_id is not None
+    )
+    if composite != (authored_quote_text is not None):
+        raise ValueError("Semantic support requires both exact authored quote evidence roles.")
+    definition = (
+        statement.governed_definition
+        if isinstance(statement, SemanticStatement)
+        else (
+            "The evidence_target has two separately source-bound roles: the reporting carrier and "
+            "the complete authored quotation. Judge whether the source actually attributes this "
+            "entire quotation to this exact reporting participant and action. Do not treat "
+            "the quoted content as narrator fact; do not infer a speaker from adjacency alone."
+            if composite
+            else "A realized direct Event with its exact subject, predicate, object "
+            "and explicit time; judge the Source report, not external truth."
+        )
+    )
     return _canonical_json(
         cast(
             JsonValue,
             {
                 "task": "judge_one_semantic_statement",
-                "evidence_target": evidence_text,
+                "evidence_target": {
+                    "reporting_carrier": evidence_text,
+                    "authored_quote": authored_quote_text,
+                }
+                if composite
+                else evidence_text,
                 "semantic_statement": statement.text,
-                "governed_definition": (
-                    statement.governed_definition
-                    if isinstance(statement, SemanticStatement)
-                    else (
-                        "A realized direct Event with its exact subject, predicate, object "
-                        "and explicit time; judge the Source report, not external truth."
-                    )
-                ),
+                "governed_definition": definition,
             },
         )
     ).encode()
@@ -3886,7 +4337,9 @@ def _construction_trace(
 def _support_trace(
     *,
     statement: SemanticStatement | CompleteProposition,
-    segment: _SegmentContext,
+    source_segment_id: str,
+    evidence_target: EvidenceTarget,
+    authored_quote: EvidenceTarget | None = None,
     task_input: bytes,
     prompt_bytes: bytes,
     schema: PinnedTaskSchema,
@@ -3901,10 +4354,10 @@ def _support_trace(
         trace_run_id=f"hp6:support:{statement.id}:{model_run_id}",
         ordinal=0,
         stage_id="hybrid_semantic_source_support",
-        stage_version="1",
+        stage_version="2" if authored_quote is not None else "1",
         producer_id="qwen2.5",
-        source_segment_id=segment.segment_id,
-        source_text_sha256=hashlib.sha256(segment.segment.exact_text.encode()).hexdigest(),
+        source_segment_id=source_segment_id,
+        source_text_sha256=hashlib.sha256(evidence_target.exact_text.encode()).hexdigest(),
         configuration={
             "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
             "schema_sha256": schema.digest,
@@ -3913,7 +4366,12 @@ def _support_trace(
             dict[str, JsonValue],
             {
                 "semantic_statement": statement.model_dump(mode="json"),
-                "evidence_target": segment.support_target.model_dump(mode="json"),
+                "evidence_target": evidence_target.model_dump(mode="json"),
+                **(
+                    {"authored_quote_evidence_target": authored_quote.model_dump(mode="json")}
+                    if authored_quote is not None
+                    else {}
+                ),
                 "model_visible_task": task_input.decode(),
             },
         ),
@@ -3927,7 +4385,15 @@ def _support_trace(
         ),
         status=ExtractionStageStatus.COMPLETED if completed else ExtractionStageStatus.FAILED,
         diagnostics=() if completed else (f"model_run_status:{model_status.value}",),
-        input_record_ids=tuple(sorted((statement.id, segment.support_target.id))),
+        input_record_ids=tuple(
+            sorted(
+                (
+                    statement.id,
+                    evidence_target.id,
+                    *((authored_quote.id,) if authored_quote is not None else ()),
+                )
+            )
+        ),
         execution_record_ids=(task_id, model_run_id),
     )
 
@@ -3989,6 +4455,9 @@ def _support_judgment(
         reason=parsed.reason,
         extraction_task_id=task_id,
         model_run_id=model_run_id,
+        authored_quote_evidence_target_id=statement.authored_quote_evidence_target_id
+        if isinstance(statement, CompleteProposition)
+        else None,
     )
 
 
@@ -4008,6 +4477,7 @@ def _build_manifest(
     schema: PinnedTaskSchema,
     ledger: HybridEventSemanticsLedger,
     tokenizer: ContextTokenizer,
+    allow_unready: bool = False,
 ) -> ContextManifest:
     planning = build_context_manifest(
         ContextManifestInput(
@@ -4025,6 +4495,8 @@ def _build_manifest(
         tokenizer,
     )
     if planning.manifest.status is not ContextManifestStatus.READY:
+        if allow_unready:
+            return planning.manifest
         raise ValueError(
             "HP-6 ContextManifest is not ready: "
             f"{planning.manifest.blocked_reason or planning.manifest.status.value}"

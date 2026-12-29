@@ -489,6 +489,9 @@ class SemanticSupportJudgment(BaseModel):
     id: Annotated[str, Field(pattern=r"^spj_[a-f0-9]{24}$")]
     statement_id: Annotated[str, Field(pattern=r"^(?:sst|cpr)_[a-f0-9]{24}$")]
     evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
+    authored_quote_evidence_target_id: (
+        Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     outcome: SupportOutcome
     reason: Annotated[str, Field(min_length=1)]
     extraction_task_id: Annotated[str, Field(min_length=1)]
@@ -505,6 +508,7 @@ class SemanticSupportJudgment(BaseModel):
             reason=self.reason,
             extraction_task_id=self.extraction_task_id,
             model_run_id=self.model_run_id,
+            authored_quote_evidence_target_id=self.authored_quote_evidence_target_id,
         )
         if self.id != expected:
             raise ValueError("SemanticSupportJudgment ID does not match its contents.")
@@ -589,47 +593,105 @@ class DirectEventAssessment(BaseModel):
         ):
             raise ValueError("Literal object selection requires current specialist evidence.")
         _ordered_distinct("Role reference decision IDs", self.role_reference_decision_ids)
-        p = self.proposition
-        j = self.support_judgment
-        n = self.nli_observation
         if (
-            p.kind is not PropositionKind.EVENT
-            or p.subject_record_id != self.source_grounded_event_id
-            or p.text != self.bound.statement.text
-            or (
-                j is not None
-                and (
-                    j.statement_id != p.id
-                    or j.evidence_target_id != p.evidence_target_id
-                    or j.extraction_task_id != self.extraction_task_id
-                    or j.model_run_id != self.model_run_id
-                )
-            )
-            or (
-                n is not None
-                and (
-                    n.proposition_id != p.id
-                    or n.premise_sha256 != self.source_text_sha256
-                    or n.hypothesis_sha256 != hashlib.sha256(p.text.encode()).hexdigest()
-                )
-            )
-            or self.decision
-            != build_proposition_decision(
-                proposition_id=p.id,
-                qwen_judgment_id=j.id if j else None,
-                nli_observation=n,
-                qwen_directly_supported=(
-                    j.outcome is SupportOutcome.DIRECTLY_SUPPORTED if j else None
-                ),
-                entailment_threshold=HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD,
-            )
+            self.proposition.kind is not PropositionKind.EVENT
+            or self.proposition.subject_record_id != self.source_grounded_event_id
+            or self.proposition.text != self.bound.statement.text
+            or self.proposition.authored_quote_evidence_target_id is not None
         ):
             raise ValueError(
                 "Direct Event assessment does not describe the same complete Source proposition."
             )
+        _validate_evaluated_proposition(
+            self.proposition,
+            self.support_judgment,
+            self.nli_observation,
+            self.decision,
+            self.extraction_task_id,
+            self.model_run_id,
+            self.source_text_sha256,
+        )
         return self
 
 
+def _validate_evaluated_proposition(
+    proposition: CompleteProposition,
+    judgment: SemanticSupportJudgment | None,
+    observation: NliObservation | None,
+    decision: PropositionDecision,
+    extraction_task_id: str,
+    model_run_id: str,
+    premise_sha256: str,
+) -> None:
+    if (
+        (
+            judgment is not None
+            and (
+                judgment.statement_id != proposition.id
+                or judgment.evidence_target_id != proposition.evidence_target_id
+                or judgment.authored_quote_evidence_target_id
+                != proposition.authored_quote_evidence_target_id
+                or judgment.extraction_task_id != extraction_task_id
+                or judgment.model_run_id != model_run_id
+            )
+        )
+        or (
+            observation is not None
+            and (
+                observation.proposition_id != proposition.id
+                or observation.premise_sha256 != premise_sha256
+                or observation.hypothesis_sha256
+                != hashlib.sha256(proposition.text.encode()).hexdigest()
+            )
+        )
+        or decision
+        != build_proposition_decision(
+            proposition_id=proposition.id,
+            qwen_judgment_id=judgment.id if judgment else None,
+            nli_observation=observation,
+            qwen_directly_supported=judgment.outcome is SupportOutcome.DIRECTLY_SUPPORTED
+            if judgment
+            else None,
+            entailment_threshold=HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD,
+        )
+    ):
+        raise ValueError(
+            "Direct Event assessment does not describe the same complete Source proposition."
+            if proposition.authored_quote_evidence_target_id is None
+            else "Authored quote attribution independent support evidence is invalid."
+        )
+
+
+class AuthoredQuoteAttributionAssessment(BaseModel):
+    """One complete outer report and exact independent judgment, not the quoted facts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    context_sha256: Annotated[str, Field(pattern=_SHA256)]
+    premise_sha256: Annotated[str, Field(pattern=_SHA256)]
+    proposition: CompleteProposition
+    extraction_task_id: str
+    model_run_id: str
+    support_judgment: SemanticSupportJudgment | None = None
+    nli_observation: NliObservation | None = None
+    decision: PropositionDecision
+
+    @model_validator(mode="after")
+    def validate_assessment(self) -> Self:
+        if self.proposition.authored_quote_evidence_target_id is None:
+            raise ValueError("Authored quote assessment must support both exact roles.")
+        _validate_evaluated_proposition(
+            self.proposition,
+            self.support_judgment,
+            self.nli_observation,
+            self.decision,
+            self.extraction_task_id,
+            self.model_run_id,
+            self.premise_sha256,
+        )
+        return self
+
+
+AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID = "authored_quote_attribution_v1"
 AUTHORED_QUOTE_CARRIER_POLICY_ID = "authored_quote_carrier_context_v1"
 
 
@@ -738,6 +800,15 @@ class HybridEventSemanticsPreview(BaseModel):
     authored_quote_context: AuthoredQuoteContextPacket | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    authored_quote_attribution: AuthoredQuoteAttributionAssessment | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    authored_quote_attribution_policy: Literal["authored_quote_attribution_v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    authored_quote_support_context_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     direct_assessments: tuple[DirectEventAssessment, ...] = Field(
         default=(), exclude_if=lambda values: not values
     )
@@ -811,6 +882,31 @@ class HybridEventSemanticsPreview(BaseModel):
             )
         ):
             raise ValueError("HP-6 authored quote context has foreign or missing source evidence.")
+        if self.authored_quote_attribution_policy is not None and quote is None:
+            raise ValueError("Authored quote attribution requires its exact candidate packet.")
+        if self.authored_quote_attribution_policy is None and (
+            self.authored_quote_attribution is not None
+            or self.authored_quote_support_context_id is not None
+        ):
+            raise ValueError("Authored quote attribution requires its pinned policy.")
+        if (attribution := self.authored_quote_attribution) is not None:
+            if (
+                quote is None
+                or quote.candidate is None
+                or attribution.context_sha256 != quote.semantic_sha256
+                or attribution.proposition.subject_record_id
+                != quote.candidate.source_grounded_event_id
+                or attribution.proposition.evidence_target_id
+                != quote.candidate.carrier_evidence_target_id
+                or attribution.proposition.authored_quote_evidence_target_id
+                != quote.quote_evidence_target_id
+                or self.authored_quote_support_context_id is None
+                or attribution.extraction_task_id not in self.extraction_task_ids
+                or attribution.model_run_id not in self.model_run_ids
+            ):
+                raise ValueError(
+                    "Authored quote attribution differs from its exact evidence and execution."
+                )
         source_subject_ids = {item.event_subject_id for item in self.source_grounded_events}
         if len(source_subject_ids) != len(self.source_grounded_events):
             raise ValueError("HP-6 Preview repeats one source-grounded Event subject.")
@@ -878,6 +974,7 @@ class HybridEventSemanticsPreview(BaseModel):
             if (
                 self.semantic_events
                 or self.authored_quote_context is not None
+                or self.authored_quote_attribution is not None
                 or self.direct_assessments
                 or self.source_grounded_events
                 or self.event_type_assignments
@@ -1554,6 +1651,7 @@ def semantic_support_judgment_id(
     reason: str,
     extraction_task_id: str,
     model_run_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> str:
     return _id(
         "spj",
@@ -1563,6 +1661,11 @@ def semantic_support_judgment_id(
         reason,
         extraction_task_id,
         model_run_id,
+        *(
+            ("authored_quote", authored_quote_evidence_target_id)
+            if authored_quote_evidence_target_id is not None
+            else ()
+        ),
     )
 
 
@@ -1574,6 +1677,7 @@ def build_semantic_support_judgment(
     reason: str,
     extraction_task_id: str,
     model_run_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> SemanticSupportJudgment:
     """Construct one model judgment without admitting it as accepted state."""
     return SemanticSupportJudgment(
@@ -1584,6 +1688,7 @@ def build_semantic_support_judgment(
             reason=reason,
             extraction_task_id=extraction_task_id,
             model_run_id=model_run_id,
+            authored_quote_evidence_target_id=authored_quote_evidence_target_id,
         ),
         statement_id=statement_id,
         evidence_target_id=evidence_target_id,
@@ -1591,6 +1696,7 @@ def build_semantic_support_judgment(
         reason=reason,
         extraction_task_id=extraction_task_id,
         model_run_id=model_run_id,
+        authored_quote_evidence_target_id=authored_quote_evidence_target_id,
     )
 
 
@@ -1666,6 +1772,14 @@ def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanti
         payload["authored_quote_context"] = quote.model_dump(mode="json")
     else:
         payload.pop("authored_quote_context", None)
+    if attribution := payload.get("authored_quote_attribution"):
+        assert isinstance(attribution, AuthoredQuoteAttributionAssessment)
+        payload["authored_quote_attribution"] = attribution.model_dump(mode="json")
+    else:
+        payload.pop("authored_quote_attribution", None)
+    for name in ("authored_quote_attribution_policy", "authored_quote_support_context_id"):
+        if payload.get(name) is None:
+            payload.pop(name, None)
     normalized = cast(dict[str, JsonValue], _json_copy(payload))
     normalized["id"] = _preview_id(normalized)
     return HybridEventSemanticsPreview.model_validate_json(_canonical_json(normalized))

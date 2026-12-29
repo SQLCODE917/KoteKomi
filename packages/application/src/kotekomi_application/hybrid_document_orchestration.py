@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, cast
+from typing import Annotated, Literal, Protocol, cast, runtime_checkable
 
 from kotekomi_domain import (
     AnalysisItemAttempt,
@@ -70,6 +70,7 @@ from kotekomi_application.hybrid_document_references import (
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
 from kotekomi_application.hybrid_event_semantics import (
+    AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
     AUTHORED_QUOTE_CARRIER_POLICY_ID,
     AuthoredQuoteContextPacket,
     HybridEventSemanticsPreview,
@@ -502,6 +503,7 @@ class HybridDocumentCoverageReport(BaseModel):
         return self
 
 
+@runtime_checkable
 class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
     def put_hybrid_pipeline_policy_manifest(
         self,
@@ -539,6 +541,7 @@ class HybridDocumentArchive(DocumentEntityReconciliationArchive, Protocol):
     def read_hybrid_document_coverage_report(self, report_id: str) -> bytes: ...
 
 
+@runtime_checkable
 class HybridDocumentLedger(
     AnalysisCoverageLedger, HybridStandingFactLedger, DocumentProposalPublicationLedger, Protocol
 ):
@@ -637,6 +640,13 @@ def plan_hybrid_document(
                         identity=AUTHORED_QUOTE_CARRIER_POLICY_ID,
                         sha256=hashlib.sha256(
                             AUTHORED_QUOTE_CARRIER_POLICY_ID.encode()
+                        ).hexdigest(),
+                    ),
+                    HybridPolicyPin(
+                        kind="policy",
+                        identity=AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
+                        sha256=hashlib.sha256(
+                            AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID.encode()
                         ).hexdigest(),
                     ),
                 ),
@@ -780,6 +790,23 @@ def authored_quote_context_enabled(manifest: HybridPipelinePolicyManifest) -> bo
     return True
 
 
+def authored_quote_attribution_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
+    pins = tuple(
+        pin for pin in manifest.pins if pin.identity == AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID
+    )
+    if not pins:
+        return False
+    if (
+        not authored_quote_context_enabled(manifest)
+        or len(pins) != 1
+        or pins[0].kind != "policy"
+        or pins[0].sha256
+        != hashlib.sha256(AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID.encode()).hexdigest()
+    ):
+        raise ValueError("Authored quote attribution policy is invalid.")
+    return True
+
+
 def authored_quote_context_for_work(
     manifest: HybridPipelinePolicyManifest,
     work: HybridParagraphWork,
@@ -820,6 +847,56 @@ def authored_quote_context_for_work(
     return build_authored_quote_context_packet(
         bundle, node, predecessor, document.source_id, ledger
     )
+
+
+def verify_archived_authored_quote_predecessor(
+    packet: AuthoredQuoteContextPacket,
+    bundle: DocumentRepresentationBundle,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    previous: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
+) -> tuple[ValidatedHybridParagraphReceipt, HybridPipelinePolicyManifest]:
+    """Reopen the same prior receipt authority for standalone HP6/HP7/HP9 reads."""
+    if previous is None:
+        raw = archive.read_hybrid_paragraph_receipt(packet.prior_receipt_id)
+        digest = hashlib.sha256(raw).hexdigest()
+        prior_receipt = hybrid_paragraph_receipt_from_bytes(raw)
+        if (prior_receipt.id, digest) != (packet.prior_receipt_id, packet.prior_receipt_sha256):
+            raise ValueError("Authored quote prior receipt identity or digest differs.")
+        manifest = load_hybrid_pipeline_policy_manifest(prior_receipt.policy_manifest_id, archive)
+        prior_work = next(
+            (
+                work
+                for work in manifest.work_items
+                if work.paragraph_node_id == packet.prior_node_id
+            ),
+            None,
+        )
+        if prior_work is None:
+            raise ValueError("Authored quote prior Work is absent.")
+        previous = (
+            validate_hybrid_paragraph_receipt(
+                prior_receipt, manifest, prior_work, ledger, archive, source_bundle=bundle
+            ),
+            digest,
+        )
+    else:
+        manifest = load_hybrid_pipeline_policy_manifest(
+            previous[0].receipt.policy_manifest_id, archive
+        )
+    verify_authored_quote_prefix(packet, (previous[0].node.id, previous[0].receipt.id, previous[1]))
+    if not authored_quote_attribution_enabled(manifest):
+        raise ValueError("Authored quote attribution lacks its pinned current policy.")
+    current = next(
+        (work for work in manifest.work_items if work.paragraph_node_id == packet.quote_node_id),
+        None,
+    )
+    if (
+        current is None
+        or authored_quote_context_for_work(manifest, current, bundle, previous, ledger) != packet
+    ):
+        raise ValueError("Authored quote attribution differs from its exact verified predecessor.")
+    return previous[0], manifest
 
 
 def verify_authored_quote_prefix(
@@ -1456,6 +1533,8 @@ def validate_hybrid_paragraph_receipt(
     named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
     quote = receipt.context_packet.authored_quote if receipt.context_packet else None
     quote_enabled = authored_quote_context_enabled(manifest)
+    quote_attribution_enabled = authored_quote_attribution_enabled(manifest)
+    quote_predecessor = None
     if quote_enabled:
         structural = authored_quote_predecessor(node, bundle)
         if (structural is None) != (quote is None):
@@ -1482,6 +1561,7 @@ def validate_hybrid_paragraph_receipt(
             verify_authored_quote_prefix(
                 quote, (previous[0].node.id, previous[0].receipt.id, previous[1])
             )
+            quote_predecessor = previous
             expected_quote = authored_quote_context_for_work(
                 manifest, work, bundle, previous, ledger
             )
@@ -1493,6 +1573,17 @@ def validate_hybrid_paragraph_receipt(
         quote if hp6.terminal_status is not HybridEventSemanticsStatus.BLOCKED else None
     ):
         raise ValueError("HP-6 authored quote candidate differs from its exact receipt context.")
+    if isinstance(hp6, HybridEventSemanticsPreview) and (
+        hp6.authored_quote_attribution_policy
+        != (
+            AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID
+            if quote is not None
+            and quote_attribution_enabled
+            and hp6.terminal_status is not HybridEventSemanticsStatus.BLOCKED
+            else None
+        )
+    ):
+        raise ValueError("HP-6 authored quote attribution differs from its pinned policy.")
     if named_policy is not None:
         if named is not None and named.policy_id != named_policy:
             raise ValueError("Named source context packet differs from its pinned policy.")
@@ -1578,7 +1669,13 @@ def validate_hybrid_paragraph_receipt(
     hp7 = outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
     replayed_parent = None
     if isinstance(hp7, HybridProposalPlan):
-        replayed_parent = replay_hybrid_proposal_plan(hp7.id, ledger, archive, source_bundle=bundle)
+        replayed_parent = replay_hybrid_proposal_plan(
+            hp7.id,
+            ledger,
+            archive,
+            source_bundle=bundle,
+            verified_quote_predecessor=quote_predecessor,
+        )
         if replayed_parent.plan != hp7:
             raise ValueError("Paragraph Receipt HP-7 replay changed its Plan.")
     hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)

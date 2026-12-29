@@ -320,6 +320,13 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_hybrid_event_semantics_preview", "_authored_quote_evidence")
     calls("load_hybrid_event_semantics_with_trigger", "_authored_quote_evidence")
     calls("authored_quote_evidence_target", "source_span_evidence_target")
+    calls("run_hybrid_event_semantics_preview", "_verified_authored_quote_carrier")
+    calls("load_hybrid_event_semantics_with_trigger", "_verify_authored_quote_attribution")
+    calls("_verify_authored_quote_attribution", "_verify_semantic_support_execution")
+    calls("_verify_direct_support_execution", "_verify_semantic_support_execution")
+    calls("_authored_quote_assertion_change", "_source_report_assertion_change")
+    calls("_direct_event_assertion_change", "_source_report_assertion_change")
+    calls("build_reconciled_document_proposal_plan", "_validate_authored_quote_parent_membership")
     calls("_build_segment_evidence", "source_span_evidence_target")
     calls("_project_qualified_event_subject_links", "bind_direct_event_subject")
 

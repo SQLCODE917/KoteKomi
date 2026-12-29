@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Literal, Protocol, Self, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
@@ -61,6 +61,7 @@ from kotekomi_application.hybrid_event_semantics import (
 from kotekomi_application.hybrid_event_semantics_preview import (
     DirectSupportReplayLedger,
     HybridEventSemanticsArchive,
+    VerifiedAuthoredQuoteCarrier,
     hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
 )
@@ -97,6 +98,9 @@ from kotekomi_application.source_name_admission import (
     evaluate_source_name_admission,
     interpreted_source_mentions,
 )
+
+if TYPE_CHECKING:
+    from kotekomi_application.hybrid_document_orchestration import ValidatedHybridParagraphReceipt
 
 HYBRID_PROPOSAL_POLICY_ID = "hybrid_proposed_change_v2"
 HYBRID_PROPOSAL_ACTIVITY_TYPE = "hybrid_proposal_batch_submitted"
@@ -272,6 +276,17 @@ class HybridProposalResult:
 
 
 @dataclass(frozen=True)
+class AuthoredQuoteSubjectDependency:
+    """One verified prior planned subject for one exact authored quote Assertion."""
+
+    assertion_id: str
+    subject_id: str
+    record_type: Literal["Actor", "Organization"]
+    proposition_id: str
+    prior_receipt_id: str
+
+
+@dataclass(frozen=True)
 class ReplayedHybridProposalPlan:
     plan: HybridProposalPlan
     trigger_preview: HybridEventTriggerPreview
@@ -283,6 +298,8 @@ class ReplayedHybridProposalPlan:
     source_grounded_events: tuple[SourceGroundedEventDraft, ...]
     evidence_by_id: Mapping[str, EvidenceTarget]
     native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
+    quote_subject_dependency: AuthoredQuoteSubjectDependency | None = None
+    authored_quote_scope: bool = False
 
 
 @dataclass(frozen=True)
@@ -297,6 +314,7 @@ class _Lineage:
     evidence_by_id: dict[str, EvidenceTarget]
     attempts_by_id: dict[str, EvidenceValidationAttempt]
     specialist_proof_by_event: dict[str, str]
+    quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
 
 
 @dataclass(frozen=True)
@@ -362,9 +380,15 @@ def build_hybrid_proposal_plan(
     preview_id: str,
     ledger: HybridProposalLedger,
     archive: HybridProposalArchive,
+    *,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> HybridProposalPlan:
     """Build one deterministic plan without changing proposal or accepted state."""
-    return _build_plan_from_lineage(_load_lineage(preview_id, ledger, archive))
+    return _build_plan_from_lineage(
+        _load_lineage(
+            preview_id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
+        )
+    )
 
 
 def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
@@ -511,6 +535,73 @@ def _build_plan_from_lineage(lineage: _Lineage) -> HybridProposalPlan:
                 diagnostics=(),
             )
         )
+    if (quote_change := _authored_quote_assertion_change(lineage, provenance_id)) is not None:
+        carrier = lineage.quote_carrier
+        attribution = preview.authored_quote_attribution
+        packet = preview.authored_quote_context
+        assert (
+            carrier is not None
+            and attribution is not None
+            and packet is not None
+            and packet.candidate is not None
+        )
+        planned_by_id[quote_change.id] = quote_change
+        source_trace_ids = tuple(
+            sorted(
+                {
+                    carrier.trigger.trace_id,
+                    packet.candidate.linguistic_trace_id,
+                    packet.candidate.predicate_argument_trace_id,
+                    *(
+                        trace.id
+                        for trace in preview.traces
+                        if attribution.proposition.id in trace.input_record_ids
+                    ),
+                }
+            )
+        )
+        run_ids = tuple(sorted({*carrier.trigger.model_run_ids, attribution.model_run_id}))
+        proposal_ids = (quote_change.id,)
+        decision = ProposalAdmissionDecision(
+            id=_decision_id(
+                source_event=carrier.event,
+                advisory_gap_ids=(),
+                model_run_ids=run_ids,
+                source_trace_ids=source_trace_ids,
+                proposal_ids=proposal_ids,
+            ),
+            source_grounded_event_id=carrier.event.id,
+            model_run_ids=run_ids,
+            source_trace_ids=source_trace_ids,
+            proposed_change_ids=proposal_ids,
+        )
+        decisions.append(decision)
+        traces.append(
+            build_extraction_stage_trace(
+                trace_run_id=f"hp7:authored-quote:{attribution.proposition.id}",
+                ordinal=0,
+                stage_id="source_grounded_event_proposal",
+                stage_version=HYBRID_PROPOSAL_POLICY_ID,
+                producer_id="kotekomi_application",
+                source_segment_id=carrier.event.source_segment_id,
+                source_text_sha256=hashlib.sha256(carrier.carrier.exact_text.encode()).hexdigest(),
+                configuration={"authored_quote_attribution": True},
+                input_payload={
+                    "source_grounded_event": cast(JsonValue, carrier.event.model_dump(mode="json")),
+                    "authored_quote_attribution": cast(
+                        JsonValue, attribution.model_dump(mode="json")
+                    ),
+                },
+                output_payload={
+                    "decision": cast(JsonValue, decision.model_dump(mode="json")),
+                    "proposed_changes": [cast(JsonValue, quote_change.model_dump(mode="json"))],
+                },
+                status=ExtractionStageStatus.COMPLETED,
+                input_record_ids=tuple(sorted((carrier.event.id, attribution.proposition.id))),
+                execution_record_ids=run_ids,
+                diagnostics=(),
+            )
+        )
     proposed_changes = tuple(sorted(planned_by_id.values(), key=lambda item: item.id))
     decisions_tuple = tuple(decisions)
     traces_tuple = tuple(traces)
@@ -627,8 +718,9 @@ def validate_planned_proposed_changes(
     ledger: HybridProposalLedger,
     *,
     error_label: str = "Proposal batch",
+    quote_subject_dependency: AuthoredQuoteSubjectDependency | None = None,
 ) -> None:
-    """Validate typed proposal bodies and all planned-or-accepted references."""
+    """Validate typed bodies and exact planned, prior quote or accepted references."""
     planned_records: dict[str, str] = {}
     for change in proposed_changes:
         record_type = change.proposed_json.get("record_type")
@@ -641,6 +733,7 @@ def validate_planned_proposed_changes(
         if record_id in planned_records:
             raise ValueError(f"{error_label} repeats one record identity.")
         planned_records[record_id] = record_type
+    dependency_used = False
     for change in proposed_changes:
         record_type = cast(str, change.proposed_json["record_type"])
         record = cast(dict[str, JsonValue], change.proposed_json["record"])
@@ -674,7 +767,29 @@ def validate_planned_proposed_changes(
                 )
         elif record_type == "Assertion":
             assertion = ProposedAssertion.model_validate_json(_canonical_json(record))
-            if assertion.subject_entity_id is not None:
+            if (
+                quote_subject_dependency is not None
+                and assertion.id == quote_subject_dependency.assertion_id
+            ):
+                quote_lineage = change.proposed_json.get("hybrid_lineage")
+                if (
+                    assertion.subject_entity_id != quote_subject_dependency.subject_id
+                    or not isinstance(quote_lineage, dict)
+                    or quote_lineage.get("authored_quote_complete_proposition_id")
+                    != quote_subject_dependency.proposition_id
+                    or not assertion.subject_entity_id.startswith(
+                        "act_" if quote_subject_dependency.record_type == "Actor" else "org_"
+                    )
+                    or planned_records.get(
+                        assertion.subject_entity_id, quote_subject_dependency.record_type
+                    )
+                    != quote_subject_dependency.record_type
+                ):
+                    raise ValueError(
+                        f"{error_label} authored quote differs from its verified prior subject."
+                    )
+                dependency_used = True
+            elif assertion.subject_entity_id is not None:
                 _require_entity_reference(
                     assertion.subject_entity_id,
                     planned_records,
@@ -694,6 +809,9 @@ def validate_planned_proposed_changes(
                 raise ValueError(f"{error_label} Assertion references missing source evidence.")
         else:
             raise ValueError(f"{error_label} does not support record type: {record_type}")
+
+    if quote_subject_dependency is not None and not dependency_used:
+        raise ValueError(f"{error_label} omits its exact verified authored quote Assertion.")
 
 
 def _require_entity_reference(
@@ -790,13 +908,20 @@ def replay_hybrid_proposal_plan(
     archive: HybridProposalArchive,
     *,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> ReplayedHybridProposalPlan:
     """Reload a Plan, optionally using a source bundle from the same Ledger snapshot."""
     payload = archive.read_hybrid_proposal_plan(plan_id)
     plan = hybrid_proposal_plan_from_bytes(payload)
     if plan.id != plan_id:
         raise ValueError("HP-7 Plan identity does not match its path.")
-    lineage = _load_lineage(plan.parent_preview_id, ledger, archive, source_bundle=source_bundle)
+    lineage = _load_lineage(
+        plan.parent_preview_id,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        verified_quote_predecessor=verified_quote_predecessor,
+    )
     rebuilt = _build_plan_from_lineage(lineage)
     if rebuilt != plan:
         raise ValueError("HP-7 Plan no longer matches its pinned parent evidence.")
@@ -810,6 +935,8 @@ def replay_hybrid_proposal_plan(
         document_id=lineage.document_id,
         source_grounded_events=lineage.preview.source_grounded_events,
         evidence_by_id=lineage.evidence_by_id,
+        quote_subject_dependency=_authored_quote_subject_dependency(lineage, plan),
+        authored_quote_scope=lineage.preview.authored_quote_attribution_policy is not None,
         native_role_candidates=tuple(
             (
                 trace,
@@ -831,8 +958,12 @@ def _load_lineage(
     archive: HybridProposalArchive,
     *,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> _Lineage:
-    preview, hp4 = load_hybrid_event_semantics_with_trigger(preview_id, ledger, archive)
+    replayed = load_hybrid_event_semantics_with_trigger(
+        preview_id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
+    )
+    preview, hp4 = replayed.preview, replayed.trigger
     mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
     mentions = hybrid_extraction_preview_from_bytes(mention_payload)
     if (
@@ -888,6 +1019,7 @@ def _load_lineage(
         document_id=document.id,
         evidence_by_id=evidence_by_id,
         attempts_by_id=attempts_by_id,
+        quote_carrier=replayed.quote_carrier,
         specialist_proof_by_event={
             assessment.source_grounded_event_id: specialist_semantic_proof_sha256(
                 assessment, preview, ledger
@@ -1078,7 +1210,6 @@ def _direct_event_assertion_change(
     ):
         return None
     target = lineage.evidence_by_id[assessment.proposition.evidence_target_id]
-    attempt = lineage.attempts_by_id[hybrid_event_evidence_attempt_id(target.id)]
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if assessment.auxiliary_presentation_policy is not None:
         qualifiers["predicate_expression"] = bound.predicate_expression.text
@@ -1086,32 +1217,97 @@ def _direct_event_assertion_change(
         qualifiers["time"] = bound.time.text
     if bound.manner is not None:
         qualifiers["manner"] = bound.manner.text
-    assertion = ProposedAssertion(
-        id=_id(
-            "ast",
-            lineage.preview.representation_id,
-            subject.record_id,
-            bound.predicate_label,
-            bound.object.text,
-            _canonical_json(qualifiers),
-            target.id,
-        ),
-        assertion_type=AssertionType.SOURCE_CLAIM,
-        epistemic_scope=EpistemicScope.SOURCE_REPORT,
-        subject_entity_id=subject.record_id,
-        relation_label=bound.predicate_label,
-        object_value=bound.object.text,
-        source_authority=SourceAuthority.UNKNOWN,
-        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
-        qualifiers=qualifiers,
-        source_ids=(lineage.source_id,),
-        evidence_target_ids=(target.id,),
-    )
     selection_trace_id = assessment.literal_object_selection_trace_id
     role_execution = tuple(
         trace.execution_record_ids
         for trace in lineage.preview.traces
         if trace.id in assessment.specialist_judgment_trace_ids
+    )
+    return _source_report_assertion_change(
+        lineage=lineage,
+        subject_id=subject.record_id,
+        relation_label=bound.predicate_label,
+        object_text=bound.object.text,
+        qualifiers=qualifiers,
+        targets=(target,),
+        provenance_activity_id=provenance_activity_id,
+        hybrid_lineage={
+            "hp6_preview_id": lineage.preview.id,
+            "source_grounded_event_id": event.id,
+            "direct_event_complete_proposition_id": assessment.proposition.id,
+            "linguistic_trace_id": assessment.linguistic_trace_id,
+            "source_segment_id": event.source_segment_id,
+            "subject_candidate_id": candidate_id,
+            "model_run_ids": [
+                assessment.model_run_id,
+                *(ids[1] for ids in role_execution),
+            ],
+            "extraction_task_ids": [
+                assessment.extraction_task_id,
+                *(ids[0] for ids in role_execution),
+            ],
+            **(
+                {
+                    "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
+                    "presentation_trace_id": assessment.presentation_trace_id,
+                    **(
+                        {"literal_object_selection_trace_id": selection_trace_id}
+                        if assessment.literal_object_selection_trace_id
+                        else {}
+                    ),
+                    "specialist_semantic_proof_sha256": lineage.specialist_proof_by_event[
+                        assessment.source_grounded_event_id
+                    ],
+                    "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+                    **(
+                        {
+                            "source_citation_reference_ids": [
+                                marker.reference_id for marker in bound.citation_markers
+                            ]
+                        }
+                        if bound.citation_markers
+                        else {}
+                    ),
+                }
+                if assessment.predicate_argument_trace_id is not None
+                else {}
+            ),
+        },
+    )
+
+
+def _source_report_assertion_change(
+    *,
+    lineage: _Lineage,
+    subject_id: str,
+    relation_label: str,
+    object_text: str,
+    qualifiers: dict[str, JsonValue],
+    targets: tuple[EvidenceTarget, ...],
+    provenance_activity_id: str,
+    hybrid_lineage: dict[str, JsonValue],
+) -> PlannedProposedChange:
+    target_ids = tuple(target.id for target in targets)
+    assertion = ProposedAssertion(
+        id=_id(
+            "ast",
+            lineage.preview.representation_id,
+            subject_id,
+            relation_label,
+            object_text,
+            _canonical_json(qualifiers),
+            *target_ids,
+        ),
+        assertion_type=AssertionType.SOURCE_CLAIM,
+        epistemic_scope=EpistemicScope.SOURCE_REPORT,
+        subject_entity_id=subject_id,
+        relation_label=relation_label,
+        object_value=object_text,
+        source_authority=SourceAuthority.UNKNOWN,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+        qualifiers=qualifiers,
+        source_ids=(lineage.source_id,),
+        evidence_target_ids=target_ids,
     )
     return _planned_change(
         provenance_activity_id=provenance_activity_id,
@@ -1126,55 +1322,119 @@ def _direct_event_assertion_change(
             "evidence_links": [
                 {
                     "evidence_target_id": target.id,
-                    "validation_attempt_id": attempt.id,
+                    "validation_attempt_id": lineage.attempts_by_id[
+                        hybrid_event_evidence_attempt_id(target.id)
+                    ].id,
                     "role": "direct_support",
                     "polarity": EvidencePolarity.SUPPORTS.value,
                     "necessity": EvidenceNecessity.REQUIRED.value,
                 }
+                for target in targets
             ],
-            "hybrid_lineage": {
-                "hp6_preview_id": lineage.preview.id,
-                "source_grounded_event_id": event.id,
-                "direct_event_complete_proposition_id": assessment.proposition.id,
-                "linguistic_trace_id": assessment.linguistic_trace_id,
-                "source_segment_id": event.source_segment_id,
-                "subject_candidate_id": candidate_id,
-                "model_run_ids": [
-                    assessment.model_run_id,
-                    *(ids[1] for ids in role_execution),
-                ],
-                "extraction_task_ids": [
-                    assessment.extraction_task_id,
-                    *(ids[0] for ids in role_execution),
-                ],
-                **(
-                    {
-                        "predicate_argument_trace_id": assessment.predicate_argument_trace_id,
-                        "presentation_trace_id": assessment.presentation_trace_id,
-                        **(
-                            {"literal_object_selection_trace_id": selection_trace_id}
-                            if assessment.literal_object_selection_trace_id
-                            else {}
-                        ),
-                        "specialist_semantic_proof_sha256": lineage.specialist_proof_by_event[
-                            assessment.source_grounded_event_id
-                        ],
-                        "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
-                        **(
-                            {
-                                "source_citation_reference_ids": [
-                                    marker.reference_id for marker in bound.citation_markers
-                                ]
-                            }
-                            if bound.citation_markers
-                            else {}
-                        ),
-                    }
-                    if assessment.predicate_argument_trace_id is not None
-                    else {}
-                ),
-            },
+            "hybrid_lineage": hybrid_lineage,
         },
+    )
+
+
+def _authored_quote_assertion_change(
+    lineage: _Lineage, provenance_activity_id: str
+) -> PlannedProposedChange | None:
+    attribution = lineage.preview.authored_quote_attribution
+    if (
+        attribution is None
+        or attribution.decision.disposition is not PropositionDisposition.SUPPORTED
+    ):
+        return None
+    carrier = lineage.quote_carrier
+    packet = lineage.preview.authored_quote_context
+    if carrier is None or packet is None or packet.candidate is None or not carrier.scope_closed:
+        raise ValueError("Authored quote assertion lacks verified prior source subject and report.")
+    candidate = packet.candidate
+    # Exact source roles survive execution-only receipt changes.
+    semantic_proof = hashlib.sha256(
+        _canonical_json(
+            {
+                "source_representation": packet.representation_id,
+                "quote_edge": packet.quote_edge_id,
+                "reading_order_edge": packet.reading_order_edge_id,
+                "subject_candidate_id": candidate.subject_candidate_id,
+                "subject": cast(JsonValue, candidate.subject.model_dump(mode="json")),
+                "predicate": cast(JsonValue, candidate.predicate.model_dump(mode="json")),
+                "lemma": candidate.predicate_lemma,
+                "carrier_target_sha256": candidate.carrier_evidence_sha256,
+                "quote_target_sha256": packet.quote_evidence_sha256,
+            }
+        ).encode()
+    ).hexdigest()
+    return _source_report_assertion_change(
+        lineage=lineage,
+        subject_id=candidate.subject_record_id,
+        relation_label=candidate.predicate_lemma.casefold(),
+        object_text=carrier.quote.exact_text,
+        qualifiers={
+            "polarity": "affirmed",
+            "modality": "actual",
+            "predicate_expression": candidate.predicate.text,
+            "reported_content": "authored_quote",
+        },
+        targets=(carrier.carrier, carrier.quote),
+        provenance_activity_id=provenance_activity_id,
+        hybrid_lineage={
+            "hp6_preview_id": lineage.preview.id,
+            "source_grounded_event_id": carrier.event.id,
+            "authored_quote_complete_proposition_id": attribution.proposition.id,
+            "authored_quote_context_sha256": packet.semantic_sha256,
+            "authored_quote_semantic_proof_sha256": semantic_proof,
+            "authored_quote_prior_plan_id": carrier.prior_plan_id,
+            "authored_quote_prior_subject_proposal_id": candidate.subject_proposal_id,
+            "authored_quote_prior_event_proposal_id": candidate.event_proposal_id,
+            "authored_quote_prior_node_id": packet.prior_node_id,
+            "linguistic_trace_id": candidate.linguistic_trace_id,
+            "source_segment_id": carrier.event.source_segment_id,
+            "subject_candidate_id": candidate.subject_candidate_id,
+            "source_citation_reference_ids": list(carrier.citation_reference_ids),
+            "model_run_ids": [attribution.model_run_id],
+            "extraction_task_ids": [attribution.extraction_task_id],
+        },
+    )
+
+
+def _authored_quote_subject_dependency(
+    lineage: _Lineage,
+    plan: HybridProposalPlan,
+) -> AuthoredQuoteSubjectDependency | None:
+    attribution = lineage.preview.authored_quote_attribution
+    if (
+        attribution is None
+        or attribution.decision.disposition is not PropositionDisposition.SUPPORTED
+    ):
+        return None
+    packet = lineage.preview.authored_quote_context
+    assert packet is not None and packet.candidate is not None
+    candidate = packet.candidate
+    matches = tuple(
+        change
+        for change in plan.proposed_changes
+        if (
+            isinstance(hybrid := change.proposed_json.get("hybrid_lineage"), dict)
+            and hybrid.get("authored_quote_complete_proposition_id") == attribution.proposition.id
+        )
+    )
+    if len(matches) != 1:
+        raise ValueError("Authored quote prior subject proof requires its exact Assertion.")
+    assertion = ProposedAssertion.model_validate_json(
+        _canonical_json(matches[0].proposed_json["record"])
+    )
+    if assertion.subject_entity_id != candidate.subject_record_id:
+        raise ValueError(
+            "Authored quote subject differs from its independently verified prior occurrence."
+        )
+    return AuthoredQuoteSubjectDependency(
+        assertion.id,
+        candidate.subject_record_id,
+        "Actor" if candidate.subject_record_id.startswith("act_") else "Organization",
+        attribution.proposition.id,
+        packet.prior_receipt_id,
     )
 
 

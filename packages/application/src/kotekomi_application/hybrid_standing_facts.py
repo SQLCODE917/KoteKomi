@@ -89,6 +89,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     hybrid_source_segment_id,
 )
 from kotekomi_application.hybrid_proposed_changes import (
+    AuthoredQuoteSubjectDependency,
     HybridProposalArchive,
     HybridProposalLedger,
     HybridProposalPlan,
@@ -179,6 +180,7 @@ class StandingFactDisposition(StrEnum):
 
 
 class StandingFactHoldReason(StrEnum):
+    AUTHORED_QUOTE_ATTRIBUTION_REQUIRED = "authored_quote_attribution_required"
     COMPLETE_PROPOSITION_HELD = "complete_proposition_held"
     EVENT_ROUTE_REQUIRED = "event_route_required"
     INCOMPLETE_OR_WRONG_ARGUMENTS = "incomplete_or_wrong_arguments"
@@ -710,6 +712,8 @@ class _EligibleMention:
 @dataclass(frozen=True)
 class _SourceContext:
     parent_plan: HybridProposalPlan
+    quote_subject_dependency: AuthoredQuoteSubjectDependency | None
+    authored_quote_scope: bool
     mentions: HybridExtractionPreview
     mention_preview_sha256: str
     references: HybridReferencePreview
@@ -1185,7 +1189,12 @@ def run_hybrid_standing_fact_plan(
         )
     )
     changes = tuple(sorted(changes_by_record_id.values(), key=lambda item: item.id))
-    validate_planned_proposed_changes(changes, ledger, error_label="HP-10")
+    validate_planned_proposed_changes(
+        changes,
+        ledger,
+        error_label="HP-10",
+        quote_subject_dependency=context.quote_subject_dependency,
+    )
     plan = _build_plan(
         context=context,
         manifest=manifest,
@@ -1287,6 +1296,20 @@ def load_standing_fact_plan(
     changes_by_id = {item.id: item for item in plan.proposed_changes}
     if any(changes_by_id.get(expected.id) != expected for expected in carried.values()):
         raise ValueError("HP-10 carried parent proposal differs from verified HP-7.")
+    carried_ids = {original.id for original in carried.values()}
+    if context.authored_quote_scope and (
+        any(
+            decision.disposition is not StandingFactDisposition.HELD
+            or StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED
+            not in decision.reason_codes
+            for decision in plan.decisions
+        )
+        or any(
+            item.proposed_json.get("record_type") == "Assertion" and item.id not in carried_ids
+            for item in plan.proposed_changes
+        )
+    ):
+        raise ValueError("HP-10 authored quote inner content cannot publish as narrator fact.")
     _validate_qualification_bindings(plan, context, ledger)
     _validate_rebound_relations(plan, context)
     drafts_by_id = {draft.id: draft for draft in plan.drafts}
@@ -1303,7 +1326,12 @@ def load_standing_fact_plan(
                 trigger_ids, context.event_alternatives_by_trigger
             ):
                 raise ValueError("Standing Fact Event alternatives disagree with parent evidence.")
-    validate_planned_proposed_changes(plan.proposed_changes, ledger, error_label="HP-10")
+    validate_planned_proposed_changes(
+        plan.proposed_changes,
+        ledger,
+        error_label="HP-10",
+        quote_subject_dependency=context.quote_subject_dependency,
+    )
     return plan
 
 
@@ -1371,6 +1399,8 @@ def _source_context(replayed_parent: ReplayedHybridProposalPlan) -> _SourceConte
         )
     return _SourceContext(
         parent_plan=parent,
+        quote_subject_dependency=replayed_parent.quote_subject_dependency,
+        authored_quote_scope=replayed_parent.authored_quote_scope,
         mentions=mentions,
         mention_preview_sha256=hp4.mention_preview_sha256,
         references=references,
@@ -2633,6 +2663,8 @@ def _hold_reasons(
     trigger_ids: tuple[str, ...],
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
+    if context.authored_quote_scope:
+        return (StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED,)
     segment = _segment_by_id(context, draft.source_segment_id)
     if draft.implicit_source_fact is not None and linguistic_evidence is None:
         return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)

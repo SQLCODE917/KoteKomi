@@ -633,6 +633,7 @@ def build_reconciled_document_proposal_plan(
     ):
         raise ValueError("HP-9 Preview does not match its parent Plans.")
     raw_changes = _unique_raw_changes(plans)
+    _validate_authored_quote_parent_membership(plans)
     justification_by_id = {item.id: item for item in preview.justifications}
     cluster_by_member = {
         proposed_change_id: cluster
@@ -813,9 +814,17 @@ def _validate_reconciled_direct_event_assertion(
 ) -> None:
     """Reopen the same HP9 parent path; HP10 carries the exact parent HP7 Event proposition."""
     lineage = proposal.proposed_json.get("hybrid_lineage")
-    if not isinstance(lineage, dict) or "direct_event_complete_proposition_id" not in lineage:
+    if not isinstance(lineage, dict) or not any(
+        key in lineage
+        for key in (
+            "direct_event_complete_proposition_id",
+            "authored_quote_complete_proposition_id",
+        )
+    ):
         return
     if "identity_reconciliation" not in proposal.proposed_json:
+        if "authored_quote_complete_proposition_id" in lineage:
+            raise ValueError("Authored quote Assertion requires the reconciled exact prior parent.")
         # The existing standalone HP7 submit command uses this same deterministic plan.
         preview_id = lineage.get("hp6_preview_id")
         activity = (
@@ -857,7 +866,13 @@ def _validate_reconciled_direct_event_assertion(
 
 def _direct_event_parent(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
     lineage = change.proposed_json.get("hybrid_lineage")
-    return isinstance(lineage, dict) and "direct_event_complete_proposition_id" in lineage
+    return isinstance(lineage, dict) and any(
+        key in lineage
+        for key in (
+            "direct_event_complete_proposition_id",
+            "authored_quote_complete_proposition_id",
+        )
+    )
 
 
 def _validate_reconciled_assertion_parent(
@@ -1711,6 +1726,68 @@ def _reference_rewrites(
         for record_id in reference_ids
         if record_id in record_mapping and record_mapping[record_id] != record_id
     }
+
+
+def _validate_authored_quote_parent_membership(plans: tuple[ParagraphProposalPlan, ...]) -> None:
+    """The ordinary batch must actually contain the verified prior carrier and member."""
+    by_id = {plan.id: plan for plan in plans}
+    for plan in plans:
+        for change in plan.proposed_changes:
+            lineage = change.proposed_json.get("hybrid_lineage")
+            if (
+                not isinstance(lineage, dict)
+                or "authored_quote_complete_proposition_id" not in lineage
+            ):
+                continue
+            prior_id = lineage.get("authored_quote_prior_plan_id")
+            prior = by_id.get(prior_id) if isinstance(prior_id, str) else None
+            if (
+                prior is None
+                or prior.id == plan.id
+                or prior.paragraph_node_id != lineage.get("authored_quote_prior_node_id")
+                or prior.representation_id != plan.representation_id
+            ):
+                raise ValueError("HP-9 authored quote lacks its exact prior paragraph plan.")
+            subject = next(
+                (
+                    item
+                    for item in prior.proposed_changes
+                    if item.id == lineage.get("authored_quote_prior_subject_proposal_id")
+                ),
+                None,
+            )
+            event = next(
+                (
+                    item
+                    for item in prior.proposed_changes
+                    if item.id == lineage.get("authored_quote_prior_event_proposal_id")
+                ),
+                None,
+            )
+            claim = ProposedAssertion.model_validate_json(
+                _canonical_json(change.proposed_json["record"])
+            )
+            if (
+                subject is None
+                or event is None
+                or subject.proposed_json.get("record_type") not in {"Actor", "Organization"}
+                or subject.proposed_json.get("stable_label") != claim.subject_entity_id
+                or not isinstance(
+                    subject_lineage := subject.proposed_json.get("hybrid_lineage"), dict
+                )
+                or subject_lineage.get("mention_candidate_id")
+                != lineage.get("subject_candidate_id")
+                or event.proposed_json.get("record_type") != "Event"
+                or not isinstance(event_lineage := event.proposed_json.get("hybrid_lineage"), dict)
+                or event_lineage.get("source_grounded_event_id")
+                != lineage.get("source_grounded_event_id")
+                or (subject.source_id, subject.document_id)
+                != (change.source_id, change.document_id)
+                or (event.source_id, event.document_id) != (change.source_id, change.document_id)
+            ):
+                raise ValueError(
+                    "HP-9 authored quote differs from its exact earlier carrier and subject."
+                )
 
 
 def _rewrite_non_entity_proposal(

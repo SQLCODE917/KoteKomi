@@ -73,6 +73,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    authored_quote_attribution_enabled,
     authored_quote_context_enabled,
     authored_quote_context_for_work,
     bind_paragraph_context,
@@ -794,6 +795,7 @@ def run_hybrid_document_ingestion(
                     prior_mentions=static_mention_receipt[0] if static_mention_receipt else None,
                     prepared_mentions=prepared_mentions,
                     named_source_context=named_source_context,
+                    verified_quote_predecessor=previous_checked,
                 )
                 published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
@@ -989,6 +991,7 @@ def _run_paragraph(
     prior_mentions: ValidatedHybridParagraphReceipt | None = None,
     prepared_mentions: HybridMentionPreviewResult | None = None,
     named_source_context: NamedSourceContextPacket | None = None,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> HybridParagraphReceipt:
     manifest = plan.manifest
     work = manifest.work_items[work_ordinal]
@@ -1147,6 +1150,12 @@ def _run_paragraph(
         generation=generation,
         stage_completed=record_stage,
         authored_quote_context=context_packet.authored_quote if context_packet else None,
+        authored_quote_attribution_requested=(
+            context_packet is not None
+            and context_packet.authored_quote is not None
+            and authored_quote_attribution_enabled(manifest)
+        ),
+        verified_quote_predecessor=verified_quote_predecessor,
     )
     return build_hybrid_paragraph_receipt(
         plan=plan,
@@ -1170,6 +1179,8 @@ def run_hybrid_paragraph_composition(
     generation: tuple[ExecutionSetting, ...],
     predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = (),
     authored_quote_context: AuthoredQuoteContextPacket | None = None,
+    authored_quote_attribution_requested: bool = False,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
     stage_completed: Callable[[HybridParagraphStageRecord, object], None] | None = None,
 ) -> HybridStandingFactResult:
     """Compose one complete HP7/HP10 Paragraph Plan from the retained HP4 parent.
@@ -1192,6 +1203,8 @@ def run_hybrid_paragraph_composition(
                 direct_source_assertions_requested=True,
                 predicate_argument_receipts=predicate_argument_receipts,
                 authored_quote_context=authored_quote_context,
+                authored_quote_attribution_requested=authored_quote_attribution_requested,
+                verified_quote_predecessor=verified_quote_predecessor,
             ),
             ledger=ledger,
             archive=archive,
@@ -1209,7 +1222,9 @@ def run_hybrid_paragraph_composition(
     emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
 
     with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        hp7 = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+        hp7 = build_hybrid_proposal_plan(
+            hp6.preview.id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
+        )
     hp7_sha256, _ = publish_hybrid_proposal_plan(hp7, archive)
     emit(
         HybridParagraphStageRecord(

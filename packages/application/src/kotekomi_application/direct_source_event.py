@@ -264,6 +264,19 @@ def _accounted_citation_markers(
     return tuple(used)
 
 
+def literal_source_coverage(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    parts: tuple[SourceRange, ...],
+    citation_markers: tuple[SourceCitationMarker, ...],
+) -> tuple[tuple[EventEntityLinguisticToken, ...], tuple[SourceCitationMarker, ...]]:
+    """Carry exact whole source roles and native citation markers, never unknown words."""
+    accounted = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
+    return _uncovered_tokens(
+        tokens, (*parts, *(marker.source_range for marker in accounted))
+    ), accounted
+
+
 def _assemble_literal_event(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -294,13 +307,13 @@ def _assemble_literal_event(
             key=lambda span: span.start,
         )
     )
-    accounted_citations = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
+    uncovered, accounted_citations = literal_source_coverage(
+        source_text, tokens, parts, citation_markers
+    )
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
         or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
-        or _uncovered_tokens(
-            tokens, (*parts, *(marker.source_range for marker in accounted_citations))
-        )
+        or uncovered
     ):
         return None
     statement = SourceRange(
@@ -514,13 +527,8 @@ def bind_complete_predicate_arguments(
         # Only source intervals left uncovered by every supplied role are candidates.
         # The same coverage/order/quotation checks below still apply; do not infer
         # that these words really fill the role until the bounded selector says so.
-        accounted = _accounted_citation_markers(source_text, sentence, known, citation_markers)
-        objects = tuple(
-            SourceRange(start=t.start, end=t.end, text=t.text)
-            for t in _uncovered_tokens(
-                sentence, (*known, *(marker.source_range for marker in accounted))
-            )
-        )
+        uncovered, _ = literal_source_coverage(source_text, sentence, known, citation_markers)
+        objects = tuple(SourceRange(start=t.start, end=t.end, text=t.text) for t in uncovered)
     object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
     if object_range is None:
         return None

@@ -194,22 +194,45 @@ class CompleteProposition(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["complete_proposition_v1"] = "complete_proposition_v1"
+    schema_version: Literal["complete_proposition_v1", "complete_proposition_v2"] = (
+        "complete_proposition_v1"
+    )
     id: Annotated[str, Field(pattern=r"^cpr_[a-f0-9]{24}$")]
     kind: PropositionKind
     subject_record_id: Annotated[str, Field(min_length=1)]
     text: Annotated[str, Field(min_length=1)]
     evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
+    authored_quote_evidence_target_id: (
+        Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
-        if self.text != self.text.strip() or "\n" in self.text or "\r" in self.text:
-            raise ValueError("Complete proposition text must be one trimmed line.")
+        composite = self.authored_quote_evidence_target_id is not None
+        if composite != (self.schema_version == "complete_proposition_v2") or (
+            composite
+            and (
+                self.kind is not PropositionKind.EVENT
+                or self.evidence_target_id == self.authored_quote_evidence_target_id
+            )
+        ):
+            raise ValueError(
+                "Complete quote proposition requires distinct reporting and quote targets."
+            )
+        if self.text != self.text.strip() or (
+            not composite and ("\n" in self.text or "\r" in self.text)
+        ):
+            raise ValueError(
+                "Complete proposition text must be one trimmed line."
+                if not composite
+                else "Complete quote proposition must preserve its exact source wording."
+            )
         if self.id != complete_proposition_id(
             kind=self.kind,
             subject_record_id=self.subject_record_id,
             text=self.text,
             evidence_target_id=self.evidence_target_id,
+            authored_quote_evidence_target_id=self.authored_quote_evidence_target_id,
         ):
             raise ValueError("CompleteProposition ID does not match its contents.")
         return self
@@ -293,25 +316,51 @@ class PropositionDecision(BaseModel):
 
 
 def complete_proposition_id(
-    *, kind: PropositionKind, subject_record_id: str, text: str, evidence_target_id: str
+    *,
+    kind: PropositionKind,
+    subject_record_id: str,
+    text: str,
+    evidence_target_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> str:
-    return _id("cpr", kind.value, subject_record_id, text, evidence_target_id)
+    return _id(
+        "cpr",
+        kind.value,
+        subject_record_id,
+        text,
+        evidence_target_id,
+        *(
+            ("authored_quote", authored_quote_evidence_target_id)
+            if authored_quote_evidence_target_id is not None
+            else ()
+        ),
+    )
 
 
 def build_complete_proposition(
-    *, kind: PropositionKind, subject_record_id: str, text: str, evidence_target_id: str
+    *,
+    kind: PropositionKind,
+    subject_record_id: str,
+    text: str,
+    evidence_target_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> CompleteProposition:
     return CompleteProposition(
+        schema_version="complete_proposition_v2"
+        if authored_quote_evidence_target_id is not None
+        else "complete_proposition_v1",
         id=complete_proposition_id(
             kind=kind,
             subject_record_id=subject_record_id,
             text=text,
             evidence_target_id=evidence_target_id,
+            authored_quote_evidence_target_id=authored_quote_evidence_target_id,
         ),
         kind=kind,
         subject_record_id=subject_record_id,
         text=text,
         evidence_target_id=evidence_target_id,
+        authored_quote_evidence_target_id=authored_quote_evidence_target_id,
     )
 
 

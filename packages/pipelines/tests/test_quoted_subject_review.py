@@ -168,7 +168,21 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
-@pytest.mark.parametrize("case", ("held", "native", "competing"))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "held",
+        "native",
+        "competing",
+        "negative",
+        "nested",
+        "unrelated",
+        "unsupported",
+        "neutral",
+        "nested_quote",
+        "inner_standing",
+    ),
+)
 def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -206,14 +220,20 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         write_fixture_ingestion_config,
     )
 
-    preceding = (
-        "Mira and Leo wrote:"
-        if case == "competing"
-        else "Mira wrote:"
-        if case == "native"
-        else "Mira wrote the note:"
-    )
-    paragraphs = (preceding, "The permit remains open.", "The library closes today.")
+    preceding = {
+        "competing": "Mira and Leo wrote:",
+        "held": "Mira wrote the note:",
+        "negative": "Mira did not write:",
+        "nested": "Mira considered writing:",
+        "unrelated": "Mira finished:",
+    }.get(case, "Mira wrote:")
+    quote_text = {
+        "nested_quote": "Leo announced the permit was open.",
+        "inner_standing": "Leo is a doctor.",
+    }.get(case, "The permit remains open.")
+    paragraphs = (preceding, quote_text, "The library closes today.")
+    positive = case in {"native", "nested_quote", "inner_standing"}
+    support_expected = positive or case in {"unsupported", "neutral"}
     text = "\n\n".join(paragraphs)
 
     class AuthoredQuoteParser(QuotationPdfParser):
@@ -276,12 +296,75 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             ]
         )
         names = ("Mira", "Leo") if case == "competing" else ("Mira",)
+        predicate = "wrote"
+        lemma = "write"
+        if case == "negative":
+            predicate = "write"
+            rows = [
+                ("Mira", "PROPN", "nsubj", 4),
+                ("did", "AUX", "aux", 4),
+                ("not", "PART", "advmod", 4),
+                ("write", "VERB", "root", 0),
+                (":", "PUNCT", "punct", 4),
+            ]
+        elif case == "nested":
+            predicate = "writing"
+            rows = [
+                ("Mira", "PROPN", "nsubj", 2),
+                ("considered", "VERB", "root", 0),
+                ("writing", "VERB", "xcomp", 2),
+                (":", "PUNCT", "punct", 2),
+            ]
+        elif case == "unrelated":
+            predicate, lemma = "finished", "finish"
+            rows = [
+                ("Mira", "PROPN", "nsubj", 2),
+                ("finished", "VERB", "root", 0),
+                (":", "PUNCT", "punct", 2),
+            ]
 
         class ReportingAnalyzer(ChosenAnalyzer):
             def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
                 if request.source_text == preceding:
-                    return dependency_analysis(request.source_text, rows, "write")
+                    analysis = dependency_analysis(request.source_text, rows, lemma)
+                    if case == "nested":
+                        return replace(
+                            analysis,
+                            tokens=tuple(
+                                replace(token, lemma="consider")
+                                if token.text == "considered"
+                                else token
+                                for token in analysis.tokens
+                            ),
+                        )
+                    return analysis
                 if request.source_text == paragraphs[1]:
+                    if case == "inner_standing":
+                        return dependency_analysis(
+                            request.source_text,
+                            [
+                                ("Leo", "PROPN", "nsubj", 4),
+                                ("is", "AUX", "cop", 4),
+                                ("a", "DET", "det", 4),
+                                ("doctor", "NOUN", "root", 0),
+                                (".", "PUNCT", "punct", 4),
+                            ],
+                            "be",
+                        )
+                    if case == "nested_quote":
+                        return dependency_analysis(
+                            request.source_text,
+                            [
+                                ("Leo", "PROPN", "nsubj", 2),
+                                ("announced", "VERB", "root", 0),
+                                ("the", "DET", "det", 4),
+                                ("permit", "NOUN", "nsubj", 6),
+                                ("was", "AUX", "cop", 6),
+                                ("open", "ADJ", "ccomp", 2),
+                                (".", "PUNCT", "punct", 2),
+                            ],
+                            "announce",
+                        )
                     return dependency_analysis(
                         request.source_text,
                         [
@@ -308,7 +391,9 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 return super().analyze(request)
 
         install_ingestion_analysis_fixtures(
-            monkeypatch, analyzer=ReportingAnalyzer(), event_verb="wrote"
+            monkeypatch,
+            analyzer=ReportingAnalyzer(),
+            event_verb=(predicate, "considered", "announced"),
         )
         empty_proposer = _FixtureMentionProposer.propose
 
@@ -318,14 +403,28 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             pinned = empty_proposer(runtime, req)
             if req.source_segments and req.source_segments[0].exact_text == preceding:
                 return replace(pinned, proposals=named_mentions(names, req).proposals)
+            if (
+                case in {"nested_quote", "inner_standing"}
+                and req.source_segments
+                and req.source_segments[0].exact_text == quote_text
+            ):
+                return replace(pinned, proposals=named_mentions(("Leo",), req).proposals)
             return pinned
 
         monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
 
         def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
-            if "wrote" not in window:
+            if case == "nested_quote" and "announced" in window:
+                return (
+                    (
+                        PredicateRoleInterval(label="ARG0", start=0, end=1),
+                        PredicateRoleInterval(label="PRED", start=1, end=2),
+                        PredicateRoleInterval(label="ARG1", start=2, end=len(window) - 1),
+                    ),
+                )
+            if predicate not in window:
                 return ()
-            index = window.index("wrote")
+            index = window.index(predicate)
             return (
                 (
                     *(
@@ -340,8 +439,28 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
 
         config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
 
+    if case == "neutral":
+        from kotekomi_application.semantic_proposition import (
+            NaturalLanguageInferenceExecution,
+            NaturalLanguageInferenceInput,
+        )
+        from kotekomi_pipelines.hybrid_document_ingestion import _FixtureNli
+
+        original_nli = _FixtureNli.classify
+
+        def neutral_nli(
+            runtime: _FixtureNli, request: NaturalLanguageInferenceInput
+        ) -> NaturalLanguageInferenceExecution:
+            result = original_nli(runtime, request)
+            if request.hypothesis == f"Mira wrote: {quote_text}":
+                return replace(result, entailment_score=0.01, neutral_score=0.98)
+            return result
+
+        monkeypatch.setattr(_FixtureNli, "classify", neutral_nli)
+
     original = FixtureModelTaskRuntime.run_model_task
     inputs: list[ModelTaskRequest] = []
+    quote_support_calls: list[ModelTaskRequest] = []
 
     def observe(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         if task.execution_spec.schema_id == "hybrid_mention_occurrence_selection_text_v1":
@@ -354,6 +473,37 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     ).fetchall() == [(0,)]
             inputs.append(task)
         response = original(runtime, task)
+        if (
+            case == "inner_standing"
+            and task.task_type == "hybrid_standing_fact_proposal"
+            and b"Leo is a doctor." in task.rendered_input
+        ):
+            return replace(response, raw_output=b"fact: c1 | o2 | literal | o3-o4")
+        if (
+            case == "inner_standing"
+            and task.task_type == "hybrid_standing_fact_qualification"
+            and b"Leo is a doctor." in task.rendered_input
+        ):
+            pytest.fail("Quoted inner standing fact must not be qualified as narrator truth.")
+        if task.task_type == "hybrid_semantic_source_support":
+            packet_input = json.loads(task.rendered_input.partition(b"\n\n[task]\n")[2])
+            if "authored_quote" in packet_input.get("evidence_target", {}):
+                assert support_expected
+                quote_support_calls.append(task)
+                assert packet_input["evidence_target"] == {
+                    "reporting_carrier": paragraphs[0],
+                    "authored_quote": paragraphs[1],
+                }
+                assert packet_input["semantic_statement"] == f"Mira wrote: {quote_text}"
+                return replace(
+                    response,
+                    raw_output=(
+                        b"outcome: ambiguous\nreason: The exact quote attribution is unclear."
+                        if case == "unsupported"
+                        else b"outcome: directly_supported\n"
+                        b"reason: The source explicitly attributes the authored quote to Mira."
+                    ),
+                )
         if (
             case != "held"
             and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
@@ -387,6 +537,8 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
     )
     assert result.ingestion_code == 0, err.getvalue()
     assert len(inputs) == 3
+    assert len(quote_support_calls) == int(support_expected)
+    rejected_quote: ProposedChange | None = None
     with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
         (representation,) = ledger.list_document_representations()
         bundle = ledger.get_document_representation_bundle(representation.id)
@@ -410,7 +562,13 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         assert paragraphs[0].encode() in context and paragraphs[2].encode() not in context
         assert paragraphs[0].encode() not in local
         assert paragraphs[1].encode() in context
-        assert b"o1 | The\no2 | permit\no3 | remains\no4 | open" in local
+        assert (
+            b"o1 | Leo\no2 | announced\no3 | the\no4 | permit"
+            if case == "nested_quote"
+            else b"o1 | Leo\no2 | is\no3 | a\no4 | doctor"
+            if case == "inner_standing"
+            else b"o1 | The\no2 | permit\no3 | remains\no4 | open"
+        ) in local
         assert b"Mira" not in local
         assert all(
             c.reason_code != "authored_quote_predecessor_v1"
@@ -454,11 +612,14 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         assert packet is not None
         assert packet.prior_receipt_id == first.receipt.id
         assert packet.quote_node_id == quote.id
-        if case == "native":
+        if support_expected or case == "negative":
             carrier = packet.candidate
             assert carrier is not None, hp6.model_dump_json()
             assert packet.hold_reason is None
-            assert (carrier.subject.text, carrier.predicate.text) == ("Mira", "wrote")
+            assert (carrier.subject.text, carrier.predicate.text) == (
+                "Mira",
+                "write" if case == "negative" else "wrote",
+            )
             assert carrier.predicate_lemma == "write"
             support_target = ledger.get_evidence_target(carrier.carrier_evidence_target_id)
             assert support_target is not None
@@ -532,7 +693,152 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 match="Authored quote|Paragraph Receipt does not match|Stored Hybrid coverage",
             ):
                 validate_hybrid_paragraph_receipt(forged, manifest_policy, work, ledger, archive)
+        from kotekomi_domain import ProposedAssertion
+        from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+
+        pending_outer = [
+            row
+            for row in ledger.list_proposed_changes()
+            if row.review_status is ReviewStatus.PENDING
+            and row.proposed_json.get("record_type") == "Assertion"
+            and isinstance(lineage := row.proposed_json.get("hybrid_lineage"), dict)
+            and "authored_quote_complete_proposition_id" in lineage
+        ]
+        if positive:
+            (assertion_row,) = pending_outer
+            claim = ProposedAssertion.model_validate_json(
+                json.dumps(assertion_row.proposed_json["record"])
+            )
+            assert claim.relation_label == "write" and claim.object_value == paragraphs[1]
+            assert claim.subject_entity_id is not None
+            assert packet.candidate is not None
+            assert claim.evidence_target_ids == (
+                packet.candidate.carrier_evidence_target_id,
+                packet.quote_evidence_target_id,
+            )
+            assert claim.epistemic_scope.value == "source_report"
+            assert claim.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+            assert claim.qualifiers["predicate_expression"] == "wrote"
+            assert (
+                claim.qualifiers["polarity"] == "affirmed"
+                and claim.qualifiers["modality"] == "actual"
+            )
+            identity = assertion_row.proposed_json["identity_reconciliation"]
+            assert isinstance(identity, dict)
+            rewrites = identity["rewritten_record_ids"]
+            assert isinstance(rewrites, dict)
+            assert claim.subject_entity_id == rewrites.get(
+                packet.candidate.subject_record_id, packet.candidate.subject_record_id
+            )
+            assert [
+                link["evidence_target_id"] for link in assertion_row.proposed_json["evidence_links"]
+            ] == list(claim.evidence_target_ids)
+            validator = validate_event_proposal_acceptance(
+                tmp_path / "state/kotekomi.db", tmp_path / "state/archive", ledger
+            )
+            validator(assertion_row)
+            for modified in (
+                claim.model_copy(update={"object_value": "A different quote."}),
+                claim.model_copy(
+                    update={"evidence_target_ids": tuple(reversed(claim.evidence_target_ids))}
+                ),
+            ):
+                forged_row = assertion_row.model_copy(
+                    update={
+                        "proposed_json": {
+                            **assertion_row.proposed_json,
+                            "record": modified.model_dump(mode="json", exclude_none=True),
+                        }
+                    }
+                )
+                with pytest.raises(ValueError, match="exact published source proposition"):
+                    validator(forged_row)
+            # Remove only the positive assessment and associated execution
+            # coverage from an otherwise canonical rehashed HP6. It cannot
+            # masquerade as an ordinary hold with ready exact context.
+            from kotekomi_application.hybrid_event_semantics import (
+                _preview_id,
+                canonical_hybrid_event_semantics_preview_bytes,
+            )
+            from kotekomi_application.hybrid_event_semantics_preview import (
+                load_hybrid_event_semantics_preview,
+            )
+
+            attribution = hp6.authored_quote_attribution
+            assert attribution is not None
+            payload = hp6.model_dump(mode="json", exclude={"id", "authored_quote_attribution"})
+            payload["extraction_task_ids"] = [
+                t for t in payload["extraction_task_ids"] if t != attribution.extraction_task_id
+            ]
+            payload["model_run_ids"] = [
+                r for r in payload["model_run_ids"] if r != attribution.model_run_id
+            ]
+            payload["traces"] = [
+                t
+                for t in payload["traces"]
+                if attribution.proposition.id not in t["input_record_ids"]
+            ]
+            forged_preview = HybridEventSemanticsPreview.model_validate_json(
+                json.dumps({"id": _preview_id(payload), **payload})
+            )
+
+            class ForgedQuoteArchive(LocalArchiveStore):
+                def read_hybrid_event_semantics_preview(
+                    self, preview_id: str
+                ) -> tuple[bytes, HybridEventSemanticsPreview]:
+                    if preview_id == forged_preview.id:
+                        return canonical_hybrid_event_semantics_preview_bytes(
+                            forged_preview
+                        ), forged_preview
+                    return super().read_hybrid_event_semantics_preview(preview_id)
+
+            with pytest.raises(ValueError, match="Authored quote attribution omits or changes"):
+                load_hybrid_event_semantics_preview(
+                    forged_preview.id, ledger, ForgedQuoteArchive(tmp_path / "state/archive")
+                )
+        else:
+            assert not pending_outer
+        pending_assertions = [
+            item
+            for item in ledger.list_proposed_changes()
+            if item.review_status is ReviewStatus.PENDING
+            and item.proposed_json.get("record_type") == "Assertion"
+        ]
+        assert pending_assertions == pending_outer
+        if case == "inner_standing":
+            from kotekomi_application.hybrid_standing_facts import (
+                StandingFactHoldReason,
+                StandingFactPlan,
+            )
+
+            inner_plan = second.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+            assert isinstance(inner_plan, StandingFactPlan)
+            assert inner_plan.drafts and not inner_plan.qualifications
+            assert all(
+                StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED in decision.reason_codes
+                for decision in inner_plan.decisions
+            )
+        if support_expected:
+            assert hp6.authored_quote_attribution is not None
+            assert hp6.authored_quote_attribution.decision.disposition.value == (
+                "supported" if positive else "held"
+            )
+        else:
+            assert hp6.authored_quote_attribution is None
+            assert "authored_quote_carrier_scope_held" in hp6.diagnostics
         assert not ledger.list_assertions()
+        if case == "native":
+            from datetime import UTC, datetime
+
+            (original_quote,) = pending_outer
+            reject_proposed_change(
+                ReviewProposedChangeInput(original_quote.id, "fixture-review", datetime.now(UTC)),
+                ledger,
+            )
+            rejected_quote = ledger.get_proposed_change(original_quote.id)
+            assert (
+                rejected_quote is not None and rejected_quote.review_status is ReviewStatus.REJECTED
+            )
 
         # Use the existing context budget and cold verifier: an exact tiny profile
         # must retain focus and explicitly exclude the full preceding source block.
@@ -796,7 +1102,48 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     assert b.receipt.input_fingerprint == second.receipt.input_fingerprint
                 prefix = read_committed_graph_prefix(retry.run.id, ledger, archive)
                 assert len(prefix.deltas) == 3 and not ledger.list_assertions()
+                assert (
+                    rejected_quote is not None
+                    and ledger.get_proposed_change(rejected_quote.id) == rejected_quote
+                )
+                assert not any(
+                    row.review_status is ReviewStatus.PENDING
+                    and isinstance(lineage := row.proposed_json.get("hybrid_lineage"), dict)
+                    and "authored_quote_complete_proposition_id" in lineage
+                    for row in ledger.list_proposed_changes()
+                )
+                if callback is not None:
+                    # Genuine alternative prior variant is not the prior plan
+                    # actually bound by the original quote assertion.
+                    from kotekomi_application.document_entity_reconciliation import (
+                        build_document_entity_reconciliation_preview,
+                        build_reconciled_document_proposal_plan,
+                    )
+                    from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+
+                    prior_plan = a.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+                    original_prior = first.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+                    original_quote_plan = second.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+                    future_plan = third.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+                    assert isinstance(prior_plan, StandingFactPlan) and isinstance(
+                        original_prior, StandingFactPlan
+                    )
+                    assert isinstance(original_quote_plan, StandingFactPlan) and isinstance(
+                        future_plan, StandingFactPlan
+                    )
+                    assert prior_plan.id != original_prior.id
+                    mismatched = (prior_plan, original_quote_plan, future_plan)
+                    mismatch_preview = build_document_entity_reconciliation_preview(
+                        mismatched, ledger
+                    )
+                    with pytest.raises(
+                        ValueError, match="HP-9 authored quote lacks its exact prior paragraph plan"
+                    ):
+                        build_reconciled_document_proposal_plan(
+                            mismatch_preview, mismatched, ledger
+                        )
         assert len(inputs) == observed_hp1
+        assert len(quote_support_calls) == 2
 
 
 def _fresh_review_cli(
