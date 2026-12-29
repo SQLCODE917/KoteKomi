@@ -373,13 +373,43 @@ def _assert_review_ui_transport(
                     ).encode()
                 )
                 assert b"408" in slow.recv(4096).split(b"\r\n", 1)[0]
+            from collections import Counter
+
+            from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
+            bundle_materializations: Counter[str] = Counter()
+            quality_reports = SQLiteLedgerRepository.list_parse_quality_reports_for_representation
+
+            def count_bundle_materialization(repository: SQLiteLedgerRepository, record_id: str):
+                bundle_materializations[record_id] += 1
+                return quality_reports(repository, record_id)
+
             with monkeypatch.context() as trace:
                 trace.setattr(commands, "build_review_patch_board", count_board)
+                trace.setattr(
+                    SQLiteLedgerRepository,
+                    "list_parse_quality_reports_for_representation",
+                    count_bundle_materialization,
+                )
                 status, _, body = request(
                     "POST", "/api/workspace", json.dumps({"patch_id": preview.request.patch_id})
                 )
             assert status == 200 and calls == 1
             assert ReviewUiWorkspace.model_validate_json(body).workspace == expected
+            assert bundle_materializations and set(bundle_materializations.values()) == {1}
+            original_receipt = LocalArchiveStore.read_hybrid_paragraph_receipt
+
+            def tampered_receipt(store: LocalArchiveStore, receipt_id: str) -> bytes:
+                return original_receipt(store, receipt_id) + b" "
+
+            def missing_receipt(store: LocalArchiveStore, receipt_id: str) -> bytes:
+                raise FileNotFoundError(receipt_id)
+
+            for reader, expected_status in ((tampered_receipt, 409), (missing_receipt, 503)):
+                with monkeypatch.context() as fault:
+                    fault.setattr(LocalArchiveStore, "read_hybrid_paragraph_receipt", reader)
+                    assert request("POST", "/api/workspace", "{}")[0] == expected_status
+            assert hashlib.sha256(db.read_bytes()).hexdigest() == before
             off_scope = preview.request.model_copy(update={"ingestion_run_id": "igr_foreign"})
             assert request("POST", "/api/plan", off_scope.model_dump_json())[0] == 403
 

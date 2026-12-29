@@ -584,10 +584,46 @@ def sqlite_ledger_transaction(
         connection.close()
 
 
+def _isolated_verified_representation(
+    bundle: DocumentRepresentationBundle,
+) -> DocumentRepresentationBundle:
+    # All other source records are frozen models with immutable field types.
+    # ParseQualityReport.metric_values is arbitrary nested JSON; the adapter
+    # contract test guards this shape and verifies isolation of that mapping.
+    return bundle.model_copy(update={"quality_report": bundle.quality_report.model_copy(deep=True)})
+
+
+@dataclass
+class _VerifiedRepresentationReadScope:
+    total_changes: int
+    data_version: int
+    bundles: dict[str, DocumentRepresentationBundle]
+    disabled: bool = False
+
+
 class SQLiteLedgerRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
         self._has_graph_delta_column: bool | None = None
+        self._verified_representation_reads: _VerifiedRepresentationReadScope | None = None
+
+    @contextmanager
+    def reuse_verified_document_representation_bundles(self) -> Generator[None]:
+        """Reuse full, validated source bundles only within one owned SQLite snapshot."""
+        if not self._connection.in_transaction:
+            raise RuntimeError("Verified representation reuse requires an owned transaction.")
+        if self._verified_representation_reads is not None:
+            raise RuntimeError("Verified representation reuse scope is already active.")
+        self._verified_representation_reads = _VerifiedRepresentationReadScope(
+            self._connection.total_changes, self._data_version(), {}
+        )
+        try:
+            yield
+        finally:
+            self._verified_representation_reads = None
+
+    def _data_version(self) -> int:
+        return int(self._connection.execute("PRAGMA data_version").fetchone()[0])
 
     def _save(self, spec: RecordSpec[DomainRecord], record: DomainRecord) -> None:
         if spec.table_name in IMMUTABLE_TABLES:
@@ -1069,6 +1105,33 @@ class SQLiteLedgerRepository:
         return self._list(DOCUMENT_REPRESENTATION_SPEC)
 
     def get_document_representation_bundle(
+        self, record_id: str
+    ) -> DocumentRepresentationBundle | None:
+        scope = self._verified_representation_reads
+        if scope is None or scope.disabled:
+            return self._read_document_representation_bundle(record_id)
+        if not self._connection.in_transaction:
+            raise RuntimeError("Verified representation reuse requires an owned transaction.")
+        if (
+            self._connection.total_changes != scope.total_changes
+            or self._data_version() != scope.data_version
+        ):
+            # Stay uncached for the rest of this scope. A subsequent savepoint
+            # rollback does not change total_changes, so recaching is unsafe.
+            scope.bundles.clear()
+            scope.disabled = True
+            return self._read_document_representation_bundle(record_id)
+        cached = scope.bundles.get(record_id)
+        if cached is not None:
+            return _isolated_verified_representation(cached)
+        bundle = self._read_document_representation_bundle(record_id)
+        if bundle is not None:
+            # Frozen DomainModels can contain nested mutable JSON values.
+            # Never expose the retained, already validated typed value itself.
+            scope.bundles[record_id] = _isolated_verified_representation(bundle)
+        return bundle
+
+    def _read_document_representation_bundle(
         self, record_id: str
     ) -> DocumentRepresentationBundle | None:
         representation = self.get_document_representation(record_id)

@@ -22,9 +22,12 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
     @contextmanager
     def session(write: bool) -> Generator[ReviewPatchCommandSession]:
         try:
-            with sqlite_ledger_transaction(
-                config.ledger_path, create=False, immediate=write
-            ) as repository:
+            with (
+                sqlite_ledger_transaction(
+                    config.ledger_path, create=False, immediate=write
+                ) as repository,
+                repository.reuse_verified_document_representation_bundles(),
+            ):
                 yield ReviewPatchCommandSession(
                     repository,
                     validate_event_proposal_acceptance(
