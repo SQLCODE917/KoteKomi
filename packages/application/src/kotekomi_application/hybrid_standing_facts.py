@@ -2664,7 +2664,12 @@ def _hold_reasons(
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
 ) -> tuple[StandingFactHoldReason, ...]:
     if context.authored_quote_scope:
-        return (StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED,)
+        # The quote-scope hold prevents publication, but cannot erase an
+        # independently mapped Event route and its retained alternatives.
+        return (
+            StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED,
+            *((StandingFactHoldReason.EVENT_ROUTE_REQUIRED,) if trigger_ids else ()),
+        )
     segment = _segment_by_id(context, draft.source_segment_id)
     if draft.implicit_source_fact is not None and linguistic_evidence is None:
         return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)

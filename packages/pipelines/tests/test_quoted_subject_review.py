@@ -493,15 +493,15 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 raw_output=b"outcome: directly_supported\nreason: Legacy exact inner source.",
             )
         if (
-            case == "inner_standing"
+            case in {"inner_standing", "nested_quote"}
             and task.task_type == "hybrid_standing_fact_proposal"
-            and b"Leo is a doctor." in task.rendered_input
+            and quote_text.encode() in task.rendered_input
         ):
             return replace(response, raw_output=b"fact: c1 | o2 | literal | o3-o4")
         if (
-            case == "inner_standing"
+            case in {"inner_standing", "nested_quote"}
             and task.task_type == "hybrid_standing_fact_qualification"
-            and b"Leo is a doctor." in task.rendered_input
+            and quote_text.encode() in task.rendered_input
         ):
             pytest.fail("Quoted inner standing fact must not be qualified as narrator truth.")
         if task.task_type == "hybrid_semantic_source_support":
@@ -838,7 +838,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             and item.proposed_json.get("record_type") == "Assertion"
         ]
         assert pending_assertions == pending_outer
-        if case == "inner_standing":
+        if case in {"inner_standing", "nested_quote"}:
             from kotekomi_application.hybrid_standing_facts import (
                 StandingFactHoldReason,
                 StandingFactPlan,
@@ -850,6 +850,14 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             assert all(
                 StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED in decision.reason_codes
                 for decision in inner_plan.decisions
+            )
+            event_holds = [
+                decision for decision in inner_plan.decisions if decision.event_alternatives
+            ]
+            assert bool(event_holds) == (case == "nested_quote")
+            assert all(
+                StandingFactHoldReason.EVENT_ROUTE_REQUIRED in decision.reason_codes
+                for decision in event_holds
             )
         if case == "held":
             from kotekomi_application.hybrid_event_semantics import _preview_id
