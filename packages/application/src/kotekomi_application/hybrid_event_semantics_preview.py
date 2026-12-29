@@ -81,6 +81,7 @@ from kotekomi_application.hybrid_document_references import (
 )
 from kotekomi_application.hybrid_event_semantics import (
     AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
+    EXPLICIT_EVENT_SEMANTICS_ROUTE_POLICIES,
     HYBRID_EVENT_FRAME_FIT_PROMPT_ID,
     HYBRID_EVENT_FRAME_FIT_SCHEMA_ID,
     HYBRID_EVENT_FRAME_SELECTION_PROMPT_ID,
@@ -93,6 +94,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
+    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
     AuthoredQuoteAttributionAssessment,
     AuthoredQuoteContextPacket,
     DirectEventAssessment,
@@ -659,6 +661,7 @@ def run_hybrid_event_semantics_preview(
                         segment,
                         verified_candidates,
                         binding_policy=binding_policy,
+                        route_policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
                     )
                     if specialist is None and binding_policy:
                         specialist = _specialist_literal_candidate(
@@ -669,6 +672,7 @@ def run_hybrid_event_semantics_preview(
                             verified_candidates,
                             binding_policy=binding_policy,
                             missing_object_candidate=True,
+                            route_policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
                         )
                         missing_object = specialist is not None
                     if specialist is None:
@@ -779,7 +783,13 @@ def run_hybrid_event_semantics_preview(
                             f"direct_presentation_context_unavailable:{source_event.id}"
                         )
                         continue
-                    presentation_input = _literal_presentation_input(trigger, segment, local, bound)
+                    presentation_input = _literal_presentation_input(
+                        trigger,
+                        segment,
+                        local,
+                        bound,
+                        route_policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
+                    )
                     presentation_outcome = _execute_event_judgment(
                         task_type="hybrid_event_presentation",
                         subject_id=subject.id,
@@ -830,7 +840,12 @@ def run_hybrid_event_semantics_preview(
                     if (
                         presentation_outcome.model_run.status is not ModelRunStatus.SUCCEEDED
                         or presentation_outcome.event_presentation_line_rejections
-                        or not _literal_presentation_supported(presentation, bound, local)
+                        or not _literal_presentation_supported(
+                            presentation,
+                            bound,
+                            local,
+                            route_policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID,
+                        )
                     ):
                         diagnostics.append(f"direct_presentation_held:{source_event.id}")
                         continue
@@ -1673,19 +1688,26 @@ def load_hybrid_event_semantics_with_trigger(
     _, preview = archive.read_hybrid_event_semantics_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("HP-6 Preview identity does not match its path.")
-    # A held selection is still a policy-owned execution receipt. Check its
-    # provenance even when no DirectEventAssessment reached qualification.
+    # The actual originating role/presentation trace owns its policy even when
+    # the decision held and no DirectEventAssessment was emitted.
     for trace in preview.traces:
-        if (
-            trace.stage_id != "hybrid_event_role_selection"
-            or trace.input.get("target_role") != "literal.object"
-        ):
+        literal_object = (
+            trace.stage_id == "hybrid_event_role_selection"
+            and trace.input.get("target_role") == "literal.object"
+        )
+        literal_presentation = (
+            trace.stage_id == "hybrid_event_presentation"
+            and trace.input.get("selected_frame") is None
+        )
+        if not (literal_object or literal_presentation):
             continue
         trace_policy = trace.configuration.get("policy_id")
         if (preview.route_policy_id is not None and trace_policy != preview.route_policy_id) or (
-            preview.route_policy_id is None and trace_policy == HYBRID_EVENT_SEMANTICS_POLICY_ID
+            preview.route_policy_id is None
+            and trace_policy in EXPLICIT_EVENT_SEMANTICS_ROUTE_POLICIES
         ):
-            raise ValueError("Specialist literal object route policy differs from retained trace.")
+            route = "literal object" if literal_object else "literal presentation"
+            raise ValueError(f"Specialist {route} route policy differs from retained trace.")
     parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
     if (
         hashlib.sha256(canonical_hybrid_event_trigger_preview_bytes(parent)).hexdigest()
@@ -1793,6 +1815,7 @@ def load_hybrid_event_semantics_with_trigger(
                 segment,
                 tuple(verified_candidates),
                 binding_policy=assessment.specialist_binding_policy,
+                route_policy_id=preview.route_policy_id,
                 missing_object_candidate=assessment.literal_object_selection_trace_id is not None,
             )
             if specialist is None:
@@ -3436,6 +3459,7 @@ def _event_presentation_task_input(
     frame: EventFrameDefinition | None,
     selected_arguments: dict[str, EventSemanticArgumentProposal],
     literal: DirectSourceEvent | None = None,
+    fixed_time: bool = False,
 ) -> bytes:
     lines = [
         "task: classify_one_event_presentation",
@@ -3460,7 +3484,15 @@ def _event_presentation_task_input(
         if literal.predicate_auxiliaries:
             lines.append(f"predicate_expression | {literal.predicate_expression.text}")
         if literal.time is not None:
-            lines.append(f"time | {literal.time.text}")
+            if fixed_time:
+                lines.append(f"fixed outer-event time | {literal.time.text}")
+                lines.append(
+                    "The exact outer-event time is already source-bound. "
+                    "Do not select or output a qualifier for it again; "
+                    "classify the event presentation only."
+                )
+            else:
+                lines.append(f"time | {literal.time.text}")
         if literal.manner is not None:
             lines.append(f"manner | {literal.manner.text}")
     else:
@@ -3507,7 +3539,7 @@ def _literal_object_selected(
         return True
     target = literal.object
     if (
-        policy_id != HYBRID_EVENT_SEMANTICS_POLICY_ID
+        policy_id not in EXPLICIT_EVENT_SEMANTICS_ROUTE_POLICIES
         or selected.start != target.start
         or not selected.end < target.end
         or target.text != local.source_text[target.start : target.end]
@@ -3545,11 +3577,21 @@ def _literal_object_selected(
     )
 
 
+def _source_bound_time_is_fixed(bound: DirectSourceEvent, route_policy_id: str | None) -> bool:
+    return (
+        route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID
+        and bound.time is not None
+        and bound.time_attachment_token_id is not None
+    )
+
+
 def _literal_presentation_input(
     trigger: EventTriggerDraft,
     segment: _SegmentContext,
     local: _LocalInputs,
     bound: DirectSourceEvent,
+    *,
+    route_policy_id: str | None,
 ) -> bytes:
     return _event_presentation_task_input(
         trigger=trigger,
@@ -3558,6 +3600,7 @@ def _literal_presentation_input(
         frame=None,
         selected_arguments={},
         literal=bound,
+        fixed_time=_source_bound_time_is_fixed(bound, route_policy_id),
     )
 
 
@@ -3565,6 +3608,8 @@ def _literal_presentation_supported(
     presentation: EventPresentationSelection | None,
     bound: DirectSourceEvent,
     local: _LocalInputs,
+    *,
+    route_policy_id: str | None,
 ) -> bool:
     if presentation is None or (
         presentation.polarity,
@@ -3574,6 +3619,10 @@ def _literal_presentation_supported(
         return False
     if bound.time is None:
         return not presentation.qualifiers
+    if _source_bound_time_is_fixed(bound, route_policy_id) and not presentation.qualifiers:
+        return True
+    # A redundant qualifier is never authoritative; if returned, require the
+    # original exact correspondence. A swapped or partial range still holds.
     if len(presentation.qualifiers) != 1:
         return False
     qualifier = presentation.qualifiers[0]
@@ -3602,6 +3651,7 @@ def _specialist_literal_candidate(
     *,
     binding_policy: str | None = None,
     missing_object_candidate: bool = False,
+    route_policy_id: str | None = None,
 ) -> _SpecialistLiteralBinding | None:
     if source_event.scope_prerequisite is not None:
         return None
@@ -3632,6 +3682,7 @@ def _specialist_literal_candidate(
             missing_object_candidate=missing_object_candidate,
             carry_source_context=binding_policy
             in ("native_literal_roles_v3", NATIVE_LITERAL_ROLE_POLICY_ID),
+            carry_source_bound_time=route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
             citation_markers=segment.source_citations
             if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
             else (),
@@ -3849,7 +3900,9 @@ def _verify_literal_presentation(
         ),
         context=context,
         trigger=trigger,
-        expected=_literal_presentation_input(trigger, segment, local, assessment.bound),
+        expected=_literal_presentation_input(
+            trigger, segment, local, assessment.bound, route_policy_id=preview.route_policy_id
+        ),
         preview=preview,
         ledger=ledger,
         archive=archive,
@@ -3859,7 +3912,9 @@ def _verify_literal_presentation(
     if (
         parsed.rejections
         or trace.output.get("parsed_selection") != _model_payload(parsed.selection)
-        or not _literal_presentation_supported(parsed.selection, assessment.bound, local)
+        or not _literal_presentation_supported(
+            parsed.selection, assessment.bound, local, route_policy_id=preview.route_policy_id
+        )
     ):
         raise ValueError(error)
 

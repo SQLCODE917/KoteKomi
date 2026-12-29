@@ -264,10 +264,12 @@ class _EvaluationDependencyLinguisticAnalyzer:
         nested_time: bool = False,
         native_metadata: bool = False,
         native_object_suffix: str = "",
+        temporal_subtype: bool = False,
     ) -> None:
         self.nested_time = nested_time
         self.native_metadata = native_metadata
         self.native_object_suffix = native_object_suffix
+        self.temporal_subtype = temporal_subtype
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
@@ -328,7 +330,13 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == "In"
                         else "nmod:unmarked"
                         if item.text == "2026"
-                        else ("nmod" if self.nested_time else "obl")
+                        else (
+                            "nmod"
+                            if self.nested_time
+                            else "obl:unmarked"
+                            if self.temporal_subtype
+                            else "obl"
+                        )
                         if item.text == "April"
                         else "discourse"
                         if item.text == "1"
@@ -3330,6 +3338,8 @@ def test_literal_selector_correspondence_preserves_complete_native_scope(
         (False, True, None, "would", None, ""),
         (False, True, None, "would_wrong_actual", None, ""),
         (False, True, None, None, "owned", ""),
+        (False, True, None, None, "owned_subtype", ""),
+        (False, True, None, None, "legacy_exact", ""),
         (False, True, None, None, "unconfirmed_owned", ""),
         (False, True, None, None, "nested", ""),
         (False, True, None, None, "conflicting", ""),
@@ -3404,7 +3414,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
             + (
                 b"qualifier: time | at | o1-o3\n"
-                if time_mode == "owned"
+                if time_mode == "legacy_exact"
                 else b"qualifier: time | at | o4\n"
                 if time_mode == "conflicting"
                 else b"qualifier: time | at | April 2026\n"
@@ -3473,6 +3483,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             nested_time=time_mode == "nested",
             native_metadata=metadata,
             native_object_suffix=native_suffix,
+            temporal_subtype=time_mode == "owned_subtype",
         ),
         predicate_argument_proposer=provider,
     )
@@ -3497,7 +3508,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     expected = metadata or (
         not missing_arguments
         and auxiliary is None
-        and time_mode in (None, "owned")
+        and time_mode in (None, "owned", "owned_subtype", "unconfirmed_owned", "legacy_exact")
         and gap_selection in (None, "o4", "known", "known_complete")
     )
     assert sum(
@@ -3521,10 +3532,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         (request,) = [
             r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
         ]
-        assert b"fixed outer-event time" not in request.rendered_input
-        assert b"time | In April 2026" in request.rendered_input
+        fixed = time_mode != "nested"
+        assert (b"fixed outer-event time" in request.rendered_input) is fixed
+        assert b"In April 2026" in request.rendered_input
         assert b"source_occurrence_catalog:" in request.rendered_input
-        if time_mode == "owned":
+        if time_mode in ("owned", "owned_subtype", "unconfirmed_owned", "legacy_exact"):
             (assessment,) = result.preview.direct_assessments
             assert (
                 assessment.bound.time is not None and assessment.bound.time.text == "In April 2026"
@@ -3535,6 +3547,33 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             assert isinstance(claim, dict)
             qualifiers = claim["qualifiers"]
             assert isinstance(qualifiers, dict) and qualifiers["time"] == "In April 2026"
+            from kotekomi_application.ingestion_inspection import build_profile, inspection_records
+
+            outputs = {"hp4_event_triggers": hp4.preview, "hp6_event_semantics": result.preview}
+            profile = build_profile(
+                text=source,
+                representation_id=hp4.preview.representation_id,
+                paragraph_node_id=hp4.preview.paragraph_node_id,
+                node_start_char=len("Events\n"),
+                stage_outputs=outputs,
+                bundle=ledger.bundle,
+            )
+            rows = [
+                r
+                for r in inspection_records(outputs, profile)
+                if r.record_type == "PredicateArgumentRoleCandidate"
+                and r.data.get("source_bound_time")
+            ]
+            assert rows
+            for row in rows:
+                assert row.data["source_bound_time"] == [
+                    {
+                        "proposition_id": assessment.proposition.id,
+                        "attachment_token_id": "t2",
+                        "presentation_trace_id": assessment.presentation_trace_id,
+                    }
+                ]
+                assert assessment.presentation_trace_id in row.trace_ids
         else:
             assert not any(
                 r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
@@ -3641,6 +3680,41 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
             for r in runtime.requests[before:]
         )
+    if time_mode in ("legacy_exact", "conflicting"):
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import (
+            HYBRID_EVENT_SEMANTICS_POLICY_ID,
+            NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
+        )
+
+        with monkeypatch.context() as old:
+            old.setattr(
+                hp6_owner,
+                "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+                NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
+            )
+            historical = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="time-v20-route"
+            ).preview
+        assert historical.route_policy_id == NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID
+        assert bool(historical.direct_assessments) == (time_mode == "legacy_exact")
+        assert load_hybrid_event_semantics_preview(historical.id, ledger, archive) == historical
+        # Rehash genuinely completed or held presentation with another policy.
+        for held, route in (
+            (historical, HYBRID_EVENT_SEMANTICS_POLICY_ID),
+            (result.preview, NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID),
+        ):
+            fields = {name: getattr(held, name) for name in type(held).model_fields}
+            forged = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": route})
+            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+            archive.put_hybrid_event_semantics_preview(
+                forged, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError,
+                match="Specialist literal presentation route policy differs from retained trace",
+            ):
+                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if gap_selection == "o1" and native_suffix:
         from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
         from kotekomi_application.hybrid_event_semantics import HYBRID_EVENT_SEMANTICS_POLICY_ID
@@ -3673,7 +3747,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             )
             with pytest.raises(
                 ValueError,
-                match="Specialist literal object route policy differs from retained trace",
+                match="literal (object|presentation) route policy differs",
             ):
                 load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if gap_selection == "o4":
@@ -3692,7 +3766,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             )
             with pytest.raises(
                 ValueError,
-                match="Specialist literal object route policy differs from retained trace",
+                match="literal (object|presentation) route policy differs",
             ):
                 load_hybrid_event_semantics_preview(historical.id, ledger, archive)
         gap_trace = next(

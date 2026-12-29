@@ -99,6 +99,16 @@ def test_ingestion_literal_object_selection_has_one_live_and_cold_owner() -> Non
         owners[0], "load_hybrid_event_semantics_with_trigger", "_verify_literal_object_selection"
     )
     assert calls(owners[0], "_verify_literal_object_selection", decision)
+    time_decision = "_source_bound_time_is_fixed"
+    assert [
+        path
+        for path in application.rglob("*.py")
+        if f"def {time_decision}(" in path.read_text(encoding="utf-8")
+    ] == owners
+    assert calls(owners[0], "_literal_presentation_input", time_decision)
+    assert calls(owners[0], "_literal_presentation_supported", time_decision)
+    assert calls(owners[0], "run_hybrid_event_semantics_preview", "_literal_presentation_supported")
+    assert calls(owners[0], "_verify_literal_presentation", "_literal_presentation_supported")
 
 
 class _ChosenAnalyzer(ChosenAnalyzer):
@@ -610,7 +620,12 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
 
 @pytest.mark.parametrize(
     "legacy_policy",
-    ("hybrid_standing_fact_v7", "hybrid_standing_fact_v8", "hybrid_event_semantics_v7"),
+    (
+        "hybrid_standing_fact_v7",
+        "hybrid_standing_fact_v8",
+        "hybrid_event_semantics_v7",
+        "hybrid_event_semantics_v20",
+    ),
 )
 def test_stage_route_policy_invalidates_only_new_ingestion_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_policy: str
@@ -687,6 +702,9 @@ def test_stage_route_policy_invalidates_only_new_ingestion_receipts(
             legacy.setattr(
                 hybrid_document_ingestion, "HYBRID_EVENT_SEMANTICS_POLICY_ID", legacy_policy
             )
+            legacy.setattr(
+                hybrid_event_semantics_preview, "HYBRID_EVENT_SEMANTICS_POLICY_ID", legacy_policy
+            )
             common = hybrid_event_semantics_preview._preview_common
 
             def historical_preview_fields(*args: object, **kwargs: object) -> dict[str, object]:
@@ -695,9 +713,10 @@ def test_stage_route_policy_invalidates_only_new_ingestion_receipts(
                 fields.pop("route_policy_id")
                 return fields
 
-            legacy.setattr(
-                hybrid_event_semantics_preview, "_preview_common", historical_preview_fields
-            )
+            if legacy_policy == "hybrid_event_semantics_v7":
+                legacy.setattr(
+                    hybrid_event_semantics_preview, "_preview_common", historical_preview_fields
+                )
         else:
             legacy.setattr(
                 hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy

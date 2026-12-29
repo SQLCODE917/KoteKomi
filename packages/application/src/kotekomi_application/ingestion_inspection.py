@@ -48,7 +48,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
     event_trigger_paragraph_ranges,
@@ -965,6 +968,15 @@ def _native_role_records(
                     for t in local_tokens
                     if role.label == "PRED" and (t.xpos is not None or t.ud_features is not None)
                 )
+                carried_time = tuple(
+                    a
+                    for a in assessments
+                    if semantics is not None
+                    and semantics.route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID
+                    and role.label == "ARGM-TMP"
+                    and a.bound.time == role.source_range
+                    and a.bound.time_attachment_token_id is not None
+                )
                 data: dict[str, JsonValue] = {
                     "authority": "source_candidate_only",
                     "frame_id": frame_id,
@@ -1026,6 +1038,20 @@ def _native_role_records(
                         }
                         for a in assessments
                     ],
+                    **(
+                        {
+                            "source_bound_time": [
+                                {
+                                    "proposition_id": a.proposition.id,
+                                    "attachment_token_id": a.bound.time_attachment_token_id,
+                                    "presentation_trace_id": a.presentation_trace_id,
+                                }
+                                for a in carried_time
+                            ],
+                        }
+                        if carried_time
+                        else {}
+                    ),
                     **({"source_observation_trace_id": observation.id} if observation else {}),
                     **({"derived_receipt_trace_id": derived.id} if observation and derived else {}),
                     "model_fingerprint": receipt.model_fingerprint,
@@ -1063,6 +1089,11 @@ def _native_role_records(
                             trace.id,
                             receipt.linguistic_trace_id,
                             *((derived.id,) if observation and derived else ()),
+                            *(
+                                a.presentation_trace_id
+                                for a in carried_time
+                                if a.presentation_trace_id is not None
+                            ),
                         ),
                     )
                 )

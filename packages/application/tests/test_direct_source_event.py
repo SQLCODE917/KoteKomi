@@ -593,3 +593,70 @@ def test_nonactual_scope_or_patient_does_not_become_perfect_actor(case: str) -> 
         tokens=native,
     )
     assert native_auxiliary_presentation_policy(bound, evidence) is None
+
+
+@pytest.mark.parametrize(
+    "case", ("outer", "swapped", "partial", "no_temporal_role", "nested_predicate")
+)
+def test_native_bound_time_preserves_outer_announcement_and_nested_projected_scope(
+    case: str,
+) -> None:
+    source, tokens = _sentence(
+        (
+            ("The", "the", "DET", "det", 3),
+            ("following", "follow", "ADJ", "amod", 3),
+            ("month", "month", "NOUN", "obl:unmarked", 7),
+            (",", ",", "PUNCT", "punct", 3),
+            ("the", "the", "DET", "det", 6),
+            ("board", "board", "NOUN", "nsubj", 7),
+            ("announced", "announce", "VERB", "root", None),
+            ("it", "it", "PRON", "nsubj", 10),
+            ("would", "would", "AUX", "aux", 10),
+            ("open", "open", "VERB", "ccomp", 7),
+            ("the", "the", "DET", "det", 12),
+            ("center", "center", "NOUN", "obj", 10),
+            ("in", "in", "ADP", "case", 14),
+            ("June", "June", "PROPN", "obl", 10),
+            (".", ".", "PUNCT", "punct", 7),
+        )
+    )
+    assert source == "The following month, the board announced it would open the center in June."
+    roles = (("ARG0", 4, 6), ("PRED", 6, 7), ("ARG1", 7, 14), ("ARGM-TMP", 0, 3))
+    if case == "swapped":
+        roles = (("ARG0", 4, 6), ("PRED", 6, 7), ("ARG1", 7, 12), ("ARGM-TMP", 12, 14))
+    elif case == "partial":
+        roles = (("ARG0", 4, 6), ("PRED", 6, 7), ("ARG1", 7, 14), ("ARGM-TMP", 1, 3))
+    elif case == "no_temporal_role":
+        roles = roles[:-1]
+    elif case == "nested_predicate":
+        roles = (("ARG0", 7, 8), ("PRED", 9, 10), ("ARG1", 10, 12), ("ARGM-TMP", 12, 14))
+    receipt = _native_receipt(source, tokens, roles)
+    head = tokens[9] if case == "nested_predicate" else tokens[6]
+    subject = tokens[7] if case == "nested_predicate" else tokens[5]
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(SourceRange(start=subject.start, end=subject.end, text=subject.text),),
+        carry_source_context=True,
+        carry_source_bound_time=True,
+    )
+    if case != "outer":
+        assert bound is None
+        return
+    assert bound is not None and bound.time is not None
+    assert bound.time.text == "The following month"
+    assert bound.time_attachment_token_id == "t3"
+    assert bound.object.text == "it would open the center in June"
+    assert bound.statement.text == source[:-1]
+    legacy = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(SourceRange(start=subject.start, end=subject.end, text=subject.text),),
+        carry_source_context=True,
+    )
+    assert legacy is not None and legacy.time == bound.time
+    assert legacy.time_attachment_token_id is None

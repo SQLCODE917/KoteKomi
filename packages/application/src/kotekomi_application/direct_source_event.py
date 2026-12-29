@@ -374,12 +374,17 @@ def _exact_time_attachment(
     tokens: tuple[EventEntityLinguisticToken, ...],
     head: EventEntityLinguisticToken,
     time: SourceRange,
+    *,
+    allow_ud_subtypes: bool = False,
 ) -> str | None:
     """Confirm one native temporal role with the parser's exact outer attachment."""
     children = children_by_head(tokens)
     matches: list[str] = []
     for dependent in direct_dependents(head, tokens):
-        if dependent.dependency_relation not in {"obl", "advmod", "obl:tmod"}:
+        relation = dependent.dependency_relation
+        if allow_ud_subtypes:
+            relation = relation.split(":", maxsplit=1)[0]
+        if relation not in {"obl", "advmod", "obl:tmod"}:
             continue
         subtree = tuple(
             t
@@ -400,6 +405,7 @@ def bind_complete_predicate_arguments(
     named_subjects: tuple[SourceRange, ...] | None = None,
     missing_object_candidate: bool = False,
     carry_source_context: bool = False,
+    carry_source_bound_time: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
@@ -497,8 +503,13 @@ def bind_complete_predicate_arguments(
     # retained parser can prove its exact attachment to this predicate. Only
     # agreement on a complete source interval resolves the scope.
     time_attachment_token_id = (
-        _exact_time_attachment(source_text, sentence, head, time)
-        if current and carry_source_context and time is not None
+        _exact_time_attachment(
+            source_text, sentence, head, time, allow_ud_subtypes=carry_source_bound_time
+        )
+        if current
+        and carry_source_context
+        and time is not None
+        and (not carry_source_bound_time or len(time_ranges) == 1)
         else None
     )
     # Preserve parser-supplied auxiliaries literally, never interpret their
