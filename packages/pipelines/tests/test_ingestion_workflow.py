@@ -576,8 +576,9 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
         )
 
 
+@pytest.mark.parametrize("legacy_policy", ("hybrid_standing_fact_v7", "hybrid_standing_fact_v8"))
 def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_policy: str
 ) -> None:
     from kotekomi_adapters import LocalArchiveStore
     from kotekomi_application import hybrid_standing_facts
@@ -589,7 +590,6 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
     _install_fixtures(monkeypatch)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
-    legacy_policy = "hybrid_standing_fact_v7"
 
     def retained(run_id: str) -> tuple[tuple[str, str, bytes], ...]:
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:

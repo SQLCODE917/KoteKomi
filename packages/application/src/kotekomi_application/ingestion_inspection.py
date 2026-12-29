@@ -1305,6 +1305,7 @@ def inspection_records(
                 + (["object"] if item.object_span is not None else [])
             )
             role = draft.role_assignment
+            binding = draft.native_literal_role_binding
             if role is not None:
                 segment = next(
                     s for s in profile.segments if s.segment_id == draft.source_segment_id
@@ -1339,6 +1340,15 @@ def inspection_records(
                         if role
                         else {}
                     ),
+                    **(
+                        {
+                            "native_literal_role_binding": cast(
+                                JsonValue, binding.model_dump(mode="json")
+                            )
+                        }
+                        if binding
+                        else {}
+                    ),
                 },
                 (decision.id,)
                 + tuple(
@@ -1350,7 +1360,12 @@ def inspection_records(
                     t.id
                     for t in hp10.traces
                     if draft.model_run_id in t.execution_record_ids
-                    or (draft.implicit_source_fact is not None and draft.id in t.input_record_ids)
+                    or (draft.source_derived and draft.id in t.input_record_ids)
+                )
+                + (
+                    (binding.linguistic_trace_id, binding.predicate_argument_trace_id)
+                    if binding is not None
+                    else ()
                 ),
             )
     return tuple(rows)

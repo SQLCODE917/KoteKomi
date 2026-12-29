@@ -161,7 +161,8 @@ from kotekomi_application.standing_fact_implicit_evidence import (
 from kotekomi_application.trigger_dependencies import selects_subject_possessor, trigger_head_token
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
-HYBRID_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v8"
+NATIVE_LITERAL_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v9"
+HYBRID_STANDING_FACT_POLICY_ID = NATIVE_LITERAL_STANDING_FACT_POLICY_ID
 HYBRID_STANDING_FACT_SCHEMA_ID = STANDING_FACT_SCHEMA_ID
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
 _DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
@@ -606,7 +607,10 @@ class StandingFactPlan(BaseModel):
     context_manifest_id: str | None = None
     qualification_context_manifest_id: str | None = None
     policy_id: Literal[
-        "hybrid_standing_fact_v6", "hybrid_standing_fact_v7", "hybrid_standing_fact_v8"
+        "hybrid_standing_fact_v6",
+        "hybrid_standing_fact_v7",
+        "hybrid_standing_fact_v8",
+        "hybrid_standing_fact_v9",
     ] = HYBRID_STANDING_FACT_POLICY_ID
     provenance_activity_id: Annotated[str, Field(pattern=r"^prv_[a-f0-9]{24}$")]
     drafts: tuple[StandingFactDraft, ...] = ()
@@ -624,6 +628,10 @@ class StandingFactPlan(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if self.policy_id != NATIVE_LITERAL_STANDING_FACT_POLICY_ID and any(
+            draft.native_literal_role_binding is not None for draft in self.drafts
+        ):
+            raise ValueError("Native literal role proof requires its current Standing Fact policy.")
         for label, values in (
             ("Standing Fact draft IDs", tuple(x.id for x in self.drafts)),
             ("Standing Fact proposition IDs", tuple(x.id for x in self.propositions)),
@@ -986,7 +994,11 @@ def run_hybrid_standing_fact_plan(
     source_syntax = _source_linguistic_evidence(
         context,
         set(candidates_by_segment)
-        | set(_source_only_reference_mentions(context))
+        | (
+            set(_source_only_reference_mentions(context))
+            if HYBRID_STANDING_FACT_POLICY_ID == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+            else set[str]()
+        )
         | {o.segment_id for o in observations if o.batch and o.batch.proposals},
     )
     mapped_drafts = list(_source_only_drafts(context, candidates_by_segment, source_syntax))
@@ -1698,10 +1710,16 @@ def _source_only_drafts(
     context: _SourceContext,
     candidates: Mapping[str, tuple[_EligibleMention, ...]],
     syntax: Mapping[str, EventEntityLinguisticEvidence],
+    *,
+    policy_id: str | None = None,
 ) -> tuple[StandingFactDraft, ...]:
     """Bind existing source-only evidence through one literal/identity draft owner."""
     drafts: list[StandingFactDraft] = []
-    source_only = _source_only_reference_mentions(context)
+    source_only = (
+        _source_only_reference_mentions(context)
+        if (policy_id or HYBRID_STANDING_FACT_POLICY_ID) == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+        else {}
+    )
     for segment_id, evidence in syntax.items():
         source = _segment_by_id(context, segment_id).exact_text
         copy = derive_source_copy_view(source)
@@ -2690,11 +2708,23 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
     drafts = tuple(
         d for d in plan.drafts if d.rebound_relation_selector is not None or d.source_derived
     )
-    if not drafts:
+    current_native_policy = plan.policy_id == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+    if not drafts and not current_native_policy:
         return
     eligible = _eligible_candidates(context)
-    syntax = _draft_linguistic_evidence(context, drafts)
-    implicit_facts = {draft.id: draft for draft in _source_only_drafts(context, eligible, syntax)}
+    syntax = _source_linguistic_evidence(
+        context,
+        {draft.source_segment_id for draft in drafts}
+        | (set(_source_only_reference_mentions(context)) if current_native_policy else set[str]()),
+    )
+    implicit_facts = {
+        draft.id: draft
+        for draft in _source_only_drafts(context, eligible, syntax, policy_id=plan.policy_id)
+    }
+    if current_native_policy and {
+        d.id for d in implicit_facts.values() if d.native_literal_role_binding is not None
+    } != {d.id for d in plan.drafts if d.native_literal_role_binding is not None}:
+        raise ValueError("Standing Fact plan lacks its exact native literal role proof.")
     decisions = {d.draft_id: d for d in plan.decisions}
     propositions = {p.subject_record_id: p for p in plan.propositions}
     semantic_decisions = {d.id: d for d in plan.proposition_decisions}

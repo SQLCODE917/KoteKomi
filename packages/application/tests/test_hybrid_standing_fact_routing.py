@@ -37,7 +37,11 @@ from kotekomi_application.hybrid_standing_fact_model_output import (
 )
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactCandidateProposition,
+    StandingFactDecision,
+    StandingFactDisposition,
     StandingFactEventAlternative,
+    StandingFactPlan,
+    _decision_id,  # pyright: ignore[reportPrivateUsage]
     _existing_events,  # pyright: ignore[reportPrivateUsage]
     _intersecting_trigger_ids,  # pyright: ignore[reportPrivateUsage]
     _qualification_task_input,  # pyright: ignore[reportPrivateUsage]
@@ -46,6 +50,12 @@ from kotekomi_application.hybrid_standing_facts import (
     build_standing_fact_assertion,
     build_standing_fact_candidate_proposition,
     native_literal_status_draft,
+)
+from kotekomi_application.ingestion_inspection import (
+    ParagraphAnnotationProfile,
+    Span,
+    StandingFactAnnotation,
+    inspection_records,
 )
 from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentFrame,
@@ -462,6 +472,68 @@ def test_native_literal_status_uses_only_complete_resolved_source_roles(
     assert assertion.subject_value == "The revised timetable"
     assert assertion.relation_label == "is not"
     assert assertion.object_value == "final"
+
+    # Presentation-only fixture: the complete v9 plan and retained receipt
+    # closure are validated by the ingestion/HP9 replay checks.
+    qualification_trace = build_extraction_stage_trace(
+        trace_run_id="fixture-qualification",
+        ordinal=0,
+        stage_id="hybrid_standing_fact_qualification",
+        stage_version="1",
+        producer_id="fixture",
+        source_segment_id=evidence.source_segment_id,
+        source_text_sha256=evidence.source_text_sha256,
+        input_record_ids=(draft.id,),
+        configuration={},
+        input_payload={},
+        output_payload={},
+        status=ExtractionStageStatus.COMPLETED,
+    )
+    disposition = StandingFactDisposition.PROPOSED
+    qid, did, pcg = "sfq_" + "1" * 24, "pdc_" + "2" * 24, "pcg_" + "3" * 24
+    decision = StandingFactDecision(
+        id=_decision_id(draft.id, disposition, qid, did, (), (pcg,), ()),
+        draft_id=draft.id,
+        disposition=disposition,
+        qualification_id=qid,
+        proposition_decision_id=did,
+        proposed_change_ids=(pcg,),
+    )
+    plan = StandingFactPlan.model_construct(
+        drafts=(draft,),
+        decisions=(decision,),
+        traces=(qualification_trace,),
+    )
+    profile = ParagraphAnnotationProfile(
+        text=source,
+        representation_id="rep_fixture",
+        paragraph_node_id="nod_fixture",
+        node_start_char=0,
+        text_view_id=None,
+        segments=(),
+        mentions=(),
+        references=(),
+        groundings=(),
+        triggers=(),
+        events=(),
+        standing_facts=(
+            StandingFactAnnotation(
+                Span(0, 21, "The revised timetable"),
+                Span(22, 28, "is not"),
+                Span(29, 34, "final"),
+                draft.subject_label,
+                draft.relation_label,
+                draft.object_selector,
+                disposition.value,
+            ),
+        ),
+        present_stages=frozenset({"hp10_standing_facts"}),
+    )
+    (row,) = inspection_records({"hp10_standing_facts": plan}, profile)
+    assert set(row.trace_ids) == {qualification_trace.id, evidence.trace_id, trace.id}
+    assert row.data["native_literal_role_binding"] == draft.native_literal_role_binding.model_dump(
+        mode="json"
+    )
 
 
 def test_literal_object_anchor_is_completed_from_the_relation_boundary() -> None:
