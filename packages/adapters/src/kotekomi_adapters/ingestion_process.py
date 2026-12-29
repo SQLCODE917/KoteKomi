@@ -70,7 +70,8 @@ def arm_post_terminal_diagnostic(
 
     def sample() -> None:
         try:
-            frames = sys._current_frames()
+            # Documented CPython deadlock/debugging API; no frame locals are read.
+            frames = sys._current_frames()  # pyright: ignore[reportPrivateUsage]
             main = main_thread().ident
             thread_ids = sorted(
                 (key for key in frames if key != get_ident()), key=lambda key: key != main
