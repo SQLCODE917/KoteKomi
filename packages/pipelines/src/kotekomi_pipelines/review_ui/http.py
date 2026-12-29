@@ -7,8 +7,11 @@ import math
 import secrets
 import sys
 import time
+from collections.abc import Buffer
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from io import BufferedReader, RawIOBase
+from socket import socket
 from threading import Lock
 from typing import cast
 
@@ -117,6 +120,25 @@ class ReviewUiServer(ThreadingHTTPServer):
         self.record_unexpected_failure("worker", error_type.__name__ if error_type else "Error")
 
 
+class _AdmissionReader(RawIOBase):
+    """One deadline for request line, headers and body, even across buffered reads."""
+
+    def __init__(self, connection: socket, timeout: float) -> None:
+        super().__init__()
+        self.connection = connection
+        self.deadline = time.monotonic() + timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Buffer) -> int:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Review request deadline expired.")
+        self.connection.settimeout(remaining)
+        return self.connection.recv_into(memoryview(buffer))
+
+
 class _ReviewUiHandler(BaseHTTPRequestHandler):
     server_version = "KoteKomiReview"
     sys_version = ""
@@ -128,6 +150,12 @@ class _ReviewUiHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.request.settimeout(self.review.read_timeout_seconds)
         super().setup()
+        # Buffered readline may perform arbitrarily many underlying reads.
+        # Set its absolute deadline at the raw socket read, not at each line.
+        self.rfile.close()
+        self.rfile = BufferedReader(
+            _AdmissionReader(self.connection, self.review.read_timeout_seconds)
+        )
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -138,6 +166,8 @@ class _ReviewUiHandler(BaseHTTPRequestHandler):
     def _response(self, status: int, payload: bytes, content_type: str) -> None:
         self.close_connection = True
         try:
+            # Admission deadline does not cancel or shorten an admitted command.
+            self.connection.settimeout(self.review.read_timeout_seconds)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
@@ -201,22 +231,15 @@ class _ReviewUiHandler(BaseHTTPRequestHandler):
             raise _RequestFailure(413, "request_too_large", "Request exceeds review body limit.")
         if size == 0:
             raise _RequestFailure(400, "invalid_request", "JSON body required.")
-        deadline = time.monotonic() + self.review.read_timeout_seconds
         received = bytearray()
         try:
             while len(received) < size:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Review request deadline expired.")
-                self.connection.settimeout(remaining)
                 chunk = self.rfile.read1(min(size - len(received), 65536))
                 if not chunk:
                     raise _RequestFailure(400, "invalid_request", "Incomplete JSON body.")
                 received.extend(chunk)
         except TimeoutError as error:
             raise _RequestFailure(408, "request_timeout", "Request read timed out.") from error
-        finally:
-            self.connection.settimeout(self.review.read_timeout_seconds)
         raw = bytes(received)
         try:
             json.loads(

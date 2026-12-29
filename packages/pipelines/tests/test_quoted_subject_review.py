@@ -175,6 +175,55 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
+def test_review_ui_shutdown_bounds_incomplete_header_trickle(tmp_path: Path) -> None:
+    from socket import create_connection
+    from threading import Event, Thread
+
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandService
+    from kotekomi_pipelines.review_ui.http import ReviewUiServer
+
+    def forbidden_session(write: bool):
+        pytest.fail("Incomplete HTTP header reached the review transaction.")
+
+    service = ReviewPatchCommandService(forbidden_session, LocalArchiveStore(tmp_path / "archive"))
+    server = ReviewUiServer(service, "test-run", "test-reviewer", read_timeout_seconds=0.2)
+    listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    listener.start()
+    stop = Event()
+    closed = Event()
+    with create_connection(("127.0.0.1", server.server_port), timeout=2) as client:
+        client.sendall(b"POST /api/commit HTTP/1.1\r\nX-Incomplete: ")
+
+        def trickle() -> None:
+            while not stop.wait(0.04):
+                try:
+                    client.sendall(b"x")
+                except OSError:
+                    return
+
+        def close_server() -> None:
+            server.shutdown()
+            server.server_close()
+            closed.set()
+
+        sender = Thread(target=trickle)
+        sender.start()
+        # Let bytes arrive more often than the per-read inactivity timeout.
+        assert not stop.wait(0.12)
+        closer = Thread(target=close_server)
+        closer.start()
+        try:
+            assert closed.wait(0.65), "Trickled incomplete header prevented owned server exit."
+        finally:
+            stop.set()
+            client.close()
+            sender.join(timeout=2)
+            closer.join(timeout=2)
+            listener.join(timeout=2)
+        assert not any(worker.is_alive() for worker in (sender, closer, listener))
+    assert server.first_unexpected_failure is None
+
+
 def _assert_review_ui_transport(
     config: Path,
     db: Path,
