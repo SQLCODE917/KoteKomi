@@ -57,7 +57,9 @@ Gate the credentialed step on the successful no-key preflight.
    If only status queries exist, use spaced checks with backoff under the same deadline.
    Continue independent work while waiting. Avoid busy loops.
 4. Verify durable product closure and the observed worker exit independently; a CAPTURED IngestionRun with abnormal exit is an operational failure even though capture succeeded.
-   Preserve the first available exception or diagnostic before cleanup; record unavailable evidence explicitly rather than retrying blindly. Keep later persistence failures separate.
+   Preserve the first available exception or diagnostic before cleanup; record unavailable evidence explicitly rather than retrying blindly.
+   For owned resources, stop producers and join their workers before releasing their dependencies.
+   Keep later cleanup and persistence failures separate.
    If a batch failure stays unexplained after an isolated pass, reproduce its order and shared state.
    For suspected clock regressions, capture wall and monotonic timestamps at the failing transition.
    Verify a known repair against the same fault before proposing another.

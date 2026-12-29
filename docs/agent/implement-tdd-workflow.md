@@ -25,7 +25,8 @@ Do not run two orchestration listeners against the same agent conversation.
 Start with the operator action and follow its actual callers through the visible result and finalization.
 Identify the typed inputs and results, who decides, and what the Ledger or Archive retains.
 Follow consumers that reopen the saved state and callers that finalize the operation.
-Check affected interfaces and a failure that could invalidate the change, such as a failed write or cancellation.
+Check affected interfaces and a failure that could invalidate the change, such as cancellation.
+For an atomic write, inject a late failure and verify that all its effects roll back.
 Stop when the affected owners, contracts, and next safe step are clear.
 Record any consequential unknowns with the verification result.
 No separate codebase map or investigation report is required.
@@ -33,7 +34,11 @@ No separate codebase map or investigation report is required.
 Make the smallest behavior-preserving refactor along the affected command path whenever code is touched.
 Keep a focused executable architecture check proving that an exact command/domain search key locates one semantic owner and that the actual callers reach it.
 Reuse an existing check when it already protects the feature; test discoverability and ownership, not total grep matches, file counts or arbitrary line limits.
-Carry forward a typed value already verified within the same operation and keep independent checks at trust boundaries: a changed versioned decision must bind the manifest pin, retained outcome and its actual originating trace, including held or failed outcomes, while preserving exact historical replay.
+When a command prepares then applies a decision, keep pure typed preparation in one owner and effects in another.
+Carry verified values forward and reuse the exact preparation when applying it.
+Revalidate that preparation inside the owning write transaction and at other trust boundaries.
+A changed versioned decision must bind the manifest pin, retained outcome and actual originating trace, including held or failed outcomes.
+Preserve exact historical replay.
 Reuse [fixture setup](testing.md#purpose) for cases with the same starting state and keep each case isolated.
 Retain checks for distinct failures. Compare repeated reads, calls, or fixture setup time before and after.
 Leave already-aligned code alone and record larger or riskier corrections in the existing tracker.

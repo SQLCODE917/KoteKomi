@@ -47,10 +47,12 @@ For changes to ingestion coverage or its validation, pair two checks in the firs
 Replay a valid policy-ordered subset of retained paragraphs through the real reader.
 Exercise closure separately and verify it rejects incomplete coverage.
 
-Ask: what plausible incorrect implementation could pass this test while violating its acceptance claim?
+Ask: what reachable implementation fault could pass this test while violating its acceptance claim?
 Strengthen the proof only when that counterexample defeats the claim.
 An unrelated timeout must not satisfy a provider-failure assertion, and a fresh export must not stand in for rebuilding existing output.
-Inspect which path and failure the assertion reaches; use a focused negative control when reading leaves that uncertain.
+Confirm that a defect regression reaches the affected boundary and fails its intended observable postcondition.
+Fixture setup failures do not establish that defect.
+Use a focused negative control when reading leaves that uncertain.
 This reasoning belongs beside the existing criterion or test, not in another report or mandatory mutation framework.
 
 When touching a feature or adding a regression, map the tests that reach the changed behavior if their overlap could affect what you keep.
