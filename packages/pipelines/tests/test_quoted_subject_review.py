@@ -228,7 +228,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         "unrelated": "Mira finished:",
     }.get(case, "Mira wrote:")
     quote_text = {
-        "nested_quote": "Leo announced the permit was open.",
+        "nested_quote": "Leo announced a plan.",
         "inner_standing": "Leo is a doctor.",
     }.get(case, "The permit remains open.")
     paragraphs = (preceding, quote_text, "The library closes today.")
@@ -357,10 +357,8 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                             [
                                 ("Leo", "PROPN", "nsubj", 2),
                                 ("announced", "VERB", "root", 0),
-                                ("the", "DET", "det", 4),
-                                ("permit", "NOUN", "nsubj", 6),
-                                ("was", "AUX", "cop", 6),
-                                ("open", "ADJ", "ccomp", 2),
+                                ("a", "DET", "det", 4),
+                                ("plan", "NOUN", "obj", 2),
                                 (".", "PUNCT", "punct", 2),
                             ],
                             "announce",
@@ -408,7 +406,13 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 and req.source_segments
                 and req.source_segments[0].exact_text == quote_text
             ):
-                return replace(pinned, proposals=named_mentions(("Leo",), req).proposals)
+                return replace(
+                    pinned,
+                    proposals=tuple(
+                        replace(proposal, type_hints=("person",))
+                        for proposal in named_mentions(("Leo",), req).proposals
+                    ),
+                )
             return pinned
 
         monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
@@ -461,6 +465,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
     original = FixtureModelTaskRuntime.run_model_task
     inputs: list[ModelTaskRequest] = []
     quote_support_calls: list[ModelTaskRequest] = []
+    legacy_inner_probe = False
 
     def observe(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         if task.execution_spec.schema_id == "hybrid_mention_occurrence_selection_text_v1":
@@ -473,6 +478,19 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     ).fetchall() == [(0,)]
             inputs.append(task)
         response = original(runtime, task)
+        if legacy_inner_probe and task.task_type == "hybrid_event_presentation":
+            return replace(
+                response,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Legacy positive source fixture."
+                ),
+            )
+        if legacy_inner_probe and task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                response,
+                raw_output=b"outcome: directly_supported\nreason: Legacy exact inner source.",
+            )
         if (
             case == "inner_standing"
             and task.task_type == "hybrid_standing_fact_proposal"
@@ -563,7 +581,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         assert paragraphs[0].encode() not in local
         assert paragraphs[1].encode() in context
         assert (
-            b"o1 | Leo\no2 | announced\no3 | the\no4 | permit"
+            b"o1 | Leo\no2 | announced\no3 | a\no4 | plan"
             if case == "nested_quote"
             else b"o1 | Leo\no2 | is\no3 | a\no4 | doctor"
             if case == "inner_standing"
@@ -730,9 +748,25 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             assert claim.subject_entity_id == rewrites.get(
                 packet.candidate.subject_record_id, packet.candidate.subject_record_id
             )
-            assert [
-                link["evidence_target_id"] for link in assertion_row.proposed_json["evidence_links"]
-            ] == list(claim.evidence_target_ids)
+            links = assertion_row.proposed_json["evidence_links"]
+            assert isinstance(links, list)
+            assert all(isinstance(link, dict) for link in links)
+            assert [link["evidence_target_id"] for link in links if isinstance(link, dict)] == list(
+                claim.evidence_target_ids
+            )
+            from datetime import UTC, datetime
+
+            from kotekomi_application.hybrid_proposed_changes import (
+                HybridProposalPlan,
+                submit_hybrid_proposal_plan,
+            )
+
+            quote_plan = second.stage_outputs[HybridStageId.HP7_PROPOSAL_PLAN]
+            assert isinstance(quote_plan, HybridProposalPlan)
+            with pytest.raises(ValueError, match="requires ordinary HP9 reconciliation"):
+                submit_hybrid_proposal_plan(
+                    quote_plan, submitted_at=datetime.now(UTC), ledger=ledger
+                )
             validator = validate_event_proposal_acceptance(
                 tmp_path / "state/kotekomi.db", tmp_path / "state/archive", ledger
             )
@@ -818,6 +852,16 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED in decision.reason_codes
                 for decision in inner_plan.decisions
             )
+        if case == "held":
+            from kotekomi_application.hybrid_event_semantics import _preview_id
+
+            assert not hp6.source_grounded_events
+            contradictory = hp6.model_dump(mode="json", exclude={"id"})
+            contradictory["governed_enrichment_requested"] = True
+            with pytest.raises(ValueError, match="unattributed inner semantic"):
+                HybridEventSemanticsPreview.model_validate_json(
+                    json.dumps({"id": _preview_id(contradictory), **contradictory})
+                )
         if support_expected:
             assert hp6.authored_quote_attribution is not None
             assert hp6.authored_quote_attribution.decision.disposition.value == (
@@ -826,10 +870,95 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         else:
             assert hp6.authored_quote_attribution is None
             assert "authored_quote_carrier_scope_held" in hp6.diagnostics
+        if case == "nested_quote":
+            # Reuse the exact HP4 source-bound native output, not another PDF
+            # or a fabricated DirectEventAssessment. The disposable legacy
+            # HP6 lane can qualify an inner narrator event with actual fixture
+            # task/run receipts. A rehashed current-policy preview may not.
+            from kotekomi_application.hybrid_event_semantics import _preview_id
+            from kotekomi_application.hybrid_event_semantics_preview import (
+                HybridEventSemanticsCommand,
+                load_hybrid_event_semantics_preview,
+                publish_hybrid_event_semantics_preview,
+                run_hybrid_event_semantics_preview,
+            )
+            from kotekomi_application.staged_model_extraction import Uuid4ModelRunIdFactory
+            from kotekomi_pipelines.config import load_ingestion_config
+            from kotekomi_pipelines.hybrid_document_ingestion import _FixtureNli, _prompt_bytes
+            from kotekomi_pipelines.model_runtime import generation_parameters
+
+            pipeline_config, _ = load_ingestion_config(
+                config_path=config, inspection_ledger_path=None
+            )
+            runtime_config = pipeline_config.model_execution
+            runtime = FixtureModelTaskRuntime(runtime_config)
+            legacy_prompts = _prompt_bytes()
+            profile = ContextModelProfile(
+                runtime_config.profile_name or "lm-studio",
+                runtime_config.context_tokens,
+                runtime_config.max_output_tokens,
+                256,
+            )
+            legacy_inner_probe = True
+            try:
+                legacy = run_hybrid_event_semantics_preview(
+                    command=HybridEventSemanticsCommand(
+                        hp6.parent_preview_id,
+                        profile,
+                        generation_parameters(runtime_config),
+                        governed_enrichment_requested=False,
+                        direct_source_assertions_requested=True,
+                        authored_quote_context=packet,
+                    ),
+                    ledger=ledger,
+                    archive=archive,
+                    model_runtime=runtime,
+                    model_run_id_factory=Uuid4ModelRunIdFactory(),
+                    tokenizer=runtime,
+                    frame_selection_prompt_bytes=legacy_prompts[
+                        "hybrid_event_frame_selection_v1.md"
+                    ],
+                    frame_fit_prompt_bytes=legacy_prompts["hybrid_event_frame_fit_v1.md"],
+                    role_selection_prompt_bytes=legacy_prompts["hybrid_event_role_selection_v1.md"],
+                    presentation_prompt_bytes=legacy_prompts["hybrid_event_presentation_v1.md"],
+                    support_prompt_bytes=legacy_prompts["hybrid_semantic_support_v1.md"],
+                    nli_runtime=_FixtureNli(),
+                )
+            finally:
+                legacy_inner_probe = False
+            publish_hybrid_event_semantics_preview(legacy, archive)
+            assert (
+                load_hybrid_event_semantics_preview(legacy.preview.id, ledger, archive)
+                == legacy.preview
+            )
+            (inner,) = legacy.preview.direct_assessments
+            assert inner.decision.disposition.value == "supported", legacy.preview.model_dump_json()
+            assert (
+                inner.bound.subject_name.text == "Leo" and inner.bound.predicate_label == "announce"
+            )
+            assert legacy.preview.parent_preview_id == hp6.parent_preview_id
+            payload = hp6.model_dump(mode="json", exclude={"id"})
+            payload["direct_assessments"] = [inner.model_dump(mode="json")]
+            for key in ("extraction_task_ids", "model_run_ids"):
+                payload[key] = list(
+                    dict.fromkeys(
+                        (
+                            *payload[key],
+                            *legacy.preview.model_dump(mode="json")[key],
+                        )
+                    )
+                )
+            trace_by_id = {t.id: t for t in (*hp6.traces, *legacy.preview.traces)}
+            payload["traces"] = [
+                t.model_dump(mode="json") for t in sorted(trace_by_id.values(), key=lambda t: t.id)
+            ]
+            with pytest.raises(ValueError, match="unattributed inner semantic"):
+                HybridEventSemanticsPreview.model_validate_json(
+                    json.dumps({"id": _preview_id(payload), **payload})
+                )
+
         assert not ledger.list_assertions()
         if case == "native":
-            from datetime import UTC, datetime
-
             (original_quote,) = pending_outer
             reject_proposed_change(
                 ReviewProposedChangeInput(original_quote.id, "fixture-review", datetime.now(UTC)),

@@ -882,6 +882,22 @@ class HybridEventSemanticsPreview(BaseModel):
             )
         ):
             raise ValueError("HP-6 authored quote context has foreign or missing source evidence.")
+        if self.authored_quote_attribution_policy is not None and (
+            self.governed_enrichment_requested
+            or self.direct_assessments
+            or self.event_type_assignments
+            or self.semantic_events
+            or self.targets
+            or self.assignments
+            or self.qualifiers
+            or self.gaps
+            or self.statements
+            or self.judgments
+            or self.propositions
+            or self.nli_observations
+            or self.proposition_decisions
+        ):
+            raise ValueError("Authored quote policy forbids unattributed inner semantic claims.")
         if self.authored_quote_attribution_policy is not None and quote is None:
             raise ValueError("Authored quote attribution requires its exact candidate packet.")
         if self.authored_quote_attribution_policy is None and (

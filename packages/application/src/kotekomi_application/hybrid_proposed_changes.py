@@ -637,6 +637,14 @@ def submit_hybrid_proposal_plan(
     ledger: HybridProposalLedger,
 ) -> str:
     """Atomically publish a new pending batch or prove exact prior publication."""
+    if any(
+        change.proposed_json.get("record_type") == "Assertion"
+        and isinstance(lineage := change.proposed_json.get("hybrid_lineage"), dict)
+        and "authored_quote_complete_proposition_id" in lineage
+        for change in plan.proposed_changes
+    ):
+        # Only HP-9 verifies both committed paragraph parents.
+        raise ValueError("Authored quote Assertion requires ordinary HP9 reconciliation.")
     return submit_planned_proposal_batch(
         proposed_changes=plan.proposed_changes,
         provenance_activity_id=plan.provenance_activity_id,
@@ -773,7 +781,8 @@ def validate_planned_proposed_changes(
             ):
                 quote_lineage = change.proposed_json.get("hybrid_lineage")
                 if (
-                    assertion.subject_entity_id != quote_subject_dependency.subject_id
+                    assertion.subject_entity_id is None
+                    or assertion.subject_entity_id != quote_subject_dependency.subject_id
                     or not isinstance(quote_lineage, dict)
                     or quote_lineage.get("authored_quote_complete_proposition_id")
                     != quote_subject_dependency.proposition_id
