@@ -109,6 +109,28 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     ), "Follow the installed ingest command and its flag to the shared supervisor."
     calls("run_supervised_ingestion", "IngestionProcess")
     calls("run_ingestion_worker", "run_ingestion_workflow")
+    calls("run_ingestion_workflow", "compose_ingested_run")
+    calls("compose_ingested_run", "compose_paragraph_events")
+    calls("compose_paragraph_events", "_compose_one_paragraph_event")
+    calls("_compose_one_paragraph_event", "validate_constituent_inventory_inputs")
+    calls("_compose_one_paragraph_event", "build_constituent_candidate_inventory")
+    calls("build_constituent_candidate_inventory", "validate_constituent_inventory_inputs")
+    calls("run_ingestion_workflow", "build_linguistic_analyzer")
+    resources = ast.parse((roots[1] / "hybrid_document_ingestion.py").read_text())
+    analyzer_properties = [
+        method
+        for cls in resources.body
+        if isinstance(cls, ast.ClassDef) and cls.name == "_RuntimeResources"
+        for method in cls.body
+        if isinstance(method, ast.FunctionDef) and method.name == "linguistic_analyzer"
+    ]
+    assert len(analyzer_properties) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "build_linguistic_analyzer"
+        for node in ast.walk(analyzer_properties[0])
+    ), "Both source analysis consumers must use the same configured analyzer owner."
     calls("run_ingestion_worker", "close_docling_workers")
     calls("run_ingestion_worker", "arm_post_terminal_diagnostic")
     process_transport = ast.parse(
