@@ -21,7 +21,8 @@ from kotekomi_adapters.docling_pdf_tagged_scope import (
     tagged_rows,
 )
 from kotekomi_application import PdfParseInput
-from kotekomi_domain import Document
+from kotekomi_domain import Document, DocumentRepresentationBundle, PdfExtractionPath
+from kotekomi_domain.models import canonical_representation_digest
 
 from .test_docling_pdf_tables import NOW, RAW_DIGEST, RAW_PDF
 
@@ -246,7 +247,7 @@ def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
                 ],
             }
         )
-        cells, paragraphs, table_mcids_by_page = _tagged_block_ids(structure)
+        cells, paragraphs, table_mcids_by_page, _, _ = _tagged_block_ids(structure)
         assert not cells[1]  # The strict partition correctly cannot split this cell.
         blocks = tuple(paragraphs[1])
         table_mcids = frozenset(table_mcids_by_page[1])
@@ -277,3 +278,109 @@ def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
             2,
         ]
     assert [item for item in result if item.text == true_footer.text] == [true_footer]
+
+
+@pytest.mark.parametrize(
+    "control",
+    ("valid", "untagged", "nested", "multipage", "partial", "foreign", "duplicate", "ocr", "table"),
+)
+def test_authored_blockquote_retains_exact_body_structure_without_attribution(control: str) -> None:
+    # One native marked block without literal quote delimiters. MCID 2 has no visible text,
+    # but complete whole-item visible text, unique ownership and geometry are the authority.
+    block = {
+        "kind": "element",
+        "type": "/BlockQuote",
+        "id": "7 0",
+        "kids": [{"kind": "mcid", "page_no": 1, "mcid": m} for m in (1, 2, 3)],
+    }
+    elements = [block]
+    if control == "nested":
+        elements = [{"type": "/BlockQuote", "id": "8 0", "kids": [block]}]
+    elif control == "multipage":
+        elements = [
+            {
+                "type": "/BlockQuote",
+                "id": "8 0",
+                "kids": [block, {"kind": "mcid", "page_no": 2, "mcid": 8}],
+            }
+        ]
+    structure = PdfStructure.model_validate({"marked": control != "untagged", "elements": elements})
+    _, _, table_mcids, quotes, quote_exclusions = _tagged_block_ids(structure)
+    bounds = _LayoutRegion(1, 200, 200, 10, 20, 12, 21, 0)
+    quote = _LayoutItem("Permit issued.", "paragraph", (bounds,))
+    other = _LayoutItem("Unrelated body.", "paragraph", (replace(bounds, left=80, right=82),))
+    items = (quote, other)
+    marks = (_glyph(1, 1, "Permit ", 10, 20), _glyph(3, 2, "issued.", 11, 20))
+    if control == "partial":
+        marks = marks[:1]
+    elif control == "foreign":
+        marks = (*marks, _glyph(5, 3, "unrelated", 10, 20))
+    elif control == "duplicate":
+        items = (*items, quote)
+    elif control == "ocr":
+        items = (replace(quote, extraction_path=PdfExtractionPath.OCR), other)
+    elif control == "table":
+        table_mcids[1] = {2}
+    geometry = (_PageGeometry(1, 200, 200, 0),)
+    projected = _finalize_layout_items(
+        items,
+        geometry,
+        tagged_paragraph_glyph_pages={
+            1: TaggedParagraphGlyphPage(
+                (),
+                marks,
+                frozenset(table_mcids.get(1, ())),
+                quote_blocks=tuple(quotes.get(1, ())),
+                quote_excluded_mcids=frozenset(quote_exclusions.get(1, ())),
+            )
+        },
+    )
+    assert all(item.node_type == "paragraph" for item in projected)
+    bundle = build_docling_representation_bundle(
+        parse_input=PdfParseInput(
+            document=Document(id="doc_quote", source_id="src_quote", content_sha256=RAW_DIGEST),
+            raw_bytes=RAW_PDF,
+            policy_id="born_digital_layout_v1",
+            processing_task_fingerprint_id="ptf_quote_scope",
+            parsed_at=NOW,
+        ),
+        page_geometry=geometry,
+        layout_items=projected,
+        parser_version="test",
+        config=DoclingPdfParserConfig(),
+    )
+    edges = tuple(e for e in bundle.edges if e.edge_type == "pdf_tagged_blockquote")
+    if control != "valid":
+        assert not edges
+        return
+    (edge,) = edges
+    node = next(n for n in bundle.nodes if n.id == edge.to_node_id)
+    view = next(v for v in bundle.text_views if v.id == node.text_view_id)
+    assert (
+        node.node_type == "paragraph" and view.text[node.start_char : node.end_char] == quote.text
+    )
+    assert node.parent_node_id == edge.from_node_id
+    assert "page_1:object_7 0:mcids_1,2,3" in edge.provenance_id
+    # A self-consistently rehashed bundle cannot transplant the native source provenance.
+    changed = edge.model_copy(
+        update={"provenance_id": edge.provenance_id.replace("page_1", "page_2")}
+    )
+    changed_edges = tuple(changed if e == edge else e for e in bundle.edges)
+    digest = canonical_representation_digest(
+        bundle.representation,
+        text_views=bundle.text_views,
+        nodes=bundle.nodes,
+        edges=changed_edges,
+        source_regions=bundle.source_regions,
+        quality_report=bundle.quality_report,
+    )
+    rehashed = bundle.model_copy(
+        update={
+            "edges": changed_edges,
+            "representation": bundle.representation.model_copy(
+                update={"canonical_output_digest": digest}
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="authored BlockQuote"):
+        DocumentRepresentationBundle.model_validate(rehashed.model_dump())

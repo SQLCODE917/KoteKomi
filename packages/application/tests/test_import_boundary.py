@@ -213,14 +213,19 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     for node in tagged_scope.body:
         if isinstance(node, ast.FunctionDef) and node.name in {
             "restore_authored_paragraphs",
+            "bind_authored_blockquotes",
+            "_whole_visible_authored_items",
             "_mark_item_hits",
             "_same_visible_text",
             "_whole_nodes",
         }:
             declarations.setdefault(node.name, []).append(node)
     calls("_finalize_layout_items", "restore_authored_paragraphs")
-    calls("restore_authored_paragraphs", "_mark_item_hits")
-    calls("restore_authored_paragraphs", "_same_visible_text")
+    calls("restore_authored_paragraphs", "_whole_visible_authored_items")
+    calls("_finalize_layout_items", "bind_authored_blockquotes")
+    calls("bind_authored_blockquotes", "_whole_visible_authored_items")
+    calls("_whole_visible_authored_items", "_mark_item_hits")
+    calls("_whole_visible_authored_items", "_same_visible_text")
     calls("_whole_nodes", "_mark_item_hits")
     calls("_whole_nodes", "_same_visible_text")
     (native_parser,) = [

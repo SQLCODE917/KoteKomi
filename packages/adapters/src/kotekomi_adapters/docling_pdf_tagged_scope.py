@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -20,6 +23,7 @@ from kotekomi_domain import (
     DocumentNode,
     PdfExtractionPath,
 )
+from kotekomi_domain.models import pdf_tagged_blockquote_edge
 
 if TYPE_CHECKING:
     from docling_core.types.doc.page import TextCell
@@ -102,11 +106,96 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
 
 @dataclass(frozen=True)
 class TaggedParagraphGlyphPage:
-    """Authored paragraph MCID ownership and all observed marks on one page."""
+    """Authored body MCID ownership and all observed marks on one page."""
 
     blocks: tuple[tuple[str, tuple[int, ...]], ...]
     marks: tuple[PdfMarkedContentTag, ...]
     table_mcids: frozenset[int] = frozenset[int]()
+    quote_blocks: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    quote_excluded_mcids: frozenset[int] = frozenset[int]()
+
+
+@dataclass(frozen=True)
+class AuthoredBlockQuoteProof:
+    object_id: str
+    mcids: tuple[int, ...]
+    visible_sha256: str
+
+
+def _whole_visible_authored_items(
+    items: tuple[_LayoutItem, ...],
+    page: int,
+    marks: tuple[PdfMarkedContentTag, ...],
+    blocks: tuple[tuple[str, tuple[int, ...]], ...],
+    excluded_mcids: frozenset[int],
+    node_type: str,
+) -> dict[int, tuple[str, tuple[int, ...], tuple[PdfMarkedContentTag, ...]]]:
+    """One exact whole-item glyph owner for authored paragraph and quote evidence."""
+    from kotekomi_adapters.docling_pdf_parser import _region_contains
+
+    page_items = {
+        str(index): item
+        for index, item in enumerate(items)
+        if any(region.page_number == page for region in item.regions)
+    }
+    candidates = {
+        key: item
+        for key, item in page_items.items()
+        if item.node_type == node_type
+        and item.extraction_path is PdfExtractionPath.EMBEDDED
+        and len(item.regions) == 1
+    }
+    if not candidates or not blocks:
+        return {}
+    glyphs = tuple(mark for mark in marks if mark.text.strip())
+    if (
+        len({mark.index for mark in glyphs}) != len(glyphs)
+        or any(mark.rect is None for mark in glyphs)
+        or len({key for key, _ in blocks}) != len(blocks)
+    ):
+        return {}
+    hits = {mark.index: _mark_item_hits(mark, page_items, page=page) for mark in glyphs}
+    use_counts = Counter(mcid for _, mcids in blocks for mcid in mcids)
+    matched: dict[int, tuple[str, tuple[int, ...], tuple[PdfMarkedContentTag, ...]]] = {}
+    for key, item in candidates.items():
+        visible = tuple(mark for mark in glyphs if key in hits[mark.index])
+        if not visible or any(
+            hits[mark.index] != (key,)
+            or mark.artifact_type is not None
+            or use_counts[mark.mcid] != 1
+            for mark in visible
+        ):
+            continue
+        visible_mcids = {mark.mcid for mark in visible}
+        owners = [(block_id, mcids) for block_id, mcids in blocks if visible_mcids.issubset(mcids)]
+        if len(owners) != 1:
+            continue
+        ((block_id, owner),) = owners
+        if not excluded_mcids.isdisjoint(owner):
+            continue
+        if {mark.index for mark in glyphs if mark.mcid in owner} != {
+            mark.index for mark in visible
+        }:
+            continue
+        ordered = tuple(sorted(visible, key=lambda mark: mark.index))
+        if not _same_visible_text([mark.text for mark in ordered], item.text):
+            continue
+        (region,) = item.regions
+        boxes = [
+            mark.rect.to_bounding_box().to_top_left_origin(region.page_height)
+            for mark in ordered
+            if mark.rect is not None
+        ]
+        bounds = replace(
+            region,
+            left=min(box.l for box in boxes),
+            right=max(box.r for box in boxes),
+            top=min(box.t for box in boxes),
+            bottom=max(box.b for box in boxes),
+        )
+        if _region_contains(region, bounds) and _region_contains(bounds, region):
+            matched[int(key)] = (block_id, owner, ordered)
+    return matched
 
 
 def restore_authored_paragraphs(
@@ -114,75 +203,58 @@ def restore_authored_paragraphs(
     pages: dict[int, TaggedParagraphGlyphPage],
 ) -> tuple[_LayoutItem, ...]:
     """Restore only whole visible items uniquely owned by authored, non-artifact P glyphs."""
-    from kotekomi_adapters.docling_pdf_parser import _region_contains
-
-    restored: set[int] = set()
-    for page, evidence in pages.items():
-        page_items = {
-            str(index): item
-            for index, item in enumerate(items)
-            if any(region.page_number == page for region in item.regions)
-        }
-        candidates = {
-            key: item
-            for key, item in page_items.items()
-            if item.node_type == "furniture"
-            and item.extraction_path is PdfExtractionPath.EMBEDDED
-            and len(item.regions) == 1
-        }
-        if not candidates or not evidence.blocks:
-            continue
-        glyphs = tuple(mark for mark in evidence.marks if mark.text.strip())
-        if (
-            len({mark.index for mark in glyphs}) != len(glyphs)
-            or any(mark.rect is None for mark in glyphs)
-            or len({key for key, _ in evidence.blocks}) != len(evidence.blocks)
-        ):
-            continue
-        hits = {mark.index: _mark_item_hits(mark, page_items, page=page) for mark in glyphs}
-        use_counts = Counter(mcid for _, mcids in evidence.blocks for mcid in mcids)
-        for key, item in candidates.items():
-            visible = tuple(mark for mark in glyphs if key in hits[mark.index])
-            if not visible or any(
-                hits[mark.index] != (key,)
-                or mark.artifact_type is not None
-                or use_counts[mark.mcid] != 1
-                for mark in visible
-            ):
-                continue
-            visible_mcids = {mark.mcid for mark in visible}
-            owners = [mcids for _, mcids in evidence.blocks if visible_mcids.issubset(mcids)]
-            if len(owners) != 1:
-                continue
-            (owner,) = owners
-            if not evidence.table_mcids.isdisjoint(owner):
-                continue
-            if {mark.index for mark in glyphs if mark.mcid in owner} != {
-                mark.index for mark in visible
-            }:
-                continue
-            ordered = sorted(visible, key=lambda mark: mark.index)
-            if not _same_visible_text([mark.text for mark in ordered], item.text):
-                continue
-            (region,) = item.regions
-            boxes = [
-                mark.rect.to_bounding_box().to_top_left_origin(region.page_height)
-                for mark in ordered
-                if mark.rect is not None
-            ]
-            bounds = replace(
-                region,
-                left=min(box.l for box in boxes),
-                right=max(box.r for box in boxes),
-                top=min(box.t for box in boxes),
-                bottom=max(box.b for box in boxes),
-            )
-            if _region_contains(region, bounds) and _region_contains(bounds, region):
-                restored.add(int(key))
-
+    restored = {
+        index
+        for page, evidence in pages.items()
+        for index in _whole_visible_authored_items(
+            items, page, evidence.marks, evidence.blocks, evidence.table_mcids, "furniture"
+        )
+    }
     return tuple(
         replace(item, node_type="paragraph") if index in restored else item
         for index, item in enumerate(items)
+    )
+
+
+def bind_authored_blockquotes(
+    items: tuple[_LayoutItem, ...],
+    pages: dict[int, TaggedParagraphGlyphPage],
+) -> tuple[_LayoutItem, ...]:
+    """Keep unambiguous authored quote structure without changing paragraph text or type."""
+    matches: dict[int, AuthoredBlockQuoteProof] = {}
+    for page, evidence in pages.items():
+        for index, (block_id, mcids, visible) in _whole_visible_authored_items(
+            items,
+            page,
+            evidence.marks,
+            evidence.quote_blocks,
+            evidence.table_mcids | evidence.quote_excluded_mcids,
+            "paragraph",
+        ).items():
+            digest = hashlib.sha256(
+                json.dumps(
+                    [mark.model_dump(mode="json") for mark in visible],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            matches[index] = AuthoredBlockQuoteProof(block_id, mcids, digest)
+    return tuple(
+        replace(item, authored_blockquote=matches[index]) if index in matches else item
+        for index, item in enumerate(items)
+    )
+
+
+def tagged_blockquote_edges(
+    items: tuple[_LayoutItem, ...], nodes: tuple[DocumentNode, ...]
+) -> tuple[DocumentEdge, ...]:
+    return tuple(
+        pdf_tagged_blockquote_edge(
+            node, object_id=proof.object_id, mcids=proof.mcids, visible_sha256=proof.visible_sha256
+        )
+        for item, node in zip(items, nodes, strict=True)
+        if (proof := item.authored_blockquote) is not None
     )
 
 
@@ -203,10 +275,14 @@ def _block_mcids(element: PdfStructureElement) -> tuple[int, tuple[int, ...]] | 
 
 def _tagged_block_ids(
     structure: PdfStructure | None,
-) -> tuple[_BlockIdsByPage, _BlockIdsByPage, dict[int, set[int]]]:
+) -> tuple[
+    _BlockIdsByPage, _BlockIdsByPage, dict[int, set[int]], _BlockIdsByPage, dict[int, set[int]]
+]:
     cells: _BlockIdsByPage = defaultdict(list)
     paragraphs: _BlockIdsByPage = defaultdict(list)
     table_mcids: dict[int, set[int]] = defaultdict(set)
+    quotes: _BlockIdsByPage = defaultdict(list)
+    quote_exclusions: dict[int, set[int]] = defaultdict(set)
     if structure is not None and structure.marked:
         for block in structure.iter_elements():
             role = _standard_role(structure, block)
@@ -216,6 +292,17 @@ def _tagged_block_ids(
                 for ref in _cell_refs(block):
                     if ref.page_no is not None and ref.page_no > 0:
                         table_mcids[ref.page_no].add(ref.mcid)
+            if role == "BlockQuote":
+                quote = _block_mcids(block)
+                if block.id and re.fullmatch(r"[1-9][0-9]* [0-9]+", block.id) and quote:
+                    page, mcids = quote
+                    quotes[page].append((block.id, mcids))
+                else:
+                    # A page fragment of a multi-page or unidentified quote cannot
+                    # certify a whole item (including an overlapping nested quote).
+                    for ref in _cell_refs(block):
+                        if ref.page_no is not None and ref.page_no > 0:
+                            quote_exclusions[ref.page_no].add(ref.mcid)
             if not block.id:
                 continue
             if role == "P" and (paragraph := _block_mcids(block)) is not None:
@@ -231,7 +318,7 @@ def _tagged_block_ids(
                 if (cell := _block_mcids(node)) is not None:
                     page, mcids = cell
                     cells[page].append((block.id, mcids))
-    return cells, paragraphs, table_mcids
+    return cells, paragraphs, table_mcids, quotes, quote_exclusions
 
 
 def _unique_block_marks(
@@ -270,7 +357,9 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
         if structure is not None:
             for row in tagged_rows(structure):
                 rows_by_page[row.page].append(row)
-        cells_by_page, paragraphs_by_page, table_mcids_by_page = _tagged_block_ids(structure)
+        cells_by_page, paragraphs_by_page, table_mcids_by_page, quotes, quote_exclusions = (
+            _tagged_block_ids(structure)
+        )
         self.tagged_cell_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] = {}
@@ -282,7 +371,8 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
             rows = rows_by_page.get(number)
             cells = cells_by_page.get(number, [])
             paragraphs = paragraphs_by_page.get(number, [])
-            if rows or cells or paragraphs:
+            quote_blocks = quotes.get(number, [])
+            if rows or cells or paragraphs or quote_blocks:
                 marks = tuple(page._result.get_marked_content())
                 if rows:
                     wanted = {
@@ -294,12 +384,15 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                     self.tagged_cell_pages[number] = _unique_block_marks(cells, marks)
                 if paragraphs:
                     self.tagged_paragraph_pages[number] = _unique_block_marks(paragraphs, marks)
-                    # Keep all observed marks for whole-item positive ownership. The
-                    # strict block/partition reader above still requires every MCID.
+                if paragraphs or quote_blocks:
+                    # Keep all observed marks once for whole-item positive ownership.
+                    # The strict block/partition reader still requires every MCID.
                     self.tagged_paragraph_glyph_pages[number] = TaggedParagraphGlyphPage(
                         tuple(paragraphs),
                         marks,
                         frozenset(table_mcids_by_page.get(number, ())),
+                        tuple(quote_blocks),
+                        frozenset(quote_exclusions.get(number, ())),
                     )
             yield page
 

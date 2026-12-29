@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
     from kotekomi_adapters.docling_pdf_tagged_scope import (
+        AuthoredBlockQuoteProof,
         TaggedBlockEvidence,
         TaggedParagraphGlyphPage,
         TaggedRow,
@@ -145,6 +146,7 @@ class _LayoutItem:
     source_heading_parent_key: str | None = None
     source_page_header: bool = False
     reading_column_left: float | None = None
+    authored_blockquote: AuthoredBlockQuoteProof | None = None
 
 
 @dataclass(frozen=True)
@@ -1175,7 +1177,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v19",
+        "layout_contract_version": "canonical_pdf_layout_v20",
         "native_named_citation_contract": {
             "version": "pdf_named_citation_v2",
             "pdfium_version": version("pypdfium2"),
@@ -1939,9 +1941,13 @@ def _finalize_layout_items(
     # embedded label; text recurrence never demotes body.
     items = _corroborate_native_furniture(layout_items)
     if tagged_paragraph_glyph_pages:
-        from kotekomi_adapters.docling_pdf_tagged_scope import restore_authored_paragraphs
+        from kotekomi_adapters.docling_pdf_tagged_scope import (
+            bind_authored_blockquotes,
+            restore_authored_paragraphs,
+        )
 
         items = restore_authored_paragraphs(items, tagged_paragraph_glyph_pages)
+        items = bind_authored_blockquotes(items, tagged_paragraph_glyph_pages)
     leveled_items = _assign_heading_levels(_restore_corroborated_headings(items))
     return _order_layout_items(leveled_items, page_geometry)
 
@@ -3294,6 +3300,10 @@ def build_docling_representation_bundle(
         )
     )
     edges = (*contains_edges, *reading_order_edges)
+    if any(item.authored_blockquote is not None for item in layout_items):
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_blockquote_edges
+
+        edges = (*edges, *tagged_blockquote_edges(layout_items, nodes[1:]))
     if tagged_scope_pages:
         from kotekomi_adapters.docling_pdf_tagged_scope import tagged_header_edges
 

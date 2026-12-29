@@ -1193,6 +1193,71 @@ class DocumentEdge(DomainModel):
     provenance_id: NonEmptyStr
 
 
+PDF_TAGGED_BLOCKQUOTE_EDGE = "pdf_tagged_blockquote"
+
+
+def pdf_tagged_blockquote_edge(
+    node: DocumentNode, *, object_id: str, mcids: tuple[int, ...], visible_sha256: str
+) -> DocumentEdge:
+    """Bind an already verified authored PDF BlockQuote to its source paragraph."""
+    if (
+        node.node_type != "paragraph"
+        or node.parent_node_id is None
+        or node.extraction_path is not PdfExtractionPath.EMBEDDED
+        or len(node.source_page_numbers) != 1
+        or len(node.source_region_ids) != 1
+        or node.source_text_digest is None
+        or re.fullmatch(r"[1-9][0-9]* [0-9]+", object_id) is None
+        or not mcids
+        or len(set(mcids)) != len(mcids)
+        or min(mcids) < 0
+        or re.fullmatch(r"[a-f0-9]{64}", visible_sha256) is None
+    ):
+        raise ValueError("Invalid authored BlockQuote source proof.")
+    provenance = (
+        f"docling_tagged_blockquote_v1:page_{node.source_page_numbers[0]}:object_{object_id}"
+        f":mcids_{','.join(str(mcid) for mcid in mcids)}:visible_sha256_{visible_sha256}"
+    )
+    key = "\x1f".join(
+        (
+            node.id,
+            node.parent_node_id,
+            node.source_text_digest,
+            node.source_region_ids[0],
+            provenance,
+        )
+    )
+    return DocumentEdge(
+        id=f"deg_{hashlib.sha256(key.encode()).hexdigest()[:24]}",
+        representation_id=node.representation_id,
+        from_node_id=node.parent_node_id,
+        to_node_id=node.id,
+        edge_type=PDF_TAGGED_BLOCKQUOTE_EDGE,
+        provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+        provenance_id=provenance,
+    )
+
+
+def _validate_authored_blockquote_edge(edge: DocumentEdge, node: DocumentNode) -> tuple[int, str]:
+    parsed = re.fullmatch(
+        r"docling_tagged_blockquote_v1:page_([1-9][0-9]*):object_([1-9][0-9]* [0-9]+)"
+        r":mcids_([0-9]+(?:,[0-9]+)*):visible_sha256_([a-f0-9]{64})",
+        edge.provenance_id,
+    )
+    if parsed is None:
+        raise ValueError("Invalid authored BlockQuote edge provenance.")
+    page, object_id, raw_mcids, digest = parsed.groups()
+    expected = pdf_tagged_blockquote_edge(
+        node,
+        object_id=object_id,
+        mcids=tuple(int(x) for x in raw_mcids.split(",")),
+        visible_sha256=digest,
+    )
+    if edge != expected:
+        raise ValueError("The authored BlockQuote edge differs from its exact Source binding.")
+    return int(page), object_id
+
+
 class DocumentTable(DomainModel):
     """One logical table, potentially assembled from multiple page fragments."""
 
@@ -1647,6 +1712,8 @@ class DocumentRepresentationBundle(DomainModel):
                     "DocumentNode must not reference duplicate contradictory SourceRegions."
                 )
         _validate_document_node_tree(tuple(nodes.values()))
+        quote_nodes: set[str] = set()
+        quote_objects: set[tuple[int, str]] = set()
         for edge in self.edges:
             if edge.representation_id != representation_id:
                 raise ValueError("DocumentEdge must belong to the representation.")
@@ -1654,6 +1721,17 @@ class DocumentRepresentationBundle(DomainModel):
                 raise ValueError("DocumentEdge endpoints must exist in its representation.")
             if edge.from_node_id == edge.to_node_id:
                 raise ValueError("DocumentEdge must not be a self-edge.")
+            if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE:
+                quote_node = nodes[edge.to_node_id]
+                object_key = _validate_authored_blockquote_edge(edge, quote_node)
+                if (
+                    quote_node.id in quote_nodes
+                    or object_key in quote_objects
+                    or text_views[quote_node.text_view_id].kind is not TextViewKind.LOGICAL
+                ):
+                    raise ValueError("Duplicate or foreign authored BlockQuote source proof.")
+                quote_nodes.add(quote_node.id)
+                quote_objects.add(object_key)
         for selector in self.source_selectors:
             if selector.representation_id != representation_id:
                 raise ValueError("DocumentSourceSelector must belong to the representation.")
