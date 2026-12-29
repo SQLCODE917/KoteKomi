@@ -10,13 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Literal, Protocol, Self, cast
-
-if TYPE_CHECKING:
-    from kotekomi_application.document_entity_reconciliation import (
-        _ReplayedDocumentPlan,  # pyright: ignore[reportPrivateUsage]
-    )
-
+from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
@@ -2684,21 +2678,22 @@ def validate_assertion_publications(
 ) -> None:
     """Verify exact Assertion members within the caller's single unchanged Ledger snapshot."""
     from kotekomi_application.document_entity_reconciliation import (
-        _validate_reconciled_direct_event_assertion,  # pyright: ignore[reportPrivateUsage]
+        validate_reconciled_assertion_parents,
     )
 
-    replays: dict[str, _ReplayedDocumentPlan] = {}
+    bindings = validate_reconciled_assertion_parents(proposals, ledger, archive)
     for proposal in proposals:
         if proposal.proposed_json.get("record_type") == "Assertion":
-            _validate_reconciled_direct_event_assertion(proposal, ledger, archive, replays)
-            _validate_standing_fact_publication(proposal, ledger, archive, replays)
+            _validate_standing_fact_publication(
+                proposal, ledger, archive, bindings.get(proposal.id)
+            )
 
 
 def _validate_standing_fact_publication(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
-    replays: dict[str, _ReplayedDocumentPlan],
+    parent: PlannedProposedChange | None,
 ) -> None:
     """Apply current exact-source routing without updating the historical proposal."""
     lineage = proposal.proposed_json.get("hybrid_lineage")
@@ -2707,21 +2702,14 @@ def _validate_standing_fact_publication(
 
     from kotekomi_application.document_entity_reconciliation import (
         DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
-        _validate_reconciled_standing_fact_parent,  # pyright: ignore[reportPrivateUsage]
     )
 
     if "implicit_classification" in lineage or "role_assignment" in lineage:
         # HP9 validates the source-qualified parent and exact published pending payload.
-        _validate_reconciled_standing_fact_parent(
-            proposal,
-            ledger,
-            archive,
-            implicit=True,
-            replays=replays,
-            error=(
+        if parent is None:
+            raise ValueError(
                 "The implicit standing fact differs from its published exact Standing Fact binding."
-            ),
-        )
+            )
         return
 
     error = "The Standing Fact proposal no longer matches its exact retained binding."
@@ -2729,9 +2717,9 @@ def _validate_standing_fact_publication(
     if "identity_reconciliation" in binding:
         # HP9 owns the canonical subject/object IDs. Validate its exact final
         # output and use the original qualified parent for literal source replay.
-        binding = _validate_reconciled_standing_fact_parent(
-            proposal, ledger, archive, implicit=False, error=error, replays=replays
-        ).proposed_json
+        if parent is None:
+            raise ValueError(error)
+        binding = parent.proposed_json
     else:
         activity = (
             ledger.get_provenance_activity(proposal.provenance_activity_id)

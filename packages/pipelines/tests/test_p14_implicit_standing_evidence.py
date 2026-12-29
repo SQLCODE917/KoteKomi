@@ -18,8 +18,10 @@ from kotekomi_application import (
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
+    StandingFactPublicationArchive,
     _content_id,  # pyright: ignore[reportPrivateUsage]
     canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
@@ -454,8 +456,8 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
 
         def count_replay(
             preview_id: str,
-            ledger: hp9.HybridProposalLedger,
-            archive: hp9.StandingFactPublicationArchive | hp9.DocumentEntityReconciliationArchive,
+            ledger: HybridProposalLedger,
+            archive: StandingFactPublicationArchive | hp9.DocumentEntityReconciliationArchive,
         ):
             replayed_preview_ids.append(preview_id)
             return replay(preview_id, ledger, archive)

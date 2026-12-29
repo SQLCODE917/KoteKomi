@@ -744,6 +744,39 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
+def validate_reconciled_assertion_parents(
+    proposals: tuple[ProposedChange, ...],
+    ledger: HybridStandingFactLedger,
+    archive: StandingFactPublicationArchive,
+) -> dict[str, PlannedProposedChange]:
+    """Verify each requested Assertion and return exact qualified HP10 bindings."""
+    replays: dict[str, _ReplayedDocumentPlan] = {}
+    bindings: dict[str, PlannedProposedChange] = {}
+    for proposal in proposals:
+        if proposal.proposed_json.get("record_type") != "Assertion":
+            continue
+        _validate_reconciled_direct_event_assertion(proposal, ledger, archive, replays)
+        lineage = proposal.proposed_json.get("hybrid_lineage")
+        if not isinstance(lineage, dict) or "hp10_standing_fact_draft_id" not in lineage:
+            continue
+        implicit = "implicit_classification" in lineage or "role_assignment" in lineage
+        if implicit or "identity_reconciliation" in proposal.proposed_json:
+            bindings[proposal.id] = _validate_reconciled_standing_fact_parent(
+                proposal,
+                ledger,
+                archive,
+                implicit=implicit,
+                replays=replays,
+                error=(
+                    "The implicit standing fact differs from its published exact "
+                    "Standing Fact binding."
+                    if implicit
+                    else "The Standing Fact proposal no longer matches its exact retained binding."
+                ),
+            )
+    return bindings
+
+
 def _validate_reconciled_standing_fact_parent(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
