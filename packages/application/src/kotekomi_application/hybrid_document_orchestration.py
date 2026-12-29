@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from base64 import b64encode
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -81,11 +80,6 @@ from kotekomi_application.hybrid_event_triggers import (
     HYBRID_EVENT_TRIGGER_POLICY_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
     HybridEventTriggerPreview,
-)
-from kotekomi_application.hybrid_mention_boundary_adjudication import (
-    NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
-    map_boundary_judgments,
-    parse_boundary_candidate_judgments,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
@@ -1008,8 +1002,6 @@ def verify_static_mention_execution(
     validated: ValidatedHybridParagraphReceipt,
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
-    *,
-    native_boundary_only: bool = False,
 ) -> None:
     """Verify the actual HP1 evidence before reusing it across context variants."""
     preview = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
@@ -1086,22 +1078,7 @@ def verify_static_mention_execution(
 
     context_for(preview.context_manifest_id)
     task_ids: set[str] = set()
-    native_parents = {
-        trace.id for trace in preview.traces if trace.stage_id == "linguistic_analysis"
-    }
-    run_ids = preview.model_run_ids
-    expected_task_ids = set(preview.extraction_task_ids)
-    if native_boundary_only:
-        native_executions = {
-            trace.execution_record_ids
-            for trace in preview.traces
-            if trace.stage_id == "mention_boundary_adjudication"
-            and native_parents.intersection(trace.parent_trace_ids)
-            and trace.execution_record_ids
-        }
-        run_ids = tuple(sorted(pair[1] for pair in native_executions))
-        expected_task_ids = {pair[0] for pair in native_executions}
-    for run_id in run_ids:
+    for run_id in preview.model_run_ids:
         run = ledger.get_model_run(run_id)
         if run is None:
             raise ValueError(error)
@@ -1185,77 +1162,13 @@ def verify_static_mention_execution(
             or run.generation_parameters != manifest.generation_parameters
         ):
             raise ValueError(error)
-        raw = archive.read_model_run_output(run.id) if run.output_digest is not None else None
-        if raw is not None and hashlib.sha256(raw).hexdigest() != run.output_digest:
+        if (
+            run.output_digest is not None
+            and hashlib.sha256(archive.read_model_run_output(run.id)).hexdigest()
+            != run.output_digest
+        ):
             raise ValueError(error)
-        if preview.native_boundary_policy_id is not None:
-            for trace in traces:
-                if trace.stage_id != "mention_boundary_adjudication" or not any(
-                    parent.id in trace.parent_trace_ids and parent.stage_id == "linguistic_analysis"
-                    for parent in preview.traces
-                ):
-                    continue
-                matched = tuple(
-                    item for item in preview.boundary_adjudications if item.trace_id == trace.id
-                )
-                if len(matched) != 1:
-                    raise ValueError(trace_error)
-                (adjudication,) = matched
-                labels = trace.input.get("candidate_labels")
-                deterministic = trace.input.get("deterministic_complete_candidate_ids")
-                if not isinstance(labels, dict) or not isinstance(deterministic, list):
-                    raise ValueError(trace_error)
-                by_id = {item.id: item for item in preview.candidates}
-                labeled = {label: by_id[cast(str, item)] for label, item in labels.items()}
-                visible = trace.input.get("model_visible_input")
-                if not isinstance(visible, str):
-                    raise ValueError(trace_error)
-                local = visible.rsplit("\n\n[task]\n", 1)[-1].encode()
-                expected_candidates = tuple(
-                    item.id
-                    for item in sorted(
-                        labeled.values(), key=lambda item: (item.start, item.end, item.id)
-                    )
-                )
-                if (
-                    task.task_type != "hybrid_mention_boundary_adjudication"
-                    or task.input_candidate_ids != expected_candidates
-                    or task.context_manifest_payload.get("task_local_input_digest")
-                    != hashlib.sha256(local).hexdigest()
-                    or task.context_manifest_payload.get("task_local_input_base64")
-                    != b64encode(local).decode()
-                    or visible.encode() != context.rendered_input + b"\n\n[task]\n" + local
-                ):
-                    raise ValueError(trace_error)
-                parsed = (
-                    parse_boundary_candidate_judgments(raw)
-                    if raw is not None and run.status is ModelRunStatus.SUCCEEDED
-                    else None
-                )
-                mapped, rejected, diagnostics = map_boundary_judgments(
-                    parsed,
-                    labeled,
-                    deterministic_complete_candidates=tuple(
-                        by_id[cast(str, item)] for item in deterministic
-                    ),
-                )
-                expected_status = (
-                    ExtractionStageStatus.FAILED
-                    if parsed is None
-                    else ExtractionStageStatus.REJECTED
-                    if diagnostics
-                    else ExtractionStageStatus.COMPLETED
-                )
-                if (
-                    trace.status is not expected_status
-                    or (mapped, rejected) != (adjudication.judgments, adjudication.rejected_lines)
-                    or trace.output.get("judgments")
-                    != [item.model_dump(mode="json") for item in mapped]
-                    or trace.output.get("rejected_lines")
-                    != [item.model_dump(mode="json") for item in rejected]
-                ):
-                    raise ValueError(trace_error)
-    if task_ids != expected_task_ids:
+    if task_ids != set(preview.extraction_task_ids):
         raise ValueError(error)
 
 
@@ -1341,111 +1254,6 @@ def bind_static_mention_receipt(
     ):
         raise ValueError("Static mention binding cannot replace verified HP1 evidence.")
     return binding
-
-
-def validate_native_mention_boundary_receipt(
-    pins: tuple[HybridPolicyPin, ...],
-    hp1: HybridExtractionPreview,
-    hp4: object,
-    paragraph_text: str,
-) -> None:
-    policy = NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
-    pin = tuple(item for item in pins if item.identity == policy)
-    if pin and tuple((item.kind, item.sha256) for item in pin) != (
-        ("policy", hashlib.sha256(policy.encode()).hexdigest()),
-    ):
-        raise ValueError("Paragraph Receipt native mention boundary policy is invalid.")
-    if hp1.native_boundary_policy_id != (policy if pin else None):
-        raise ValueError(
-            "Paragraph Receipt native mention boundary differs from its pinned policy."
-        )
-    if not pin:
-        return
-    source_segments = {
-        hybrid_source_segment_id(hp1.representation_id, hp1.paragraph_node_id, segment): segment
-        for segment in paragraph_source_segments(paragraph_text, PARAGRAPH_SEGMENT_V2)
-    }
-    resource_pin = tuple(
-        item
-        for item in pins
-        if item.kind == "model_resource" and item.identity == "stanza_english_v1"
-    )
-    if len(resource_pin) != 1:
-        raise ValueError("Native mention boundary requires its exact pinned linguistic resource.")
-    for early in (trace for trace in hp1.traces if trace.stage_id == "linguistic_analysis"):
-        segment = source_segments.get(early.source_segment_id)
-        if (
-            segment is None
-            or early.input.get("source_text") != segment.exact_text
-            or early.configuration.get("resource_identity") != resource_pin[0].sha256
-            or early.configuration.get("token_metadata_policy") != NATIVE_TOKEN_METADATA_POLICY_ID
-        ):
-            raise ValueError(
-                "Native mention boundary differs from exact pinned Source or resource."
-            )
-        for trace in hp1.traces:
-            if (
-                trace.stage_id == "mention_boundary_adjudication"
-                and early.id in trace.parent_trace_ids
-            ):
-                visible = trace.input.get("model_visible_input")
-                if (
-                    not isinstance(visible, str)
-                    or visible.rsplit("\n\n[task]\n", 1)[-1].splitlines()[1]
-                    != f"source_segment: {segment.label}"
-                ):
-                    raise ValueError(
-                        "Native mention boundary differs from exact SourceSegment label."
-                    )
-        if not isinstance(hp4, HybridEventTriggerPreview):
-            continue
-        later = tuple(
-            trace
-            for trace in hp4.traces
-            if trace.source_segment_id == early.source_segment_id
-            and (
-                trace.stage_id == "linguistic_analysis"
-                or (
-                    trace.stage_id == "event_candidate_analysis"
-                    and (trace.ordinal == 0 or not trace.parent_trace_ids)
-                )
-            )
-        )
-        if len(later) != 1:
-            raise ValueError("HP4 did not retain its exact earlier native analysis.")
-        (carried,) = later
-        if (
-            carried.ordinal != 0
-            or carried.parent_trace_ids
-            or carried.execution_record_ids
-            or carried.input_record_ids != tuple(sorted((hp4.parent_preview_id, early.id)))
-            or carried.source_text_sha256 != early.source_text_sha256
-            or carried.input.get("source_copy_text") != early.input.get("source_copy_text")
-            or (
-                carried.stage_id == "event_candidate_analysis"
-                and (
-                    carried.status is not ExtractionStageStatus.FAILED
-                    or (
-                        early.status is ExtractionStageStatus.FAILED
-                        and carried.output
-                        != {
-                            "error_type": early.output["error_type"],
-                            "error": "retained early native analysis unavailable",
-                        }
-                    )
-                )
-            )
-        ):
-            raise ValueError("HP4 did not retain its exact earlier native analysis.")
-        if carried.stage_id == "linguistic_analysis" and (
-            early.status is not ExtractionStageStatus.COMPLETED
-            or carried.status is not ExtractionStageStatus.COMPLETED
-            or carried.producer_id != early.producer_id
-            or carried.stage_version != early.stage_version
-            or carried.configuration != early.configuration
-            or carried.output != early.output
-        ):
-            raise ValueError("HP4 native analysis differs from its original HP1 source receipt.")
 
 
 def validate_native_linguistic_metadata_policy(
@@ -1722,10 +1530,6 @@ def validate_hybrid_paragraph_receipt(
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
     hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
-    hp1 = outputs.get(HybridStageId.HP1_MENTIONS)
-    if not isinstance(hp1, HybridExtractionPreview):
-        raise ValueError("Paragraph Receipt requires exact HP1 evidence.")
-    validate_native_mention_boundary_receipt(manifest.pins, hp1, hp4, source_text)
     named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
     quote = receipt.context_packet.authored_quote if receipt.context_packet else None
     quote_enabled = authored_quote_context_enabled(manifest)
@@ -1888,14 +1692,7 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
-    validated = ValidatedHybridParagraphReceipt(receipt, bundle, node, source_text, outputs)
-    if hp1.native_boundary_policy_id is not None and any(
-        trace.stage_id == "linguistic_analysis" for trace in hp1.traces
-    ):
-        verify_static_mention_execution(
-            manifest, work, validated, ledger, archive, native_boundary_only=True
-        )
-    return validated
+    return ValidatedHybridParagraphReceipt(receipt, bundle, node, source_text, outputs)
 
 
 def build_hybrid_document_coverage_report(

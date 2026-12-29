@@ -116,10 +116,12 @@ def test_stanza_adapter_preserves_exact_unicode_offsets_and_dependencies(
     from kotekomi_application.event_entity_connections import (
         event_entity_linguistic_evidence_from_trace,
     )
-    from kotekomi_application.linguistic_analysis import build_linguistic_analysis_trace
+    from kotekomi_application.hybrid_event_trigger_preview import (
+        _linguistic_analysis_trace,  # pyright: ignore[reportPrivateUsage]
+    )
 
     source = "Anthropic–DoD partnered."
-    trace = build_linguistic_analysis_trace(
+    trace = _linguistic_analysis_trace(
         trace_run_id="fixture-native-token-metadata",
         source_segment_id="fixture-segment",
         source_text=source,

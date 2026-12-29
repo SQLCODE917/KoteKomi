@@ -97,9 +97,6 @@ from kotekomi_application.linguistic_analysis import (
     LinguisticAnalyzer,
     LinguisticToken,
     UniversalPartOfSpeech,
-    build_linguistic_analysis_trace,
-    decode_linguistic_analysis_trace,
-    linguistic_token_payload,
 )
 from kotekomi_application.nominalization_analysis import (
     NominalizationAnalysis,
@@ -402,11 +399,6 @@ def run_hybrid_event_trigger_preview(
     diagnostics: list[str] = []
     triggers: list[EventTriggerDraft] = []
     prepared: list[_PreparedTriggerSegment] = []
-    early_native = {
-        trace.source_segment_id: trace
-        for trace in context.mentions.traces
-        if trace.stage_id == "linguistic_analysis"
-    }
     for segment in segments:
         segment_id = hybrid_source_segment_id(
             context.mentions.representation_id,
@@ -426,39 +418,8 @@ def run_hybrid_event_trigger_preview(
         source_copy = derive_source_copy_view(segment.exact_text)
         occurrences = source_occurrences(source_copy)
         trace_run_id = f"event_trigger:{context.grounding.id}:{segment_id}"
-        early = early_native.get(segment_id)
-        if early is not None and early.status is ExtractionStageStatus.FAILED:
-            traces.append(
-                _failed_specialist_trace(
-                    trace_run_id=trace_run_id,
-                    source_segment_id=segment_id,
-                    source_text=segment.exact_text,
-                    source_copy=source_copy,
-                    occurrences=occurrences,
-                    error=None,
-                    input_record_id=context.grounding.id,
-                    early_trace=early,
-                )
-            )
-            diagnostics.append(f"event_candidate_analysis_failed:{segment_id}")
-            continue
         try:
-            if early is None:
-                linguistic = linguistic_analyzer.analyze(LinguisticAnalysisInput(source_copy.text))
-            else:
-                linguistic, retained_copy = decode_linguistic_analysis_trace(
-                    early, source_text=segment.exact_text
-                )
-                if (
-                    retained_copy != source_copy
-                    or getattr(linguistic_analyzer, "resource_identity", None)
-                    != linguistic.resource_identity
-                    or getattr(linguistic_analyzer, "native_metadata_policy", None)
-                    != linguistic.native_metadata_policy
-                ):
-                    raise ValueError(
-                        "Early native analysis differs from the configured linguistic resource."
-                    )
+            linguistic = linguistic_analyzer.analyze(LinguisticAnalysisInput(source_copy.text))
             nominalization = nominalization_analyzer.analyze(
                 NominalizationAnalysisInput(source_copy.text, linguistic)
             )
@@ -472,20 +433,18 @@ def run_hybrid_event_trigger_preview(
                     occurrences=occurrences,
                     error=error,
                     input_record_id=context.grounding.id,
-                    early_trace=early,
                 )
             )
             diagnostics.append(f"event_candidate_analysis_failed:{segment_id}")
             continue
 
-        linguistic_trace = build_linguistic_analysis_trace(
+        linguistic_trace = _linguistic_analysis_trace(
             trace_run_id=trace_run_id,
             source_segment_id=segment_id,
             source_text=segment.exact_text,
             source_copy=source_copy,
             analysis=linguistic,
             input_record_id=context.grounding.id,
-            additional_input_record_ids=(early.id,) if early is not None else (),
         )
         nominalization_trace = _nominalization_analysis_trace(
             trace_run_id=trace_run_id,
@@ -1019,7 +978,7 @@ def _has_explicit_recipient(
 ) -> bool:
     """Resolve conflicting judgments with the same exact grammar used at review."""
     tokens = tuple(
-        EventEntityLinguisticToken.model_validate(linguistic_token_payload(token))
+        EventEntityLinguisticToken.model_validate(_linguistic_token_payload(token))
         for token in token_by_id.values()
         if token.sentence_id == candidate.sentence_id
     )
@@ -1202,7 +1161,7 @@ def _run_route(
         schema=schema,
         task_input=task_input,
         candidate_binding=_event_head_candidate_payload(candidate),
-        other_binding=linguistic_token_payload(other) if other is not None else None,
+        other_binding=_linguistic_token_payload(other) if other is not None else None,
         outcome=outcome,
         parsed_answer=answer.value if answer is not None else None,
     )
@@ -1605,6 +1564,44 @@ def _model_judgment_trace(
     )
 
 
+def _linguistic_analysis_trace(
+    *,
+    trace_run_id: str,
+    source_segment_id: str,
+    source_text: str,
+    source_copy: SourceCopyView,
+    analysis: LinguisticAnalysis,
+    input_record_id: str,
+) -> ExtractionStageTrace:
+    return build_extraction_stage_trace(
+        trace_run_id=trace_run_id,
+        ordinal=0,
+        stage_id="linguistic_analysis",
+        stage_version=f"{analysis.model_id}:{analysis.model_version}"
+        + (f":{analysis.native_metadata_policy}" if analysis.native_metadata_policy else ""),
+        producer_id=analysis.producer_id,
+        source_segment_id=source_segment_id,
+        source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
+        input_record_ids=(input_record_id,),
+        configuration={
+            "model_id": analysis.model_id,
+            "model_version": analysis.model_version,
+            "resource_identity": analysis.resource_identity,
+            **(
+                {"token_metadata_policy": analysis.native_metadata_policy}
+                if analysis.native_metadata_policy
+                else {}
+            ),
+        },
+        input_payload={"source_copy_text": source_copy.text},
+        output_payload={
+            "source_text_sha256": analysis.source_text_sha256,
+            "tokens": [_linguistic_token_payload(item) for item in analysis.tokens],
+        },
+        status=ExtractionStageStatus.COMPLETED,
+    )
+
+
 def _nominalization_analysis_trace(
     *,
     trace_run_id: str,
@@ -1643,21 +1640,11 @@ def _failed_specialist_trace(
     source_text: str,
     source_copy: SourceCopyView,
     occurrences: tuple[SourceOccurrence, ...],
-    error: Exception | None,
+    error: Exception,
     input_record_id: str,
     ordinal: int = 0,
     parent_trace_ids: tuple[str, ...] = (),
-    early_trace: ExtractionStageTrace | None = None,
 ) -> ExtractionStageTrace:
-    if error is None:
-        if early_trace is None:
-            raise ValueError("Failed specialist trace requires retained failure evidence.")
-        failure: dict[str, JsonValue] = {
-            "error_type": early_trace.output["error_type"],
-            "error": "retained early native analysis unavailable",
-        }
-    else:
-        failure = {"error_type": type(error).__name__, "error": str(error)}
     return build_extraction_stage_trace(
         trace_run_id=trace_run_id,
         ordinal=ordinal,
@@ -1667,15 +1654,13 @@ def _failed_specialist_trace(
         source_segment_id=source_segment_id,
         source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
         parent_trace_ids=tuple(sorted(parent_trace_ids)),
-        input_record_ids=tuple(
-            sorted((input_record_id, *((early_trace.id,) if early_trace else ())))
-        ),
+        input_record_ids=(input_record_id,),
         configuration={"policy_id": EVENT_HEAD_CANDIDATE_POLICY_ID},
         input_payload={
             "source_copy_text": source_copy.text,
             "source_occurrences": [_occurrence_payload(item) for item in occurrences],
         },
-        output_payload=failure,
+        output_payload={"error_type": type(error).__name__, "error": str(error)},
         status=ExtractionStageStatus.FAILED,
         diagnostics=("event_candidate_analysis_failed",),
     )
@@ -1781,6 +1766,24 @@ def _occurrence_payload(item: SourceOccurrence) -> dict[str, JsonValue]:
         "text": item.text,
         "start": item.start,
         "end": item.end,
+    }
+
+
+def _linguistic_token_payload(token: LinguisticToken | None) -> dict[str, JsonValue]:
+    if token is None:
+        raise ValueError("A linguistic token payload requires one token.")
+    return {
+        "token_id": token.token_id,
+        "sentence_id": token.sentence_id,
+        "text": token.text,
+        "start": token.start,
+        "end": token.end,
+        "lemma": token.lemma,
+        "part_of_speech": token.part_of_speech.value,
+        "dependency_relation": token.dependency_relation,
+        "head_token_id": token.head_token_id,
+        **({"xpos": token.xpos} if token.xpos is not None else {}),
+        **({"ud_features": token.ud_features} if token.ud_features is not None else {}),
     }
 
 

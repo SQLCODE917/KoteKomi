@@ -12,10 +12,12 @@ from typing import Annotated, Literal, Self, cast
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.context_planning import derive_source_copy_view
 from kotekomi_application.event_entity_connection_model_output import (
     EntityInvolvementAnswerValue,
 )
 from kotekomi_application.extraction_stage_trace import (
+    ExtractionStageStatus,
     ExtractionStageTrace,
     validate_extraction_stage_trace_chain,
 )
@@ -44,8 +46,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
 )
 from kotekomi_application.linguistic_analysis import (
     NATIVE_TOKEN_METADATA_POLICY_ID,
-    decode_linguistic_analysis_trace,
-    linguistic_token_payload,
     validate_native_token_metadata,
 )
 
@@ -1034,32 +1034,84 @@ def event_entity_linguistic_evidence_from_trace(
     source_text: str,
 ) -> EventEntityLinguisticEvidence:
     """Map one validated upstream Stanza trace into a narrow routing DTO."""
-    analysis, source_copy = decode_linguistic_analysis_trace(trace, source_text=source_text)
-    if not analysis.tokens:
+    source_digest = hashlib.sha256(source_text.encode()).hexdigest()
+    if (
+        trace.stage_id != "linguistic_analysis"
+        or trace.status is not ExtractionStageStatus.COMPLETED
+        or trace.source_text_sha256 != source_digest
+    ):
+        raise ValueError("Event entity routing requires matching completed linguistic evidence.")
+    source_copy = derive_source_copy_view(source_text)
+    if trace.input.get("source_copy_text") != source_copy.text:
+        raise ValueError("Event entity linguistic input does not match the derived Source copy.")
+    raw_tokens = trace.output.get("tokens")
+    if not isinstance(raw_tokens, list) or not raw_tokens:
         raise ValueError("Event entity linguistic trace requires a nonempty token list.")
+    parsed_tokens = tuple(
+        EventEntityLinguisticToken.model_validate(cast(dict[str, object], item))
+        for item in raw_tokens
+        if isinstance(item, dict)
+    )
+    if len(parsed_tokens) != len(raw_tokens):
+        raise ValueError("Event entity linguistic trace contains a non-object token.")
+    output_digest = trace.output.get("source_text_sha256")
+    if output_digest != hashlib.sha256(source_copy.text.encode()).hexdigest():
+        raise ValueError("Event entity linguistic output does not match the derived Source copy.")
+    if any(
+        item.end > len(source_copy.text) or source_copy.text[item.start : item.end] != item.text
+        for item in parsed_tokens
+    ):
+        raise ValueError("Event entity linguistic token does not match Source-copy characters.")
     tokens = tuple(
         EventEntityLinguisticToken.model_validate(
             {
-                **linguistic_token_payload(item),
+                **item.model_dump(mode="python"),
                 "start": source_copy.authoritative_range(item.start, item.end)[0],
                 "end": source_copy.authoritative_range(item.start, item.end)[1],
             }
         )
-        for item in analysis.tokens
+        for item in parsed_tokens
     )
     if any(source_text[item.start : item.end] != item.text for item in tokens):
         raise ValueError("Event entity linguistic token does not map to authoritative characters.")
+    configuration = trace.configuration
+    model_id = configuration.get("model_id")
+    model_version = configuration.get("model_version")
+    resource_identity = configuration.get("resource_identity")
+    if not all(isinstance(item, str) and item for item in (model_id, model_version)) or not (
+        isinstance(resource_identity, str) and re.fullmatch(_SHA256, resource_identity)
+    ):
+        raise ValueError("Event entity linguistic trace model identity is incomplete.")
+    metadata_policy = configuration.get("token_metadata_policy")
+    has_metadata = any(t.xpos is not None or t.ud_features is not None for t in tokens)
+    if (
+        metadata_policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID)
+        or (
+            metadata_policy is None
+            and (
+                has_metadata or trace.stage_version.endswith(":" + NATIVE_TOKEN_METADATA_POLICY_ID)
+            )
+        )
+        or (
+            metadata_policy is not None
+            and trace.stage_version
+            != f"{model_id}:{model_version}:{NATIVE_TOKEN_METADATA_POLICY_ID}"
+        )
+    ):
+        raise ValueError(
+            "Event entity linguistic native metadata policy differs from its retained trace."
+        )
     return EventEntityLinguisticEvidence(
         trace_id=trace.id,
         source_segment_id=trace.source_segment_id,
-        source_text_sha256=source_copy.authoritative_text_sha256,
-        producer_id=analysis.producer_id,
-        model_id=analysis.model_id,
-        model_version=analysis.model_version,
-        resource_identity=analysis.resource_identity,
+        source_text_sha256=source_digest,
+        producer_id=trace.producer_id,
+        model_id=cast(str, model_id),
+        model_version=cast(str, model_version),
+        resource_identity=resource_identity,
         tokens=tokens,
         native_metadata_policy=NATIVE_TOKEN_METADATA_POLICY_ID
-        if analysis.native_metadata_policy
+        if metadata_policy is not None
         else None,
     )
 

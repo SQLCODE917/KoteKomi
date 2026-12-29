@@ -2,22 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
-
-from kotekomi_domain.models import JsonValue
-from pydantic import TypeAdapter
-
-from kotekomi_application.context_planning import SourceCopyView, derive_source_copy_view
-from kotekomi_application.extraction_stage_trace import (
-    ExtractionStageStatus,
-    ExtractionStageTrace,
-    build_extraction_stage_trace,
-)
 
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _LOCAL_TOKEN = re.compile(r"^t[1-9][0-9]*$")
@@ -160,133 +148,7 @@ class LinguisticAnalysis:
                 raise ValueError("Each linguistic sentence requires exactly one dependency root.")
 
 
-_LINGUISTIC_TOKENS_ADAPTER = TypeAdapter(tuple[LinguisticToken, ...])
-
-
 class LinguisticAnalyzer(Protocol):
     """Port for fallible linguistic annotations over exact source text."""
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis: ...
-
-
-def linguistic_token_payload(token: LinguisticToken | None) -> dict[str, JsonValue]:
-    if token is None:
-        raise ValueError("A linguistic token payload requires one token.")
-    return {
-        "token_id": token.token_id,
-        "sentence_id": token.sentence_id,
-        "text": token.text,
-        "start": token.start,
-        "end": token.end,
-        "lemma": token.lemma,
-        "part_of_speech": token.part_of_speech.value,
-        "dependency_relation": token.dependency_relation,
-        "head_token_id": token.head_token_id,
-        **({"xpos": token.xpos} if token.xpos is not None else {}),
-        **({"ud_features": token.ud_features} if token.ud_features is not None else {}),
-    }
-
-
-def build_linguistic_analysis_trace(
-    *,
-    trace_run_id: str,
-    source_segment_id: str,
-    source_text: str,
-    source_copy: SourceCopyView,
-    analysis: LinguisticAnalysis,
-    input_record_id: str,
-    additional_input_record_ids: tuple[str, ...] = (),
-    ordinal: int = 0,
-    parent_trace_ids: tuple[str, ...] = (),
-    include_authoritative_source: bool = False,
-) -> ExtractionStageTrace:
-    return build_extraction_stage_trace(
-        trace_run_id=trace_run_id,
-        ordinal=ordinal,
-        stage_id="linguistic_analysis",
-        stage_version=f"{analysis.model_id}:{analysis.model_version}"
-        + (f":{analysis.native_metadata_policy}" if analysis.native_metadata_policy else ""),
-        producer_id=analysis.producer_id,
-        source_segment_id=source_segment_id,
-        source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
-        parent_trace_ids=parent_trace_ids,
-        input_record_ids=tuple(sorted((input_record_id, *additional_input_record_ids))),
-        configuration={
-            "model_id": analysis.model_id,
-            "model_version": analysis.model_version,
-            "resource_identity": analysis.resource_identity,
-            **(
-                {"token_metadata_policy": analysis.native_metadata_policy}
-                if analysis.native_metadata_policy
-                else {}
-            ),
-        },
-        input_payload={
-            "source_copy_text": source_copy.text,
-            **({"source_text": source_text} if include_authoritative_source else {}),
-        },
-        output_payload={
-            "source_text_sha256": analysis.source_text_sha256,
-            "tokens": [linguistic_token_payload(item) for item in analysis.tokens],
-        },
-        status=ExtractionStageStatus.COMPLETED,
-    )
-
-
-def decode_linguistic_analysis_trace(
-    trace: ExtractionStageTrace, *, source_text: str
-) -> tuple[LinguisticAnalysis, SourceCopyView]:
-    """Read the exact raw specialist analysis before projecting to source ranges."""
-    source_digest = hashlib.sha256(source_text.encode()).hexdigest()
-    if (
-        trace.stage_id != "linguistic_analysis"
-        or trace.status is not ExtractionStageStatus.COMPLETED
-        or trace.source_text_sha256 != source_digest
-    ):
-        raise ValueError("Event entity routing requires matching completed linguistic evidence.")
-    source_copy = derive_source_copy_view(source_text)
-    if trace.input.get("source_copy_text") != source_copy.text:
-        raise ValueError("Event entity linguistic input does not match the derived Source copy.")
-    if "source_text" in trace.input and trace.input["source_text"] != source_text:
-        raise ValueError("Linguistic trace differs from its exact authoritative Source.")
-    raw = trace.output.get("tokens")
-    output_digest = hashlib.sha256(source_copy.text.encode()).hexdigest()
-    if not isinstance(raw, list) or trace.output.get("source_text_sha256") != output_digest:
-        raise ValueError("Event entity linguistic output does not match the derived Source copy.")
-    tokens = _LINGUISTIC_TOKENS_ADAPTER.validate_json(json.dumps(raw), strict=True)
-    if [linguistic_token_payload(token) for token in tokens] != raw or any(
-        token.end > len(source_copy.text) or source_copy.text[token.start : token.end] != token.text
-        for token in tokens
-    ):
-        raise ValueError("Event entity linguistic token does not match Source-copy characters.")
-    configuration = trace.configuration
-    model_id = configuration.get("model_id")
-    version = configuration.get("model_version")
-    resource = configuration.get("resource_identity")
-    policy = configuration.get("token_metadata_policy")
-    if (
-        not isinstance(model_id, str)
-        or not isinstance(version, str)
-        or not isinstance(resource, str)
-    ):
-        raise ValueError("Event entity linguistic trace model identity is incomplete.")
-    if (
-        policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID)
-        or (policy is None and trace.stage_version.endswith(":" + NATIVE_TOKEN_METADATA_POLICY_ID))
-        or (
-            policy is not None
-            and trace.stage_version != f"{model_id}:{version}:{NATIVE_TOKEN_METADATA_POLICY_ID}"
-        )
-    ):
-        raise ValueError(
-            "Event entity linguistic native metadata policy differs from its retained trace."
-        )
-    return LinguisticAnalysis(
-        source_text_sha256=output_digest,
-        producer_id=trace.producer_id,
-        model_id=model_id,
-        model_version=version,
-        resource_identity=resource,
-        tokens=tokens,
-        native_metadata_policy=NATIVE_TOKEN_METADATA_POLICY_ID if policy is not None else None,
-    ), source_copy
