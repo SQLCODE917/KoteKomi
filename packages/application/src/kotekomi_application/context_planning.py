@@ -810,7 +810,7 @@ def _context_candidates(
         # A predecessor that is already focused must not be relabeled or
         # render twice in a multi-node retrieval unit.
         if dependency_id in unit.focus_node_ids and any(
-            match is not None and match[0].id == dependency_id
+            match[0].id == dependency_id
             for focus in unit.focus_node_ids
             if (match := _authored_quote_predecessor(nodes[focus], bundle)) is not None
         ):

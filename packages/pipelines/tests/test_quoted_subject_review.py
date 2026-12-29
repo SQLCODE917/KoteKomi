@@ -233,9 +233,10 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             )
             return replace(result, representation_bundle=updated)
 
-    monkeypatch.setattr(
-        ingestion_workflow, "DoclingPdfParser", lambda _: AuthoredQuoteParser(text, paragraphs)
-    )
+    def parser(_: DoclingPdfParserConfig) -> AuthoredQuoteParser:
+        return AuthoredQuoteParser(text, paragraphs)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     original = FixtureModelTaskRuntime.run_model_task
     inputs: list[ModelTaskRequest] = []
 
