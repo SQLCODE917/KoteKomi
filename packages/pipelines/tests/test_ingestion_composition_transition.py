@@ -6,6 +6,7 @@ import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
@@ -24,6 +25,7 @@ from kotekomi_application import (
     processing_task_fingerprint,
     propose_identity_occurrence,
 )
+from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
@@ -42,6 +44,7 @@ from kotekomi_domain import (
     TextViewKind,
     canonical_representation_digest,
 )
+from kotekomi_pipelines import ingestion_composition_stage
 from kotekomi_pipelines.ingestion_composition_command import (
     RecompositionRequest,
     run_recomposition,
@@ -361,7 +364,33 @@ def test_recomposition_command_composes_after_approval(tmp_path: Path) -> None:
     assert record.assertion.subject_entity_id == alpha_id
 
 
-def test_compose_paragraph_events_persists_every_outcome(tmp_path: Path) -> None:
+def test_compose_paragraph_events_persists_every_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_inventory = ingestion_composition_stage.build_constituent_candidate_inventory
+    inventory_calls: list[str] = []
+
+    def counted_inventory(
+        *,
+        source_text: str,
+        event_id: str,
+        tokens: tuple[EventEntityLinguisticToken, ...],
+        event_expression_start: int,
+        event_expression_end: int,
+    ) -> ConstituentCandidateInventory:
+        inventory_calls.append(event_id)
+        return original_inventory(
+            source_text=source_text,
+            event_id=event_id,
+            tokens=tokens,
+            event_expression_start=event_expression_start,
+            event_expression_end=event_expression_end,
+        )
+
+    monkeypatch.setattr(
+        ingestion_composition_stage, "build_constituent_candidate_inventory", counted_inventory
+    )
+
     db = tmp_path / "kotekomi.db"
     _seed(db)
     alpha_id = _alpha_identity_id()
@@ -393,6 +422,7 @@ def test_compose_paragraph_events_persists_every_outcome(tmp_path: Path) -> None
         assert held[0].status is EventCompositionStatus.HELD
         assert held[0].hold_reason == "assertion_inputs_unavailable"
         assert (root / f"{EVENT_ID}.json").exists()
+        assert inventory_calls == []
 
         tokens = _tokens()
         mismatched_tokens = (tokens[0].model_copy(update={"text": "Alter"}), *tokens[1:])
@@ -408,6 +438,35 @@ def test_compose_paragraph_events_persists_every_outcome(tmp_path: Path) -> None
                 store=CompositionOutcomeStore(root),
             )
             assert no_inventory[0].hold_reason == "inventory_unavailable"
+        for invalid_events in (
+            ((EVENT_ID, -1, 14),),
+            ((EVENT_ID, 5, 6),),
+            ((EVENT_ID, 6, 7),),
+        ):
+            (invalid,) = compose_paragraph_events(
+                repository=repository,
+                source_text=TEXT,
+                tokens=tokens,
+                events=invalid_events,
+                assertion_inputs_by_event={},
+                representation_id=REP_ID,
+                text_view_id=TVW_ID,
+                store=CompositionOutcomeStore(root),
+            )
+            assert invalid.hold_reason == "inventory_unavailable"
+        (unresolved,) = compose_paragraph_events(
+            repository=repository,
+            source_text=TEXT,
+            tokens=(),
+            events=events,
+            assertion_inputs_by_event={},
+            representation_id=REP_ID,
+            text_view_id=TVW_ID,
+            store=CompositionOutcomeStore(root),
+            unresolved_scope_events=frozenset({EVENT_ID}),
+        )
+        assert unresolved.hold_reason == EVENT_SCOPE_UNRESOLVED
+        assert inventory_calls == []
 
         occurrence = accept_identity_occurrence(
             proposal, repository, agent="kotekomi_agent", now=NOW
@@ -425,6 +484,7 @@ def test_compose_paragraph_events_persists_every_outcome(tmp_path: Path) -> None
             store=CompositionOutcomeStore(root),
         )
         assert composed[0].status is EventCompositionStatus.COMPOSED
+        assert inventory_calls == [EVENT_ID]
 
     reloaded = CompositionOutcomeStore(root).load(EVENT_ID)
     assert reloaded.status is EventCompositionStatus.COMPOSED

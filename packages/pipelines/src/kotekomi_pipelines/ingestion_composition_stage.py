@@ -28,6 +28,7 @@ from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
     build_constituent_candidate_inventory,
+    validate_constituent_inventory_inputs,
 )
 
 from kotekomi_pipelines.live_identity_reference_provider import (
@@ -174,8 +175,21 @@ def _compose_one_paragraph_event(
     node_start_char: int,
     pending_identity_ids: tuple[str, ...],
 ) -> EventCompositionRecord:
-    if not tokens:
-        return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
+    if assertion_inputs is None:
+        try:
+            validate_constituent_inventory_inputs(
+                source_text=source_text,
+                tokens=tokens,
+                event_expression_start=trigger_start,
+                event_expression_end=trigger_end,
+            )
+        except ValueError:
+            return EventCompositionRecord.held(
+                event_id, source_text_sha256, "inventory_unavailable"
+            )
+        return EventCompositionRecord.held(
+            event_id, source_text_sha256, "assertion_inputs_unavailable"
+        )
     try:
         inventory = build_constituent_candidate_inventory(
             source_text=source_text,
@@ -186,10 +200,6 @@ def _compose_one_paragraph_event(
         )
     except ValueError:
         return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
-    if assertion_inputs is None:
-        return EventCompositionRecord.held(
-            event_id, source_text_sha256, "assertion_inputs_unavailable"
-        )
     return compose_ingested_event(
         repository=repository,
         event_id=event_id,

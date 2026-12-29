@@ -306,16 +306,14 @@ def _head_phrase_projection_spans(
     return tuple(sorted(spans))
 
 
-def build_constituent_candidate_inventory(
+def validate_constituent_inventory_inputs(
     *,
     source_text: str,
-    event_id: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     event_expression_start: int,
     event_expression_end: int,
-) -> ConstituentCandidateInventory:
-    """Derive one Event inventory without reading Gold."""
-    source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
+) -> None:
+    """Check source and trigger availability without deriving constituent candidates."""
     if not tokens:
         raise ValueError("Constituent derivation requires dependency tokens.")
     if tuple(item.token_id for item in tokens) != tuple(
@@ -332,6 +330,29 @@ def build_constituent_candidate_inventory(
         if source_text[token.start : token.end] != token.text:
             raise ValueError("Dependency token does not match exact source characters.")
 
+    if not any(
+        event_expression_start <= token.start < token.end <= event_expression_end
+        for token in tokens
+    ):
+        raise ValueError("A Parser Constituent requires one dependency token.")
+
+
+def build_constituent_candidate_inventory(
+    *,
+    source_text: str,
+    event_id: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    event_expression_start: int,
+    event_expression_end: int,
+) -> ConstituentCandidateInventory:
+    """Derive one Event inventory without reading Gold."""
+    validate_constituent_inventory_inputs(
+        source_text=source_text,
+        tokens=tokens,
+        event_expression_start=event_expression_start,
+        event_expression_end=event_expression_end,
+    )
+    source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
     spans = set(_clause_local_constituent_spans(source_text=source_text, tokens=tokens))
     spans.add((event_expression_start, event_expression_end))
     spans.update(_token_sub_span_spans(tokens))
