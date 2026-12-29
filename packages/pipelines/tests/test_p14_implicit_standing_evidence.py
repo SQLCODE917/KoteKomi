@@ -34,7 +34,7 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import ProposedAssertion, ProposedChange, ReviewStatus
+from kotekomi_domain import ExtractionTask, ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import (
@@ -325,16 +325,69 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
             input_record_ids=boundary_trace.input_record_ids,
             execution_record_ids=boundary_trace.execution_record_ids,
         )
+        from kotekomi_application.hybrid_mention_boundary_adjudication import (
+            build_mention_boundary_adjudication,
+        )
+
+        (mapped_adjudication,) = hp1.boundary_adjudications
+        omitted_input_judgment = build_mention_boundary_adjudication(
+            **(
+                mapped_adjudication.model_dump(mode="json", exclude={"id"})
+                | {"trace_id": removed.id}
+            )
+        )
         with pytest.raises(ValueError, match="retained source evidence"):
             validate_native_mention_boundary_evidence(
                 hp1.model_copy(
                     update={
                         "traces": tuple(
                             removed if item.id == boundary_trace.id else item for item in hp1.traces
-                        )
+                        ),
+                        "boundary_adjudications": (omitted_input_judgment,),
                     }
                 )
             )
+        foreign_pair = next(
+            trace.execution_record_ids
+            for trace in hp1.traces
+            if trace.stage_id == "mention_interpretation"
+        )
+        for pair in ((), foreign_pair):
+            altered_trace = build_extraction_stage_trace(
+                trace_run_id=boundary_trace.trace_run_id,
+                ordinal=boundary_trace.ordinal,
+                stage_id=boundary_trace.stage_id,
+                stage_version=boundary_trace.stage_version,
+                producer_id=boundary_trace.producer_id,
+                source_segment_id=boundary_trace.source_segment_id,
+                source_text_sha256=boundary_trace.source_text_sha256,
+                configuration=boundary_trace.configuration,
+                input_payload=boundary_trace.input,
+                output_payload=boundary_trace.output,
+                status=boundary_trace.status,
+                parent_trace_ids=boundary_trace.parent_trace_ids,
+                input_record_ids=boundary_trace.input_record_ids,
+                execution_record_ids=pair,
+            )
+            altered_judgment = build_mention_boundary_adjudication(
+                **(
+                    mapped_adjudication.model_dump(mode="json", exclude={"id"})
+                    | {"trace_id": altered_trace.id}
+                )
+            )
+            with pytest.raises(ValueError, match="exact execution"):
+                validate_native_mention_boundary_evidence(
+                    hp1.model_copy(
+                        update={
+                            "traces": tuple(
+                                altered_trace if item.id == boundary_trace.id else item
+                                for item in hp1.traces
+                            ),
+                            "boundary_adjudications": (altered_judgment,),
+                        }
+                    )
+                )
+
         from kotekomi_application.hybrid_document_orchestration import (
             validate_native_mention_boundary_receipt,
         )
@@ -343,6 +396,44 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
         )
 
         manifest = load_hybrid_pipeline_policy_manifest(loaded.receipt.policy_manifest_id, archive)
+        from kotekomi_application.hybrid_document_orchestration import (
+            verify_static_mention_execution,
+        )
+
+        actual_task = ledger.get_extraction_task(mapped_adjudication.extraction_task_id)
+        assert actual_task is not None
+        original_get = ledger.get_extraction_task
+        actual_task_id = actual_task.id
+        for changed_task in (
+            actual_task.model_copy(
+                update={"input_candidate_ids": tuple(reversed(actual_task.input_candidate_ids))}
+            ),
+            actual_task.model_copy(
+                update={
+                    "context_manifest_payload": {
+                        **actual_task.context_manifest_payload,
+                        "task_local_input_digest": "f" * 64,
+                    }
+                }
+            ),
+        ):
+
+            def get_task(
+                task_id: str, changed: ExtractionTask = changed_task
+            ) -> ExtractionTask | None:
+                return changed if task_id == actual_task_id else original_get(task_id)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger, "get_extraction_task", get_task)
+                with pytest.raises(ValueError, match="retained HP1 execution trace"):
+                    verify_static_mention_execution(
+                        manifest,
+                        manifest.work_items[0],
+                        loaded,
+                        ledger,
+                        archive,
+                        native_boundary_only=True,
+                    )
         with pytest.raises(ValueError, match="pinned policy"):
             validate_native_mention_boundary_receipt(
                 tuple(

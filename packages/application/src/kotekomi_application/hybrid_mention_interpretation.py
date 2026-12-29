@@ -594,11 +594,40 @@ def validate_native_mention_boundary_evidence(preview: HybridExtractionPreview) 
                     "Native mention boundary evidence lacks exact adjudication coverage."
                 )
             (adjudication,) = matches
+            mapped = tuple(
+                item
+                for item in preview.boundary_adjudications
+                if item.boundary_decision_id == decision.id
+            )
+            if adjudication.status is ExtractionStageStatus.BLOCKED:
+                if (
+                    mapped
+                    or adjudication.execution_record_ids
+                    or adjudication.output.get("judgments") != []
+                    or adjudication.output.get("rejected_lines") != []
+                ):
+                    raise ValueError("Blocked native mention adjudication cannot carry execution.")
+            elif (
+                len(mapped) != 1
+                or mapped[0].trace_id != adjudication.id
+                or adjudication.execution_record_ids
+                != tuple(
+                    sorted(
+                        (
+                            mapped[0].extraction_task_id,
+                            mapped[0].model_run_id,
+                        )
+                    )
+                )
+            ):
+                raise ValueError("Native mention adjudication lacks its exact execution.")
             labels = adjudication.input.get("candidate_labels")
             deterministic = adjudication.input.get("deterministic_complete_candidate_ids")
             visible = adjudication.input.get("model_visible_input")
             if (
                 adjudication.parent_trace_ids != (trace.id,)
+                or adjudication.input_record_ids
+                != tuple(sorted((decision.id, *decision.candidate_ids)))
                 or adjudication.input.get("source_text") != source
                 or not isinstance(labels, dict)
                 or not isinstance(deterministic, list)
@@ -606,6 +635,8 @@ def validate_native_mention_boundary_evidence(preview: HybridExtractionPreview) 
                 or not all(isinstance(item, str) for item in (*labels.values(), *deterministic))
                 or set(labels.values()) | set(deterministic) != set(decision.candidate_ids)
                 or set(labels.values()) & set(deterministic)
+                or len(set(labels.values())) != len(labels)
+                or len(set(deterministic)) != len(deterministic)
             ):
                 raise ValueError("Native mention adjudication differs from its exact source input.")
             selected = tuple(

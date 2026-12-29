@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from base64 import b64encode
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -1205,17 +1206,49 @@ def verify_static_mention_execution(
                 if not isinstance(labels, dict) or not isinstance(deterministic, list):
                     raise ValueError(trace_error)
                 by_id = {item.id: item for item in preview.candidates}
-                mapped, rejected, _ = map_boundary_judgments(
+                labeled = {label: by_id[cast(str, item)] for label, item in labels.items()}
+                visible = trace.input.get("model_visible_input")
+                if not isinstance(visible, str):
+                    raise ValueError(trace_error)
+                local = visible.rsplit("\n\n[task]\n", 1)[-1].encode()
+                expected_candidates = tuple(
+                    item.id
+                    for item in sorted(
+                        labeled.values(), key=lambda item: (item.start, item.end, item.id)
+                    )
+                )
+                if (
+                    task.task_type != "hybrid_mention_boundary_adjudication"
+                    or task.input_candidate_ids != expected_candidates
+                    or task.context_manifest_payload.get("task_local_input_digest")
+                    != hashlib.sha256(local).hexdigest()
+                    or task.context_manifest_payload.get("task_local_input_base64")
+                    != b64encode(local).decode()
+                    or visible.encode() != context.rendered_input + b"\n\n[task]\n" + local
+                ):
+                    raise ValueError(trace_error)
+                parsed = (
                     parse_boundary_candidate_judgments(raw)
                     if raw is not None and run.status is ModelRunStatus.SUCCEEDED
-                    else None,
-                    {label: by_id[cast(str, item)] for label, item in labels.items()},
+                    else None
+                )
+                mapped, rejected, diagnostics = map_boundary_judgments(
+                    parsed,
+                    labeled,
                     deterministic_complete_candidates=tuple(
                         by_id[cast(str, item)] for item in deterministic
                     ),
                 )
+                expected_status = (
+                    ExtractionStageStatus.FAILED
+                    if parsed is None
+                    else ExtractionStageStatus.REJECTED
+                    if diagnostics
+                    else ExtractionStageStatus.COMPLETED
+                )
                 if (
-                    (mapped, rejected) != (adjudication.judgments, adjudication.rejected_lines)
+                    trace.status is not expected_status
+                    or (mapped, rejected) != (adjudication.judgments, adjudication.rejected_lines)
                     or trace.output.get("judgments")
                     != [item.model_dump(mode="json") for item in mapped]
                     or trace.output.get("rejected_lines")
