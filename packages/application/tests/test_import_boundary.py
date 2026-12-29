@@ -114,7 +114,12 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     process_transport = ast.parse(
         (packages / "adapters/src/kotekomi_adapters/ingestion_process.py").read_text()
     )
-    for diagnostic_owner in ("arm_post_terminal_diagnostic", "_report_post_terminal_diagnostic"):
+    for diagnostic_owner in (
+        "arm_post_terminal_diagnostic",
+        "_report_post_terminal_diagnostic",
+        "_owned_child_wait_state",
+        "_report_worker_wait_state",
+    ):
         assert (
             sum(
                 isinstance(node, ast.FunctionDef) and node.name == diagnostic_owner
@@ -136,6 +141,20 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         and node.func.id == "_report_post_terminal_diagnostic"
         for node in ast.walk(controller_run[0])
     ), "Follow the real worker supervisor to its diagnostic reader."
+    controller_reap = [
+        method
+        for node in process_transport.body
+        if isinstance(node, ast.ClassDef) and node.name == "IngestionProcess"
+        for method in node.body
+        if isinstance(method, ast.FunctionDef) and method.name == "_reap"
+    ]
+    assert len(controller_reap) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_owned_child_wait_state"
+        for node in ast.walk(controller_reap[0])
+    ), "Follow the existing worker reaper to its optional owned-child wait sample."
 
     calls("run_supervised_ingestion", "finalize_stopped_ingestion")
     calls("finalize_stopped_ingestion", "finalize_ingestion_execution")

@@ -262,6 +262,18 @@ def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Co
     Thread(target=Event().wait).start()
 
 
+def native_gil_worker_after_terminal(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    import ctypes
+
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    # A genuine native sleep under the GIL prevents the Python watchdog.
+    ctypes.PyDLL(None).sleep(10)
+
+
 def slow_clean_worker_after_terminal(
     request: IngestionProcessRequest, connection: Connection
 ) -> None:
@@ -703,8 +715,17 @@ def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
         (fatal_worker_before_admission, False, 139, 11),
         (fatal_worker_after_terminal, True, 139, 11),
         (stuck_worker_after_terminal, True, 143, 15),
+        pytest.param(
+            native_gil_worker_after_terminal,
+            True,
+            143,
+            15,
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="Linux owned process wait state."
+            ),
+        ),
     ],
-    ids=["before-admission", "after-terminal", "cleanup-after-terminal"],
+    ids=["before-admission", "after-terminal", "cleanup-after-terminal", "native-gil-wait"],
 )
 def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     fresh_process_root: Path,
@@ -728,7 +749,9 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
         == exit_code
     )
     assert f"signal {signal_number}" in err.getvalue()
-    assert ("after supervisor cleanup" in err.getvalue()) == (worker is stuck_worker_after_terminal)
+    assert ("after supervisor cleanup" in err.getvalue()) == (
+        worker in (stuck_worker_after_terminal, native_gil_worker_after_terminal)
+    )
     if worker is stuck_worker_after_terminal:
         assert err.getvalue().count("Post-terminal worker diagnostic:") == 1
         assert "threading._shutdown" in err.getvalue()
@@ -737,6 +760,12 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
         assert str(root) not in err.getvalue()
     else:
         assert "Post-terminal worker diagnostic:" not in err.getvalue()
+    if worker is native_gil_worker_after_terminal:
+        assert err.getvalue().count("Post-terminal worker OS wait state:") == 1
+        assert "leader:S/" in err.getvalue()
+        assert str(root) not in err.getvalue()
+    else:
+        assert "Post-terminal worker OS wait state:" not in err.getvalue()
     path = root / "kotekomi.db"
     if admitted:
         with sqlite_ledger_transaction(path, create=False) as ledger:
@@ -787,7 +816,9 @@ def test_shutdown_diagnostic_stream_failure_cannot_replace_reaped_outcome(
 
     class RejectDiagnostic(io.StringIO):
         def write(self, text: str) -> int:
-            if text.startswith("Post-terminal worker diagnostic:"):
+            if text.startswith(
+                ("Post-terminal worker diagnostic:", "Post-terminal worker OS wait state:")
+            ):
                 raise error_type("controlled diagnostic stream failure")
             return super().write(text)
 
@@ -802,6 +833,39 @@ def test_shutdown_diagnostic_stream_failure_cannot_replace_reaped_outcome(
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.CAPTURED
         assert run.safe_failure_message is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux owned process wait state.")
+def test_owned_worker_wait_state_refuses_foreign_unavailable_and_denied_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_adapters.ingestion_process import (
+        _owned_child_wait_state,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(10)"],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        genuine = _owned_child_wait_state(child.pid)
+        assert genuine is not None and "leader:" in genuine
+        assert _owned_child_wait_state(os.getpid()) is None
+        original = Path.read_text
+
+        def denied(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if path == Path("/proc") / str(child.pid) / "stat":
+                raise PermissionError("controlled proc permission")
+            return original(path, encoding=encoding, errors=errors)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", denied)
+            assert _owned_child_wait_state(child.pid) is None
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    assert _owned_child_wait_state(child.pid) is None
 
 
 def test_installed_cli_supervises_named_context_and_reuses_exact_receipts(

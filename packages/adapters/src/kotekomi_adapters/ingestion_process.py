@@ -9,6 +9,7 @@ import signal
 import sys
 from collections.abc import Callable
 from io import StringIO
+from itertools import islice
 from multiprocessing import resource_tracker
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -112,14 +113,14 @@ def arm_post_terminal_diagnostic(
         pass
 
 
-def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> None:
+def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> bool:
     """Read at most one bounded diagnostic after the owned child is reaped."""
     try:
         if not connection.poll(0):
-            return
+            return False
         event = _EVENT_ADAPTER.validate_json(connection.recv_bytes(_SHUTDOWN_FRAME_LIMIT - 4))
         if not isinstance(event, ShutdownDiagnosticEvent):
-            return
+            return False
         err.write(
             "Post-terminal worker diagnostic: "
             f"workflow_ms={event.workflow_elapsed_ms}; "
@@ -127,9 +128,75 @@ def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> Non
             f"docling_cleanup_succeeded={str(event.docling_cleanup_succeeded).lower()}; "
             f"post_terminal_ms={event.post_terminal_ms}; " + "; ".join(event.stacks) + "\n"
         )
+        return bool(event.stacks)
     except (EOFError, OSError, ValueError):
         # Optional diagnostic parsing/output cannot replace reaping or finalization.
-        return
+        return False
+
+
+def _owned_child_wait_state(pid: int) -> str | None:
+    """Best-effort Linux snapshot of the exact still-owned worker before TERM."""
+    if sys.platform != "linux" or pid <= 0:
+        return None
+    proc = Path("/proc") / str(pid)
+
+    def stat_fields(path: Path) -> list[str]:
+        return path.read_text(encoding="ascii", errors="replace").rsplit(")", 1)[1].split()
+
+    def safe_wait(path: Path, *, leader: bool) -> str:
+        try:
+            state = stat_fields(path / "stat")[0]
+            if len(state) != 1 or state not in "RSDZTtXxKWPI":
+                state = "unavailable"
+        except (OSError, IndexError):
+            state = "unavailable"
+        try:
+            channel = (path / "wchan").read_text(encoding="ascii", errors="replace").strip()
+            if channel == "0" or re.fullmatch(r"[A-Za-z0-9_.]{1,80}", channel) is None:
+                channel = "unavailable"
+        except OSError:
+            channel = "unavailable"
+        return f"{'leader' if leader else 'thread'}:{state}/{channel}"
+
+    try:
+        initial = stat_fields(proc / "stat")
+        # ppid and birth tick are stable while this child is unreaped. Never
+        # enumerate another process's tasks, even if a stale PID were supplied.
+        if int(initial[1]) != os.getpid():
+            return None
+        birth = initial[19]
+        count = int(initial[17])
+        samples = [safe_wait(proc / "task" / str(pid), leader=True)]
+        try:
+            with os.scandir(proc / "task") as entries:
+                others = islice(
+                    (
+                        entry.name
+                        for entry in entries
+                        if entry.name.isascii()
+                        and entry.name.isdecimal()
+                        and entry.name != str(pid)
+                    ),
+                    7,
+                )
+                for tid in others:
+                    samples.append(safe_wait(proc / "task" / tid, leader=False))
+        except OSError:
+            pass
+        final = stat_fields(proc / "stat")
+        if (final[1], final[19]) != (initial[1], birth):
+            return None
+        return f"threads={count}; " + "; ".join(samples)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _report_worker_wait_state(wait_state: str | None, err: TextIO) -> None:
+    if wait_state is not None:
+        try:
+            err.write("Post-terminal worker OS wait state: " + wait_state + "\n")
+        except (OSError, ValueError):
+            pass
 
 
 class ProcessOutput(StringIO):
@@ -247,17 +314,22 @@ class IngestionProcess:
             return True
         return False
 
-    def _reap(self, process: BaseProcess, *, terminal_or_eof: bool) -> WorkerExit | None:
+    def _reap(
+        self, process: BaseProcess, *, terminal_or_eof: bool, terminal_observed: bool
+    ) -> tuple[WorkerExit | None, str | None]:
         """Allow natural exit after protocol completion, then confirm owned cleanup."""
         with self.lock:
             if process.pid is None:
                 self.process = None
-                return None
+                return None, None
+            wait_state = None
             if terminal_or_eof:
                 deadline = monotonic() + _EXIT_GRACE_SECONDS
                 while process.is_alive() and not self._interrupted() and monotonic() < deadline:
                     process.join(timeout=0.05)
             if process.is_alive() and not self._interrupted():
+                if terminal_observed and process.pid is not None:
+                    wait_state = _owned_child_wait_state(process.pid)
                 self._signal(signal.SIGTERM)
                 process.join(timeout=0.25)
             if process.is_alive():
@@ -273,7 +345,7 @@ class IngestionProcess:
             )
             self.process = None
             process.close()
-            return outcome
+            return outcome, wait_state
 
     def run(
         self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
@@ -335,11 +407,14 @@ class IngestionProcess:
                 raise stopped from error
         finally:
             try:
-                worker_exit = self._reap(
-                    process, terminal_or_eof=terminal is not None or stopped is not None
+                worker_exit, wait_state = self._reap(
+                    process,
+                    terminal_or_eof=terminal is not None or stopped is not None,
+                    terminal_observed=terminal is not None,
                 )
                 if terminal is not None and worker_exit is not None and worker_exit.code != 0:
-                    _report_post_terminal_diagnostic(receive, err)
+                    if not _report_post_terminal_diagnostic(receive, err):
+                        _report_worker_wait_state(wait_state, err)
             finally:
                 receive.close()
                 send.close()
