@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 
 from kotekomi_domain import IngestionRunStatus, ProposedChange, ReviewStatus
@@ -69,6 +70,9 @@ class ReviewPatchMember(BaseModel):
     source_receipt_ids: tuple[str, ...]
     proposed_body_sha256: str
     proposed_body: dict[str, JsonValue]
+    current_body_sha256: str
+    current_body: dict[str, JsonValue]
+    current_updated_at: datetime
     held_reason: str | None = None
 
 
@@ -88,6 +92,10 @@ class ReviewPatchProof(BaseModel):
     parent_proposal_id: str
     proposed_body_sha256: str
     neighborhood: ReviewRootNeighborhood
+    status: Literal["ready", "held", "history"]
+    dependency_proposal_ids: tuple[str, ...]
+    accepted_context_record_ids: tuple[str, ...]
+    blocked_reasons: tuple[str, ...]
 
 
 class ReviewPatch(BaseModel):
@@ -138,6 +146,33 @@ class ReviewPatchBoard(BaseModel):
             raise ValueError("Review board roots do not partition their exact proposals.")
         if any(not set(patch.dependency_proposal_ids) <= ids for patch in self.patches):
             raise ValueError("Review board has a foreign dependency.")
+        for patch in self.patches:
+            proof_ids = {proof.proposal_id for proof in patch.proofs}
+            if len(proof_ids) != len(patch.proofs) or (
+                patch.proofs and proof_ids != set(patch.root_proposal_ids)
+            ):
+                raise ValueError("Review board proof variants differ from exact roots.")
+            if any(
+                not set(proof.dependency_proposal_ids) <= ids
+                or not set(proof.accepted_context_record_ids)
+                <= set(patch.accepted_context_record_ids)
+                for proof in patch.proofs
+            ):
+                raise ValueError("Review board proof has a foreign dependency or context.")
+            if patch.proofs:
+                expected = (
+                    "ready"
+                    if any(proof.status == "ready" for proof in patch.proofs)
+                    else (
+                        "held"
+                        if any(proof.status == "held" for proof in patch.proofs)
+                        else "history"
+                    )
+                )
+                if patch.status != expected:
+                    raise ValueError(
+                        "Review board patch status differs from proof variant readiness."
+                    )
         return self
 
 
@@ -408,45 +443,51 @@ def _project_board(
         root_groups.setdefault(_stable_root_id(change, proof), []).append((change, proof))
 
     patches: list[ReviewPatch] = []
+    changed_ids = {
+        change.id for change in changes if actual[change.id].proposed_json != change.proposed_json
+    }
     for root_id, group in root_groups.items():
         root_ids = {change.id for change, _ in group}
         dependency_ids: set[str] = set()
         context_ids: set[str] = set()
         blocked: set[str] = set()
-        states = {actual[proposal_id].review_status for proposal_id in root_ids}
-        if not any(state == ReviewStatus.PENDING for state in states):
-            status: Literal["ready", "held", "history"] = "history"
-        else:
-            status = "ready"
-        pending_roots = [
-            change for change, _ in group if actual[change.id].review_status == ReviewStatus.PENDING
-        ]
+        variants: list[ReviewPatchProof] = []
+        active_statuses: list[Literal["ready", "held"]] = []
         for change, proof in group:
+            variant_dependencies: set[str] = set()
+            variant_context: set[str] = set()
+            variant_blocked: set[str] = set()
+            pending = actual[change.id].review_status == ReviewStatus.PENDING
             if proof is None:
-                blocked.add("no_committed_qualified_source_root")
+                variant_blocked.add("no_committed_qualified_source_root")
             elif proof.held_reason:
-                blocked.add(proof.held_reason)
-            if actual[change.id].review_status != ReviewStatus.PENDING:
-                continue
-            # Exact linked Event/subject comes from the committed source root;
-            # do not infer it by co-occurrence or a shared actor.
+                variant_blocked.add(proof.held_reason)
+            # Follow only this variant's exact retained dependencies. A later
+            # mutation is not requalified by the original archived proof.
             queue = [change.id]
             if proof is not None:
-                queue.extend(parent_to_final[p] for p in proof.parent_dependency_ids)
+                for parent_id in proof.parent_dependency_ids:
+                    final_id = parent_to_final.get(parent_id)
+                    if final_id is None:
+                        variant_blocked.add(f"missing_committed_dependency:{parent_id}")
+                    else:
+                        queue.append(final_id)
             seen: set[str] = set()
             while queue:
                 proposal_id = queue.pop()
                 if proposal_id in seen:
                     continue
                 seen.add(proposal_id)
-                if proposal_id not in root_ids:
+                if proposal_id in changed_ids:
+                    variant_blocked.add(f"current_proposal_body_changed:{proposal_id}")
+                if proposal_id != change.id:
                     record_id = records[proposal_id].id
                     if record_id in base_ids:
-                        context_ids.add(record_id)
+                        variant_context.add(record_id)
                         continue
-                    dependency_ids.add(proposal_id)
+                    variant_dependencies.add(proposal_id)
                     if actual[proposal_id].review_status != ReviewStatus.PENDING:
-                        blocked.add(
+                        variant_blocked.add(
                             f"dependency_{actual[proposal_id].review_status.value}:{proposal_id}"
                         )
                 for kind, record_id in review_record_references(records[proposal_id]):
@@ -454,18 +495,41 @@ def _project_board(
                         # Exact evidence/source parents are already verified by HP9.
                         continue
                     if record_id in base_ids:
-                        context_ids.add(record_id)
+                        variant_context.add(record_id)
                         continue
                     choices = by_record.get(record_id, [])
                     if len(choices) != 1:
-                        blocked.add(
+                        variant_blocked.add(
                             f"{'ambiguous' if choices else 'missing'}_dependency:{kind}:{record_id}"
                         )
                     else:
                         queue.append(choices[0])
-        if pending_roots and blocked:
-            status = "held"
-        dependency_members.update(dependency_ids)
+            variant_status: Literal["ready", "held", "history"] = "history"
+            if pending:
+                variant_status = "held" if variant_blocked else "ready"
+                active_statuses.append(variant_status)
+                blocked.update(variant_blocked)
+                dependency_members.update(variant_dependencies)
+            dependency_ids.update(variant_dependencies)
+            context_ids.update(variant_context)
+            if proof is not None:
+                variants.append(
+                    ReviewPatchProof(
+                        proposal_id=change.id,
+                        parent_proposal_id=next(
+                            parent for parent in parent_ids[change.id] if parent in proofs
+                        ),
+                        proposed_body_sha256=_sha(change.proposed_json),
+                        neighborhood=proof.neighborhood,
+                        status=variant_status,
+                        dependency_proposal_ids=tuple(sorted(variant_dependencies)),
+                        accepted_context_record_ids=tuple(sorted(variant_context)),
+                        blocked_reasons=tuple(sorted(variant_blocked)),
+                    )
+                )
+        status: Literal["ready", "held", "history"] = (
+            "ready" if "ready" in active_statuses else "held" if active_statuses else "history"
+        )
         proof = group[0][1]
         patches.append(
             ReviewPatch(
@@ -476,26 +540,15 @@ def _project_board(
                 dependency_proposal_ids=tuple(sorted(dependency_ids - root_ids)),
                 accepted_context_record_ids=tuple(sorted(context_ids)),
                 source_contexts=proof.contexts if proof else (),
-                proofs=tuple(
-                    ReviewPatchProof(
-                        proposal_id=change.id,
-                        parent_proposal_id=next(
-                            parent for parent in parent_ids[change.id] if parent in proofs
-                        ),
-                        proposed_body_sha256=_sha(change.proposed_json),
-                        neighborhood=member_proof.neighborhood,
-                    )
-                    for change, member_proof in group
-                    if member_proof is not None
-                ),
-                blocked_reasons=tuple(sorted(blocked)),
+                proofs=tuple(variants),
+                blocked_reasons=tuple(sorted(blocked)) if status == "held" else (),
             )
         )
     all_root_ids = {pid for patch in patches for pid in patch.root_proposal_ids}
     members: list[ReviewPatchMember] = []
     for change in changes:
         review_status = actual[change.id].review_status
-        reason = None
+        reason = "current_proposal_body_changed" if change.id in changed_ids else None
         if review_status != ReviewStatus.PENDING:
             disposition: Literal["root", "dependency", "held", "history", "context"] = "history"
         elif change.id in all_root_ids:
@@ -505,7 +558,8 @@ def _project_board(
         elif change.id in dependency_members:
             disposition = "dependency"
         else:
-            disposition, reason = "held", "candidate_without_qualified_source_root"
+            disposition = "held"
+            reason = reason or "candidate_without_qualified_source_root"
         members.append(
             ReviewPatchMember(
                 proposal_id=change.id,
@@ -525,6 +579,9 @@ def _project_board(
                 ),
                 proposed_body_sha256=_sha(change.proposed_json),
                 proposed_body=change.proposed_json,
+                current_body_sha256=_sha(actual[change.id].proposed_json),
+                current_body=actual[change.id].proposed_json,
+                current_updated_at=actual[change.id].updated_at,
                 held_reason=reason,
             )
         )

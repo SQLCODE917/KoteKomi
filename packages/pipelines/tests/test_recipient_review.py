@@ -149,6 +149,25 @@ def test_review_recipient(
         (before,) = (
             x for x in ledger.list_proposed_changes() if x.proposed_json["record_type"] == "Event"
         )
+    from kotekomi_application.graph_patch_review import ReviewPatchBoard
+
+    def read_board() -> ReviewPatchBoard:
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(j.config),
+                    "review",
+                    "board",
+                    "--run",
+                    j.run_id,
+                ]
+            )
+            == 0
+        )
+        return ReviewPatchBoard.model_validate_json(capsys.readouterr().out)
+
+    original_board = read_board()
     receipt = command("decide", *args, *other)
     assert event_review_readiness(j.packet()).status == "reviewed"
     assert command("decide", *args, *other) == receipt
@@ -166,6 +185,15 @@ def test_review_recipient(
     output = command("recompose")
     assert command("recompose") == output
     assert output["object"] == "a letter" and output["recipient_text"] == "Atlas"
+    changed_board = read_board()
+    original_member = next(m for m in original_board.members if m.proposal_id == before.id)
+    changed_member = next(m for m in changed_board.members if m.proposal_id == before.id)
+    assert changed_board != original_board
+    assert original_member.proposed_body == changed_member.proposed_body == before.proposed_json
+    assert changed_member.current_body_sha256 != original_member.current_body_sha256
+    assert changed_member.current_body != changed_member.proposed_body
+    assert changed_member.current_updated_at != original_member.current_updated_at
+    assert changed_member.held_reason == "current_proposal_body_changed"
     replay_args = ["--state-root", str(j.state), "--ingestion-run", j.run_id, "--plain"]
     assert replay_main(replay_args) == 0
     replay = capsys.readouterr()

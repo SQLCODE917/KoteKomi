@@ -656,6 +656,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         assert target is not None
         assert (target.node_ids, target.exact_text) == ((quote.id,), paragraphs[1])
         from kotekomi_application.committed_graph_delta import (
+            CommittedGraphDelta,
             open_committed_graph_fold,
             read_committed_graph_prefix,
         )
@@ -679,6 +680,209 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             (report_patch,) = report_patches
             assert len(report_patch.root_proposal_ids) == 1
             assert len(report_patch.dependency_proposal_ids) >= 2
+            from kotekomi_application.graph_patch_review import (
+                _project_board,  # pyright: ignore[reportPrivateUsage]
+            )
+            from kotekomi_application.hybrid_proposed_changes import PlannedProposedChange
+
+            current = {
+                member.proposal_id: ledger.get_proposed_change(member.proposal_id)
+                for member in board.members
+            }
+            actual = {key: value for key, value in current.items() if value is not None}
+            planned = tuple(
+                PlannedProposedChange(
+                    id=value.id,
+                    proposed_json=value.proposed_json,
+                    source_id=str(value.source_id),
+                    document_id=str(value.document_id),
+                    provenance_activity_id=str(value.provenance_activity_id),
+                )
+                for value in actual.values()
+            )
+            event_member = next(
+                m
+                for m in board.members
+                if m.proposal_id in report_patch.dependency_proposal_ids
+                and m.record_type == "Event"
+            )
+            event_change = actual[event_member.proposal_id]
+            body = json.loads(json.dumps(event_change.proposed_json))
+            body["record"]["participant_actor_ids"] = [
+                m.record_id
+                for m in board.members
+                if m.proposal_id in report_patch.dependency_proposal_ids
+                and m.record_type == "Actor"
+            ]
+            updated = event_change.model_copy(
+                update={
+                    "original_proposed_json": event_change.proposed_json,
+                    "proposed_json": body,
+                }
+            )
+            _, changed = _project_board(
+                planned, {**actual, event_member.proposal_id: updated}, prefix
+            )
+            held = next(p for p in changed if p.id == report_patch.id)
+            assert held.status == "held"
+            assert (
+                f"current_proposal_body_changed:{event_member.proposal_id}" in held.blocked_reasons
+            )
+            assert held.proofs[0].neighborhood == report_patch.proofs[0].neighborhood
+            root_id = report_patch.root_proposal_ids[0]
+            root_change = actual[root_id]
+            _, changed_root = _project_board(
+                planned,
+                {
+                    **actual,
+                    root_id: root_change.model_copy(
+                        update={
+                            "original_proposed_json": root_change.proposed_json,
+                            "proposed_json": {
+                                **root_change.proposed_json,
+                                "stable_label": "changed",
+                            },
+                        }
+                    ),
+                },
+                prefix,
+            )
+            held_root = next(p for p in changed_root if p.id == report_patch.id)
+            assert held_root.status == "held"
+            assert f"current_proposal_body_changed:{root_id}" in held_root.proofs[0].blocked_reasons
+            # Synthetic projection-only alternate proof: the same exact root
+            # retains independent prerequisites. This is not a new HP9 capture.
+            if case == "native":
+                from kotekomi_application.document_entity_reconciliation import (
+                    document_proposed_change_id,
+                )
+
+                root_change = next(c for c in planned if c.id == report_patch.root_proposal_ids[0])
+                event_plan = next(c for c in planned if c.id == event_member.proposal_id)
+                alternate_root_parent = "pcg_" + "d" * 24
+                alternate_event_parent = "pcg_" + "e" * 24
+                alternate_event_id = "evt_" + "f" * 24
+
+                def alternate(
+                    change: PlannedProposedChange, parent: str, event: bool = False
+                ) -> PlannedProposedChange:
+                    body = json.loads(json.dumps(change.proposed_json))
+                    body["identity_reconciliation"]["parent_proposed_change_id"] = parent
+                    if event:
+                        body["record"]["id"] = alternate_event_id
+                        body["stable_label"] = alternate_event_id
+                    return change.model_copy(
+                        update={
+                            "id": document_proposed_change_id(change.provenance_activity_id, body),
+                            "proposed_json": body,
+                        }
+                    )
+
+                alt_root = alternate(root_change, alternate_root_parent)
+                alt_event = alternate(event_plan, alternate_event_parent, event=True)
+                origin = quote_neighborhoods[0]
+                root_parent = origin.assertion_proposal_id
+                event_parent = origin.event_proposal_id
+                new_deltas: list[CommittedGraphDelta] = []
+                for delta in prefix.deltas:
+                    extras = [
+                        ref.model_copy(update={"proposal_id": alternate_root_parent})
+                        for ref in delta.planned_records
+                        if ref.proposal_id == root_parent
+                    ] + [
+                        ref.model_copy(
+                            update={
+                                "proposal_id": alternate_event_parent,
+                                "record_id": alternate_event_id,
+                            }
+                        )
+                        for ref in delta.planned_records
+                        if ref.proposal_id == event_parent
+                    ]
+                    new_deltas.append(
+                        delta.model_copy(
+                            update={"planned_records": (*delta.planned_records, *extras)}
+                        )
+                    )
+                alternate_prefix = prefix.model_copy(
+                    update={
+                        "deltas": tuple(new_deltas),
+                        "qualified_authored_quote_neighborhoods": (
+                            origin,
+                            origin.model_copy(
+                                update={
+                                    "assertion_proposal_id": alternate_root_parent,
+                                    "event_proposal_id": alternate_event_parent,
+                                    "event_id": alternate_event_id,
+                                }
+                            ),
+                        ),
+                    }
+                )
+                alternative_actual = {
+                    **actual,
+                    alt_root.id: actual[root_change.id].model_copy(
+                        update={
+                            "id": alt_root.id,
+                            "proposed_json": alt_root.proposed_json,
+                        }
+                    ),
+                    alt_event.id: event_change.model_copy(
+                        update={
+                            "id": alt_event.id,
+                            "proposed_json": alt_event.proposed_json,
+                            "review_status": ReviewStatus.REJECTED,
+                        }
+                    ),
+                }
+                _, alternatives = _project_board(
+                    (*planned, alt_root, alt_event), alternative_actual, alternate_prefix
+                )
+                grouped = next(p for p in alternatives if p.id == report_patch.id)
+                assert grouped.status == "ready" and not grouped.blocked_reasons
+                by_id = {proof.proposal_id: proof for proof in grouped.proofs}
+                assert by_id[root_change.id].status == "ready"
+                assert (
+                    by_id[root_change.id].dependency_proposal_ids
+                    == report_patch.dependency_proposal_ids
+                )
+                assert by_id[alt_root.id].status == "held"
+                assert alt_event.id in by_id[alt_root.id].dependency_proposal_ids
+                assert f"dependency_rejected:{alt_event.id}" in by_id[alt_root.id].blocked_reasons
+                alternative_actual[alt_event.id] = alternative_actual[alt_event.id].model_copy(
+                    update={
+                        "review_status": ReviewStatus.PENDING,
+                        "proposed_json": {
+                            **alt_event.proposed_json,
+                            "stable_label": "changed",
+                        },
+                    }
+                )
+                _, alternatives = _project_board(
+                    (*planned, alt_root, alt_event), alternative_actual, alternate_prefix
+                )
+                grouped = next(p for p in alternatives if p.id == report_patch.id)
+                assert grouped.status == "ready"
+                assert (
+                    f"current_proposal_body_changed:{alt_event.id}"
+                    in next(
+                        p for p in grouped.proofs if p.proposal_id == alt_root.id
+                    ).blocked_reasons
+                )
+                alternative_actual[alt_root.id] = alternative_actual[alt_root.id].model_copy(
+                    update={
+                        "review_status": ReviewStatus.REJECTED,
+                    }
+                )
+                _, alternatives = _project_board(
+                    (*planned, alt_root, alt_event), alternative_actual, alternate_prefix
+                )
+                grouped = next(p for p in alternatives if p.id == report_patch.id)
+                assert grouped.status == "ready"
+                assert (
+                    next(p for p in grouped.proofs if p.proposal_id == alt_root.id).status
+                    == "history"
+                )
             assert {context.exact_text for context in report_patch.source_contexts} == {
                 preceding,
                 quote_text,
