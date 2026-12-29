@@ -2208,6 +2208,100 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
     }
 
 
+@pytest.mark.parametrize("known_invariant", [True, False])
+def test_user_ingest_reports_safe_stage_validation_failure_after_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_invariant: bool
+) -> None:
+    from typing import Any
+
+    from kotekomi_application.hybrid_standing_facts import (
+        HybridStandingFactResult,
+        StandingFactDecision,
+        StandingFactEventAlternative,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion, ingestion_workflow
+
+    from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
+
+    paragraphs = ("The library opens today.", "The report is available at the archive.")
+    monkeypatch.setattr(
+        ingestion_workflow,
+        "DoclingPdfParser",
+        lambda _: QuotationPdfParser("\n\n".join(paragraphs), paragraphs),
+    )
+    config_path = write_fixture_ingestion_config(tmp_path)
+    stderr = StringIO()
+    stage_events: list[HybridParagraphStageProgress] = []
+    rolled_back_runs: list[str] = []
+    failed_ordinal: int | None = None
+    original = hybrid_document_ingestion.run_hybrid_standing_fact_plan
+    private_input = "private fixture model output must not leak"
+
+    def fail_after_response(*args: Any, **kwargs: Any) -> HybridStandingFactResult:
+        nonlocal failed_ordinal
+        result = original(*args, **kwargs)
+        ordinal = stage_events[-1].ordinal
+        if ordinal == 0 or not result.plan.model_run_ids:
+            return result
+        failed_ordinal = ordinal
+        rolled_back_runs.extend(result.plan.model_run_ids)
+        if known_invariant:
+            StandingFactDecision(
+                id="sfdc_" + "a" * 24,
+                draft_id="sfd_" + "b" * 24,
+                disposition=StandingFactDisposition.HELD,
+                reason_codes=(StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED,),
+                event_alternatives=(
+                    StandingFactEventAlternative(
+                        trigger_id="etd_" + "c" * 24,
+                        event_id="evt_" + "d" * 24,
+                        expression_evidence_target_id="etg_" + "e" * 24,
+                    ),
+                ),
+            )
+        else:
+            StandingFactDecision.model_validate({"id": private_input})
+        pytest.fail("expected typed failure before HP10 commits")
+
+    monkeypatch.setattr(
+        hybrid_document_ingestion, "run_hybrid_standing_fact_plan", fail_after_response
+    )
+    assert (
+        ingest_user_file(
+            config_path=config_path,
+            source_file_path=PDF_FIXTURE_PATH,
+            source_url=PDF_SOURCE_URL,
+            stdout=StringIO(),
+            stderr=stderr,
+            stage_progress=stage_events.append,
+        )
+        == 1
+    )
+    assert failed_ordinal is not None and failed_ordinal > 0
+    assert rolled_back_runs
+    invariant = (
+        "standing_fact_event_alternative_hold_required" if known_invariant else "validation_error"
+    )
+    expected = (
+        f"Automatic extraction could not complete at hp10_standing_facts "
+        f"(paragraph {failed_ordinal + 1}): {invariant}; stage transaction did not commit."
+    )
+    assert stderr.getvalue() == expected + "\n"
+    assert private_input not in stderr.getvalue()
+    archive = LocalArchiveStore(tmp_path / "state" / "archive")
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.ERROR
+        assert run.safe_failure_message == expected
+        assert run.ingestion_change_set_id is None
+        assert [x.ordinal for x in ledger.list_ingestion_paragraph_checkpoints(run.id)] == list(
+            range(failed_ordinal)
+        )
+        assert all(ledger.get_model_run(run_id) is None for run_id in rolled_back_runs)
+        assert all(archive.read_model_run_output(run_id) for run_id in rolled_back_runs)
+        assert not ledger.list_assertions()
+
+
 def test_user_ingest_finishes_a_paragraph_only_after_receipt_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

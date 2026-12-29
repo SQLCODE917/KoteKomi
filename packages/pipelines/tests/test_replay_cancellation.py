@@ -628,30 +628,35 @@ def test_fatal_worker_signal_preserves_committed_prefix_and_exact_exit(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+@pytest.mark.parametrize("source_missing", [False, True])
 def test_ordinary_worker_closes_owned_docling_before_terminal(
-    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, source_missing: bool
 ) -> None:
     root = fresh_process_root
+    source_path = root / ("missing.md" if source_missing else "source.md")
     monkeypatch.setattr(
         ingestion_workflow, "run_ingestion_worker", worker_with_slow_docling_cleanup
     )
     err = io.StringIO()
-    assert (
-        ingestion_workflow.run_supervised_ingestion(
-            config_path=root / "kotekomi.toml",
-            source_file_path=root / "source.md",
-            source_url="https://example.test/source",
-            stdout=io.StringIO(),
-            stderr=err,
-        )
-        == 0
-    ), err.getvalue()
+    assert ingestion_workflow.run_supervised_ingestion(
+        config_path=root / "kotekomi.toml",
+        source_file_path=source_path,
+        source_url="https://example.test/source",
+        stdout=io.StringIO(),
+        stderr=err,
+    ) == int(source_missing), err.getvalue()
     assert (root / "docling-cleanup-finished").read_text() == "closed"
-    assert err.getvalue() == ""
+    assert "signal" not in err.getvalue()
     with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
         (run,) = ledger.list_ingestion_runs()
-        assert run.status is IngestionRunStatus.CAPTURED
-        assert run.safe_failure_message is None
+        assert run.status is (
+            IngestionRunStatus.ERROR if source_missing else IngestionRunStatus.CAPTURED
+        )
+        if source_missing:
+            assert run.failure_code is IngestionFailureCode.FILE_NOT_FOUND
+            assert run.safe_failure_message == "The requested deposited file was not found."
+        else:
+            assert run.safe_failure_message is None
 
 
 def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(

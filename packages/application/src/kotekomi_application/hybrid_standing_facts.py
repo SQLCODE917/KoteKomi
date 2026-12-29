@@ -35,6 +35,7 @@ from kotekomi_domain import (
 )
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from kotekomi_application.context_planning import (
     HYBRID_MENTION_EVIDENCE_SELECTION_V1,
@@ -495,6 +496,9 @@ class StandingFactEventAlternative(BaseModel):
     expression_evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
 
 
+STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED = "standing_fact_event_alternative_hold_required"
+
+
 class StandingFactDecision(BaseModel):
     """One deterministic admission decision for one StandingFactDraft."""
 
@@ -533,7 +537,10 @@ class StandingFactDecision(BaseModel):
             or self.qualification_id is not None
             or self.proposition_decision_id is not None
         ):
-            raise ValueError("Standing Fact Event alternatives require a deterministic Event hold.")
+            raise PydanticCustomError(
+                STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED,
+                "Standing Fact Event alternatives require a deterministic Event hold.",
+            )
         expected = _decision_id(
             self.draft_id,
             self.disposition,

@@ -76,6 +76,7 @@ from kotekomi_pipelines.config import (
 )
 from kotekomi_pipelines.hybrid_document_ingestion import (
     HybridDocumentIngestionInput,
+    HybridStageExecutionError,
     build_linguistic_analyzer,
     run_hybrid_document_ingestion,
 )
@@ -569,7 +570,11 @@ def run_user_ingestion(
         sqlite3.Error,
         ValueError,
     ) as error:
-        diagnostic = error.safe_failure_message if isinstance(error, ModelRuntimeError) else None
+        diagnostic = (
+            error.safe_failure_message
+            if isinstance(error, (ModelRuntimeError, HybridStageExecutionError))
+            else None
+        )
         if isinstance(error, PredicateArgumentUnavailable):
             diagnostic = "Configured predicate-argument specialist could not complete."
         return _record_user_ingestion_error(

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,7 +53,7 @@ from kotekomi_adapters.refined_entity_linking import (
     RefinedEntityLinkingAdapter,
     RefinedEntityLinkingConfig,
 )
-from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
+from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository, sqlite_ledger_transaction
 from kotekomi_application.committed_graph_delta import (
     bind_committed_graph_delta,
     open_committed_graph_fold,
@@ -181,6 +182,7 @@ from kotekomi_application.hybrid_standing_facts import (
     HYBRID_STANDING_FACT_POLICY_ID,
     HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID,
     HYBRID_STANDING_FACT_SCHEMA_ID,
+    STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED,
     STANDING_FACT_PROPOSAL_CONTEXT_VERSION,
     HybridStandingFactCommand,
     HybridStandingFactResult,
@@ -252,6 +254,7 @@ from kotekomi_domain import (
     hybrid_event_semantics_profile_sha256,
 )
 from kotekomi_domain.models import PDF_TAGGED_BLOCKQUOTE_EDGE, JsonValue
+from pydantic import ValidationError
 
 from kotekomi_pipelines.config import PipelineConfig
 from kotekomi_pipelines.model_runtime import (
@@ -938,6 +941,42 @@ def _emit_stage_progress(
     )
 
 
+class HybridStageExecutionError(ValueError):
+    """A known stage transaction failed without disclosing validation input."""
+
+    def __init__(self, stage: HybridStageId, ordinal: int, invariant: str) -> None:
+        self.safe_failure_message = (
+            f"Automatic extraction could not complete at {stage.value} "
+            f"(paragraph {ordinal + 1}): {invariant}; stage transaction did not commit."
+        )
+        super().__init__(self.safe_failure_message)
+
+
+@contextmanager
+def _hybrid_stage_transaction(
+    ledger_path: Path, stage: HybridStageId, ordinal: int
+) -> Iterator[SQLiteLedgerRepository]:
+    try:
+        with sqlite_ledger_transaction(ledger_path) as ledger:
+            yield ledger
+    except ValidationError as error:
+        # The transaction has already unwound. Do not serialize error input,
+        # context, location, or messages (which may contain source/model text).
+        known = STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED
+        invariant = (
+            known
+            if stage is HybridStageId.HP10_STANDING_FACTS
+            and any(
+                item["type"] == known
+                for item in error.errors(
+                    include_url=False, include_context=False, include_input=False
+                )
+            )
+            else "validation_error"
+        )
+        raise HybridStageExecutionError(stage, ordinal, invariant) from error
+
+
 def _prepare_paragraph_mentions(
     *,
     config: PipelineConfig,
@@ -951,7 +990,9 @@ def _prepare_paragraph_mentions(
     generation: tuple[ExecutionSetting, ...],
 ) -> HybridMentionPreviewResult:
     manifest = plan.manifest
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP1_MENTIONS, work.ordinal
+    ) as ledger:
         return run_hybrid_mention_preview(
             command=HybridMentionPreviewCommand(
                 representation_id=manifest.representation_id,
@@ -1046,7 +1087,9 @@ def _run_paragraph(
             stages=tuple(stages),
         )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP2_REFERENCES, work_ordinal
+    ) as ledger:
         hp2 = run_hybrid_reference_preview(
             command=HybridReferencePreviewCommand(hp1_preview.id, profile, generation),
             ledger=ledger,
@@ -1071,7 +1114,9 @@ def _run_paragraph(
         stage_output=hp2.preview,
     )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP3_GROUNDING, work_ordinal
+    ) as ledger:
         hp3 = run_hybrid_entity_grounding_preview(
             command=HybridEntityGroundingCommand(hp2.preview.id),
             ledger=ledger,
@@ -1089,7 +1134,9 @@ def _run_paragraph(
         stage_output=hp3.preview,
     )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP4_EVENT_TRIGGERS, work_ordinal
+    ) as ledger:
         hp4 = run_hybrid_event_trigger_preview(
             command=HybridEventTriggerCommand(
                 hp3.preview.id,
@@ -1142,6 +1189,7 @@ def _run_paragraph(
     hp10 = run_hybrid_paragraph_composition(
         config=config,
         parent_preview_id=hp4.preview.id,
+        work_ordinal=work_ordinal,
         archive=archive,
         resources=resources,
         model_run_id_factory=model_run_id_factory,
@@ -1171,6 +1219,7 @@ def run_hybrid_paragraph_composition(
     *,
     config: PipelineConfig,
     parent_preview_id: str,
+    work_ordinal: int,
     archive: LocalArchiveStore,
     resources: _RuntimeResources,
     model_run_id_factory: ModelRunIdFactory,
@@ -1193,7 +1242,9 @@ def run_hybrid_paragraph_composition(
         if stage_completed is not None:
             stage_completed(stage, output)
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP6_EVENT_SEMANTICS, work_ordinal
+    ) as ledger:
         hp6 = run_hybrid_event_semantics_preview(
             command=HybridEventSemanticsCommand(
                 parent_preview_id,
@@ -1221,7 +1272,9 @@ def run_hybrid_paragraph_composition(
     publish_hybrid_event_semantics_preview(hp6, archive)
     emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP7_PROPOSAL_PLAN, work_ordinal
+    ) as ledger:
         hp7 = build_hybrid_proposal_plan(
             hp6.preview.id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
         )
@@ -1237,7 +1290,9 @@ def run_hybrid_paragraph_composition(
         ),
         hp7,
     )
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP10_STANDING_FACTS, work_ordinal
+    ) as ledger:
         hp10 = run_hybrid_standing_fact_plan(
             command=HybridStandingFactCommand(
                 hp7.id,
