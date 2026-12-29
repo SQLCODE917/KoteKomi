@@ -20,9 +20,14 @@ from kotekomi_domain import (
     DocumentRepresentationBundle,
     RepresentationAnalyzability,
     TextView,
+    TextViewKind,
     canonical_representation_digest,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import (
+    PDF_TAGGED_BLOCKQUOTE_EDGE,
+    JsonValue,
+    validate_authored_blockquote_edge,
+)
 
 from kotekomi_application.token_measurement import (
     TokenMeasurementPurpose,
@@ -31,6 +36,7 @@ from kotekomi_application.token_measurement import (
 
 HASH_ID_LENGTH = 24
 PDF_TAGGED_ROW_HEADER_EDGE = "pdf_tagged_row_header"
+AUTHORED_QUOTE_PREDECESSOR = "authored_quote_predecessor_v1"
 PARAGRAPH_FOCUS_SPLIT_V1 = "paragraph_focus_split_v1"
 FOCUS_NODE_EVIDENCE_SELECTION_V1 = "focus_node_evidence_v1"
 DIRECT_PROSE_EVIDENCE_SELECTION_V1 = "direct_prose_evidence_v1"
@@ -48,6 +54,7 @@ class ContextCandidateRole(StrEnum):
     FURNITURE = "furniture"
     TABLE_HEADER = "table_header"
     TABLE_CONTEXT = "table_context"
+    QUOTE_PREDECESSOR = "quote_predecessor"
 
 
 class ContextManifestStatus(StrEnum):
@@ -602,17 +609,61 @@ def build_context_manifest(
     )
     input_token_count = _measure_context(tokenizer, rendered_input, "planning_fit")
     if input_token_count <= token_budget:
-        excluded = tuple(
-            ExcludedContextCandidate(candidate, "furniture_excluded")
+        selected = required
+        quote_candidates = tuple(
+            candidate
             for candidate in candidates
-            if not candidate.required
+            if candidate.role is ContextCandidateRole.QUOTE_PREDECESSOR
+        )
+        quote_exclusion = "quote_predecessor_not_in_scope"
+        if (
+            quote_candidates
+            and manifest_input.evidence_selection_policy_id == HYBRID_MENTION_EVIDENCE_SELECTION_V1
+            and len(unit.focus_node_ids) == 1
+        ):
+            # Preceding source is optional: never lose the original focused
+            # quote to an oversized contextual block.
+            offered = tuple(
+                candidate
+                for candidate in candidates
+                if candidate.required or candidate.role is ContextCandidateRole.QUOTE_PREDECESSOR
+            )
+            offered_input, offered_segments = _render_context(
+                offered,
+                evidence_candidates,
+                bundle,
+                prompt_bytes=manifest_input.prompt_bytes,
+                schema_bytes=manifest_input.schema_bytes,
+                evidence_selection_policy_id=manifest_input.evidence_selection_policy_id,
+                source_segment_policy_id=manifest_input.source_segment_policy_id,
+                source_segment_label=manifest_input.analysis_unit.source_segment_label,
+            )
+            offered_count = _measure_context(tokenizer, offered_input, "planning_fit")
+            if offered_count <= token_budget:
+                selected, rendered_input, segments, input_token_count = (
+                    offered,
+                    offered_input,
+                    offered_segments,
+                    offered_count,
+                )
+            else:
+                quote_exclusion = "quote_predecessor_exceeds_budget"
+        excluded = tuple(
+            ExcludedContextCandidate(
+                candidate,
+                quote_exclusion
+                if candidate.role is ContextCandidateRole.QUOTE_PREDECESSOR
+                else "furniture_excluded",
+            )
+            for candidate in candidates
+            if candidate not in selected
         )
         return _persist_outcome(
             ContextPlanningOutcome(
                 _manifest(
                     manifest_input,
                     tokenizer,
-                    selected=required,
+                    selected=selected,
                     excluded=excluded,
                     rendered_input=rendered_input,
                     input_token_count=input_token_count,
@@ -751,12 +802,34 @@ def _context_candidates(
                 ),
             )
     tagged_headers = _tagged_headers(bundle, unit.focus_node_ids)
+    quote_predecessors = _quote_only_predecessors(bundle, unit.focus_node_ids)
     for dependency_id in unit.dependency_node_ids:
         dependency = nodes.get(dependency_id)
         if dependency is None:
             raise ValueError(f"AnalysisUnit references missing dependency node: {dependency_id}")
+        # A predecessor that is already focused must not be relabeled or
+        # render twice in a multi-node retrieval unit.
+        if dependency_id in unit.focus_node_ids and any(
+            match is not None and match[0].id == dependency_id
+            for focus in unit.focus_node_ids
+            if (match := _authored_quote_predecessor(nodes[focus], bundle)) is not None
+        ):
+            continue
         focus_id = unit.focus_node_ids[0]
         tagged_edge = tagged_headers.get(dependency_id)
+        quote_path = quote_predecessors.get(dependency_id)
+        if quote_path is not None:
+            candidates[dependency.id] = _candidate(
+                dependency,
+                ContextCandidateRole.QUOTE_PREDECESSOR,
+                AUTHORED_QUOTE_PREDECESSOR,
+                False,
+                5,
+                quote_path,
+                tokenizer,
+                bundle,
+            )
+            continue
         if tagged_edge is not None:
             if dependency_id in unit.focus_node_ids:
                 continue
@@ -945,7 +1018,11 @@ def _render_node(
     else:
         raise ValueError(f"Unsupported source segment policy: {source_segment_policy_id}")
     role_label = (
-        "[tagged_pdf_row_header]\n" if context_reason_code == PDF_TAGGED_ROW_HEADER_EDGE else ""
+        "[tagged_pdf_row_header]\n"
+        if context_reason_code == PDF_TAGGED_ROW_HEADER_EDGE
+        else "[authored_quote_preceding_source_context]\n"
+        if context_reason_code == AUTHORED_QUOTE_PREDECESSOR
+        else ""
     )
     return f"{role_label}{evidence_label}{node_label}\n{rendered_text}".encode()
 
@@ -1011,7 +1088,94 @@ def _tagged_headers(
     }
 
 
+def _authored_quote_predecessor(
+    focus: DocumentNode, bundle: DocumentRepresentationBundle
+) -> tuple[DocumentNode, tuple[str, ...]] | None:
+    """An exact preceding source block, never a quotation speaker or claim."""
+    quotes = tuple(
+        edge
+        for edge in bundle.edges
+        if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE and edge.to_node_id == focus.id
+    )
+    if len(quotes) != 1:
+        return None
+    (quote,) = quotes
+    validate_authored_blockquote_edge(quote, focus)
+    incoming = tuple(
+        edge
+        for edge in bundle.edges
+        if edge.edge_type == "reading_order" and edge.to_node_id == focus.id
+    )
+    if len(incoming) != 1:
+        return None
+    (reading,) = incoming
+    if (
+        reading.provenance_kind is not DocumentEdgeProvenanceKind.DETERMINISTIC
+        or reading.representation_id != focus.representation_id
+    ):
+        return None
+    logical_nodes = tuple(
+        sorted(
+            (node for node in bundle.nodes if node.node_type not in {"document", "furniture"}),
+            key=lambda node: node.order_index,
+        )
+    )
+    position = logical_nodes.index(focus)
+    if position == 0:
+        return None
+    prior = logical_nodes[position - 1]
+    if (
+        prior.id != reading.from_node_id
+        or prior.order_index >= focus.order_index
+        or prior.node_type != "paragraph"
+        or prior.parent_node_id != focus.parent_node_id
+        or prior.text_view_id != focus.text_view_id
+        or prior.end_char > focus.start_char
+        or any(
+            edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE and edge.to_node_id == prior.id
+            for edge in bundle.edges
+        )
+    ):
+        return None
+    view = _text_view_by_id(bundle, focus.text_view_id)
+    if (
+        view.kind is not TextViewKind.LOGICAL
+        or view.text[prior.end_char : focus.start_char].strip()
+    ):
+        return None
+    return prior, (focus.id, quote.id, reading.id, prior.id)
+
+
+def _quote_only_predecessors(
+    bundle: DocumentRepresentationBundle, focus_ids: tuple[str, ...]
+) -> dict[str, tuple[str, ...]]:
+    # Do not replace an already required dependency or a focused paragraph.
+    matches = tuple(
+        match
+        for focus_id in focus_ids
+        if (match := _authored_quote_predecessor(_node_by_id(bundle, focus_id), bundle)) is not None
+    )
+    if not matches:
+        return {}
+    existing = {
+        dep.id
+        for focus_id in focus_ids
+        for dep in _ordinary_dependency_nodes_for_focus(_node_by_id(bundle, focus_id), bundle)
+    } | set(focus_ids)
+    return {prior.id: path for prior, path in matches if prior.id not in existing}
+
+
 def _dependency_nodes_for_focus(
+    focus_node: DocumentNode, bundle: DocumentRepresentationBundle
+) -> tuple[DocumentNode, ...]:
+    dependencies = _ordinary_dependency_nodes_for_focus(focus_node, bundle)
+    quote = _authored_quote_predecessor(focus_node, bundle)
+    if quote is not None and quote[0] not in dependencies:
+        dependencies = (*dependencies, quote[0])
+    return tuple(sorted(dependencies, key=lambda node: node.id))
+
+
+def _ordinary_dependency_nodes_for_focus(
     focus_node: DocumentNode,
     bundle: DocumentRepresentationBundle,
 ) -> tuple[DocumentNode, ...]:
@@ -1544,6 +1708,37 @@ def verify_context_manifest(
     )
     if manifest.status is ContextManifestStatus.READY and manifest.input_token_count > budget:
         raise ValueError("Ready ContextManifest exceeds its exact token budget.")
+    budget_held_quotes = tuple(
+        item.candidate
+        for item in manifest.excluded_candidates
+        if item.candidate.role is ContextCandidateRole.QUOTE_PREDECESSOR
+        and item.reason_code == "quote_predecessor_exceeds_budget"
+    )
+    if manifest.status is ContextManifestStatus.READY and budget_held_quotes:
+        # Independently verify only the relevant omitted full context. The
+        # originally selected bytes/token count were already checked above.
+        ordered = tuple(
+            sorted(
+                (*manifest.selected_candidates, *budget_held_quotes),
+                key=lambda item: (
+                    item.priority,
+                    _node_by_id(bundle, item.node_id).order_index,
+                    item.node_id,
+                ),
+            )
+        )
+        offered, _ = _render_context(
+            ordered,
+            manifest.evidence_candidates,
+            bundle,
+            prompt_bytes=prompt_bytes,
+            schema_bytes=schema_bytes,
+            evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+            source_segment_policy_id=manifest.source_segment_policy_id,
+            source_segment_label=manifest.source_segment_label,
+        )
+        if _measure_context(tokenizer, offered, "manifest_verification") <= budget:
+            raise ValueError("ContextManifest authored quote predecessor budget hold is invalid.")
     if manifest.status is not ContextManifestStatus.READY and manifest.rendered_input:
         raise ValueError("Non-ready ContextManifest must not contain a model input.")
     if manifest.status is ContextManifestStatus.SPLIT:
@@ -1598,6 +1793,7 @@ def _validate_context_manifest_artifact(
     ):
         raise ValueError("ContextManifest verified bundle binding is invalid.")
     _validate_evidence_candidates(manifest, bundle)
+    _verify_quote_predecessor_candidates(manifest, bundle)
     rendered_candidates = _rendered_candidates(
         manifest.selected_candidates,
         manifest.evidence_candidates,
@@ -1644,6 +1840,58 @@ def _validate_context_manifest_artifact(
         if manifest.rendered_input[segment.start_byte : segment.end_byte] != rendered_node:
             raise ValueError("ContextManifest rendered segment does not match its DocumentNode.")
         prior_end = segment.end_byte
+
+
+def _verify_quote_predecessor_candidates(
+    manifest: ContextManifest, bundle: DocumentRepresentationBundle
+) -> None:
+    focus_ids = _string_tuple(manifest.analysis_unit_payload, "focus_node_ids")
+    declared = set(_string_tuple(manifest.analysis_unit_payload, "dependency_node_ids"))
+    expected = {
+        key: path
+        for key, path in _quote_only_predecessors(bundle, focus_ids).items()
+        if key in declared
+    }
+    actual: set[str] = set()
+    for candidate in (
+        *manifest.selected_candidates,
+        *(item.candidate for item in manifest.excluded_candidates),
+    ):
+        if candidate.role is not ContextCandidateRole.QUOTE_PREDECESSOR and (
+            candidate.reason_code != AUTHORED_QUOTE_PREDECESSOR
+        ):
+            continue
+        if (
+            candidate.role is not ContextCandidateRole.QUOTE_PREDECESSOR
+            or candidate.reason_code != AUTHORED_QUOTE_PREDECESSOR
+            or candidate.node_id in actual
+            or expected.get(candidate.node_id) != candidate.dependency_path
+            or candidate.required
+            or candidate.source_node_ids != (candidate.node_id,)
+        ):
+            raise ValueError(
+                "ContextManifest authored quote predecessor source binding is invalid."
+            )
+        actual.add(candidate.node_id)
+    if actual != set(expected):
+        raise ValueError("ContextManifest authored quote predecessor coverage is incomplete.")
+    in_scope = (
+        manifest.evidence_selection_policy_id == HYBRID_MENTION_EVIDENCE_SELECTION_V1
+        and len(focus_ids) == 1
+    )
+    if any(
+        c.role is ContextCandidateRole.QUOTE_PREDECESSOR for c in manifest.selected_candidates
+    ) and (not in_scope or manifest.status is not ContextManifestStatus.READY):
+        raise ValueError(
+            "ContextManifest authored quote predecessor is outside its selected context."
+        )
+    if manifest.status is ContextManifestStatus.READY and any(
+        item.candidate.role is ContextCandidateRole.QUOTE_PREDECESSOR
+        and item.reason_code
+        != ("quote_predecessor_exceeds_budget" if in_scope else "quote_predecessor_not_in_scope")
+        for item in manifest.excluded_candidates
+    ):
+        raise ValueError("ContextManifest authored quote predecessor exclusion is invalid.")
 
 
 def _artifact_payload(manifest: ContextManifest) -> dict[str, object]:

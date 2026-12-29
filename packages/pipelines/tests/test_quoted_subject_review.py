@@ -168,6 +168,281 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
+def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_application import ModelTaskRequest, ModelTaskResponse
+    from kotekomi_application.context_planning import (
+        ContextManifestInput,
+        ContextManifestStatus,
+        ContextModelProfile,
+        ContextPlanningOutcome,
+        _authored_quote_predecessor,
+        _manifest,
+        _persist_outcome,
+        _quote_only_predecessors,
+        build_context_manifest,
+        load_analysis_unit,
+        load_context_manifest,
+        verify_context_manifest,
+    )
+    from kotekomi_domain import DocumentRepresentationBundle
+    from kotekomi_domain.models import (
+        PDF_TAGGED_BLOCKQUOTE_EDGE,
+        DocumentEdgeProvenanceKind,
+        canonical_representation_digest,
+        pdf_tagged_blockquote_edge,
+    )
+    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
+
+    from packages.application.tests.test_context_planning import ExactWhitespaceTokenizer
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        write_fixture_ingestion_config,
+    )
+
+    paragraphs = ("Mira wrote the note:", "The permit remains open.", "The library closes today.")
+    text = "\n\n".join(paragraphs)
+
+    class AuthoredQuoteParser(QuotationPdfParser):
+        def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
+            result = super().parse(parse_input)
+            bundle = result.representation_bundle
+            assert bundle is not None
+            quote = bundle.nodes[2]
+            edge = pdf_tagged_blockquote_edge(
+                quote, object_id="7 0", mcids=(1, 2), visible_sha256="a" * 64
+            )
+            edges = (*bundle.edges, edge)
+            digest = canonical_representation_digest(
+                bundle.representation,
+                text_views=bundle.text_views,
+                nodes=bundle.nodes,
+                edges=edges,
+                source_regions=bundle.source_regions,
+                quality_report=bundle.quality_report,
+            )
+            updated = DocumentRepresentationBundle.model_validate(
+                bundle.model_copy(
+                    update={
+                        "edges": edges,
+                        "representation": bundle.representation.model_copy(
+                            update={"canonical_output_digest": digest}
+                        ),
+                    }
+                ).model_dump()
+            )
+            return replace(result, representation_bundle=updated)
+
+    monkeypatch.setattr(
+        ingestion_workflow, "DoclingPdfParser", lambda _: AuthoredQuoteParser(text, paragraphs)
+    )
+    original = FixtureModelTaskRuntime.run_model_task
+    inputs: list[ModelTaskRequest] = []
+
+    def observe(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        if task.execution_spec.schema_id == "hybrid_mention_occurrence_selection_text_v1":
+            if b"[authored_quote_preceding_source_context]" in task.rendered_input:
+                # The exact earlier paragraph is durable before the later HP1 call.
+                path = tmp_path / "state/kotekomi.db"
+                with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+                    assert connection.execute(
+                        "select ordinal from ingestion_paragraph_checkpoints order by ordinal"
+                    ).fetchall() == [(0,)]
+            inputs.append(task)
+        return original(runtime, task)
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", observe)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        source_url="https://example.test/authored-quote-context",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert len(inputs) == 3
+    with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+        (representation,) = ledger.list_document_representations()
+        bundle = ledger.get_document_representation_bundle(representation.id)
+        assert bundle is not None
+        prior, quote, future = tuple(n for n in bundle.nodes if n.node_type == "paragraph")
+        manifests = {
+            manifest.evidence_candidates[0].node_id: manifest
+            for task in inputs
+            if (manifest := load_context_manifest(task.context_manifest_id, ledger))
+        }
+        manifest = manifests[quote.id]
+        (candidate,) = [c for c in manifest.selected_candidates if c.node_id == prior.id]
+        assert candidate.reason_code == "authored_quote_predecessor_v1"
+        assert not candidate.required
+        assert tuple(c.node_id for c in manifest.evidence_candidates) == (quote.id,)
+        actual = next(
+            task.rendered_input for task in inputs if task.context_manifest_id == manifest.id
+        )
+        context, _, local = actual.partition(b"\n\n[task]\n")
+        assert b"[authored_quote_preceding_source_context]" in context
+        assert paragraphs[0].encode() in context and paragraphs[2].encode() not in context
+        assert paragraphs[0].encode() not in local
+        assert paragraphs[1].encode() in context
+        assert b"o1 | The\no2 | permit\no3 | remains\no4 | open" in local
+        assert b"Mira" not in local
+        assert all(
+            c.reason_code != "authored_quote_predecessor_v1"
+            for node in (prior, future)
+            for c in manifests[node.id].selected_candidates
+        )
+        assert not ledger.list_assertions()
+
+        # Use the existing context budget and cold verifier: an exact tiny profile
+        # must retain focus and explicitly exclude the full preceding source block.
+        unit = load_analysis_unit(manifest.analysis_unit_id, ledger)
+        segment = next(s for s in manifest.rendered_segments if s.node_id == prior.id)
+        focused_bytes = (
+            manifest.rendered_input[: segment.start_byte]
+            + manifest.rendered_input[segment.end_byte :]
+        )
+        tokenizer = ExactWhitespaceTokenizer()
+        focus_count = tokenizer.count_tokens(focused_bytes)
+        request = ContextManifestInput(
+            analysis_unit=unit,
+            model_profile=ContextModelProfile("quote-control-tiny", focus_count + 18, 16, 2),
+            prompt_id=manifest.prompt_id,
+            prompt_bytes=manifest.prompt_bytes,
+            schema_id=manifest.schema_id,
+            schema_bytes=manifest.schema_bytes,
+            renderer_version=manifest.renderer_version,
+            evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+            source_segment_policy_id=manifest.source_segment_policy_id,
+        )
+        tiny = build_context_manifest(request, ledger, tokenizer).manifest
+        assert tiny.status is ContextManifestStatus.READY
+        assert tiny.input_token_count == focus_count
+        assert paragraphs[0].encode() not in tiny.rendered_input
+        assert paragraphs[1].encode() in tiny.rendered_input
+        (held,) = [item for item in tiny.excluded_candidates if item.candidate.node_id == prior.id]
+        assert held.reason_code == "quote_predecessor_exceeds_budget"
+        assert tuple(e.node_id for e in tiny.evidence_candidates) == (quote.id,)
+        assert (
+            verify_context_manifest(
+                tiny.id, ledger, tokenizer, tiny.prompt_bytes, tiny.schema_bytes
+            ).manifest
+            == tiny
+        )
+
+        # Rehash omission and false budget hold through the actual manifest owner.
+        for omitted in (True, False):
+            forged_request = (
+                request
+                if omitted
+                else replace(
+                    request, model_profile=ContextModelProfile("false-quote-budget", 4096, 16, 2)
+                )
+            )
+            forged = _manifest(
+                forged_request,
+                tokenizer,
+                selected=tiny.selected_candidates,
+                excluded=tuple(item for item in tiny.excluded_candidates if item != held)
+                if omitted
+                else tiny.excluded_candidates,
+                rendered_input=tiny.rendered_input,
+                input_token_count=tiny.input_token_count,
+                segments=tiny.rendered_segments,
+                status=ContextManifestStatus.READY,
+                evidence_candidates=tiny.evidence_candidates,
+            )
+            _persist_outcome(ContextPlanningOutcome(forged), ledger)
+            with pytest.raises(
+                ValueError, match="authored quote predecessor (coverage|budget hold)"
+            ):
+                verify_context_manifest(
+                    forged.id, ledger, tokenizer, forged.prompt_bytes, forged.schema_bytes
+                )
+
+        # Source-ordered structural context is never confused with an unrelated
+        # adjacent or future paragraph, competing reading order, or forged native edge.
+        quote_edge = next(e for e in bundle.edges if e.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE)
+        reading_edge = next(
+            e for e in bundle.edges if e.edge_type == "reading_order" and e.to_node_id == quote.id
+        )
+        assert _authored_quote_predecessor(prior, bundle) is None
+        assert not _quote_only_predecessors(bundle, (prior.id, quote.id))
+        from kotekomi_application.context_planning import (
+            FOCUS_NODE_EVIDENCE_SELECTION_V1,
+            RetrievalSelectionAnalysisUnitInput,
+            create_analysis_unit_from_retrieval_selection,
+        )
+
+        grouped = create_analysis_unit_from_retrieval_selection(
+            RetrievalSelectionAnalysisUnitInput(
+                representation.id, (prior.id, quote.id), "quote-group-control", "extract"
+            ),
+            ledger,
+        )
+        grouped_manifest = build_context_manifest(
+            replace(
+                request,
+                analysis_unit=grouped,
+                model_profile=ContextModelProfile("quote-group-control", 4096, 16, 2),
+                evidence_selection_policy_id=FOCUS_NODE_EVIDENCE_SELECTION_V1,
+                source_segment_policy_id=None,
+            ),
+            ledger,
+            tokenizer,
+        ).manifest
+        assert tuple(e.node_id for e in grouped_manifest.evidence_candidates) == (
+            prior.id,
+            quote.id,
+        )
+        assert all(
+            c.reason_code != "authored_quote_predecessor_v1"
+            for c in grouped_manifest.selected_candidates
+        )
+        assert (
+            _authored_quote_predecessor(
+                quote,
+                bundle.model_copy(
+                    update={"edges": tuple(e for e in bundle.edges if e != quote_edge)}
+                ),
+            )
+            is None
+        )
+        future_edge = reading_edge.model_copy(update={"from_node_id": future.id})
+        assert (
+            _authored_quote_predecessor(
+                quote,
+                bundle.model_copy(
+                    update={
+                        "edges": tuple(
+                            future_edge if e == reading_edge else e for e in bundle.edges
+                        )
+                    }
+                ),
+            )
+            is None
+        )
+        assert (
+            _authored_quote_predecessor(
+                quote, bundle.model_copy(update={"edges": (*bundle.edges, future_edge)})
+            )
+            is None
+        )
+        malformed = quote_edge.model_copy(
+            update={"provenance_kind": DocumentEdgeProvenanceKind.PROPOSED}
+        )
+        with pytest.raises(ValueError, match="authored BlockQuote"):
+            _authored_quote_predecessor(
+                quote,
+                bundle.model_copy(
+                    update={
+                        "edges": tuple(malformed if e == quote_edge else e for e in bundle.edges)
+                    }
+                ),
+            )
+
+
 def _fresh_review_cli(
     journey: Journey, action: str, *options: str
 ) -> subprocess.CompletedProcess[str]:

@@ -305,6 +305,13 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_replay_committed_graph_bindings", "apply")
     calls("_qualified_subject_edges", "bind_direct_event_subject")
     calls("_qualified_subject_edges", "_project_qualified_event_neighborhood")
+    calls("run_hybrid_mention_preview", "build_context_manifest")
+    calls("create_analysis_unit_from_retrieval_selection", "_dependency_nodes_for_focus")
+    calls("_dependency_nodes_for_focus", "_authored_quote_predecessor")
+    calls("_context_candidates", "_quote_only_predecessors")
+    calls("_quote_only_predecessors", "_authored_quote_predecessor")
+    calls("_validate_context_manifest_artifact", "_verify_quote_predecessor_candidates")
+    calls("_verify_quote_predecessor_candidates", "_quote_only_predecessors")
     calls("_project_qualified_event_subject_links", "bind_direct_event_subject")
 
     local_fold_path = roots[0] / "local_identity_projection.py"

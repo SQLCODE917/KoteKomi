@@ -1238,7 +1238,7 @@ def pdf_tagged_blockquote_edge(
     )
 
 
-def _validate_authored_blockquote_edge(edge: DocumentEdge, node: DocumentNode) -> tuple[int, str]:
+def validate_authored_blockquote_edge(edge: DocumentEdge, node: DocumentNode) -> tuple[int, str]:
     parsed = re.fullmatch(
         r"docling_tagged_blockquote_v1:page_([1-9][0-9]*):object_([1-9][0-9]* [0-9]+)"
         r":mcids_([0-9]+(?:,[0-9]+)*):visible_sha256_([a-f0-9]{64})",
@@ -1723,7 +1723,7 @@ class DocumentRepresentationBundle(DomainModel):
                 raise ValueError("DocumentEdge must not be a self-edge.")
             if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE:
                 quote_node = nodes[edge.to_node_id]
-                object_key = _validate_authored_blockquote_edge(edge, quote_node)
+                object_key = validate_authored_blockquote_edge(edge, quote_node)
                 if (
                     quote_node.id in quote_nodes
                     or object_key in quote_objects
