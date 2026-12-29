@@ -635,6 +635,13 @@ def source_local_actor_id(evidence_target_id: str) -> str:
     return "act_" + _digest(_SOURCE_LOCAL_ACTOR, evidence_target_id)[:24]
 
 
+def new_reviewed_identity_id(kind: IdentityOccurrenceKind, name: str) -> str:
+    """The existing deterministic ordinary named-identity creation key."""
+    return ("act_" if kind is IdentityOccurrenceKind.ACTOR else "org_") + _digest(kind.value, name)[
+        :24
+    ]
+
+
 def _resolve_identity(
     proposed: Mapping[str, JsonValue],
     kind: IdentityOccurrenceKind,
@@ -655,7 +662,7 @@ def _resolve_identity(
             )
         identity_id = source_local_actor_id(evidence_target.id)
     elif new_identity:
-        identity_id = ("act_" if actor else "org_") + _digest(kind.value, name)[:24]
+        identity_id = new_reviewed_identity_id(kind, name)
     else:
         identity_id = str(proposed["existing_identity_id"])
 

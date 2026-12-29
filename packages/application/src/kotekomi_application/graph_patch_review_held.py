@@ -17,7 +17,11 @@ from kotekomi_application.graph_patch_review import (
     read_verified_review_source,
 )
 from kotekomi_application.graph_patch_review_edits import reviewed_event_subject_body
-from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, ReviewPatchPlanLedger
+from kotekomi_application.graph_patch_review_plan import (
+    ReviewPatchPlanInput,
+    ReviewPatchPlanLedger,
+    require_review_plan_timestamp,
+)
 from kotekomi_application.held_event_construction import HeldEventConstruction
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 from kotekomi_application.proposed_change_review import (
@@ -25,6 +29,8 @@ from kotekomi_application.proposed_change_review import (
     ReviewProposedChangeInput,
     prepare_proposed_change_approval,
     prepare_proposed_change_edit,
+    require_pending_record_absence,
+    require_prepared_effect_absence,
 )
 
 type HeldConstructionStage = Callable[[ReviewPatchPlanInput, str], HeldEventConstruction]
@@ -111,9 +117,11 @@ def prepare_held_review_patch(
     Caller owns the transaction; preview must roll this work back, while commit
     repeats the exact same preparation and verifies displayed bytes.
     """
+    require_review_plan_timestamp(request)
     board = read_verified_review_source(request.ingestion_run_id, ledger, archive).board
     member = selected_held_event(board, request)
     assert board.current_head_sha256 is not None
+    require_pending_record_absence(ledger.get_event(member.record_id))
     construction = stage(request, held_event_id(member))
     if (
         construction.review.source_id != construction.assertion_proposal.source_id
@@ -163,6 +171,9 @@ def prepare_held_review_patch(
             validate_acceptance=validate_acceptance,
         ),
         ledger,
+    )
+    require_prepared_effect_absence(
+        prepared_event, ledger.get_provenance_activity, ledger.get_assertion_evidence_link
     )
     return HeldReviewPatchPlan(
         request=request,

@@ -1167,6 +1167,8 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
     assert cli_plan == original
     with pytest.raises(ReviewPatchCommandError):
         service.plan_held(request.model_copy(update={"expected_revision_sha256": "0" * 64}))
+    with pytest.raises(ReviewPatchCommandError, match="timezone-aware review timestamp"):
+        service.plan_held(request.model_copy(update={"reviewed_at": NOW.replace(tzinfo=None)}))
     assert journey.ledger.read_bytes() == before
     edited = replace(request.held_choice.decision, predicate="shared_plan")
     revised_request = request.model_copy(
@@ -1263,3 +1265,220 @@ def test_held_patch_reject_selected_root_without_prerequisites(journey: Journey)
         assert not ledger.list_event_construction_reviews()
         root = ledger.get_proposed_change(request.proof_proposal_id)
         assert root is not None and root.review_status.value == "rejected"
+
+
+def test_held_patch_refuses_pending_event_with_existing_accepted_id(journey: Journey) -> None:
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+    from kotekomi_application.proposed_change_review import approve_proposed_change
+    from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+
+    service, request = _held_patch_request(journey)
+    displayed = service.plan_held(request)
+    root_id = request.proof_proposal_id
+    other_id = (
+        "pcg_" + hashlib.sha256(("separate-event-review:" + root_id).encode()).hexdigest()[:24]
+    )
+    with sqlite_ledger_transaction(journey.ledger, immediate=True) as ledger:
+        root = ledger.get_proposed_change(root_id)
+        assert root is not None
+        # A distinct ordinary review legitimately accepts this exact Event record
+        # after the ingestion's pinned base; the held root remains pending.
+        ledger.save_proposed_change(root.model_copy(update={"id": other_id}))
+        approved = approve_proposed_change(
+            ReviewProposedChangeInput(
+                other_id,
+                "other-reviewer",
+                NOW,
+                validate_acceptance=validate_event_proposal_acceptance(
+                    journey.ledger, journey.archive, ledger
+                ),
+            ),
+            ledger,
+        )
+        prior = ledger.get_event(displayed.selected_member.record_id)
+        assert prior is not None and approved.accepted_record_id == prior.id
+        assert not prior.participant_organization_ids
+        assert ledger.get_proposed_change(root_id) == root
+    durable = journey.ledger.read_bytes()
+    # The original displayed revision is stale, but refreshing must not turn
+    # the already accepted Event into an overwriteable pending operation.
+    with pytest.raises(ReviewPatchCommandError):
+        service.commit(_held_commit_input(displayed, "approve"))
+    refreshed_service, refreshed = _held_patch_request(journey)
+    with pytest.raises(
+        ReviewPatchCommandError, match="Pending member already has an accepted record"
+    ):
+        refreshed_service.plan_held(refreshed)
+    # Even a content-rehashed displayed plan on the fresh board must repeat
+    # the accepted-ID absence check in the write owner.
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
+
+    current_board = refreshed_service.board(
+        ReviewPatchRunInput(ingestion_run_id=refreshed.ingestion_run_id)
+    )
+    forged_payload = displayed.model_dump(mode="json")
+    forged_payload["revision_sha256"] = ""
+    forged_payload["request"] = refreshed.model_dump(mode="json")
+    forged_payload["current_head_sha256"] = current_board.current_head_sha256
+    forged = HeldReviewPatchPlan.model_validate_json(json.dumps(forged_payload))
+    with pytest.raises(
+        ReviewPatchCommandError, match="Pending member already has an accepted record"
+    ):
+        refreshed_service.commit(_held_commit_input(forged, "approve"))
+    assert journey.ledger.read_bytes() == durable
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert ledger.get_event(prior.id) == prior
+        assert ledger.get_proposed_change(root_id) == root
+        other = ledger.get_proposed_change(other_id)
+        assert other is not None and other.review_status.value == "approved"
+        assert not ledger.list_identity_occurrences() and not ledger.list_assertions()
+
+
+def _accept_prior_held_identity(journey: Journey, displayed: HeldReviewPatchPlan) -> str:
+    from kotekomi_application.proposed_change_review import approve_proposed_change
+    from kotekomi_domain import Organization
+
+    identity = displayed.construction.identity
+    assert isinstance(identity, Organization)
+    proposal_id = (
+        "pcg_" + hashlib.sha256(("separate-identity:" + identity.id).encode()).hexdigest()[:24]
+    )
+    with sqlite_ledger_transaction(journey.ledger, immediate=True) as ledger:
+        ledger.save_proposed_change(
+            ProposedChange(
+                id=proposal_id,
+                proposed_json={
+                    "record_type": "Organization",
+                    "stable_label": identity.id,
+                    "record": identity.model_dump(mode="json"),
+                },
+                source_id=displayed.construction.review.source_id,
+                document_id=displayed.construction.review.document_id,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        result = approve_proposed_change(
+            ReviewProposedChangeInput(proposal_id, "other-reviewer", NOW), ledger
+        )
+        assert result.accepted_record_id == identity.id
+    return identity.id
+
+
+def _explicit_existing_held_identity(
+    request: ReviewPatchPlanInput, identity_id: str
+) -> ReviewPatchPlanInput:
+    from kotekomi_application.held_event_construction import HeldEventChoice
+
+    assert request.held_choice is not None
+    decision = replace(
+        request.held_choice.decision,
+        identity_decision="existing_identity",
+        existing_identity_id=identity_id,
+        identity_name=None,
+    )
+    return request.model_copy(
+        update={
+            "held_choice": HeldEventChoice(
+                packet_sha256=request.held_choice.packet_sha256, decision=decision
+            )
+        }
+    )
+
+
+def test_held_patch_new_identity_requires_explicit_existing_selection(journey: Journey) -> None:
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+
+    service, request = _held_patch_request(journey)
+    displayed = service.plan_held(request)
+    identity_id = _accept_prior_held_identity(journey, displayed)
+    durable = journey.ledger.read_bytes()
+    refreshed_service, refreshed = _held_patch_request(journey)
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchShowInput
+
+    view = refreshed_service.show(
+        ReviewPatchShowInput(
+            ingestion_run_id=refreshed.ingestion_run_id, patch_id=refreshed.patch_id
+        )
+    )
+    assert view.held_choices is not None
+    assert any(choice.id == identity_id for choice in view.held_choices.accepted_identities)
+    with pytest.raises(
+        ReviewPatchCommandError, match="Select the existing accepted identity explicitly"
+    ):
+        refreshed_service.plan_held(refreshed)
+    selected = refreshed_service.plan_held(_explicit_existing_held_identity(refreshed, identity_id))
+    assert selected.construction.identity.id == identity_id
+    assert selected.request.held_choice is not None
+    assert selected.request.held_choice.decision.identity_decision == "existing_identity"
+    assert journey.ledger.read_bytes() == durable
+
+
+def test_held_patch_refuses_existing_assertion_id(journey: Journey) -> None:
+    from kotekomi_application.evidence_targets import (
+        EvidenceValidationInput,
+        ensure_evidence_target,
+        validate_evidence_target,
+    )
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+    from kotekomi_application.proposed_change_review import approve_proposed_change
+
+    service, request = _held_patch_request(journey)
+    displayed = service.plan_held(request)
+    identity_id = _accept_prior_held_identity(journey, displayed)
+    staged = displayed.construction
+    # A separate explicitly reviewed source Assertion uses the same deterministic
+    # record id, but a distinct predicate mapping, evidence validation and provenance.
+    proposal_id = (
+        "pcg_"
+        + hashlib.sha256(
+            ("separate-assertion:" + staged.assertion_proposal.id).encode()
+        ).hexdigest()[:24]
+    )
+    attempt_id = (
+        "eva_"
+        + hashlib.sha256(
+            ("separate-validation:" + staged.statement_evidence.id).encode()
+        ).hexdigest()[:24]
+    )
+    with sqlite_ledger_transaction(journey.ledger, immediate=True) as ledger:
+        ensure_evidence_target(staged.statement_evidence, ledger)
+        validation = validate_evidence_target(
+            EvidenceValidationInput(
+                evidence_target_id=staged.statement_evidence.id,
+                attempt_id=attempt_id,
+                validator_version="ordinary_review_test_v1",
+                validated_at=NOW,
+            ),
+            ledger,
+        )
+        assert validation.valid
+        body = json.loads(json.dumps(staged.assertion_proposal.proposed_json))
+        body["evidence_links"][0]["validation_attempt_id"] = attempt_id
+        ledger.save_proposed_change(
+            staged.assertion_proposal.model_copy(update={"id": proposal_id, "proposed_json": body})
+        )
+        approved = approve_proposed_change(
+            ReviewProposedChangeInput(
+                proposal_id, "other-reviewer", NOW, canonical_predicate="shared_before"
+            ),
+            ledger,
+        )
+        prior = ledger.get_assertion(approved.accepted_record_id or "")
+        assert prior is not None and prior.id == staged.prepared_assertion.accepted_record.id
+        assert prior.predicate == "shared_before"
+        root = ledger.get_proposed_change(request.proof_proposal_id)
+        assert root is not None and root.review_status.value == "pending"
+    durable = journey.ledger.read_bytes()
+    refreshed_service, refreshed = _held_patch_request(journey)
+    selected = _explicit_existing_held_identity(refreshed, identity_id)
+    with pytest.raises(
+        ReviewPatchCommandError, match="Pending member already has an accepted record"
+    ):
+        refreshed_service.plan_held(selected)
+    assert journey.ledger.read_bytes() == durable
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert ledger.get_assertion(prior.id) == prior
+        assert ledger.get_proposed_change(request.proof_proposal_id) == root
+        assert not ledger.list_identity_occurrences()
+        assert not ledger.list_event_construction_reviews()

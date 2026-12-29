@@ -108,7 +108,10 @@ from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_standing_facts import validate_assertion_publications
-from kotekomi_application.identity_occurrence_acceptance import source_local_actor_id
+from kotekomi_application.identity_occurrence_acceptance import (
+    new_reviewed_identity_id,
+    source_local_actor_id,
+)
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -124,6 +127,8 @@ from kotekomi_application.proposed_change_review import (
     ProposalAcceptanceValidator,
     ReviewProposedChangeInput,
     prepare_proposed_change_approval,
+    require_pending_record_absence,
+    require_prepared_effect_absence,
     supersede_pending_proposed_change,
 )
 from kotekomi_application.quoted_subject_review import (
@@ -1082,12 +1087,7 @@ def read_held_event_choices(
             if isinstance(identity, Actor)
             else IdentityOccurrenceKind.ORGANIZATION,
         )
-        for identity_id in dict.fromkeys(packet.accepted_identity_ids)
-        if (
-            identity := repository.get_actor(identity_id)
-            or repository.get_organization(identity_id)
-        )
-        is not None
+        for identity in (*repository.list_actors(), *repository.list_organizations())
     )
     return HeldEventChoices(
         event_id=event_id,
@@ -1159,6 +1159,15 @@ def stage_held_event_construction(
         or decision.object_title_choice_id is not None
     ):
         raise EventConstructionReviewError("Choose the exact direct single subject.")
+    if decision.identity_decision == "new_identity" and decision.identity_name is not None:
+        identity_id = new_reviewed_identity_id(decision.identity_kind, decision.identity_name)
+        existing = (
+            repository.get_actor(identity_id)
+            if decision.identity_kind is IdentityOccurrenceKind.ACTOR
+            else repository.get_organization(identity_id)
+        )
+        if existing is not None:
+            raise EventConstructionReviewError("Select the existing accepted identity explicitly.")
     review = _record_review_packet_decision(context, packet, decision, repository, now=now)
     current_packet = _build_event_review_packet(
         ledger_path=ledger_path,
@@ -1169,6 +1178,7 @@ def stage_held_event_construction(
     composition = _recompose_review_packet(context, current_packet, repository, now=now)
     if composition.assertion is None:
         raise EventConstructionReviewError(f"Event remains held: {composition.hold_reason}")
+    require_pending_record_absence(repository.get_assertion(composition.assertion.id))
     if review.identity_occurrence_id is None or review.subject_identity_id is None:
         raise EventConstructionReviewError("The staged Event has no exact reviewed identity.")
     identity_proposal = repository.get_proposed_change("pcg_" + review.decision_sha256[:24])
@@ -1217,6 +1227,9 @@ def stage_held_event_construction(
             ),
         ),
         repository,
+    )
+    require_prepared_effect_absence(
+        prepared, repository.get_provenance_activity, repository.get_assertion_evidence_link
     )
     return HeldEventConstruction(
         expected_packet_sha256,

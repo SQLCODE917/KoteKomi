@@ -46,6 +46,8 @@ from kotekomi_application.proposed_change_review import (
     deterministic_review_provenance_activity_id,
     prepare_proposed_change_approval,
     prepare_proposed_change_edit,
+    require_pending_record_absence,
+    require_prepared_effect_absence,
 )
 from kotekomi_application.review_queue_packet import (
     proposed_record_from_json,
@@ -83,6 +85,11 @@ class ReviewPatchPlanInput(BaseModel):
         ):
             raise ValueError("Held choice differs from the exact human review request.")
         return self
+
+
+def require_review_plan_timestamp(request: ReviewPatchPlanInput) -> None:
+    if request.reviewed_at.utcoffset() is None:
+        raise ValueError("Review plan requires a timezone-aware review timestamp.")
 
 
 class ReviewReadPrecondition(BaseModel):
@@ -511,8 +518,7 @@ def _prepare_review_patch_for_board(
     board = source.board
     if not request.reviewer.strip() or not request.canonical_predicate.strip():
         raise ValueError("Review plan requires reviewer and canonical predicate.")
-    if request.reviewed_at.utcoffset() is None:
-        raise ValueError("Review plan requires a timezone-aware review timestamp.")
+    require_review_plan_timestamp(request)
     if board.revision_sha256 != request.expected_revision_sha256:
         raise ValueError("Review patch board revision is stale.")
     if board.current_head_sha256 is None:
@@ -665,10 +671,7 @@ def _prepare_selected_review_patch(
                 proposed_transition=None,
             )
         elif current.review_status == ReviewStatus.PENDING:
-            if before is not None:
-                raise ValueError(
-                    "Pending member already has an accepted record; reconciliation required."
-                )
+            require_pending_record_absence(before)
             revised_body = edits.revised_bodies.get(member.proposal_id) if edits else None
             predicate = edits.canonical_predicate if edits else request.canonical_predicate
             review_input = ReviewProposedChangeInput(
@@ -687,11 +690,11 @@ def _prepare_selected_review_patch(
                     review_input, cast(ProposedChangeReviewLedger, overlay)
                 )
             )
-            if overlay.read("get_provenance_activity", prepared.provenance_activity.id) is not None:
-                raise ValueError("Prepared approval provenance already exists.")
-            for link in prepared.evidence_links:
-                if overlay.read("get_assertion_evidence_link", link.id) is not None:
-                    raise ValueError("Prepared assertion evidence link already exists.")
+            require_prepared_effect_absence(
+                prepared,
+                lambda id: overlay.read("get_provenance_activity", id),
+                lambda id: overlay.read("get_assertion_evidence_link", id),
+            )
             overlay.stage(prepared, member.record_type)
             acceptances.append(prepared)
             operation = ReviewPlanOperation(

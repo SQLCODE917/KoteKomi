@@ -579,6 +579,25 @@ class PreparedProposedChangeAcceptance:
     superseded_assertion: Assertion | None
 
 
+def require_pending_record_absence(before: object) -> None:
+    """A pending patch cannot overwrite a separately accepted record."""
+    if before is not None:
+        raise ValueError("Pending member already has an accepted record; reconciliation required.")
+
+
+def require_prepared_effect_absence(
+    prepared: PreparedProposedChangeAcceptance,
+    get_provenance: Callable[[str], object],
+    get_evidence_link: Callable[[str], object],
+) -> None:
+    """A new approval must not overwrite existing provenance or evidence links."""
+    if get_provenance(prepared.provenance_activity.id) is not None:
+        raise ValueError("Prepared approval provenance already exists.")
+    for link in prepared.evidence_links:
+        if get_evidence_link(link.id) is not None:
+            raise ValueError("Prepared assertion evidence link already exists.")
+
+
 def prepare_proposed_change_approval(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
