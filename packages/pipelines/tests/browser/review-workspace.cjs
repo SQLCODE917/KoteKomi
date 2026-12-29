@@ -366,25 +366,25 @@ async function main() {
   const [url, quote, label, screenshot, scenario = "all"] = process.argv.slice(2);
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
   const browser = await chromium.launch({ headless: true });
-  const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
-  const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
-  assert.equal(runtime.chromium,pinnedChromium.browserVersion,"Chromium is not the locked browser revision");
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(30000);
-  const errors = [];
-  page.on("pageerror", e => errors.push(e.message));
-  const receipts = [];
-  const requests = [];
-  const started = new Map();
-  page.on("request", request => {
-    const path = new URL(request.url()).pathname;
-    if (path.startsWith("/api/")) started.set(request, performance.now());
-  });
-  page.on("requestfinished", request => {
-    if (started.has(request)) requests.push({path: new URL(request.url()).pathname,
-      elapsed_ms: Math.round(performance.now() - started.get(request))});
-  });
   try {
+    const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
+    const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
+    assert.equal(runtime.chromium,pinnedChromium.browserVersion,"Chromium is not the locked browser revision");
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(30000);
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    const receipts = [];
+    const requests = [];
+    const started = new Map();
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith("/api/")) started.set(request, performance.now());
+    });
+    page.on("requestfinished", request => {
+      if (started.has(request)) requests.push({path: new URL(request.url()).pathname,
+        elapsed_ms: Math.round(performance.now() - started.get(request))});
+    });
     const [initial] = await Promise.all([
       page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace"), page.goto(url),
     ]);
