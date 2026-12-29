@@ -34,7 +34,7 @@ from kotekomi_application import (
     read_briefing_citation_registry,
 )
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
-from kotekomi_application.graph_patch_review import ReviewPatch, ReviewPatchBoard
+from kotekomi_application.graph_patch_review import ReviewPatch, ReviewPatchBoard, ReviewPatchMember
 from kotekomi_application.graph_patch_review_commit import (
     ReviewPatchCommitInput,
     ReviewPatchDecisionReceipt,
@@ -308,6 +308,9 @@ def _assert_review_ui_transport(
             assert response_headers["Cache-Control"] == "no-store"
             assert "frame-ancestors 'none'" in response_headers["Content-Security-Policy"]
             assert request("GET", "/app.js")[0] == 200
+            assert request("GET", "/app.css")[0] == 200
+            assert b'id="source-pane"' in page and b'id="graph-diff"' in page
+            assert b'id="prepare"' in page and b'id="approve"' in page
             assert request("GET", "/../ledger.db")[0] == 404
             assert request("GET", "/", overrides={"Host": "evil.example"})[0] == 403
             assert (
@@ -498,8 +501,27 @@ def _assert_atomic_quote_patch_review(
         *report_patch.root_proposal_ids,
         *report_patch.dependency_proposal_ids,
     }
-    choices = view.proof_choices[0].edit_choices
+    proof_choice = view.proof_choices[0]
+    choices = proof_choice.edit_choices
     assert choices is not None and choices.subject_connection is not None
+    root = next(m for m in view.members if m.proposal_id == proof_choice.proof_proposal_id)
+    from kotekomi_application.graph_patch_review_commands import _source_label_spelling
+
+    def with_source_label(relation: str) -> ReviewPatchMember:
+        record = root.proposed_body["record"]
+        assert isinstance(record, dict)
+        return root.model_copy(
+            update={
+                "proposed_body": {
+                    **root.proposed_body,
+                    "record": {**record, "relation_label": relation},
+                }
+            }
+        )
+
+    assert proof_choice.canonical_predicate_suggestion == _source_label_spelling(root)
+    assert _source_label_spelling(with_source_label("role assignment")) == "role_assignment"
+    assert _source_label_spelling(with_source_label("unmapped / predicate")) is None
     with pytest.raises(ReviewPatchCommandError) as missing:
         service.show(
             ReviewPatchShowInput(ingestion_run_id=board.ingestion_run_id, patch_id="grp_foreign")

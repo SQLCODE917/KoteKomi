@@ -8,8 +8,8 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal
 
-from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict
+from kotekomi_domain.models import CanonicalPredicate, JsonValue
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
@@ -72,6 +72,7 @@ class ReviewPatchProofChoice(BaseModel):
     preflight_eligible: bool
     blocked_reasons: tuple[str, ...]
     edit_choices: ReviewPatchEditChoices | None
+    canonical_predicate_suggestion: str | None
 
 
 class ReviewPatchQueueItem(BaseModel):
@@ -150,6 +151,21 @@ def _preflight_eligible(
     )
 
 
+_CANONICAL_PREDICATE: TypeAdapter[str] = TypeAdapter(CanonicalPredicate)
+
+
+def _source_label_spelling(root: ReviewPatchMember) -> str | None:
+    """Offer only a valid spelling of the source relation, never an ontology mapping."""
+    record = root.proposed_body.get("record")
+    relation = record.get("relation_label") if isinstance(record, dict) else None
+    if not isinstance(relation, str):
+        return None
+    try:
+        return _CANONICAL_PREDICATE.validate_python("_".join(relation.lower().split()))
+    except ValidationError:
+        return None
+
+
 def _proof_choices(
     board: ReviewPatchBoard, patch: ReviewPatch, members: dict[str, ReviewPatchMember]
 ) -> tuple[ReviewPatchProofChoice, ...]:
@@ -164,6 +180,7 @@ def _proof_choices(
                 status=proof.status,
                 preflight_eligible=eligible,
                 blocked_reasons=proof.blocked_reasons,
+                canonical_predicate_suggestion=_source_label_spelling(root) if eligible else None,
                 edit_choices=review_patch_edit_choices(proof, root, dependencies)
                 if eligible
                 else None,

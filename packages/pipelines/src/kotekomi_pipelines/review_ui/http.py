@@ -37,6 +37,7 @@ _CSP = (
 _STATIC: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("bootstrap.js", "text/javascript; charset=utf-8"),
+    "/app.css": ("styles.css", "text/css; charset=utf-8"),
 }
 
 
