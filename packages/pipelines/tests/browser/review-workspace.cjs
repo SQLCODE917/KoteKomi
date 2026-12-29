@@ -362,6 +362,36 @@ async function longSource(page, quote) {
   return {initial,reading,after:await layout(page,"#approve",false),anchor};
 }
 
+async function heldReview(page, patchId) {
+  await page.locator("#show-held").check();
+  const view = await selectPatch(page,patchId);
+  assert(view.held_choices.supported);
+  const selector=view.patch.source_contexts[0], location=selector.location;
+  const block=page.locator("#source-pane .source-block").first();
+  const anchor=await block.getAttribute("data-selector");
+  assert.deepEqual(JSON.parse(anchor),[selector.source_id,selector.document_id,location.representation_id,location.text_view_id,location.start_char,location.end_char]);
+  assert.equal(await block.locator(".exact-source").textContent(),selector.exact_text);
+  await page.locator("#held-subject").selectOption("0");
+  await page.locator("#held-kind").selectOption("organization");
+  await page.locator("#held-mode").selectOption("new_identity");
+  await page.locator("#held-name").fill("HealthyJoCo");
+  await page.locator("#held-authority").selectOption("secondary");
+  await page.locator("#predicate").fill("shared");
+  const first=await prepare(page);
+  assert.equal(first.request.held_choice.decision.identity_name,"HealthyJoCo");
+  assert.equal(first.prepared_event.accepted_record.participant_organization_ids[0],first.construction.identity.id);
+  await clickVisible(page,"#edit-toggle");
+  assert.equal(await page.locator("#held-name").inputValue(),"HealthyJoCo");
+  assert.equal(await page.locator("#held-kind").inputValue(),"organization");
+  assert.equal(await page.locator("#held-authority").inputValue(),"secondary");
+  await page.locator("#predicate").fill("shared_plan");
+  const revised=await prepare(page);
+  assert.notEqual(revised.revision_sha256,first.revision_sha256);
+  assert.equal(revised.construction.prepared_assertion.accepted_record.predicate,"shared_plan");
+  assert.equal(await block.getAttribute("data-selector"),anchor);
+  return await commit(page,revised,"approve");
+}
+
 async function main() {
   const [url, quote, label, screenshot, scenario = "all"] = process.argv.slice(2);
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
@@ -389,6 +419,12 @@ async function main() {
       page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace"), page.goto(url),
     ]);
     const initialWorkspace = await initial.json();
+    if (scenario === "held-ci") {
+      receipts.push(await heldReview(page,quote));
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({receipts,requests,runtime}));
+      return;
+    }
     await page.locator("#prepare").waitFor({state:"visible"});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 1440);
     assert(await page.locator("#source-pane .exact-source").first().isVisible());

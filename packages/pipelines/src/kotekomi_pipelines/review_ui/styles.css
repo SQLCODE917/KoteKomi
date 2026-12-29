@@ -91,3 +91,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
   .decision-bar { position: sticky; bottom: 0; }
   .hint { display: none; }
 }
+
+.held-form { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
+.held-form label { display: grid; gap: 4px; }

@@ -1,0 +1,119 @@
+"""Typed exact manual Event construction and operator choices."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+
+from kotekomi_domain import (
+    Actor,
+    AssertionType,
+    AttributionBasis,
+    EventConstructionReview,
+    EvidenceTarget,
+    EvidenceValidationAttempt,
+    IdentityOccurrence,
+    IdentityOccurrenceKind,
+    Organization,
+    ProposedChange,
+    ProvenanceActivity,
+    SourceAuthority,
+)
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
+from kotekomi_application.event_construction_review import (
+    EventConstructionDecisionInput,
+    EventReviewPacket,
+)
+from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
+from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
+
+
+@dataclass(frozen=True)
+class HeldEventConstruction:
+    """Materialized exact manual construction, not a durable decision."""
+
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
+    packet_sha256: str
+    decision: EventConstructionDecisionInput
+    review: EventConstructionReview
+    identity_proposal: ProposedChange
+    identity: Actor | Organization
+    occurrence: IdentityOccurrence
+    identity_evidence: EvidenceTarget
+    occurrence_provenance: ProvenanceActivity
+    construction_provenance: ProvenanceActivity
+    statement_evidence: EvidenceTarget
+    statement_validation: EvidenceValidationAttempt
+    composition: EventCompositionRecord
+    assertion_proposal: ProposedChange
+    prepared_assertion: PreparedProposedChangeAcceptance
+
+    @property
+    def revision_sha256(self) -> str:
+        return hashlib.sha256(TypeAdapter(HeldEventConstruction).dump_json(self)).hexdigest()
+
+
+def held_event_packet_sha256(packet: EventReviewPacket) -> str:
+    return hashlib.sha256(TypeAdapter(EventReviewPacket).dump_json(packet)).hexdigest()
+
+
+class HeldEventChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    packet_sha256: str
+    decision: EventConstructionDecisionInput
+
+
+class HeldSubjectChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    start: int
+    end: int
+    exact_text: str
+    identity_name: str | None
+
+
+class HeldAcceptedIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    id: str
+    name: str
+    identity_kind: IdentityOccurrenceKind
+
+
+class HeldEventChoices(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    event_id: str
+    packet_sha256: str
+    hold_reason: str | None
+    supported: bool
+    subject_choices: tuple[HeldSubjectChoice, ...]
+    accepted_identities: tuple[HeldAcceptedIdentity, ...]
+    identity_kinds: tuple[IdentityOccurrenceKind, ...] = tuple(IdentityOccurrenceKind)
+    source_authorities: tuple[SourceAuthority, ...] = tuple(SourceAuthority)
+    assertion_type: AssertionType = AssertionType.REPORTED_OBSERVATION
+    attribution_basis: AttributionBasis = AttributionBasis.DIRECT_DOCUMENT
+    source_subject: str | None
+    source_relation: str
+    source_object: str | None
+    source_time: str | None
+
+
+def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
+    if packet.scope_prerequisite is not None or packet.reporting_carrier is not None:
+        return "Independent source scope or reporting attribution is unresolved."
+    if (
+        packet.existing_review_id is not None
+        or packet.continued_quote is not None
+        or packet.recipient_candidate is not None
+        or packet.subject_members
+        or packet.unsupported_coordination
+        or packet.source_subject_option is not None
+        or packet.subject_reference is not None
+        or packet.object_title_option is not None
+    ):
+        return "This Event requires a different manual construction path."
+    if packet.subject_text is None or packet.object_text is None:
+        return "Exact source subject or object is unavailable."
+    if not any(candidate.subject_role for candidate in packet.candidates):
+        return "No exact subject identity choice is available."
+    return None

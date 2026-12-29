@@ -58,26 +58,31 @@ const member = id => selection()?.members.find(m => m.proposal_id === id);
 const record = m => m?.proposed_body.record || {};
 const currentRecord = m => m?.current_body.record || {};
 const selectedRoot = () => member(state.proofId);
-const readyToPrepare = () => Boolean(choice()?.preflight_eligible);
+const held = () => selection()?.held_choices;
+const readyToPrepare = () => Boolean(choice()?.preflight_eligible || held()?.supported);
 
 function controls() {
   const eligible = readyToPrepare();
   const prepared = Boolean(state.plan);
   const completed = state.completed;
-  $("prepare-controls").hidden = !eligible || prepared || completed;
-  $("decision-controls").hidden = !prepared || Boolean(state.pending) || completed;
-  $("edit-controls").hidden = !prepared || !state.editing || Boolean(state.pending) || completed;
+  const heldEditing = Boolean(held()?.supported && state.editing);
+  $("prepare-controls").hidden = !eligible || (prepared && !heldEditing) || completed;
+  $("cancel-held-edit").hidden = !heldEditing;
+  $("prepare").textContent = heldEditing ? "Preview revised choice" : "Prepare decision";
+  $("decision-controls").hidden = !prepared || heldEditing || Boolean(state.pending) || completed;
+  $("edit-controls").hidden = !prepared || !state.editing || heldEditing || Boolean(state.pending) || completed;
   $("retry-controls").hidden = !state.pending;
   for (const control of document.querySelectorAll("button, input, select")) {
     const inRetry = control.id === "retry";
     const refresh = control.id === "refresh";
     control.disabled = state.busy || (Boolean(state.pending) && !inRetry && !(refresh && state.conflict));
   }
-  $("prepare").disabled ||= !$("predicate").value.trim();
+  $("prepare").disabled ||= !$("predicate").value.trim() || (Boolean(held()?.supported) && !heldDecision());
   $("reject").disabled ||= !$("reject-reason").value.trim() || state.editing;
   $("approve").disabled ||= state.editing;
   $("preview-edit").disabled ||= !$("edit-reason").value.trim();
-  $("edit-toggle").disabled ||= !choice()?.edit_choices || state.editing;
+  $("edit-toggle").disabled ||= (!choice()?.edit_choices && !held()?.supported) || state.editing;
+  $("edit-toggle").textContent = held()?.supported ? "Edit human choice" : "Edit plan";
 }
 function busy(value) {
   state.busy = value;
@@ -138,6 +143,7 @@ function renderProofChoice() {
   } else {
     add(panel, "p", view.proof_choices.length === 1 ? "One retained proof" : "No qualified proof", "meta");
   }
+  if (held()) add(panel, "p", held().hold_reason || "Explicit human construction required", "meta");
   for (const reason of choice()?.blocked_reasons || view.patch.blocked_reasons) {
     add(panel, "p", reason, "meta");
   }
@@ -182,6 +188,15 @@ function renderSource() {
     });
   } else {
     for (const selector of view.patch.source_contexts) sourceBlock(pane, "Retained patch context", selector);
+  }
+  if (held()) {
+    const h = held();
+    add(pane, "h3", "Retained source expressions");
+    for (const [key,value] of [["Subject",h.source_subject],["Relation label",h.source_relation],
+      ["Object",h.source_object],["Time",h.source_time]]) {
+      if (value) add(pane,"p",key + ": " + value,"meta");
+    }
+    add(pane,"p","Human construction is not a machine-qualified assertion.","meta");
   }
   if (n) {
     add(pane, "h3", "Bound source expressions");
@@ -260,6 +275,78 @@ function operationRow(parent, m, op, names) {
     original: record(m), current: currentRecord(m), planned: op || null,
   });
 }
+function heldDecision() {
+  const h = held();
+  if (!h?.supported) return null;
+  const pick = $("held-subject")?.value;
+  const candidate = pick !== undefined && pick !== "" ? h.subject_choices[Number(pick)] : null;
+  const kind = $("held-kind")?.value;
+  const mode = $("held-mode")?.value;
+  const name = $("held-name")?.value.trim();
+  const identity = $("held-existing")?.value;
+  const authority = $("held-authority")?.value;
+  if (!candidate || !kind || !mode || !authority ||
+      (mode === "new_identity" ? !name : !identity)) return null;
+  return {
+    candidate_start:candidate.start, candidate_end:candidate.end, exact_text:candidate.exact_text,
+    identity_kind:kind, identity_decision:mode, identity_name:mode === "new_identity" ? name : null,
+    existing_identity_id:mode === "existing_identity" ? identity : null,
+    predicate:$("predicate").value.trim(), assertion_type:h.assertion_type,
+    source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
+  };
+}
+function heldForm(parent) {
+  const h = held();
+  const previous = state.plan?.request.held_choice?.decision;
+  const fields = add(parent,"div","","held-form");
+  fields.id = "held-form";
+  add(fields,"h3","Explicit manual source decision");
+  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. The Event and source Assertion are reviewed together.","meta");
+  function selectField(id,title,options,value="") {
+    const field = add(fields,"label",title);
+    const select = add(field,"select"); select.id=id;
+    const blank = add(select,"option","Select explicitly"); blank.value="";
+    for (const [key,text] of options) {const opt=add(select,"option",text); opt.value=key;}
+    select.value=value; select.addEventListener("change",controls);
+    return select;
+  }
+  const chosen = previous ? h.subject_choices.findIndex(c => c.start === previous.candidate_start && c.end === previous.candidate_end && c.exact_text === previous.exact_text) : -1;
+  selectField("held-subject","Exact subject occurrence",
+    h.subject_choices.map((c,i)=>[String(i),c.exact_text+" ["+c.start+","+c.end+")"]),chosen >= 0 ? String(chosen) : "");
+  selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
+  selectField("held-mode","Identity decision",[["new_identity","Create new identity"],["existing_identity","Use accepted identity"]],previous?.identity_decision || "");
+  const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";
+  name.value=previous?.identity_name || ""; name.addEventListener("input",controls);
+  selectField("held-existing","Existing accepted identity",h.accepted_identities.map(i=>[i.id,i.name+" · "+label(i.identity_kind)]),previous?.existing_identity_id || "");
+  selectField("held-authority","Source authority",h.source_authorities.map(a=>[a,label(a)]),previous?.source_authority || "");
+  add(fields,"p","Assertion type: "+label(h.assertion_type)+" · Attribution: "+label(h.attribution_basis),"meta");
+}
+function renderHeldGraph(target,view) {
+  const h = held();
+  add(target,"p",h.supported ? "This exact held Event can be manually constructed. No source meaning is accepted yet." :
+    h.hold_reason || "Manual construction unavailable.", "meta");
+  if (h.supported && (!state.plan || state.editing)) heldForm(target);
+  if (!state.plan?.construction) {
+    operationRow(target,member(view.patch.root_proposal_ids[0]),null,new Map());
+    return;
+  }
+  const c=state.plan.construction;
+  const names=recordNames([c.identity]);
+  add(target,"h3","Human-prepared source Assertion");
+  graphRelation(target,c.prepared_assertion.accepted_record,names);
+  add(target,"h3","Required operations · 3");
+  const identity=add(target,"article","","operation");
+  badge(identity,"approve"); add(identity,"strong"," Exact identity occurrence · "+c.identity.name);
+  details(identity,"Exact reviewed occurrence and source",{identity:c.identity,occurrence:c.occurrence,evidence:c.identity_evidence,review:c.review});
+  const assertion=add(target,"article","","operation");
+  badge(assertion,"approve"); add(assertion,"strong"," Source Assertion");
+  details(assertion,"Exact prepared Assertion and evidence",c.prepared_assertion);
+  operationRow(target,member(view.patch.root_proposal_ids[0]),{
+    action:"edit", accepted_record:state.plan.prepared_event.accepted_record,
+    ...state.plan.prepared_event
+  },names);
+  details(target,"Exact selected source, proposal and revision",state.plan);
+}
 function renderGraph() {
   const view = selection();
   const target = $("graph-diff");
@@ -274,6 +361,7 @@ function renderGraph() {
   badge(target, view.patch.status);
   add(target, "p", "Board " + short(view.revision_sha256) + " · pinned base " +
     short(view.pinned_base_sha256) + " · current head " + short(view.current_head_sha256), "meta");
+  if (held()) {renderHeldGraph(target,view); return;}
   const p = proof();
   if (!p) {
     add(target, "p", view.patch.proofs.length ? "Choose the exact proof to inspect its own dependencies." :
@@ -333,7 +421,8 @@ function selectProof(id) {
   renderSource();
   renderGraph();
   controls();
-  if (!id) status("Select an exact retained proof before preparing a decision.");
+  if (held()?.supported) status("Choose the exact source-bound human construction before preparing.");
+  else if (!id) status("Select an exact retained proof before preparing a decision.");
   else if (readyToPrepare()) status("Review the source and proposed graph. Confirm the canonical mapping by preparing.");
   else status("This proof is held or historical. No patch decision is available.");
 }
@@ -349,7 +438,7 @@ async function loadWorkspace(patchId = null) {
     state.completed = false;
     renderQueue();
     const choices = selection()?.proof_choices || [];
-    selectProof(choices.length === 1 ? choices[0].proof_proposal_id : null);
+    selectProof(held() ? selection().patch.root_proposal_ids[0] : choices.length === 1 ? choices[0].proof_proposal_id : null);
     $("graph-pane").scrollTop = 0;
     if (!selection()) status("No next qualified patch. Inspect held or historical groups in the queue.");
   } catch (error) {
@@ -359,26 +448,36 @@ async function loadWorkspace(patchId = null) {
   }
 }
 async function prepare() {
-  if (state.busy || state.completed || !readyToPrepare() || state.plan) return;
+  if (state.busy || state.completed || !readyToPrepare() || (state.plan && !(held()?.supported && state.editing))) return;
   const canonical = $("predicate").value.trim();
   if (!canonical) return;
   const view = selection();
   const input = { ingestion_run_id: view.ingestion_run_id, patch_id: view.patch.id,
     proof_proposal_id: state.proofId, expected_revision_sha256: view.revision_sha256,
-    reviewer: state.reviewer, reviewed_at: new Date().toISOString(), canonical_predicate: canonical };
+    reviewer: state.reviewer, reviewed_at: state.original?.request.reviewed_at || new Date().toISOString(), canonical_predicate: canonical };
+  if (held()?.supported) {
+    const decision=heldDecision(); if (!decision) return;
+    input.held_choice={packet_sha256:held().packet_sha256,decision};
+  }
   busy(true);
   try {
     const plan = await request("plan", input);
     if (plan.request.proof_proposal_id !== input.proof_proposal_id || plan.request.patch_id !== input.patch_id ||
         plan.request.expected_revision_sha256 !== input.expected_revision_sha256) throw new Error("Prepared plan does not match the selected proof.");
-    state.original = state.plan = plan;
+    if (!state.original) state.original = plan;
+    state.plan = plan; state.editing = false;
     renderGraph();
     status("Review the prepared graph and required operations. Approve this exact plan or reject the selected proof.");
   } catch (error) { reportError(error); }
   finally { busy(false); }
 }
 function openEdit() {
-  if (!state.plan || !choice()?.edit_choices || state.busy) return;
+  if (!state.plan || state.busy) return;
+  if (held()?.supported) {
+    state.editing=true; $("predicate").value=state.plan.request.canonical_predicate;
+    renderGraph(); controls(); status("Edit the explicit human choice and preview the new revision."); return;
+  }
+  if (!choice()?.edit_choices) return;
   state.editing = true;
   const fields = $("edit-fields");
   fields.replaceChildren();
@@ -508,6 +607,7 @@ $("edit-reason").addEventListener("input", controls);
 $("prepare").addEventListener("click", prepare);
 $("edit-toggle").addEventListener("click", openEdit);
 $("cancel-edit").addEventListener("click", () => { state.editing = false; controls(); });
+$("cancel-held-edit").addEventListener("click", () => { state.editing=false; $("predicate").value=state.plan.request.canonical_predicate; renderGraph(); controls(); });
 $("preview-edit").addEventListener("click", previewEdit);
 $("approve").addEventListener("click", () => decide("approve"));
 $("reject").addEventListener("click", () => decide("reject"));

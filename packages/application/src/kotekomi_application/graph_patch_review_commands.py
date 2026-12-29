@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal
 
+from kotekomi_domain import ReviewStatus
 from kotekomi_domain.models import CanonicalPredicate, JsonValue
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.document_entity_reconciliation import ProposalEvidenceSelector
 from kotekomi_application.graph_patch_review import (
     ReviewPatch,
     ReviewPatchAcceptanceValidator,
@@ -24,12 +27,19 @@ from kotekomi_application.graph_patch_review_commit import (
     ReviewPatchCommitInput,
     ReviewPatchCommitLedger,
     ReviewPatchDecisionReceipt,
+    commit_held_review_patch,
     commit_review_patch,
 )
 from kotekomi_application.graph_patch_review_edits import (
     ReviewPatchEditChoices,
     ReviewPatchEditInput,
     review_patch_edit_choices,
+)
+from kotekomi_application.graph_patch_review_held import (
+    HeldConstructionStage,
+    HeldReviewPatchPlan,
+    held_event_id,
+    prepare_held_review_patch,
 )
 from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlan,
@@ -38,6 +48,7 @@ from kotekomi_application.graph_patch_review_plan import (
     preview_review_patch_edit,
     review_proof_preflight_blockers,
 )
+from kotekomi_application.held_event_construction import HeldEventChoices
 
 
 class ReviewPatchRunInput(BaseModel):
@@ -61,7 +72,7 @@ class ReviewPatchEditCommandInput(BaseModel):
 
 class ReviewPatchCommitCommandInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    displayed_plan: ReviewPatchPlan
+    displayed_plan: ReviewPatchPlan | HeldReviewPatchPlan
     decision: ReviewPatchCommitInput
 
 
@@ -108,6 +119,9 @@ class ReviewPatchView(BaseModel):
     members: tuple[ReviewPatchMember, ...]
     accepted_context: tuple[dict[str, JsonValue], ...]
     proof_choices: tuple[ReviewPatchProofChoice, ...]
+    held_choices: HeldEventChoices | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ReviewPatchNext(BaseModel):
@@ -210,6 +224,59 @@ def _show(
     )
 
 
+def _held_event_members(board: ReviewPatchBoard) -> tuple[ReviewPatchMember, ...]:
+    return tuple(
+        member
+        for member in board.members
+        if member.record_type == "Event"
+        and member.disposition == "held"
+        and member.review_status is ReviewStatus.PENDING
+    )
+
+
+def _held_event_view(
+    board: ReviewPatchBoard,
+    member: ReviewPatchMember,
+    choices: Callable[[str, str], HeldEventChoices] | None,
+) -> ReviewPatchView:
+    selector = TypeAdapter(ProposalEvidenceSelector).validate_json(
+        json.dumps(member.proposed_body.get("evidence"))
+    )
+    # The exact existing proposal id is the held item id. No qualified proof is manufactured.
+    patch = ReviewPatch(
+        id=member.proposal_id,
+        source_kind="unqualified",
+        status="held",
+        root_proposal_ids=(member.proposal_id,),
+        dependency_proposal_ids=(),
+        accepted_context_record_ids=(),
+        source_contexts=(selector,),
+        proofs=(),
+        blocked_reasons=(member.held_reason or "candidate_without_qualified_source_root",),
+    )
+    held = None
+    if (
+        choices is not None
+        and board.current_head_sha256 is not None
+        and member.current_body_sha256 == member.proposed_body_sha256
+        and len(member.parent_proposal_ids) == 1
+        and len(member.source_receipt_ids) == 1
+    ):
+        held = choices(board.ingestion_run_id, held_event_id(member))
+    return ReviewPatchView(
+        ingestion_run_id=board.ingestion_run_id,
+        revision_sha256=board.revision_sha256,
+        pinned_base_sha256=board.pinned_base_sha256,
+        current_head_sha256=board.current_head_sha256,
+        current_head_status=board.current_head_status,
+        patch=patch,
+        members=(member,),
+        accepted_context=(),
+        proof_choices=(),
+        held_choices=held,
+    )
+
+
 def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
     members = {member.proposal_id: member for member in board.members}
     items: list[ReviewPatchQueueItem] = []
@@ -233,6 +300,23 @@ def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
                 ),
             )
         )
+    for member in _held_event_members(board):
+        body = member.proposed_body
+        record = body.get("record")
+        evidence = body.get("evidence")
+        name = record.get("name") if isinstance(record, dict) else None
+        text = evidence.get("exact_text") if isinstance(evidence, dict) else None
+        items.append(
+            ReviewPatchQueueItem(
+                patch_id=member.proposal_id,
+                source_kind="unqualified",
+                status="held",
+                source_preview=text[:120] if isinstance(text, str) else "",
+                relation_label=name if isinstance(name, str) else "",
+                proof_count=0,
+                preflight_proof_ids=(),
+            )
+        )
     return ReviewPatchQueue(
         ingestion_run_id=board.ingestion_run_id,
         revision_sha256=board.revision_sha256,
@@ -244,11 +328,18 @@ def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
     )
 
 
-def _selection(board: ReviewPatchBoard, patch_id: str | None) -> ReviewPatchView | None:
+def _selection(
+    board: ReviewPatchBoard,
+    patch_id: str | None,
+    held_choices: Callable[[str, str], HeldEventChoices] | None = None,
+) -> ReviewPatchView | None:
     members = {member.proposal_id: member for member in board.members}
     if patch_id is not None:
         selected = next((patch for patch in board.patches if patch.id == patch_id), None)
         if selected is None:
+            held = next((m for m in _held_event_members(board) if m.proposal_id == patch_id), None)
+            if held is not None:
+                return _held_event_view(board, held, held_choices)
             raise ReviewPatchCommandError("not_found", "Review patch not found in this ingestion.")
     else:
         # A held variant with an approved dependency needs explicit preflight.
@@ -267,6 +358,9 @@ def _selection(board: ReviewPatchBoard, patch_id: str | None) -> ReviewPatchView
 class ReviewPatchCommandSession:
     ledger: ReviewPatchCommitLedger
     validate_acceptance: ReviewPatchAcceptanceValidator
+    held_stage: HeldConstructionStage | None = None
+    held_preview: Callable[[], AbstractContextManager[None]] | None = None
+    held_choices: Callable[[str, str], HeldEventChoices] | None = None
 
 
 type ReviewPatchSessionFactory = Callable[[bool], AbstractContextManager[ReviewPatchCommandSession]]
@@ -302,9 +396,15 @@ class ReviewPatchCommandService:
         return _queue(self.board(request))
 
     def show(self, request: ReviewPatchShowInput) -> ReviewPatchView:
-        selected = _selection(self.board(request), request.patch_id)
-        assert selected is not None
-        return selected
+        def select(session: ReviewPatchCommandSession) -> ReviewPatchView:
+            board = build_review_patch_board(
+                request.ingestion_run_id, session.ledger, self._archive
+            )
+            selected = _selection(board, request.patch_id, session.held_choices)
+            assert selected is not None
+            return selected
+
+        return self._run(False, select)
 
     def next(self, request: ReviewPatchRunInput) -> ReviewPatchNext:
         board = self.board(request)
@@ -315,18 +415,45 @@ class ReviewPatchCommandService:
         )
 
     def workspace(self, request: ReviewPatchWorkspaceInput) -> ReviewPatchWorkspace:
-        board = self.board(request)
-        return ReviewPatchWorkspace(
-            queue=_queue(board), selection=_selection(board, request.patch_id)
-        )
+        def workspace(session: ReviewPatchCommandSession) -> ReviewPatchWorkspace:
+            board = build_review_patch_board(
+                request.ingestion_run_id, session.ledger, self._archive
+            )
+            return ReviewPatchWorkspace(
+                queue=_queue(board),
+                selection=_selection(board, request.patch_id, session.held_choices),
+            )
+
+        return self._run(False, workspace)
 
     def plan(self, request: ReviewPatchPlanInput) -> ReviewPatchPlan:
+        if request.held_choice is not None:
+            raise ReviewPatchCommandError("review_conflict", "Use explicit held construction.")
         return self._run(
             False,
             lambda session: plan_review_patch(
                 request, session.ledger, self._archive, session.validate_acceptance
             ),
         )
+
+    def plan_held(self, request: ReviewPatchPlanInput) -> HeldReviewPatchPlan:
+        def plan(session: ReviewPatchCommandSession) -> HeldReviewPatchPlan:
+            if (
+                request.held_choice is None
+                or session.held_stage is None
+                or session.held_preview is None
+            ):
+                raise ValueError("Held manual construction is unavailable.")
+            with session.held_preview():
+                return prepare_held_review_patch(
+                    request,
+                    session.ledger,
+                    self._archive,
+                    session.validate_acceptance,
+                    session.held_stage,
+                )
+
+        return self._run(False, plan)
 
     def edit(self, request: ReviewPatchEditCommandInput) -> ReviewPatchPlan:
         return self._run(
@@ -341,13 +468,25 @@ class ReviewPatchCommandService:
         )
 
     def commit(self, request: ReviewPatchCommitCommandInput) -> ReviewPatchDecisionReceipt:
-        return self._run(
-            True,
-            lambda session: commit_review_patch(
+        def commit(session: ReviewPatchCommandSession) -> ReviewPatchDecisionReceipt:
+            if isinstance(request.displayed_plan, HeldReviewPatchPlan):
+                if session.held_stage is None or session.held_preview is None:
+                    raise ValueError("Held manual construction is unavailable.")
+                return commit_held_review_patch(
+                    request.decision,
+                    request.displayed_plan,
+                    session.ledger,
+                    self._archive,
+                    session.validate_acceptance,
+                    session.held_stage,
+                    session.held_preview,
+                )
+            return commit_review_patch(
                 request.decision,
                 request.displayed_plan,
                 session.ledger,
                 self._archive,
                 session.validate_acceptance,
-            ),
-        )
+            )
+
+        return self._run(True, commit)

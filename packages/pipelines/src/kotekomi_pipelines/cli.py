@@ -1573,6 +1573,12 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--reviewer", required=True)
     plan_parser.add_argument("--reviewed-at", required=True)
     plan_parser.add_argument("--canonical-predicate", required=True)
+    plan_parser.add_argument(
+        "--held-choice",
+        type=Path,
+        default=None,
+        help="Explicit source-bound manual choice JSON for a held Event.",
+    )
     plan_parser.add_argument("--ledger-path", type=Path, default=None)
     plan_parser.add_argument("--archive-path", type=Path, default=None)
     edit_plan_parser = review_subparsers.add_parser(
@@ -3643,8 +3649,10 @@ def _review_patch_command(args: argparse.Namespace) -> int:
     )
     from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
     from kotekomi_application.graph_patch_review_edits import ReviewPatchEditInput
+    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan, ReviewPatchPlanInput
-    from pydantic import BaseModel
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from pydantic import BaseModel, TypeAdapter
 
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
@@ -3668,17 +3676,21 @@ def _review_patch_command(args: argparse.Namespace) -> int:
         else:
             result = service.board(request)
     elif args.review_command == "plan":
-        result = service.plan(
-            ReviewPatchPlanInput(
-                ingestion_run_id=args.ingestion_run_id,
-                patch_id=args.patch_id,
-                proof_proposal_id=args.proof_proposal_id,
-                expected_revision_sha256=args.revision,
-                reviewer=args.reviewer,
-                reviewed_at=datetime.fromisoformat(args.reviewed_at),
-                canonical_predicate=args.canonical_predicate,
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=args.ingestion_run_id,
+            patch_id=args.patch_id,
+            proof_proposal_id=args.proof_proposal_id,
+            expected_revision_sha256=args.revision,
+            reviewer=args.reviewer,
+            reviewed_at=datetime.fromisoformat(args.reviewed_at),
+            canonical_predicate=args.canonical_predicate,
+            held_choice=HeldEventChoice.model_validate_json(
+                args.held_choice.read_text(encoding="utf-8")
             )
+            if args.held_choice
+            else None,
         )
+        result = service.plan_held(request) if request.held_choice else service.plan(request)
     elif args.review_command == "edit-plan":
         result = service.edit(
             ReviewPatchEditCommandInput(
@@ -3693,9 +3705,9 @@ def _review_patch_command(args: argparse.Namespace) -> int:
     elif args.review_command == "commit":
         result = service.commit(
             ReviewPatchCommitCommandInput(
-                displayed_plan=ReviewPatchPlan.model_validate_json(
-                    args.plan.read_text(encoding="utf-8")
-                ),
+                displayed_plan=TypeAdapter[ReviewPatchPlan | HeldReviewPatchPlan](
+                    ReviewPatchPlan | HeldReviewPatchPlan
+                ).validate_json(args.plan.read_text(encoding="utf-8")),
                 decision=ReviewPatchCommitInput(
                     patch_id=args.patch_id,
                     proof_proposal_id=args.proof_proposal_id,

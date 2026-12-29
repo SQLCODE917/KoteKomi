@@ -124,11 +124,29 @@ def _bound_subject_connection(
 
 
 def _participant_field(subject: ReviewPatchMember) -> str:
-    return (
-        "participant_actor_ids"
-        if subject.record_type == "Actor"
-        else "participant_organization_ids"
-    )
+    return _participant_field_for_type(subject.record_type)
+
+
+def _participant_field_for_type(record_type: str) -> str:
+    if record_type not in {"Actor", "Organization"}:
+        raise ValueError("Event participant must be a typed Actor or Organization.")
+    return "participant_actor_ids" if record_type == "Actor" else "participant_organization_ids"
+
+
+def reviewed_event_subject_body(
+    original: dict[str, JsonValue], subject_record_type: str, subject_id: str, *, present: bool
+) -> dict[str, JsonValue]:
+    """Change only the explicit typed subject participant after its source owner validates it."""
+    field = _participant_field_for_type(subject_record_type)
+    participants = original.get(field)
+    if not isinstance(participants, list):
+        raise ValueError("Selected Event has no typed participant field.")
+    if not present and subject_id in participants:
+        raise ValueError("Cannot remove a retained source subject connection; recompose it.")
+    revised = list(participants)
+    if present and subject_id not in participants:
+        revised.append(subject_id)
+    return {**original, field: revised}
 
 
 class ReviewPatchEditChoices(BaseModel):
@@ -216,25 +234,14 @@ def resolve_review_patch_edits(
             raise ValueError(
                 "Connection requires the exact source-qualified Event and its bound subject."
             )
-        field = _participant_field(subject)
         original = original_accepted_bodies[event.proposal_id]
-        participants = original.get(field)
-        if not isinstance(participants, list):
-            raise ValueError("Selected Event has no typed participant field.")
-        if not connection.present and subject.record_id in participants:
-            raise ValueError("Cannot remove a retained source subject connection; recompose it.")
-        revised = [value for value in participants if value != subject.record_id]
+        revised = reviewed_event_subject_body(
+            original, subject.record_type, subject.record_id, present=connection.present
+        )
         if connection.present:
-            revised = (
-                [*participants]
-                if subject.record_id in participants
-                else [*participants, subject.record_id]
-            )
             ordering[event.proposal_id] = subject.proposal_id
-        # This is an optional Event participant connection; the root Assertion
-        # and all its required source proof dependencies remain intact.
-        if revised != participants:
-            bodies[event.proposal_id] = {**original, field: revised}
+        if revised != original:
+            bodies[event.proposal_id] = revised
     if not bodies:
         raise ValueError("No material supported edit; retain or reject the original plan.")
     return ResolvedReviewPatchEdits(bodies, ordering, predicate)

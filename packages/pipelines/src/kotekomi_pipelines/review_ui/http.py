@@ -302,7 +302,11 @@ class _ReviewUiHandler(BaseHTTPRequestHandler):
                 self._require_scope(plan)
                 if plan.edit is not None:
                     raise _RequestFailure(400, "invalid_request", "Use the edit preview command.")
-                result = self.review.service.plan(plan)
+                result = (
+                    self.review.service.plan_held(plan)
+                    if plan.held_choice is not None
+                    else self.review.service.plan(plan)
+                )
             elif self.path == "/api/edit":
                 edit = ReviewPatchEditCommandInput.model_validate_json(raw)
                 self._require_scope(edit.original_plan.request)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Literal, Protocol, Self
 
@@ -11,6 +13,11 @@ from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     _sha,  # pyright: ignore[reportPrivateUsage]
+)
+from kotekomi_application.graph_patch_review_held import (
+    HeldConstructionStage,
+    HeldReviewPatchPlan,
+    prepare_held_review_patch,
 )
 from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlan,
@@ -99,12 +106,20 @@ class ReviewPatchDecisionReceipt(BaseModel):
         ):
             raise ValueError("Approved patch requires the selected proof approval.")
         if self.commit_input.decision == "approve" and (
-            (self.review_request.edit is not None)
+            (self.review_request.edit is not None or self.review_request.held_choice is not None)
             != any(result.disposition == "edited" for result in self.results)
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
+        if self.review_request.held_choice is not None and self.commit_input.decision == "approve":
+            if tuple((r.record_type, r.disposition) for r in self.results) != (
+                ("IdentityOccurrence", "approved"),
+                ("Assertion", "approved"),
+                ("Event", "edited"),
+            ):
+                raise ValueError("Held approval receipt differs from exact construction effects.")
         if self.rebase is not None and (
-            self.rebase.reviewed_board_revision_sha256
+            self.review_request.held_choice is not None
+            or self.rebase.reviewed_board_revision_sha256
             != self.commit_input.expected_board_revision_sha256
             or self.rebase.reviewed_plan_revision_sha256
             != self.commit_input.expected_plan_revision_sha256
@@ -141,23 +156,17 @@ def _result(
     )
 
 
-def commit_review_patch(
+def _prior_exact_receipt(
     decision: ReviewPatchCommitInput,
-    displayed_plan: ReviewPatchPlan,
+    request: ReviewPatchPlanInput,
+    revision_sha256: str,
     ledger: ReviewPatchCommitLedger,
-    archive: CommittedGraphArchive,
-    validate_acceptance: ReviewPatchAcceptanceValidator,
-) -> ReviewPatchDecisionReceipt:
-    """Re-prepare all exact inputs in one write transaction, then apply or roll back."""
-    # A model_copy or external JSON cannot bypass exact plan/reason validation.
-    decision = ReviewPatchCommitInput.model_validate_json(decision.model_dump_json())
-    displayed_plan = ReviewPatchPlan.model_validate_json(displayed_plan.model_dump_json())
-    request = displayed_plan.request
+) -> ReviewPatchDecisionReceipt | None:
     if (
         decision.patch_id != request.patch_id
         or decision.proof_proposal_id != request.proof_proposal_id
         or decision.expected_board_revision_sha256 != request.expected_revision_sha256
-        or decision.expected_plan_revision_sha256 != displayed_plan.revision_sha256
+        or decision.expected_plan_revision_sha256 != revision_sha256
     ):
         raise ValueError("Review patch decision differs from displayed revision or proof.")
     receipt_id = _decision_receipt_id(request)
@@ -173,6 +182,25 @@ def commit_review_patch(
             )
         # Exact retry is a receipt read, not a second decision on current graph.
         return prior
+    return None
+
+
+def commit_review_patch(
+    decision: ReviewPatchCommitInput,
+    displayed_plan: ReviewPatchPlan,
+    ledger: ReviewPatchCommitLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> ReviewPatchDecisionReceipt:
+    """Re-prepare all exact inputs in one write transaction, then apply or roll back."""
+    # A model_copy or external JSON cannot bypass exact plan/reason validation.
+    decision = ReviewPatchCommitInput.model_validate_json(decision.model_dump_json())
+    displayed_plan = ReviewPatchPlan.model_validate_json(displayed_plan.model_dump_json())
+    request = displayed_plan.request
+    prior = _prior_exact_receipt(decision, request, displayed_plan.revision_sha256, ledger)
+    if prior is not None:
+        return prior
+    receipt_id = _decision_receipt_id(request)
 
     prepared = prepare_review_patch_for_commit(displayed_plan, ledger, archive, validate_acceptance)
     results: list[ReviewPatchDecisionResult] = []
@@ -241,6 +269,74 @@ def commit_review_patch(
         selected_parent_proposal_id=displayed_plan.selected_proof.parent_proposal_id,
         results=tuple(results),
         rebase=prepared.rebase,
+    )
+    ledger.save_review_patch_decision_receipt(receipt)
+    return receipt
+
+
+def commit_held_review_patch(
+    decision: ReviewPatchCommitInput,
+    displayed_plan: HeldReviewPatchPlan,
+    ledger: ReviewPatchCommitLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+    stage: HeldConstructionStage,
+    preview: Callable[[], AbstractContextManager[None]],
+) -> ReviewPatchDecisionReceipt:
+    """Repeat exactly the explicit human construction in the owning write transaction."""
+    decision = ReviewPatchCommitInput.model_validate_json(decision.model_dump_json())
+    displayed_plan = HeldReviewPatchPlan.model_validate_json(displayed_plan.model_dump_json())
+    request = displayed_plan.request
+    prior = _prior_exact_receipt(decision, request, displayed_plan.revision_sha256, ledger)
+    if prior is not None:
+        return prior
+
+    def reprepare() -> HeldReviewPatchPlan:
+        prepared = prepare_held_review_patch(request, ledger, archive, validate_acceptance, stage)
+        if prepared.model_dump(mode="json") != displayed_plan.model_dump(mode="json"):
+            raise ValueError("Held review construction differs from the displayed exact revision.")
+        return prepared
+
+    if decision.decision == "reject":
+        # Revalidate the displayed source/choices but roll back every construction effect.
+        with preview():
+            prepared = reprepare()
+        rejected = reject_proposed_change(
+            ReviewProposedChangeInput(
+                request.proof_proposal_id,
+                request.reviewer,
+                request.reviewed_at,
+                reason=decision.reason,
+            ),
+            ledger,
+        )
+        results = (_result(rejected, "rejected"),)
+    else:
+        prepared = reprepare()
+        staged = prepared.construction
+        assertion = apply_prepared_proposed_change_acceptance(staged.prepared_assertion, ledger)
+        edited_event = apply_prepared_proposed_change_acceptance(prepared.prepared_event, ledger)
+        results = (
+            ReviewPatchDecisionResult(
+                proposal_id=staged.identity_proposal.id,
+                disposition="approved",
+                record_id=staged.occurrence.id,
+                record_type="IdentityOccurrence",
+                review_provenance_id=staged.occurrence_provenance.id,
+            ),
+            _result(assertion, "approved"),
+            _result(edited_event, "edited"),
+        )
+    receipt = ReviewPatchDecisionReceipt(
+        id=_decision_receipt_id(request),
+        created_at=request.reviewed_at,
+        commit_input=decision,
+        review_request=request,
+        pinned_base_sha256=prepared.pinned_base_sha256,
+        current_head_before_sha256=prepared.current_head_sha256,
+        hp9_plan_sha256=prepared.hp9_plan_sha256,
+        selected_parent_proposal_id=prepared.selected_member.parent_proposal_ids[0],
+        results=results,
     )
     ledger.save_review_patch_decision_receipt(receipt)
     return receipt

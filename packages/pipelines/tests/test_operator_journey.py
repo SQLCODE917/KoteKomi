@@ -16,7 +16,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from kotekomi_adapters import SQLiteLedgerRepository, sqlite_ledger_transaction
@@ -32,6 +32,14 @@ from kotekomi_application import (
     accept_identity_occurrence,
 )
 from kotekomi_application.event_construction_review import decision_sha256
+from kotekomi_application.graph_patch_review_commands import (
+    ReviewPatchCommandService,
+    ReviewPatchCommitCommandInput,
+)
+from kotekomi_application.graph_patch_review_commit import ReviewPatchDecisionReceipt
+from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
+from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+from kotekomi_application.held_event_construction import held_event_packet_sha256
 from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
 from kotekomi_application.proposed_change_review import ReviewProposedChangeInput
 from kotekomi_domain import (
@@ -44,7 +52,6 @@ from kotekomi_domain import (
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import (
     build_event_review_packet,
-    held_event_packet_sha256,
     preview_held_event_construction,
     recompose_reviewed_event,
     record_review_decision,
@@ -168,7 +175,7 @@ class Journey:
             ]
 
 
-def _ingest_journey(root: Path) -> Journey:
+def seed_held_event_fixture(root: Path) -> Journey:
     runner = Journey(root)
     runner.prepare()
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -184,7 +191,7 @@ def _ingest_journey(root: Path) -> Journey:
 
 @pytest.fixture(scope="module")
 def terminal_journey(tmp_path_factory: pytest.TempPathFactory) -> Journey:
-    return _ingest_journey(tmp_path_factory.mktemp("terminal-operator-journey"))
+    return seed_held_event_fixture(tmp_path_factory.mktemp("terminal-operator-journey"))
 
 
 @pytest.fixture
@@ -1016,3 +1023,243 @@ def test_held_event_preview_does_not_commit_prerequisites(
         assert repository.list_identity_occurrences() == ()
         assert repository.list_event_construction_reviews() == ()
         assert repository.list_assertions() == ()
+
+
+def _held_patch_request(journey: Journey) -> tuple[ReviewPatchCommandService, ReviewPatchPlanInput]:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    service = create_review_patch_command_service(
+        load_config(
+            config_path=journey.config,
+            ledger_path_override=journey.ledger,
+            archive_path_override=journey.archive,
+        )
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=journey.run_id))
+    (member,) = tuple(
+        m
+        for m in board.members
+        if m.record_type == "Event"
+        and isinstance(lineage := m.proposed_body.get("hybrid_lineage"), dict)
+        and lineage.get("source_grounded_event_id") == journey.event_id
+    )
+    assert member.disposition == "held"
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=journey.run_id, patch_id=member.proposal_id)
+    )
+    assert view.held_choices is not None and view.held_choices.supported
+    assert view.patch.root_proposal_ids == (member.proposal_id,)
+    assert view.patch.proofs == ()
+    packet = journey.packet()
+    decision = journey.decision(packet)
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=journey.run_id,
+        patch_id=member.proposal_id,
+        proof_proposal_id=member.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer=decision.reviewer,
+        reviewed_at=NOW,
+        canonical_predicate=decision.predicate,
+        held_choice=HeldEventChoice(
+            packet_sha256=view.held_choices.packet_sha256, decision=decision
+        ),
+    )
+    return service, request
+
+
+def _held_commit_input(
+    plan: HeldReviewPatchPlan, action: Literal["approve", "reject"]
+) -> ReviewPatchCommitCommandInput:
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommitCommandInput
+    from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
+
+    request = plan.request
+    return ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=request.patch_id,
+            proof_proposal_id=request.proof_proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision=action,
+            reason="mechanical held review" if action == "reject" else None,
+        ),
+    )
+
+
+def test_held_patch_atomic_approval_edit_retry_and_late_failure(
+    journey: Journey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+    )
+    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
+    from kotekomi_application.held_event_construction import HeldEventChoice
+
+    before = journey.ledger.read_bytes()
+    service, request = _held_patch_request(journey)
+    original = service.plan_held(request)
+    assert request.held_choice is not None
+    from pydantic import ValidationError
+
+    for invalid in (
+        {"candidate_start": str(request.held_choice.decision.candidate_start)},
+        {"foreign": True},
+    ):
+        payload = request.held_choice.model_dump(mode="json")
+        payload["decision"].update(invalid)
+        with pytest.raises(ValidationError):
+            HeldEventChoice.model_validate_json(json.dumps(payload))
+    choice_file = journey.root / "held-choice.json"
+    choice_file.write_text(request.held_choice.model_dump_json(), encoding="utf-8")
+
+    def cli_command(args: list[str]) -> str:
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(journey.config),
+                    "review",
+                    *args,
+                    "--ledger-path",
+                    str(journey.ledger),
+                    "--archive-path",
+                    str(journey.archive),
+                ]
+            )
+            == 0
+        )
+        return capsys.readouterr().out
+
+    cli_plan = HeldReviewPatchPlan.model_validate_json(
+        cli_command(
+            [
+                "plan",
+                "--run",
+                request.ingestion_run_id,
+                "--patch",
+                request.patch_id,
+                "--proof",
+                request.proof_proposal_id,
+                "--revision",
+                request.expected_revision_sha256,
+                "--reviewer",
+                request.reviewer,
+                "--reviewed-at",
+                request.reviewed_at.isoformat(),
+                "--canonical-predicate",
+                request.canonical_predicate,
+                "--held-choice",
+                str(choice_file),
+            ]
+        )
+    )
+    assert cli_plan == original
+    with pytest.raises(ReviewPatchCommandError):
+        service.plan_held(request.model_copy(update={"expected_revision_sha256": "0" * 64}))
+    assert journey.ledger.read_bytes() == before
+    edited = replace(request.held_choice.decision, predicate="shared_plan")
+    revised_request = request.model_copy(
+        update={
+            "canonical_predicate": edited.predicate,
+            "held_choice": HeldEventChoice(
+                packet_sha256=request.held_choice.packet_sha256, decision=edited
+            ),
+        }
+    )
+    revised = service.plan_held(revised_request)
+    assert revised.revision_sha256 != original.revision_sha256
+    assert revised.construction.occurrence == original.construction.occurrence
+    assert revised.construction.composition.assertion is not None
+    assert revised.construction.composition.assertion.predicate == "shared_plan"
+    assert journey.ledger.read_bytes() == before
+    assert HeldReviewPatchPlan.model_validate_json(revised.model_dump_json()) == revised
+    command = _held_commit_input(revised, "approve")
+    original_save = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_after_receipt(
+        repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+    ) -> None:
+        original_save(repository, receipt)
+        assert (
+            repository.list_identity_occurrences()
+            and repository.list_events()
+            and repository.list_assertions()
+        )
+        assert repository.list_review_patch_decision_receipts()
+        raise RuntimeError("held decision late failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_after_receipt
+        )
+        with pytest.raises(RuntimeError, match="held decision late failure"):
+            service.commit(command)
+    assert journey.ledger.read_bytes() == before
+    receipt = service.commit(
+        ReviewPatchCommitCommandInput.model_validate_json(command.model_dump_json())
+    )
+    durable = journey.ledger.read_bytes()
+    assert service.commit(command) == receipt
+    plan_file = journey.root / "held-plan.json"
+    plan_file.write_text(revised.model_dump_json(), encoding="utf-8")
+    cli_receipt = ReviewPatchDecisionReceipt.model_validate_json(
+        cli_command(
+            [
+                "commit",
+                "--plan",
+                str(plan_file),
+                "--patch",
+                request.patch_id,
+                "--proof",
+                request.proof_proposal_id,
+                "--revision",
+                request.expected_revision_sha256,
+                "--plan-revision",
+                revised.revision_sha256,
+                "--decision",
+                "approve",
+            ]
+        )
+    )
+    assert cli_receipt == receipt
+    assert journey.ledger.read_bytes() == durable
+    with pytest.raises(ReviewPatchCommandError):
+        service.commit(_held_commit_input(original, "approve"))
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        (event,) = ledger.list_events()
+        (organization,) = ledger.list_organizations()
+        (assertion,) = ledger.list_assertions()
+        assert event.participant_organization_ids == (organization.id,)
+        assert (
+            assertion.subject_entity_id == organization.id and assertion.predicate == "shared_plan"
+        )
+        assert ledger.list_review_patch_decision_receipts() == (receipt,)
+        assert len(ledger.list_identity_occurrences()) == 1
+        assert receipt.results[-1].proposal_id == request.proof_proposal_id
+        assert receipt.results[-1].disposition == "edited"
+
+
+def test_held_patch_reject_selected_root_without_prerequisites(journey: Journey) -> None:
+    service, request = _held_patch_request(journey)
+    plan = service.plan_held(request)
+    command = _held_commit_input(plan, "reject")
+    receipt = service.commit(command)
+    assert len(receipt.results) == 1 and receipt.results[0].disposition == "rejected"
+    assert service.commit(command) == receipt
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        assert not ledger.list_identity_occurrences() and not ledger.list_assertions()
+        assert not ledger.list_events() and not ledger.list_organizations()
+        assert not ledger.list_event_construction_reviews()
+        root = ledger.get_proposed_change(request.proof_proposal_id)
+        assert root is not None and root.review_status.value == "rejected"

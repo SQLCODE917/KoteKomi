@@ -836,6 +836,8 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
 class ParticipantDecision:
     """One exact occurrence and the identity chosen for it."""
 
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
     candidate_start: int
     candidate_end: int
     exact_text: str
@@ -848,6 +850,8 @@ class ParticipantDecision:
 @dataclass(frozen=True)
 class EventConstructionDecisionInput(ParticipantDecision):
     """One action and every explicitly reviewed subject."""
+
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
 
     predicate: str
     assertion_type: AssertionType

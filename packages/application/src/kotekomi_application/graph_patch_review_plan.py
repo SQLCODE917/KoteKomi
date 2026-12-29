@@ -36,6 +36,7 @@ from kotekomi_application.graph_patch_review_edits import (
     ReviewPatchEditInput,
     resolve_review_patch_edits,
 )
+from kotekomi_application.held_event_construction import HeldEventChoice
 from kotekomi_application.proposed_change_review import (
     APPROVED_ACTIVITY_TYPE,
     PreparedProposedChangeAcceptance,
@@ -69,6 +70,19 @@ class ReviewPatchPlanInput(BaseModel):
     reviewed_at: datetime
     canonical_predicate: str
     edit: ReviewPatchEditInput | None = Field(default=None, exclude_if=lambda value: value is None)
+    held_choice: HeldEventChoice | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_held_choice(self) -> Self:
+        if self.held_choice is not None and (
+            self.edit is not None
+            or self.held_choice.decision.reviewer != self.reviewer
+            or self.held_choice.decision.predicate != self.canonical_predicate
+        ):
+            raise ValueError("Held choice differs from the exact human review request.")
+        return self
 
 
 class ReviewReadPrecondition(BaseModel):
@@ -118,7 +132,8 @@ class ReviewPatchPlan(BaseModel):
         ids = tuple(operation.proposal_id for operation in self.operations)
         expected = {self.selected_proof.proposal_id, *self.selected_proof.dependency_proposal_ids}
         if (
-            not ids
+            self.request.held_choice is not None
+            or not ids
             or len(set(ids)) != len(ids)
             or set(ids) != expected
             or ids[-1] != self.request.proof_proposal_id

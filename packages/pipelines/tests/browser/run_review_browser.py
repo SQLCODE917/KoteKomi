@@ -23,6 +23,7 @@ from kotekomi_application.graph_patch_review_commit import ReviewPatchDecisionRe
 from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
+from packages.pipelines.tests.test_operator_journey import seed_held_event_fixture
 from packages.pipelines.tests.test_p14_implicit_standing_evidence import (
     seed_organization_class_association_fixture,
 )
@@ -72,6 +73,29 @@ def _fixture(root: Path, *, quote: bool) -> BrowserFixture:
     patches = tuple(item.patch_id for item in queue.items if item.preflight_proof_ids)
     assert len(patches) == (1 if quote else 2)
     return BrowserFixture(config, ledger_path, archive, run.id, patches)
+
+
+def _held_fixture(root: Path) -> BrowserFixture:
+    journey = seed_held_event_fixture(root)
+    service = create_review_patch_command_service(
+        load_config(
+            config_path=journey.config,
+            ledger_path_override=journey.ledger,
+            archive_path_override=journey.archive,
+        )
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=journey.run_id))
+    (member,) = tuple(
+        m
+        for m in board.members
+        if m.record_type == "Event"
+        and isinstance(lineage := m.proposed_body.get("hybrid_lineage"), dict)
+        and lineage.get("source_grounded_event_id") == journey.event_id
+    )
+    assert member.disposition == "held"
+    return BrowserFixture(
+        journey.config, journey.ledger, journey.archive, journey.run_id, (member.proposal_id,)
+    )
 
 
 def _child_environment() -> dict[str, str]:
@@ -189,6 +213,24 @@ def _assert_durable(
             assert len(rejected.results) == 1 and rejected.results[0].disposition == "rejected"
 
 
+def _assert_held_durable(
+    fixture: BrowserFixture, receipts: tuple[ReviewPatchDecisionReceipt, ...]
+) -> None:
+    (receipt,) = receipts
+    assert receipt.review_request.held_choice is not None
+    assert receipt.review_request.held_choice.decision.predicate == "shared_plan"
+    with sqlite_ledger_transaction(fixture.ledger, create=False) as ledger:
+        assert ledger.list_review_patch_decision_receipts() == (receipt,)
+        (assertion,) = ledger.list_assertions()
+        (event,) = ledger.list_events()
+        (organization,) = ledger.list_organizations()
+        assert event.participant_organization_ids == (organization.id,)
+        assert assertion.subject_entity_id == organization.id
+        assert assertion.predicate == "shared_plan"
+        assert len(ledger.list_identity_occurrences()) == 1
+        assert [r.disposition for r in receipt.results] == ["approved", "approved", "edited"]
+
+
 def main() -> None:
     node = shutil.which("node")
     assert node is not None, "Install the pinned Node runtime before browser verification."
@@ -201,6 +243,8 @@ def main() -> None:
             fixture = _fixture(Path(directory) / scenario, quote=quote)
             receipts = _browser_result(fixture, scenario, node)
             _assert_durable(fixture, receipts, quote=quote)
+        held_fixture = _held_fixture(Path(directory) / "held-ci")
+        _assert_held_durable(held_fixture, _browser_result(held_fixture, "held-ci", node))
 
 
 if __name__ == "__main__":

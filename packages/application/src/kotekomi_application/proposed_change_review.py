@@ -37,6 +37,7 @@ from kotekomi_domain import (
     SourceLineageRelation,
 )
 from kotekomi_domain.models import JsonValue
+from pydantic import ConfigDict
 
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
@@ -569,6 +570,8 @@ def _review_proposed_change_result_to_json(
 
 @dataclass(frozen=True)
 class PreparedProposedChangeAcceptance:
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
     accepted_record: AcceptedReviewRecord
     evidence_links: tuple[AssertionEvidenceLink, ...]
     provenance_activity: ProvenanceActivity

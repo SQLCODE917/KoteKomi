@@ -210,7 +210,17 @@ uv run kotekomi ingestions paragraph <igr_...> --node <nod_...> --phase hp1_ment
 The result includes the ContextManifest ID and digest, each saved exclusion reason, the exact half-open span in its TextView, and the SourceRegion IDs.
 An empty `regions` list means that manifest recorded no exclusions.
 
-## 5. Review one Event and accept its prerequisites
+## 5. Review graph changes
+
+Open the local graph review workspace for a captured ingestion:
+
+```bash
+uv run kotekomi --config <config> review ui --ingestion-run <igr_...> --reviewer <name>
+```
+
+Review the exact source and prepare the graph patch before accepting it. Enable **Include held / history** to inspect held Event candidates. For a supported fresh direct single-subject Event, choose the exact occurrence, identity, source authority and predicate, then preview the human construction. Approval writes the reviewed identity occurrence, source Assertion and single-subject Event connection together; rejection affects only the selected Event. Unsupported scope or roles remain held. The manual Assertion is human-authored, not a new machine qualification.
+
+The CLI uses `review board --patch <pcg_...>`, `review plan --held-choice <choice.json>` with the exact displayed revisions, and `review commit` for the same supported path. The exact-ID legacy Event commands below remain for historical or unsupported manual construction; unlike graph patch preview, `review decide` immediately accepts its identity prerequisites.
 
 Ingestion produces grounding candidates, not accepted identities.
 The review commands read stored ingestion records, so the operator supplies decisions only:

@@ -85,6 +85,14 @@ from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     VerifiedAssertionPublication,
 )
+from kotekomi_application.held_event_construction import (
+    HeldAcceptedIdentity,
+    HeldEventChoices,
+    HeldEventConstruction,
+    HeldSubjectChoice,
+    held_event_packet_sha256,
+    held_event_scope_blocker,
+)
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
 from kotekomi_application.hybrid_entity_grounding import (
     EntityGroundingEligibilityStatus,
@@ -113,7 +121,6 @@ from kotekomi_application.multiword_predicates import (
 )
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.proposed_change_review import (
-    PreparedProposedChangeAcceptance,
     ProposalAcceptanceValidator,
     ReviewProposedChangeInput,
     prepare_proposed_change_approval,
@@ -134,18 +141,16 @@ from kotekomi_application.trigger_time_qualifier import TriggerArguments, derive
 from kotekomi_domain import (
     Actor,
     Assertion,
+    AssertionType,
+    AttributionBasis,
     EventConstructionReview,
     EvidenceTarget,
-    EvidenceValidationAttempt,
-    IdentityOccurrence,
     IdentityOccurrenceKind,
-    Organization,
     ProposedChange,
-    ProvenanceActivity,
     ReviewStatus,
     TextView,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_event
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
@@ -1045,32 +1050,63 @@ def _record_review_packet_decision(
     )
 
 
-@dataclass(frozen=True)
-class HeldEventConstruction:
-    """Materialized exact manual construction, not a durable decision."""
-
-    packet_sha256: str
-    decision: EventConstructionDecisionInput
-    review: EventConstructionReview
-    identity_proposal: ProposedChange
-    identity: Actor | Organization
-    occurrence: IdentityOccurrence
-    identity_evidence: EvidenceTarget
-    occurrence_provenance: ProvenanceActivity
-    construction_provenance: ProvenanceActivity
-    statement_evidence: EvidenceTarget
-    statement_validation: EvidenceValidationAttempt
-    composition: EventCompositionRecord
-    assertion_proposal: ProposedChange
-    prepared_assertion: PreparedProposedChangeAcceptance
-
-    @property
-    def revision_sha256(self) -> str:
-        return hashlib.sha256(TypeAdapter(HeldEventConstruction).dump_json(self)).hexdigest()
-
-
-def held_event_packet_sha256(packet: EventReviewPacket) -> str:
-    return hashlib.sha256(TypeAdapter(EventReviewPacket).dump_json(packet)).hexdigest()
+def read_held_event_choices(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    ingestion_run_id: str,
+    event_id: str,
+    repository: SQLiteLedgerRepository,
+) -> HeldEventChoices:
+    evidence = _load_event_review_evidence(
+        ledger_path=ledger_path,
+        archive_path=archive_path,
+        ingestion_run_id=ingestion_run_id,
+        event_id=event_id,
+        ledger=repository,
+    )
+    packet = _packet_from_evidence(
+        ledger_path,
+        ingestion_run_id,
+        evidence,
+        include_saved_hold=True,
+        include_source_review_evidence=True,
+        ledger=repository,
+    )
+    blocker = held_event_scope_blocker(packet)
+    identities = tuple(
+        HeldAcceptedIdentity(
+            id=identity.id,
+            name=identity.name,
+            identity_kind=IdentityOccurrenceKind.ACTOR
+            if isinstance(identity, Actor)
+            else IdentityOccurrenceKind.ORGANIZATION,
+        )
+        for identity_id in dict.fromkeys(packet.accepted_identity_ids)
+        if (
+            identity := repository.get_actor(identity_id)
+            or repository.get_organization(identity_id)
+        )
+        is not None
+    )
+    return HeldEventChoices(
+        event_id=event_id,
+        packet_sha256=held_event_packet_sha256(packet),
+        hold_reason=blocker or packet.hold_reason,
+        supported=blocker is None,
+        subject_choices=tuple(
+            HeldSubjectChoice(
+                start=c.start, end=c.end, exact_text=c.exact_text, identity_name=c.identity_name
+            )
+            for c in packet.candidates
+            if c.subject_role
+        ),
+        accepted_identities=identities,
+        source_subject=packet.subject_text,
+        source_relation=packet.relation_label,
+        source_object=packet.object_text,
+        source_time=packet.time_qualifier_text,
+    )
 
 
 def stage_held_event_construction(
@@ -1110,24 +1146,19 @@ def stage_held_event_construction(
     if held_event_packet_sha256(packet) != expected_packet_sha256:
         raise EventConstructionReviewError("The displayed Event review packet has changed.")
     packet.require_resolved_scope()
+    blocker = held_event_scope_blocker(packet)
+    if blocker is not None:
+        raise EventConstructionReviewError(blocker)
     if (
-        packet.existing_review_id is not None
-        or packet.continued_quote is not None
-        or packet.recipient_candidate is not None
-        or packet.subject_members
-        or packet.unsupported_coordination
-        or packet.source_subject_option is not None
-        or packet.subject_reference is not None
-        or packet.object_title_option is not None
+        decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
         or decision.additional_subjects
         or decision.recipient is not None
         or decision.source_subject_option_id is not None
         or decision.subject_reference_choice_id is not None
         or decision.object_title_choice_id is not None
     ):
-        raise EventConstructionReviewError(
-            "This Event requires a different manual construction path."
-        )
+        raise EventConstructionReviewError("Choose the exact direct single subject.")
     review = _record_review_packet_decision(context, packet, decision, repository, now=now)
     current_packet = _build_event_review_packet(
         ledger_path=ledger_path,
