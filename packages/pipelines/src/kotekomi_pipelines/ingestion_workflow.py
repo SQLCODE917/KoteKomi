@@ -88,6 +88,8 @@ from kotekomi_pipelines.model_resources import (
 from kotekomi_pipelines.model_runtime import build_model_task_runtime
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from kotekomi_application.ingestion_runs import IngestionRunClock
     from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_domain import IngestionRun
@@ -163,7 +165,9 @@ def run_supervised_ingestion(
     )
     # The ordinary console owns its worker session. A catchable supervisor
     # termination requests cleanup on the normal run loop, never in a signal handler.
-    previous_handlers = {}
+    previous_handlers: dict[
+        signal.Signals, Callable[[int, FrameType | None], object] | int | signal.Handlers | None
+    ] = {}
     if current_thread() is main_thread():
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(

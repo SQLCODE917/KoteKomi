@@ -152,7 +152,7 @@ def test_conflicting_terminal_completion_fails_and_retries_have_new_ids() -> Non
         (-11, True, frozenset({9, 15}), False, 11, 139),
         (-9, True, frozenset({9}), True, 9, 137),
         (1, True, frozenset({15}), False, None, 1),
-        (-1073741819, False, frozenset(), False, None, 1),
+        (-1073741819, False, frozenset[int](), False, None, 1),
     ],
 )
 def test_worker_exit_distinguishes_observed_signal_from_supervisor_attempt(
