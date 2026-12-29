@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from kotekomi_adapters.docling_pdf_tagged_scope import (
         TaggedBlockEvidence,
+        TaggedParagraphGlyphPage,
         TaggedRow,
         TaggedTablePage,
     )
@@ -351,6 +352,7 @@ class DoclingPdfParser(PdfDocumentParser):
             page_geometry = _page_geometry_from_preflight(source_preflight)
             table_fragments: tuple[_TableFragmentSpec, ...] = ()
             reference_table_groups: tuple[_ReferenceTableGroup, ...] = ()
+            tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] = {}
             tagged_scope_pages: tuple[
                 tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
             ] = ()
@@ -425,6 +427,13 @@ class DoclingPdfParser(PdfDocumentParser):
                 if _conversion_failed(conversion):
                     raise RuntimeError("Docling conversion returned a processor failure status.")
                 if not self._config.enable_table_structure:
+                    tagged_paragraph_glyph_pages = {
+                        page: evidence
+                        for page, evidence in getattr(
+                            conversion.input._backend, "tagged_paragraph_glyph_pages", {}
+                        ).items()
+                        if page not in selected_ocr_pages
+                    }
                     tagged_scope_pages = tuple(
                         (page, rows, tags)
                         for page, rows, tags in getattr(
@@ -518,6 +527,7 @@ class DoclingPdfParser(PdfDocumentParser):
             layout_items = _finalize_layout_items(
                 (*embedded_items, *ocr_items),
                 page_geometry,
+                tagged_paragraph_glyph_pages=tagged_paragraph_glyph_pages,
             )
         except PdfOcrNoUsableTextError as exc:
             reason = str(exc)
@@ -1156,7 +1166,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v18",
+        "layout_contract_version": "canonical_pdf_layout_v19",
         "native_named_citation_contract": {
             "version": "pdf_named_citation_v2",
             "pdfium_version": version("pypdfium2"),
@@ -1911,12 +1921,18 @@ def _preserve_standalone_paragraph(
 def _finalize_layout_items(
     layout_items: tuple[_LayoutItem, ...],
     page_geometry: tuple[_PageGeometry, ...],
+    *,
+    tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] | None = None,
 ) -> tuple[_LayoutItem, ...]:
     if not layout_items:
         raise ValueError("PDF processing produced no usable text items.")
     # Only exact corroborating native furniture can repair a missing
     # embedded label; text recurrence never demotes body.
     items = _corroborate_native_furniture(layout_items)
+    if tagged_paragraph_glyph_pages:
+        from kotekomi_adapters.docling_pdf_tagged_scope import restore_authored_paragraphs
+
+        items = restore_authored_paragraphs(items, tagged_paragraph_glyph_pages)
     leveled_items = _assign_heading_levels(_restore_corroborated_headings(items))
     return _order_layout_items(leveled_items, page_geometry)
 

@@ -192,6 +192,24 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
             declarations.setdefault(node.name, []).append(node)
     calls("_finalize_layout_items", "_corroborate_native_furniture")
     owner("_corroborate_native_furniture")
+    tagged_scope = ast.parse(
+        (
+            packages / "adapters" / "src" / "kotekomi_adapters" / "docling_pdf_tagged_scope.py"
+        ).read_text()
+    )
+    for node in tagged_scope.body:
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "restore_authored_paragraphs",
+            "_mark_item_hits",
+            "_same_visible_text",
+            "_whole_nodes",
+        }:
+            declarations.setdefault(node.name, []).append(node)
+    calls("_finalize_layout_items", "restore_authored_paragraphs")
+    calls("restore_authored_paragraphs", "_mark_item_hits")
+    calls("restore_authored_paragraphs", "_same_visible_text")
+    calls("_whole_nodes", "_mark_item_hits")
+    calls("_whole_nodes", "_same_visible_text")
     (native_parser,) = [
         node
         for node in docling.body

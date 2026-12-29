@@ -1,18 +1,21 @@
 # pyright: reportPrivateUsage=false
 
 
+from dataclasses import replace
+
 import pytest
 from docling_core.types.doc.base import CoordOrigin
 from docling_core.types.doc.page import BoundingRectangle
 from docling_parse.pdf_parser import PdfMarkedContentTag, PdfStructure
 from kotekomi_adapters.docling_pdf_parser import (
     DoclingPdfParserConfig,
+    _finalize_layout_items,
     _LayoutItem,
     _LayoutRegion,
     _PageGeometry,
     build_docling_representation_bundle,
 )
-from kotekomi_adapters.docling_pdf_tagged_scope import tagged_rows
+from kotekomi_adapters.docling_pdf_tagged_scope import TaggedParagraphGlyphPage, tagged_rows
 from kotekomi_application import PdfParseInput
 from kotekomi_domain import Document
 
@@ -137,3 +140,77 @@ def test_only_exact_source_tagged_split_headers_are_recorded(control: str) -> No
         ]
     else:
         assert not edges
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        "valid",
+        "untagged",
+        "partial",
+        "foreign",
+        "artifact",
+        "competing",
+        "duplicate",
+        "wrong_page",
+        "wrong_geometry",
+        "wrong_text",
+        "duplicate_glyph",
+        "other_block_text",
+        "table_cell",
+    ],
+)
+def test_native_furniture_requires_complete_positive_authored_paragraph_glyphs(
+    control: str,
+) -> None:
+    # A source link may own a drawing-only MCID (2), not a text glyph.
+    # Its absence does not authorize any text: the entire visible item does.
+    bounds = _LayoutRegion(1, 200, 200, 10, 170, 12, 171, 0)
+    candidate = _LayoutItem("Permit issued.", "furniture", (bounds,))
+    true_footer = _LayoutItem("Page 1", "furniture", (replace(bounds, left=90, right=91),))
+    marks = (
+        _glyph(1, 1, "Permit ", 10, 170),
+        _glyph(3, 2, "issued.", 11, 170),
+        _glyph(4, 3, "Page 1", 90, 170),
+    )
+    blocks = (("authored_p", (1, 2, 3)),)
+    items = (candidate, true_footer)
+    page = 1
+    table_mcids: frozenset[int] = frozenset[int]()
+    if control == "untagged":
+        blocks = ()
+    elif control == "partial":
+        marks = marks[1:]
+    elif control == "foreign":
+        marks = (*marks, _glyph(5, 4, "other", 10, 170))
+    elif control == "artifact":
+        marks = (marks[0].model_copy(update={"artifact_type": "Pagination"}), *marks[1:])
+    elif control == "competing":
+        blocks = (*blocks, ("another_p", (3,)))
+    elif control == "duplicate":
+        items = (*items, candidate)
+    elif control == "wrong_page":
+        page = 2
+    elif control == "wrong_geometry":
+        candidate = replace(candidate, regions=(replace(bounds, left=9),))
+        items = (candidate, true_footer)
+    elif control == "wrong_text":
+        candidate = replace(candidate, text="Permit denied.")
+        items = (candidate, true_footer)
+    elif control == "duplicate_glyph":
+        marks = (*marks, marks[0])
+    elif control == "other_block_text":
+        marks = (*marks, _glyph(3, 4, "continued", 30, 160))
+    elif control == "table_cell":
+        table_mcids = frozenset({2})
+    result = _finalize_layout_items(
+        items,
+        (_PageGeometry(1, 200, 200, 0),),
+        tagged_paragraph_glyph_pages={page: TaggedParagraphGlyphPage(blocks, marks, table_mcids)},
+    )
+    assert [item.node_type for item in result if item.text == candidate.text] == (
+        ["paragraph"]
+        if control == "valid"
+        else ["furniture"] * (2 if control == "duplicate" else 1)
+    )
+    assert [item for item in result if item.text == true_footer.text] == [true_footer]
