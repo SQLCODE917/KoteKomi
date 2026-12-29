@@ -770,6 +770,35 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
         print(plan.model_dump_json(indent=2))
         return 0
 
+    if args.command == "review" and args.review_command == "edit-plan":
+        from kotekomi_application.graph_patch_review_edits import ReviewPatchEditInput
+        from kotekomi_application.graph_patch_review_plan import (
+            ReviewPatchPlan,
+            preview_review_patch_edit,
+        )
+
+        config = load_config(
+            config_path=args.config,
+            ledger_path_override=args.ledger_path,
+            archive_path_override=args.archive_path,
+        )
+        if not config.ledger_path.is_file():
+            raise ValueError("A review edit preview requires an existing Ledger.")
+        original = ReviewPatchPlan.model_validate_json(args.plan.read_text(encoding="utf-8"))
+        edit = ReviewPatchEditInput.model_validate_json(args.edit.read_text(encoding="utf-8"))
+        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
+            revised = preview_review_patch_edit(
+                original,
+                edit,
+                ledger_repository,
+                LocalArchiveStore(config.archive_path),
+                validate_event_proposal_acceptance(
+                    config.ledger_path, config.archive_path, ledger_repository
+                ),
+            )
+        print(revised.model_dump_json(indent=2))
+        return 0
+
     if args.command == "review" and args.review_command == "commit":
         from kotekomi_application.graph_patch_review_commit import (
             ReviewPatchCommitInput,
@@ -1634,6 +1663,14 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--canonical-predicate", required=True)
     plan_parser.add_argument("--ledger-path", type=Path, default=None)
     plan_parser.add_argument("--archive-path", type=Path, default=None)
+    edit_plan_parser = review_subparsers.add_parser(
+        "edit-plan",
+        help="Preview a typed human revision of an original review plan without writes.",
+    )
+    edit_plan_parser.add_argument("--plan", type=Path, required=True)
+    edit_plan_parser.add_argument("--edit", type=Path, required=True)
+    edit_plan_parser.add_argument("--ledger-path", type=Path, default=None)
+    edit_plan_parser.add_argument("--archive-path", type=Path, default=None)
     commit_parser = review_subparsers.add_parser(
         "commit", help="Commit one exact reviewed patch; reject affects only the selected proof."
     )

@@ -201,9 +201,11 @@ def _assert_atomic_quote_patch_review(
     copy_db = tmp_path / "patch-commit.db"
     rejected_db = tmp_path / "patch-reject.db"
     stale_db = tmp_path / "patch-stale.db"
+    edited_db = tmp_path / "patch-edited.db"
     copyfile(original_db, copy_db)
     copyfile(original_db, rejected_db)
     copyfile(original_db, stale_db)
+    copyfile(original_db, edited_db)
     request = ReviewPatchPlanInput(
         ingestion_run_id=board.ingestion_run_id,
         patch_id=report_patch.id,
@@ -233,6 +235,116 @@ def _assert_atomic_quote_patch_review(
             validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied),
         )
         assert alternative_preview.revision_sha256 != preview.revision_sha256
+        from kotekomi_application.graph_patch_review_edits import (
+            ReviewLabelEdit,
+            ReviewPatchEditInput,
+            ReviewSubjectConnectionEdit,
+            resolve_review_patch_edits,
+        )
+        from kotekomi_application.graph_patch_review_plan import preview_review_patch_edit
+
+        event_op = next(op for op in preview.operations if op.record_type == "Event")
+        actor_op = next(op for op in preview.operations if op.record_type == "Actor")
+        edit = ReviewPatchEditInput(
+            base_plan_revision_sha256=preview.revision_sha256,
+            reason="human review",
+            canonical_predicate="reported",
+            subject_connection=ReviewSubjectConnectionEdit(
+                event_proposal_id=event_op.proposal_id,
+                subject_proposal_id=actor_op.proposal_id,
+                present=True,
+            ),
+        )
+        connection = edit.subject_connection
+        assert connection is not None
+        validator = validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied)
+        revised = preview_review_patch_edit(preview, edit, copied, archive, validator)
+        edited_ops = {op.proposal_id: op for op in revised.operations}
+        assert edited_ops[event_op.proposal_id].action == "edit"
+        assert edited_ops[event_op.proposal_id].accepted_record["participant_actor_ids"] == [
+            actor_op.record_id
+        ]
+        assert revised.operations[-1].action == "edit"
+        assert revised.operations[-1].accepted_record["predicate"] == "reported"
+        assert revised.operations[0].proposal_id == actor_op.proposal_id
+        assert revised.revision_sha256 != preview.revision_sha256
+        assert not copied.list_actors() and not copied.list_assertions()
+        removed = preview_review_patch_edit(
+            preview,
+            edit.model_copy(
+                update={"subject_connection": connection.model_copy(update={"present": False})}
+            ),
+            copied,
+            archive,
+            validator,
+        )
+        assert (
+            next(op for op in removed.operations if op.record_type == "Event").accepted_record[
+                "participant_actor_ids"
+            ]
+            == []
+        )
+        with pytest.raises(ValueError, match="required prerequisite"):
+            preview_review_patch_edit(
+                preview,
+                edit.model_copy(update={"remove_proposal_ids": (actor_op.proposal_id,)}),
+                copied,
+                archive,
+                validator,
+            )
+        with pytest.raises(ValueError, match="exact source"):
+            preview_review_patch_edit(
+                preview,
+                edit.model_copy(
+                    update={
+                        "labels": (
+                            ReviewLabelEdit(
+                                proposal_id=actor_op.proposal_id, name="Invented person"
+                            ),
+                        )
+                    }
+                ),
+                copied,
+                archive,
+                validator,
+            )
+        with pytest.raises(ValueError, match="exact source-qualified Event"):
+            preview_review_patch_edit(
+                preview,
+                edit.model_copy(
+                    update={
+                        "subject_connection": connection.model_copy(
+                            update={"subject_proposal_id": "pcg_foreign"}
+                        )
+                    }
+                ),
+                copied,
+                archive,
+                validator,
+            )
+        with pytest.raises(ValueError):
+            ReviewPatchEditInput.model_validate(
+                {**edit.model_dump(), "object_value": "unsupported change"}
+            )
+        # Removing an optional draft edge is safe; removing one already
+        # present in the retained source graph is not this edit's authority.
+        selected = {member.proposal_id: member for member in board.members}
+        original_bodies = {op.proposal_id: op.accepted_record for op in preview.operations}
+        original_bodies[event_op.proposal_id] = {
+            **original_bodies[event_op.proposal_id],
+            "participant_actor_ids": [actor_op.record_id],
+        }
+        with pytest.raises(ValueError, match="retained source subject connection"):
+            resolve_review_patch_edits(
+                edit.model_copy(
+                    update={"subject_connection": connection.model_copy(update={"present": False})}
+                ),
+                preview.selected_proof,
+                selected[preview.selected_proof.proposal_id],
+                tuple(selected[pid] for pid in preview.selected_proof.dependency_proposal_ids),
+                request.canonical_predicate,
+                original_bodies,
+            )
         prior_proposals = copied.list_proposed_changes()
         prior_activities = copied.list_provenance_activities()
         prior_links = copied.list_assertion_evidence_links()
@@ -316,6 +428,14 @@ def _assert_atomic_quote_patch_review(
             and not copied.list_assertions()
         )
         assert not copied.list_review_patch_decision_receipts()
+        with pytest.raises(ValueError, match="revision is stale"):
+            preview_review_patch_edit(
+                preview,
+                edit,
+                copied,
+                archive,
+                validate_event_proposal_acceptance(stale_db, tmp_path / "state/archive", copied),
+            )
 
     # Two separately opened SQLite writer transactions receive
     # precisely the same receipt, never duplicate the decision.
@@ -328,14 +448,16 @@ def _assert_atomic_quote_patch_review(
     plan_path = tmp_path / "reviewed-plan.json"
     plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
 
-    def cli_decision(db: Path, selected: ReviewPatchCommitInput) -> ReviewPatchDecisionReceipt:
+    def cli_decision(
+        db: Path, selected: ReviewPatchCommitInput, shown_path: Path = plan_path
+    ) -> ReviewPatchDecisionReceipt:
         argv = [
             "--config",
             str(config),
             "review",
             "commit",
             "--plan",
-            str(plan_path),
+            str(shown_path),
             "--patch",
             selected.patch_id,
             "--proof",
@@ -357,6 +479,69 @@ def _assert_atomic_quote_patch_review(
         return ReviewPatchDecisionReceipt.model_validate_json(capsys.readouterr().out)
 
     assert cli_decision(copy_db, decision) == receipt
+    edit_path = tmp_path / "human-edit.json"
+    edit_path.write_text(edit.model_dump_json(), encoding="utf-8")
+    edited_before = hashlib.sha256(edited_db.read_bytes()).hexdigest()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "edit-plan",
+                "--plan",
+                str(plan_path),
+                "--edit",
+                str(edit_path),
+                "--ledger-path",
+                str(edited_db),
+                "--archive-path",
+                str(tmp_path / "state/archive"),
+            ]
+        )
+        == 0
+    )
+    assert ReviewPatchPlan.model_validate_json(capsys.readouterr().out) == revised
+    assert hashlib.sha256(edited_db.read_bytes()).hexdigest() == edited_before
+    revised_path = tmp_path / "revised-plan.json"
+    revised_path.write_text(revised.model_dump_json(), encoding="utf-8")
+    edit_decision = decision.model_copy(
+        update={"expected_plan_revision_sha256": revised.revision_sha256}
+    )
+    with monkeypatch.context() as failing:
+        failing.setattr(SQLiteLedgerRepository, "commit_reviewed_assertion_acceptance", fail_last)
+        with pytest.raises(RuntimeError, match="fault after final"):
+            execute(edited_db, edit_decision, revised)
+    with sqlite_ledger_transaction(edited_db, create=False) as copied:
+        assert copied.list_proposed_changes() == prior_proposals
+        assert copied.list_provenance_activities() == prior_activities
+        assert copied.list_assertion_evidence_links() == prior_links
+        assert (
+            not copied.list_actors() and not copied.list_events() and not copied.list_assertions()
+        )
+        assert not copied.list_review_patch_decision_receipts()
+    edit_receipt = cli_decision(edited_db, edit_decision, revised_path)
+    assert execute(edited_db, edit_decision, revised) == edit_receipt
+    with sqlite_ledger_transaction(edited_db, create=False) as copied:
+        prior_by_id = {change.id: change for change in prior_proposals}
+        for result in edit_receipt.results:
+            changed = copied.get_proposed_change(result.proposal_id)
+            assert changed is not None
+            if result.disposition == "edited":
+                assert changed.review_status is ReviewStatus.EDITED
+                assert (
+                    changed.original_proposed_json == prior_by_id[result.proposal_id].proposed_json
+                )
+                assert changed.proposed_json == prior_by_id[result.proposal_id].proposed_json
+        (saved_event,) = copied.list_events()
+        (saved_assertion,) = copied.list_assertions()
+        assert saved_event.participant_actor_ids == (actor_op.record_id,)
+        assert saved_assertion.predicate == "reported"
+        evidence_ids = revised.operations[-1].accepted_record["evidence_target_ids"]
+        assert isinstance(evidence_ids, list)
+        assert saved_assertion.evidence_target_ids == tuple(evidence_ids)
+        assert len(copied.list_assertion_evidence_links()) - len(prior_links) == 2
+        assert copied.list_review_patch_decision_receipts() == (edit_receipt,)
     with pytest.raises(ValueError, match="conflict"):
         execute(copy_db, decision.model_copy(update={"reason": "different reason"}))
     with pytest.raises(ValueError, match="conflict"):

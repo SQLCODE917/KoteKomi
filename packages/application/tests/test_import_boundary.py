@@ -404,9 +404,29 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     ), "Follow review plan dispatch to the one source-bound preparation owner."
     calls("plan_review_patch", "prepare_review_patch")
     calls("prepare_review_patch", "build_review_patch_board")
-    calls("prepare_review_patch", "prepare_proposed_change_approval")
+    calls("prepare_review_patch", "_prepare_selected_review_patch")
+    calls("_prepare_selected_review_patch", "prepare_proposed_change_approval")
+    calls("_prepare_selected_review_patch", "prepare_proposed_change_edit")
+    calls("prepare_review_patch", "resolve_review_patch_edits")
+    edit_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test)
+        == "args.command == 'review' and args.review_command == 'edit-plan'"
+    ]
+    assert len(edit_branches) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "preview_review_patch_edit"
+        for node in ast.walk(edit_branches[0])
+    ), "Follow typed review edit preview to the same plan preparation and commit."
+    calls("preview_review_patch_edit", "prepare_review_patch")
+    calls("edit_proposed_change", "prepare_proposed_change_edit")
+    calls("edit_proposed_change", "apply_prepared_proposed_change_acceptance")
     calls("approve_proposed_change", "prepare_proposed_change_approval")
-    calls("approve_proposed_change", "apply_prepared_proposed_change_approval")
+    calls("approve_proposed_change", "apply_prepared_proposed_change_acceptance")
     commit_branches = [
         node
         for node in ast.walk(cli)
@@ -431,7 +451,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for node in ast.walk(commit_branches[0])
     ), "Review commit must acquire the owning writer transaction before re-preparation."
     calls("commit_review_patch", "prepare_review_patch")
-    calls("commit_review_patch", "apply_prepared_proposed_change_approval")
+    calls("commit_review_patch", "apply_prepared_proposed_change_acceptance")
     calls("commit_review_patch", "reject_proposed_change")
     calls("commit_review_patch", "save_review_patch_decision_receipt")
     calls("prepare_proposed_change_approval", "_validate_accepted_record_references")

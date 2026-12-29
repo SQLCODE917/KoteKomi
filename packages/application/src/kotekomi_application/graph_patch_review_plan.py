@@ -17,24 +17,31 @@ from kotekomi_domain import (
     ReviewStatus,
 )
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
+    ReviewPatchBoard,
     ReviewPatchLedger,
     ReviewPatchMember,
     ReviewPatchProof,
     _sha,  # pyright: ignore[reportPrivateUsage]
     build_review_patch_board,
 )
+from kotekomi_application.graph_patch_review_edits import (
+    ResolvedReviewPatchEdits,
+    ReviewPatchEditInput,
+    resolve_review_patch_edits,
+)
 from kotekomi_application.proposed_change_review import (
     APPROVED_ACTIVITY_TYPE,
-    PreparedProposedChangeApproval,
+    PreparedProposedChangeAcceptance,
     ProposalAcceptanceValidator,
     ProposedChangeReviewLedger,
     ReviewProposedChangeInput,
     deterministic_review_provenance_activity_id,
     prepare_proposed_change_approval,
+    prepare_proposed_change_edit,
 )
 from kotekomi_application.review_queue_packet import (
     proposed_record_from_json,
@@ -58,6 +65,7 @@ class ReviewPatchPlanInput(BaseModel):
     reviewer: str
     reviewed_at: datetime
     canonical_predicate: str
+    edit: ReviewPatchEditInput | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ReviewReadPrecondition(BaseModel):
@@ -71,7 +79,7 @@ class ReviewReadPrecondition(BaseModel):
 class ReviewPlanOperation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     proposal_id: str
-    action: Literal["approve", "reuse_accepted"]
+    action: Literal["approve", "edit", "reuse_accepted"]
     record_type: str
     record_id: str
     exact_proposed_body_sha256: str
@@ -112,14 +120,27 @@ class ReviewPatchPlan(BaseModel):
             or set(ids) != expected
             or ids[-1] != self.request.proof_proposal_id
             or self.selected_proof.proposal_id != self.request.proof_proposal_id
-            or self.operations[-1].action != "approve"
+            or self.operations[-1].action not in {"approve", "edit"}
         ):
             raise ValueError("Review plan operations differ from the selected proof closure.")
         if any(
-            (operation.action == "approve") != (operation.proposed_transition is not None)
+            (operation.action in {"approve", "edit"}) != (operation.proposed_transition is not None)
             for operation in self.operations
         ):
             raise ValueError("Review plan has an invalid approval/reuse transition.")
+        if (self.request.edit is not None) != any(
+            operation.action == "edit" for operation in self.operations
+        ):
+            raise ValueError(
+                "Review plan edited operations differ from explicit human edit intent."
+            )
+        if any(
+            operation.proposed_transition is not None
+            and operation.proposed_transition.review_status
+            != (ReviewStatus.EDITED if operation.action == "edit" else ReviewStatus.APPROVED)
+            for operation in self.operations
+        ):
+            raise ValueError("Review plan acceptance status differs from explicit action.")
         read_keys = {(read.method, read.arguments) for read in self.read_preconditions}
         if len(read_keys) != len(self.read_preconditions):
             raise ValueError("Review plan repeats a read precondition.")
@@ -213,7 +234,7 @@ class _ApprovalReadOverlay:
             raise AttributeError(name)
         return lambda *args: self.read(name, *args)
 
-    def stage(self, prepared: PreparedProposedChangeApproval, record_type: str) -> None:
+    def stage(self, prepared: PreparedProposedChangeAcceptance, record_type: str) -> None:
         record = prepared.accepted_record
         self.staged[(_RECORD_GETTERS[record_type], record.id)] = record
         self.staged[("get_provenance_activity", prepared.provenance_activity.id)] = (
@@ -222,9 +243,12 @@ class _ApprovalReadOverlay:
 
 
 def _ordered_members(
-    root: ReviewPatchMember, dependencies: tuple[ReviewPatchMember, ...]
+    root: ReviewPatchMember,
+    dependencies: tuple[ReviewPatchMember, ...],
+    additional_order_dependencies: dict[str, str] | None = None,
 ) -> tuple[ReviewPatchMember, ...]:
     by_record = {member.record_id: member for member in dependencies}
+    by_proposal = {member.proposal_id: member for member in dependencies}
     if len(by_record) != len(dependencies):
         raise ValueError("Selected proof has competing prerequisite records.")
     ordered: list[ReviewPatchMember] = []
@@ -237,6 +261,9 @@ def _ordered_members(
         if member.proposal_id in visiting:
             raise ValueError("Review patch dependency cycle.")
         visiting.add(member.proposal_id)
+        prerequisite = (additional_order_dependencies or {}).get(member.proposal_id)
+        if prerequisite is not None:
+            visit(by_proposal[prerequisite])
         raw = member.proposed_body.get("record")
         if not isinstance(raw, dict):
             raise ValueError("Review patch is missing a typed record.")
@@ -314,7 +341,7 @@ def _reuse_approved_dependency(
 @dataclass(frozen=True)
 class PreparedReviewPatch:
     plan: ReviewPatchPlan
-    approvals: tuple[PreparedProposedChangeApproval, ...]
+    acceptances: tuple[PreparedProposedChangeAcceptance, ...]
 
 
 def plan_review_patch(
@@ -363,6 +390,68 @@ def prepare_review_patch(
     if set(proof.blocked_reasons) - approved:
         raise ValueError("Selected proof is held: " + ", ".join(proof.blocked_reasons))
 
+    base_request = request.model_copy(update={"edit": None})
+    original = _prepare_selected_review_patch(
+        base_request, board, proof, root, dependencies, ledger, validate_acceptance
+    )
+    if request.edit is None:
+        return original
+    if original.plan.revision_sha256 != request.edit.base_plan_revision_sha256:
+        raise ValueError("Original review edit plan revision is stale.")
+    edits = resolve_review_patch_edits(
+        request.edit,
+        proof,
+        root,
+        dependencies,
+        request.canonical_predicate,
+        {
+            operation.proposal_id: operation.accepted_record
+            for operation in original.plan.operations
+        },
+    )
+    return _prepare_selected_review_patch(
+        request,
+        board,
+        proof,
+        root,
+        dependencies,
+        ledger,
+        validate_acceptance,
+        edits=edits,
+    )
+
+
+def preview_review_patch_edit(
+    displayed_plan: ReviewPatchPlan,
+    edit: ReviewPatchEditInput,
+    ledger: ReviewPatchPlanLedger,
+    archive: CommittedGraphArchive,
+    validate_acceptance: ProposalAcceptanceValidator,
+) -> ReviewPatchPlan:
+    """Produce a new exact human revision; no proposal or accepted write."""
+    displayed_plan = ReviewPatchPlan.model_validate_json(displayed_plan.model_dump_json())
+    edit = ReviewPatchEditInput.model_validate_json(edit.model_dump_json())
+    if displayed_plan.request.edit is not None:
+        raise ValueError("Revise against the original displayed plan, not a prior edit draft.")
+    if displayed_plan.revision_sha256 != edit.base_plan_revision_sha256:
+        raise ValueError("Review edit requires the exact displayed original plan revision.")
+    request = displayed_plan.request.model_copy(update={"edit": edit})
+    return prepare_review_patch(request, ledger, archive, validate_acceptance).plan
+
+
+def _prepare_selected_review_patch(
+    request: ReviewPatchPlanInput,
+    board: ReviewPatchBoard,
+    proof: ReviewPatchProof,
+    root: ReviewPatchMember,
+    dependencies: tuple[ReviewPatchMember, ...],
+    ledger: ReviewPatchPlanLedger,
+    validate_acceptance: ProposalAcceptanceValidator,
+    *,
+    edits: ResolvedReviewPatchEdits | None = None,
+) -> PreparedReviewPatch:
+    if board.current_head_sha256 is None:
+        raise ValueError("Review patch needs an available current accepted graph head.")
     overlay = _ApprovalReadOverlay(ledger)
     for record in board.accepted_context:
         record_id = record.get("id")
@@ -373,8 +462,10 @@ def prepare_review_patch(
             raise ValueError("Selected accepted context changed from its pinned version.")
 
     operations: list[ReviewPlanOperation] = []
-    approvals: list[PreparedProposedChangeApproval] = []
-    for member in _ordered_members(root, dependencies):
+    acceptances: list[PreparedProposedChangeAcceptance] = []
+    for member in _ordered_members(
+        root, dependencies, edits.additional_order_dependencies if edits else None
+    ):
         current = cast(
             ProposedChange | None, overlay.read("get_proposed_change", member.proposal_id)
         )
@@ -391,7 +482,12 @@ def prepare_review_patch(
             raise ValueError("Selected record type has no acceptance preparation owner.")
         before = overlay.read(getter, member.record_id)
         before_sha = None if before is None else _sha(_read_value(before))
-        validate_acceptance(current)
+        # The exact original source publication has already been replayed
+        # in this same snapshot for an edited plan. Reuse that result; the
+        # human revision is separately checked against its retained proof and
+        # the existing typed edit acceptance, never requalified by the model.
+        if edits is None:
+            validate_acceptance(current)
         if current.review_status == ReviewStatus.APPROVED and member != root:
             provenance = _reuse_approved_dependency(member, current, before, overlay)
             assert current.accepted_json is not None
@@ -414,14 +510,23 @@ def prepare_review_patch(
                 raise ValueError(
                     "Pending member already has an accepted record; reconciliation required."
                 )
-            prepared = prepare_proposed_change_approval(
-                ReviewProposedChangeInput(
-                    current.id,
-                    request.reviewer,
-                    request.reviewed_at,
-                    canonical_predicate=request.canonical_predicate if member == root else None,
-                ),
-                cast(ProposedChangeReviewLedger, overlay),
+            revised_body = edits.revised_bodies.get(member.proposal_id) if edits else None
+            predicate = edits.canonical_predicate if edits else request.canonical_predicate
+            review_input = ReviewProposedChangeInput(
+                current.id,
+                request.reviewer,
+                request.reviewed_at,
+                canonical_predicate=predicate if member == root else None,
+                accepted_record_json=revised_body,
+            )
+            prepared = (
+                prepare_proposed_change_edit(
+                    review_input, cast(ProposedChangeReviewLedger, overlay)
+                )
+                if revised_body is not None
+                else prepare_proposed_change_approval(
+                    review_input, cast(ProposedChangeReviewLedger, overlay)
+                )
             )
             if overlay.read("get_provenance_activity", prepared.provenance_activity.id) is not None:
                 raise ValueError("Prepared approval provenance already exists.")
@@ -429,10 +534,10 @@ def prepare_review_patch(
                 if overlay.read("get_assertion_evidence_link", link.id) is not None:
                     raise ValueError("Prepared assertion evidence link already exists.")
             overlay.stage(prepared, member.record_type)
-            approvals.append(prepared)
+            acceptances.append(prepared)
             operation = ReviewPlanOperation(
                 proposal_id=member.proposal_id,
-                action="approve",
+                action="edit" if revised_body is not None else "approve",
                 record_type=member.record_type,
                 record_id=member.record_id,
                 exact_proposed_body_sha256=member.proposed_body_sha256,
@@ -461,4 +566,4 @@ def prepare_review_patch(
         operations=tuple(operations),
         read_preconditions=tuple(overlay.reads[key] for key in sorted(overlay.reads)),
     )
-    return PreparedReviewPatch(plan, tuple(approvals))
+    return PreparedReviewPatch(plan, tuple(acceptances))

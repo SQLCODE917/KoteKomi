@@ -19,7 +19,7 @@ from kotekomi_application.proposed_change_review import (
     ProposalAcceptanceValidator,
     ReviewProposedChangeInput,
     ReviewProposedChangeResult,
-    apply_prepared_proposed_change_approval,
+    apply_prepared_proposed_change_acceptance,
     reject_proposed_change,
 )
 
@@ -43,7 +43,7 @@ class ReviewPatchCommitInput(BaseModel):
 class ReviewPatchDecisionResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     proposal_id: str
-    disposition: Literal["approved", "reused_accepted", "rejected"]
+    disposition: Literal["approved", "edited", "reused_accepted", "rejected"]
     record_id: str | None
     record_type: str | None
     review_provenance_id: str
@@ -87,10 +87,15 @@ class ReviewPatchDecisionReceipt(BaseModel):
         if self.commit_input.decision == "reject":
             if len(self.results) != 1 or self.results[0].disposition != "rejected":
                 raise ValueError("Rejected proof must not change dependencies or alternatives.")
-        elif self.results[-1].disposition != "approved" or any(
+        elif self.results[-1].disposition not in {"approved", "edited"} or any(
             result.disposition == "rejected" for result in self.results
         ):
             raise ValueError("Approved patch requires the selected proof approval.")
+        if self.commit_input.decision == "approve" and (
+            (self.review_request.edit is not None)
+            != any(result.disposition == "edited" for result in self.results)
+        ):
+            raise ValueError("Review decision receipt differs from explicit human edit intent.")
         digest = _sha(self.model_dump(mode="json", exclude={"receipt_sha256"}))
         if self.receipt_sha256 and self.receipt_sha256 != digest:
             raise ValueError("Review decision receipt digest differs from exact content.")
@@ -106,7 +111,7 @@ class ReviewPatchCommitLedger(ReviewPatchPlanLedger, Protocol):
 
 
 def _result(
-    result: ReviewProposedChangeResult, disposition: Literal["approved", "rejected"]
+    result: ReviewProposedChangeResult, disposition: Literal["approved", "edited", "rejected"]
 ) -> ReviewPatchDecisionResult:
     return ReviewPatchDecisionResult(
         proposal_id=result.proposed_change_id,
@@ -170,11 +175,11 @@ def commit_review_patch(
         )
         results.append(_result(rejected, "rejected"))
     else:
-        approvals = {approval.reviewed_change.id: approval for approval in prepared.approvals}
-        if set(approvals) != {
-            op.proposal_id for op in prepared.plan.operations if op.action == "approve"
+        acceptances = {item.reviewed_change.id: item for item in prepared.acceptances}
+        if set(acceptances) != {
+            op.proposal_id for op in prepared.plan.operations if op.action in {"approve", "edit"}
         }:
-            raise ValueError("Prepared approvals differ from selected proof operations.")
+            raise ValueError("Prepared acceptances differ from selected proof operations.")
         for operation in prepared.plan.operations:
             if operation.action == "reuse_accepted":
                 results.append(
@@ -187,8 +192,8 @@ def commit_review_patch(
                     )
                 )
                 continue
-            result = apply_prepared_proposed_change_approval(
-                approvals[operation.proposal_id], ledger
+            result = apply_prepared_proposed_change_acceptance(
+                acceptances[operation.proposal_id], ledger
             )
             if (
                 result.accepted_record_id != operation.record_id
@@ -204,7 +209,11 @@ def commit_review_patch(
                 )
             ):
                 raise ValueError("Applied approval differs from exact prepared operation.")
-            results.append(_result(result, "approved"))
+            if result.review_status.value != (
+                "edited" if operation.action == "edit" else "approved"
+            ):
+                raise ValueError("Applied acceptance differs from exact prepared transition.")
+            results.append(_result(result, "edited" if operation.action == "edit" else "approved"))
 
     receipt = ReviewPatchDecisionReceipt(
         id=receipt_id,

@@ -537,7 +537,7 @@ def _review_proposed_change_result_to_json(
 
 
 @dataclass(frozen=True)
-class PreparedProposedChangeApproval:
+class PreparedProposedChangeAcceptance:
     accepted_record: AcceptedReviewRecord
     evidence_links: tuple[AssertionEvidenceLink, ...]
     provenance_activity: ProvenanceActivity
@@ -548,7 +548,7 @@ class PreparedProposedChangeApproval:
 def prepare_proposed_change_approval(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
-) -> PreparedProposedChangeApproval:
+) -> PreparedProposedChangeAcceptance:
     """Validate and build the exact existing approval without writing."""
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
     if review_input.validate_acceptance is not None:
@@ -602,7 +602,7 @@ def prepare_proposed_change_approval(
             update={"output_ids": (*provenance_activity.output_ids, superseded_assertion.id)}
         )
 
-    return PreparedProposedChangeApproval(
+    return PreparedProposedChangeAcceptance(
         accepted_record, evidence_links, provenance_activity, reviewed_change, superseded_assertion
     )
 
@@ -612,14 +612,16 @@ def approve_proposed_change(
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
     prepared = prepare_proposed_change_approval(review_input, ledger_repository)
-    return apply_prepared_proposed_change_approval(prepared, ledger_repository)
+    return apply_prepared_proposed_change_acceptance(prepared, ledger_repository)
 
 
-def apply_prepared_proposed_change_approval(
-    prepared: PreparedProposedChangeApproval,
+def apply_prepared_proposed_change_acceptance(
+    prepared: PreparedProposedChangeAcceptance,
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
-    """Apply once in the owning transaction after exact approval preparation."""
+    """Apply once in the owning transaction after exact approval/edit preparation."""
+    if prepared.reviewed_change.review_status not in {ReviewStatus.APPROVED, ReviewStatus.EDITED}:
+        raise ValueError("Prepared acceptance has no approved or edited transition.")
     accepted_record = prepared.accepted_record
     evidence_links = prepared.evidence_links
     provenance_activity = prepared.provenance_activity
@@ -640,7 +642,7 @@ def apply_prepared_proposed_change_approval(
 
     return ReviewProposedChangeResult(
         proposed_change_id=reviewed_change.id,
-        review_status=ReviewStatus.APPROVED,
+        review_status=reviewed_change.review_status,
         provenance_activity_id=provenance_activity.id,
         accepted_record_id=accepted_record.id,
         accepted_record_type=_proposal_record_type(reviewed_change),
@@ -753,6 +755,15 @@ def edit_proposed_change(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
+    prepared = prepare_proposed_change_edit(review_input, ledger_repository)
+    return apply_prepared_proposed_change_acceptance(prepared, ledger_repository)
+
+
+def prepare_proposed_change_edit(
+    review_input: ReviewProposedChangeInput,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> PreparedProposedChangeAcceptance:
+    """Build and validate the existing typed edit without changing the Ledger."""
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
     if review_input.validate_acceptance is not None:
         review_input.validate_acceptance(proposed_change)
@@ -792,7 +803,9 @@ def edit_proposed_change(
         review_status=ReviewStatus.EDITED,
         reviewed_at=review_input.reviewed_at,
         accepted_record=accepted_record,
-        original_proposed_json=proposed_change.proposed_json,
+        original_proposed_json=(
+            proposed_change.original_proposed_json or proposed_change.proposed_json
+        ),
     )
     _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     _validate_accepted_record_references(
@@ -811,29 +824,8 @@ def edit_proposed_change(
             update={"output_ids": (*provenance_activity.output_ids, superseded_assertion.id)}
         )
 
-    if isinstance(accepted_record, Assertion):
-        ledger_repository.commit_reviewed_assertion_acceptance(
-            assertion=accepted_record,
-            evidence_links=evidence_links,
-            review_provenance=provenance_activity,
-            proposed_change_transition=reviewed_change,
-            superseded_assertion=superseded_assertion,
-        )
-    else:
-        ledger_repository.save_provenance_activity(provenance_activity)
-        _save_accepted_record(accepted_record, ledger_repository)
-        ledger_repository.save_proposed_change(reviewed_change)
-
-    return ReviewProposedChangeResult(
-        proposed_change_id=proposed_change.id,
-        review_status=ReviewStatus.EDITED,
-        provenance_activity_id=provenance_activity.id,
-        accepted_record_id=accepted_record_id,
-        accepted_record_type=record_type,
-        assertion_evidence_link_ids=tuple(link.id for link in evidence_links),
-        superseded_assertion_id=(
-            superseded_assertion.id if superseded_assertion is not None else None
-        ),
+    return PreparedProposedChangeAcceptance(
+        accepted_record, evidence_links, provenance_activity, reviewed_change, superseded_assertion
     )
 
 
