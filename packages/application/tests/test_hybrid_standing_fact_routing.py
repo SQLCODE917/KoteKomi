@@ -331,49 +331,6 @@ def test_plan_availability_maps_a_source_value_subject_to_a_pending_assertion() 
     assert assertion.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
 
 
-@pytest.mark.parametrize(
-    ("case", "expected"),
-    [
-        ("resolved", True),
-        ("no_reference", False),
-        ("non_subject", False),
-        ("event_predicate", False),
-        ("wrong_source", False),
-        ("partial_token", False),
-        ("no_syntax", False),
-    ],
-)
-def test_source_only_reference_admits_native_nominal_standing_subject(
-    case: str, expected: bool
-) -> None:
-    source = "The revised timetable is not final."
-    subject = _candidate(
-        source + " Changed." if case == "wrong_source" else source,
-        start=1 if case == "partial_token" else 0,
-        end=21,
-    )
-    evidence = _subject_evidence(
-        source,
-        (
-            ("The", "DET", "det", "t3"),
-            ("revised", "ADJ", "amod", "t3"),
-            ("timetable", "NOUN", "obl" if case == "non_subject" else "nsubj", "t6"),
-            ("is", "AUX", "cop", "t6"),
-            ("not", "PART", "advmod", "t6"),
-            ("final", "VERB" if case == "event_predicate" else "ADJ", "root", None),
-            (".", "PUNCT", "punct", "t6"),
-        ),
-    )
-    assert (
-        admits_standing_fact_source_value_subject(
-            source,
-            source_only_candidates=() if case == "no_reference" else (subject,),
-            linguistic_evidence=None if case == "no_syntax" else evidence,
-        )
-        is expected
-    )
-
-
 def test_literal_object_anchor_is_completed_from_the_relation_boundary() -> None:
     source = "Anthropic's strategy has mirrored Amodei's views toward Trump."
     occurrences = source_occurrences(derive_source_copy_view(source))

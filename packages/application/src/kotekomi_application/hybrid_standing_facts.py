@@ -880,7 +880,11 @@ def run_hybrid_standing_fact_plan(
     parent = replay_hybrid_proposal_plan(command.parent_plan_id, ledger, archive)
     context = _source_context(parent)
     candidates_by_segment = _eligible_candidates(context)
-    source_value_subject_segments = _source_value_subject_segments(context)
+    source_value_subject_segments = frozenset(
+        context.segment_ids[segment.label]
+        for segment in context.segments
+        if admits_standing_fact_source_value_subject(segment.exact_text)
+    )
     registry: TaskSchemaRegistry = _StandingFactSchemaRegistry()
     schema = registry.resolve(HYBRID_STANDING_FACT_SCHEMA_ID)
     manifest = (
@@ -1842,70 +1846,8 @@ def _execution_spec(
     )
 
 
-def _source_value_subject_segments(context: _SourceContext) -> frozenset[str]:
-    """Reuse verified HP2 and HP4 proof to select existing standing-fact tasks."""
-    source_only_references = context.references.source_only_reference_candidate_ids()
-    source_only_candidates: dict[str, list[MentionCandidate]] = defaultdict(list)
-    for candidate in context.mentions.candidates:
-        if candidate.id in context.selected_mention_ids and candidate.id in source_only_references:
-            source_only_candidates[candidate.source_segment_id].append(candidate)
-    reference_syntax = _source_linguistic_evidence(context, set(source_only_candidates))
-    return frozenset(
-        context.segment_ids[segment.label]
-        for segment in context.segments
-        if admits_standing_fact_source_value_subject(
-            segment.exact_text,
-            source_only_candidates=tuple(
-                source_only_candidates.get(context.segment_ids[segment.label], ())
-            ),
-            linguistic_evidence=reference_syntax.get(context.segment_ids[segment.label]),
-        )
-    )
-
-
-def admits_standing_fact_source_value_subject(
-    source_text: str,
-    *,
-    source_only_candidates: tuple[MentionCandidate, ...] = (),
-    linguistic_evidence: EventEntityLinguisticEvidence | None = None,
-) -> bool:
-    """Admit a verified source-only nominal subject or the established availability route."""
-    if linguistic_evidence is not None:
-        digest = hashlib.sha256(source_text.encode()).hexdigest()
-        if linguistic_evidence.source_text_sha256 == digest:
-            by_id = {token.token_id: token for token in linguistic_evidence.tokens}
-            copular_heads = {
-                token.head_token_id
-                for token in linguistic_evidence.tokens
-                if token.dependency_relation == "cop"
-            }
-            for candidate in source_only_candidates:
-                if (
-                    candidate.source_segment_id != linguistic_evidence.source_segment_id
-                    or candidate.source_text_sha256 != digest
-                    or source_text[candidate.start : candidate.end] != candidate.text
-                ):
-                    continue
-                within = tuple(
-                    token
-                    for token in linguistic_evidence.tokens
-                    if candidate.start <= token.start and token.end <= candidate.end
-                )
-                if (
-                    within
-                    and within[0].start == candidate.start
-                    and within[-1].end == candidate.end
-                    and len({token.sentence_id for token in within}) == 1
-                    and any(
-                        token.dependency_relation == "nsubj"
-                        and token.part_of_speech == "NOUN"
-                        and token.head_token_id is not None
-                        and token.head_token_id in copular_heads
-                        and by_id[token.head_token_id].part_of_speech in {"ADJ", "NOUN"}
-                        for token in within
-                    )
-                ):
-                    return True
+def admits_standing_fact_source_value_subject(source_text: str) -> bool:
+    """Admit a bounded copular-availability shape without an entity subject candidate."""
     occurrences = source_occurrences(derive_source_copy_view(source_text))
     words = tuple(item.text.casefold() for item in occurrences)
     return any(
