@@ -3347,6 +3347,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     auxiliary: str | None,
     time_mode: str | None,
     native_suffix: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3640,6 +3641,41 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
             for r in runtime.requests[before:]
         )
+    if gap_selection == "o1" and native_suffix:
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import HYBRID_EVENT_SEMANTICS_POLICY_ID
+
+        # A genuine held old-route operation has no DirectEventAssessment.
+        common = hp6_owner._preview_common  # pyright: ignore[reportPrivateUsage]
+        with monkeypatch.context() as old:
+            old.setattr(hp6_owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v7")
+
+            def old_fields(*args: object, **kwargs: object) -> dict[str, object]:
+                fields = common(*args, **kwargs)  # type: ignore[arg-type]
+                fields.pop("route_policy_id")
+                return fields
+
+            old.setattr(hp6_owner, "_preview_common", old_fields)
+            historical = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="held-old-route"
+            ).preview
+        assert not historical.direct_assessments and historical.route_policy_id is None
+        assert load_hybrid_event_semantics_preview(historical.id, ledger, archive) == historical
+        for held, route in (
+            (historical, HYBRID_EVENT_SEMANTICS_POLICY_ID),
+            (result.preview, None),
+        ):
+            fields = {name: getattr(held, name) for name in type(held).model_fields}
+            forged = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": route})
+            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+            archive.put_hybrid_event_semantics_preview(
+                forged, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError,
+                match="Specialist literal object route policy differs from retained trace",
+            ):
+                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if gap_selection == "o4":
         (assessment,) = result.preview.direct_assessments
         assert assessment.literal_object_selection_trace_id is not None
@@ -3655,7 +3691,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 historical, payload, hashlib.sha256(payload).hexdigest()
             )
             with pytest.raises(
-                ValueError, match="Specialist literal object differs from retained exact selection"
+                ValueError,
+                match="Specialist literal object route policy differs from retained trace",
             ):
                 load_hybrid_event_semantics_preview(historical.id, ledger, archive)
         gap_trace = next(

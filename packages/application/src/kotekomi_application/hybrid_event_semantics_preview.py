@@ -1673,6 +1673,19 @@ def load_hybrid_event_semantics_with_trigger(
     _, preview = archive.read_hybrid_event_semantics_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("HP-6 Preview identity does not match its path.")
+    # A held selection is still a policy-owned execution receipt. Check its
+    # provenance even when no DirectEventAssessment reached qualification.
+    for trace in preview.traces:
+        if (
+            trace.stage_id != "hybrid_event_role_selection"
+            or trace.input.get("target_role") != "literal.object"
+        ):
+            continue
+        trace_policy = trace.configuration.get("policy_id")
+        if (preview.route_policy_id is not None and trace_policy != preview.route_policy_id) or (
+            preview.route_policy_id is None and trace_policy == HYBRID_EVENT_SEMANTICS_POLICY_ID
+        ):
+            raise ValueError("Specialist literal object route policy differs from retained trace.")
     parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
     if (
         hashlib.sha256(canonical_hybrid_event_trigger_preview_bytes(parent)).hexdigest()
@@ -3793,10 +3806,6 @@ def _verify_literal_object_selection(
         trace.input.get("target_role") != "literal.object"
         or trace.input.get("literal_candidate") != assessment.bound.model_dump(mode="json")
         or trace.output.get("parsed_target_proposal") != _model_payload(parsed)
-        or (
-            preview.route_policy_id is not None
-            and trace.configuration.get("policy_id") != preview.route_policy_id
-        )
         or not _literal_object_selected(
             parsed,
             assessment.bound,
