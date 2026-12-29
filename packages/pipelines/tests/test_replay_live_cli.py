@@ -475,8 +475,8 @@ def test_fresh_tui_keeps_mode_when_textual_captures_stdout(
     from collections.abc import Callable
     from contextlib import redirect_stdout
 
-    from kotekomi_adapters.extraction_view.execution import IngestionProcess
     from kotekomi_adapters.extraction_view.tui import MessageStream, ReplayApp, StatusChanged
+    from kotekomi_adapters.ingestion_process import IngestionProcess
     from kotekomi_application.ingestion_execution import FinishedEvent
     from kotekomi_application.ingestion_inspection import ParagraphSnapshot
     from kotekomi_pipelines.replay_reader import live

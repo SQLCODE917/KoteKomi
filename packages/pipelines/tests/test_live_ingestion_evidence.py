@@ -26,13 +26,13 @@ from time import monotonic
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
-from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import (
     OperationFinished,
     ParagraphChanged,
     ReplayApp,
     SourcePane,
 )
+from kotekomi_adapters.ingestion_process import IngestionProcess, send_event
 from kotekomi_application.hybrid_document_orchestration import (
     canonical_hybrid_paragraph_receipt_bytes,
     hybrid_paragraph_receipt_from_bytes,
@@ -42,6 +42,7 @@ from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
     ProcessEvent,
+    StoppedExecutionInput,
 )
 from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
 from kotekomi_application.mention_proposer import (
@@ -50,12 +51,12 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_domain import IngestionRunStatus
+from kotekomi_pipelines import ingestion_worker
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
-from kotekomi_pipelines.replay_reader import ingestion_worker
-from kotekomi_pipelines.replay_reader.live import finalize_stopped_ingestion
+from kotekomi_pipelines.ingestion_workflow import finalize_stopped_ingestion
 from rich.text import Text
 from textual.widgets import Static
 
@@ -237,8 +238,8 @@ def test_live_source_opens_first_paragraph_evidence_while_second_is_paused(
             super().on_operation_finished(event)
             completed.set()
 
-    def stopped(run_id: str, interrupted: bool) -> None:
-        finalize_stopped_ingestion(ledger, run_id, interrupted)
+    def stopped(execution: StoppedExecutionInput) -> None:
+        finalize_stopped_ingestion(ledger, execution)
 
     process = IngestionProcess(
         config_path=str(config),

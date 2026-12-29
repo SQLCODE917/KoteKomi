@@ -15,7 +15,7 @@ def test_first_spawn_inside_textual_completes(tmp_path: Path) -> None:
 import sys
 from pathlib import Path
 
-from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
+from kotekomi_adapters.ingestion_process import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import ReplayApp
 from kotekomi_application.ingestion_execution import FinishedEvent
 
@@ -34,7 +34,7 @@ if __name__ == "__main__":
         ledger_path=str(root / "kotekomi.db"),
         paragraph_ordinal=None,
         worker=worker,
-        on_stopped=lambda run_id, interrupted: None,
+        on_stopped=lambda execution: None,
     )
     app = ReplayApp(process.run, mode="ingestion", cancel=process.cancel)
 

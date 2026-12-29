@@ -21,8 +21,8 @@ from typing import Any, cast
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
-from kotekomi_adapters.extraction_view.execution import send_event
 from kotekomi_adapters.extraction_view.render import render_live_block
+from kotekomi_adapters.ingestion_process import send_event
 from kotekomi_application import (
     EventCompositionRecord,
     EventCompositionStatus,
@@ -36,9 +36,9 @@ from kotekomi_application.ingestion_execution import (
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_domain import IngestionRunStatus
-from kotekomi_pipelines import cli, ingestion_workflow
-from kotekomi_pipelines.replay_reader import ingestion_worker, live, transport
-from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines import cli, ingestion_worker, ingestion_workflow
+from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines.replay_reader import live, transport
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -103,7 +103,7 @@ class _RecordingConnection:
         raise AssertionError("the worker reported no terminal frame")
 
     def text_events(self) -> list[tuple[str, bool]]:
-        from kotekomi_adapters.extraction_view.execution import _EVENT_ADAPTER
+        from kotekomi_adapters.ingestion_process import _EVENT_ADAPTER
         from kotekomi_application.ingestion_execution import TextEvent
 
         return [
@@ -116,7 +116,7 @@ class _RecordingConnection:
         return "\n".join(text for text, is_error in self.text_events() if is_error)
 
     def snapshots(self) -> list[ParagraphSnapshot]:
-        from kotekomi_adapters.extraction_view.execution import _EVENT_ADAPTER
+        from kotekomi_adapters.ingestion_process import _EVENT_ADAPTER
         from kotekomi_application.ingestion_execution import ParagraphEvent
 
         snapshots: list[ParagraphSnapshot] = []

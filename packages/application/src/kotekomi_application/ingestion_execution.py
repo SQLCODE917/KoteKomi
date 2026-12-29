@@ -33,6 +33,8 @@ class IngestionProcessRequest(ProcessRecord):
     ledger_path: str
     ingestion_run_id: str
     paragraph_ordinal: int | None
+    inspection_requested: bool = True
+    named_source_context_requested: bool = False
 
 
 class ParagraphEvent(ProcessRecord):
@@ -80,9 +82,39 @@ class AssignedIngestionRunIdFactory:
 
 
 @dataclass(frozen=True)
+class WorkerExit:
+    """Observed operating-system outcome of a reaped child."""
+
+    code: int
+    signal: int | None = None
+    supervisor_terminated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.signal is not None and (self.signal <= 0 or self.code != -self.signal):
+            raise ValueError("Worker exit signal must match its raw negative exit code.")
+
+    @property
+    def diagnostic(self) -> str:
+        message = f"worker exit code {self.code}"
+        if self.signal is not None:
+            message += f" (signal {self.signal})"
+        if self.supervisor_terminated:
+            message += " after supervisor cleanup"
+        return message
+
+    @property
+    def cli_code(self) -> int:
+        if self.signal is not None:
+            return 128 + self.signal
+        return self.code if 0 < self.code <= 255 else 1
+
+
+@dataclass(frozen=True)
 class StoppedExecutionInput:
     ingestion_run_id: str
     interrupted: bool
+    worker_exit: WorkerExit | None = None
+    supervisor_signal: int | None = None
 
 
 @dataclass(frozen=True)
@@ -91,7 +123,7 @@ class StoppedExecutionResult:
     run: IngestionRun | None
 
 
-def finalize_inspection_execution(
+def finalize_ingestion_execution(
     input: StoppedExecutionInput, ledger: IngestionRunRepository, clock: IngestionRunClock
 ) -> StoppedExecutionResult:
     run = ledger.get_ingestion_run(input.ingestion_run_id)
@@ -99,6 +131,18 @@ def finalize_inspection_execution(
         return StoppedExecutionResult("not_started", None)
     if run.status is not IngestionRunStatus.RUNNING:
         return StoppedExecutionResult("already_terminal", run)
+    if input.worker_exit is None:
+        raise ValueError("Closing a running IngestionRun requires an observed reaped worker exit.")
+    message = (
+        "Ingestion interrupted by the user."
+        if input.interrupted
+        else "The ingestion worker stopped unexpectedly."
+    )
+    if input.supervisor_signal is not None:
+        if not input.interrupted:
+            raise ValueError("A supervisor signal must be an explicit interruption.")
+        message = f"Ingestion interrupted by supervisor signal {input.supervisor_signal}."
+    message = f"{message} Observed {input.worker_exit.diagnostic}."
     result = complete_ingestion_run_as_error(
         CompleteIngestionRunErrorInput(
             ingestion_run_id=run.id,
@@ -108,9 +152,7 @@ def finalize_inspection_execution(
             failure_code=IngestionFailureCode.USER_INTERRUPTED
             if input.interrupted
             else IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
-            safe_failure_message="Ingestion interrupted by the user."
-            if input.interrupted
-            else "The ingestion worker stopped unexpectedly.",
+            safe_failure_message=message,
         ),
         ledger,
         clock,

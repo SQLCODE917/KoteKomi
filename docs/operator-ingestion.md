@@ -59,7 +59,16 @@ The specialist uses preinstalled pinned assets and does not download models duri
 ## 2. Fresh ingestion
 
 Terminal ingestion persists extraction and the derived composition outcomes.
-It prints progress and exits with the ingestion code.
+The installed command supervises one worker running the same ingestion workflow.
+A fatal worker exit closes only that admitted Run after the supervisor confirms
+the child stopped. Its exact observed exit or signal is reported; a POSIX
+signal uses the conventional shell exit code (128 plus the signal number).
+Committed paragraph receipts and graph deltas remain available even when
+document coverage was not completed. Ctrl-C and a catchable supervisor
+termination stop the owned worker before recording an interruption. No timeout
+or earlier running Ledger row by itself proves a worker stopped.
+If the supervisor itself cannot survive (for example a hard kill), the Run
+may remain open; inspect its committed prefix rather than inferring completion.
 
 ```bash
 uv run kotekomi --config <kotekomi.toml> ingest <source-file> --url <source-url>

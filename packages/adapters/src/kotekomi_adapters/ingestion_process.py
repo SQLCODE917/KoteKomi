@@ -1,4 +1,4 @@
-"""Supervise fresh TUI ingestion without changing the ingestion use cases."""
+"""Supervise an owned ingestion worker without changing its use cases."""
 
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
     ProcessEvent,
+    StoppedExecutionInput,
     TextEvent,
+    WorkerExit,
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
@@ -67,6 +69,12 @@ class ProcessOutput(StringIO):
             self.pending = ""
 
 
+class IngestionWorkerStopped(RuntimeError):
+    """The owned worker did not deliver its terminal protocol result."""
+
+    worker_exit: WorkerExit | None = None
+
+
 class IngestionProcess:
     def __init__(
         self,
@@ -77,7 +85,9 @@ class IngestionProcess:
         ledger_path: str,
         paragraph_ordinal: int | None,
         worker: Callable[[IngestionProcessRequest, Connection], None],
-        on_stopped: Callable[[str, bool], None],
+        on_stopped: Callable[[StoppedExecutionInput], None],
+        inspection_requested: bool = True,
+        named_source_context_requested: bool = False,
     ) -> None:
         # Bootstrap before Textual captures stderr: its capture stream reports
         # fileno() == -1, which Python's first resource-tracker spawn otherwise
@@ -92,37 +102,57 @@ class IngestionProcess:
             ledger_path=str(Path(ledger_path).resolve()),
             ingestion_run_id=Uuid4IngestionRunIdFactory().new_ingestion_run_id(),
             paragraph_ordinal=paragraph_ordinal,
+            inspection_requested=inspection_requested,
+            named_source_context_requested=named_source_context_requested,
         )
         self.cancelled = Event()
         self.lock = Lock()
         self.process: BaseProcess | None = None
         self.group_id: int | None = None
+        self.signalled = False
+        self.supervisor_signal: int | None = None
+
+    def request_interruption(self, signal_number: int) -> None:
+        """Signal-handler-safe notification; the run loop owns cleanup and persistence."""
+        self.supervisor_signal = signal_number
+
+    def _interrupted(self) -> bool:
+        return self.cancelled.is_set() or self.supervisor_signal is not None
+
+    def _interruption_code(self) -> int:
+        return (
+            128 + self.supervisor_signal
+            if self.supervisor_signal is not None
+            else INTERRUPTED_EXIT_CODE
+        )
 
     def cancel(self) -> None:
         self.cancelled.set()
         with self.lock:
             # A model call cannot reliably handle a graceful interrupt. Stop the
             # entire owned group together before reaping its leader.
-            self._signal(signal.SIGKILL)
+            self.signalled = self._signal(signal.SIGKILL) or self.signalled
 
-    def _signal(self, sig: signal.Signals) -> None:
+    def _signal(self, sig: signal.Signals) -> bool:
         process = self.process
         if process is None or process.pid is None:
-            return
+            return False
         if os.name == "posix":
             try:
                 if self.group_id is None and os.getpgid(process.pid) == process.pid:
                     self.group_id = process.pid
                 if self.group_id is not None:
                     os.killpg(self.group_id, sig)
-                    return
+                    return True
             except ProcessLookupError:
-                return
+                return False
         if process.is_alive():
             if sig == signal.SIGTERM:
                 process.terminate()
             else:
                 process.kill()
+            return True
+        return False
 
     def run(
         self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
@@ -132,18 +162,22 @@ class IngestionProcess:
         process = context.Process(target=self.worker, args=(self.request, send))
         started = False
         terminal: FinishedEvent | None = None
+        stopped: IngestionWorkerStopped | None = None
         try:
             with self.lock:
-                if self.cancelled.is_set():
-                    return INTERRUPTED_EXIT_CODE
+                if self._interrupted():
+                    return self._interruption_code()
                 self.process = process
                 process.start()
                 started = True
             send.close()
-            while not self.cancelled.is_set():
+            while not self._interrupted():
                 if not receive.poll(0.05):
                     if not process.is_alive():
-                        raise RuntimeError("Ingestion worker exited without a terminal result.")
+                        stopped = IngestionWorkerStopped(
+                            "Ingestion worker exited without a terminal result."
+                        )
+                        raise stopped
                     continue
                 event = _EVENT_ADAPTER.validate_json(receive.recv_bytes(_FRAME_LIMIT))
                 if isinstance(event, ParagraphEvent):
@@ -170,31 +204,70 @@ class IngestionProcess:
                         )
                     terminal = event
                     return event
-            return INTERRUPTED_EXIT_CODE
+            return self._interruption_code()
+        except KeyboardInterrupt:
+            self.cancel()
+            return self._interruption_code()
         except (EOFError, OSError) as error:
-            if not self.cancelled.is_set():
-                raise RuntimeError(
+            if not self._interrupted():
+                stopped = IngestionWorkerStopped(
                     "Ingestion worker progress channel closed unexpectedly."
-                ) from error
-            return INTERRUPTED_EXIT_CODE
+                )
+                raise stopped from error
+            return self._interruption_code()
         finally:
-            # Bounded cleanup; an explicit cancel already stopped the whole group.
+            # Reap before closing the process handle (which discards its exit code).
+            # A closed pipe can precede publication of the actual child exit.
+            worker_exit: WorkerExit | None = None
             with self.lock:
-                if self.process is not None and process.pid is not None:
-                    if terminal is None and not self.cancelled.is_set():
-                        self._signal(signal.SIGTERM)
+                if started and process.pid is not None:
+                    terminated = self.signalled
                     process.join(timeout=0.25)
-                    if process.is_alive():
-                        self._signal(signal.SIGKILL)
+                    if process.is_alive() and terminal is None and not self._interrupted():
+                        terminated = self._signal(signal.SIGTERM)
                         process.join(timeout=0.25)
                     if process.is_alive():
+                        terminated = self._signal(signal.SIGKILL) or terminated
+                        process.join(timeout=0.25)
+                    if process.is_alive() or process.exitcode is None:
                         raise RuntimeError("Unable to reap the ingestion worker.")
+                    raw_code = process.exitcode
+                    worker_exit = WorkerExit(
+                        raw_code,
+                        signal=-raw_code if os.name == "posix" and raw_code < 0 else None,
+                        supervisor_terminated=terminated,
+                    )
                     self.process = None
                     process.close()
             receive.close()
             send.close()
-            should_finalize = terminal is None or (
-                not terminal.admission_refused and (self.cancelled.is_set() or terminal.code != 0)
+            unexpected_exit = (
+                worker_exit is not None
+                and worker_exit.code != 0
+                and not worker_exit.supervisor_terminated
             )
-            if started and should_finalize:
-                self.on_stopped(self.request.ingestion_run_id, self.cancelled.is_set())
+            interrupted = self._interrupted() and not unexpected_exit
+            should_finalize = (
+                terminal is None
+                or unexpected_exit
+                or (not terminal.admission_refused and (interrupted or terminal.code != 0))
+            )
+            if worker_exit is not None and should_finalize:
+                self.on_stopped(
+                    StoppedExecutionInput(
+                        self.request.ingestion_run_id,
+                        interrupted,
+                        worker_exit,
+                        self.supervisor_signal if interrupted else None,
+                    )
+                )
+            if stopped is not None:
+                stopped.worker_exit = worker_exit
+            if (
+                unexpected_exit
+                and stopped is None
+                and (terminal is not None or self._interrupted())
+            ):
+                failure = IngestionWorkerStopped("Ingestion worker exited abnormally.")
+                failure.worker_exit = worker_exit
+                raise failure

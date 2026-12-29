@@ -233,7 +233,7 @@ The next capability increment measures correct source-grounded Assertions and op
 ## Implementation References
 
 - Operator workflow: [Operator Guide](operator-ingestion.md).
-- Ingestion interfaces: [CLI](../packages/pipelines/src/kotekomi_pipelines/cli.py), [live and stored replay](../packages/pipelines/src/kotekomi_pipelines/replay_reader/live.py), and [worker](../packages/pipelines/src/kotekomi_pipelines/replay_reader/ingestion_worker.py).
+- Ingestion interfaces: [CLI](../packages/pipelines/src/kotekomi_pipelines/cli.py), [live and stored replay](../packages/pipelines/src/kotekomi_pipelines/replay_reader/live.py), and [worker](../packages/pipelines/src/kotekomi_pipelines/ingestion_worker.py).
 - Shared composition: [source-grounded reference composition](../packages/application/src/kotekomi_application/source_grounded_reference_composition.py) and [R19 construction](../packages/application/src/kotekomi_application/deterministic_residual_composition_completion.py).
 - Historical R18 development regression: the former reviewed expectations are retained in Git history. Current production verification no longer depends on the R18 runner; [CHECK_PLAN](CHECK_PLAN.md) points to the pinned historical reproduction.
 - Production regression: [normal-ingestion transition](../packages/pipelines/tests/test_r20_ingestion_transition.py), [cold start](../packages/pipelines/tests/test_replay_process_startup.py), and [cancellation](../packages/pipelines/tests/test_replay_cancellation.py).

@@ -243,7 +243,7 @@ from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
     load_ingestion_run_inputs,
 )
-from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
+from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow, run_supervised_ingestion
 from kotekomi_pipelines.managed_llama_server import (
     ManagedLlamaServerConfig,
     get_managed_llama_server_status,
@@ -271,7 +271,7 @@ if TYPE_CHECKING:
     from kotekomi_pipelines.event_review_workflow import ReviewDecision
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -291,6 +291,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "ingest":
+        if supervise_ingest:
+            return run_supervised_ingestion(
+                config_path=args.config,
+                source_file_path=args.path,
+                source_url=args.url,
+                named_source_context_requested=args.named_source_context,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
         return run_ingestion_workflow(
             config_path=args.config,
             source_file_path=args.path,
@@ -937,7 +946,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def entrypoint() -> None:
     try:
-        exit_code = main()
+        exit_code = main(supervise_ingest=True)
     except ValueError as error:
         print(f"Error: {error}", file=sys.stderr)
         exit_code = 2

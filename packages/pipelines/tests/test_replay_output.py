@@ -5,8 +5,8 @@ from __future__ import annotations
 import multiprocessing
 import warnings
 
-from kotekomi_adapters.extraction_view.execution import ProcessOutput
 from kotekomi_adapters.extraction_view.tui import MessageStream, StatusChanged
+from kotekomi_adapters.ingestion_process import ProcessOutput
 from kotekomi_application.ingestion_execution import TextEvent
 from textual.message import Message
 

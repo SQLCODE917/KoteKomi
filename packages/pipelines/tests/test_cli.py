@@ -1462,7 +1462,8 @@ def test_entrypoint_reports_application_validation_errors_without_traceback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def failing_main() -> int:
+    def failing_main(*, supervise_ingest: bool) -> int:
+        assert supervise_ingest
         raise ValueError("Assertion review requires canonical_predicate.")
 
     monkeypatch.setattr(cli, "main", failing_main)

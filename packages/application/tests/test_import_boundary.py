@@ -87,6 +87,33 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for statement in ingest_branches[0].body
         for node in ast.walk(statement)
     ), "Follow the qualification flag through the actual ingest dispatch."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "main"
+        and any(
+            kw.arg == "supervise_ingest" and ast.unparse(kw.value) == "True" for kw in node.keywords
+        )
+        for node in ast.walk(owner("entrypoint"))
+    ), "The installed console must select the surviving ingestion supervisor."
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_supervised_ingestion"
+        and any(
+            kw.arg == "named_source_context_requested"
+            and ast.unparse(kw.value) == "args.named_source_context"
+            for kw in node.keywords
+        )
+        for node in ast.walk(ingest_branches[0])
+    ), "Follow the installed ingest command and its flag to the shared supervisor."
+    calls("run_supervised_ingestion", "IngestionProcess")
+    calls("run_ingestion_worker", "run_ingestion_workflow")
+    calls("run_supervised_ingestion", "finalize_stopped_ingestion")
+    calls("finalize_stopped_ingestion", "finalize_ingestion_execution")
+    calls("finalize_ingestion_execution", "complete_ingestion_run_as_error")
+    calls("complete_ingestion_run_as_error", "_complete_terminal_run")
+    calls("_complete_terminal_run", "complete_ingestion_run_if_running")
 
     path = (
         "run_ingestion_workflow",
