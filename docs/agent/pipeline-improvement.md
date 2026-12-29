@@ -80,7 +80,7 @@ Credit semantic progress when the production path yields a result with assessed 
 Label scripted responses and counterfactual counts as fixture or diagnostic evidence.
 Distinct live runs can differ in model outputs and machine load.
 Equal model-call counts do not prove equal outputs or explain a timing difference.
-Use captured-input replay to isolate deterministic behavior changes when a causal claim requires it.
+Replay exact recorded outputs at their owning Source and policy boundary in disposable state without new generation; require the same fault to fail before and pass after the fix before any necessary fresh bounded ordinary run, and label the replay as fixture evidence.
 Finite case evidence does not establish general extraction reliability.
 
 ## Verification and Measurement Scale

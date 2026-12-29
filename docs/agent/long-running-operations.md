@@ -56,8 +56,8 @@ Gate the credentialed step on the successful no-key preflight.
 3. Prefer a completion notification or a blocking wait with a timeout.
    If only status queries exist, use spaced checks with backoff under the same deadline.
    Continue independent work while waiting. Avoid busy loops.
-4. Inspect the terminal status and expected outputs before claiming success.
-   Preserve the first exception and error output before cleanup. Keep later persistence failures separate.
+4. Verify durable product closure and the observed worker exit independently; a CAPTURED IngestionRun with abnormal exit is an operational failure even though capture succeeded.
+   Preserve the first available exception or diagnostic before cleanup; record unavailable evidence explicitly rather than retrying blindly. Keep later persistence failures separate.
    If a batch failure stays unexplained after an isolated pass, reproduce its order and shared state.
    For suspected clock regressions, capture wall and monotonic timestamps at the failing transition.
    Verify a known repair against the same fault before proposing another.
