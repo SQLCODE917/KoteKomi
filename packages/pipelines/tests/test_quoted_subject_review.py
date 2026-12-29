@@ -173,14 +173,19 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
 ) -> None:
     from kotekomi_application import ModelTaskRequest, ModelTaskResponse
     from kotekomi_application.context_planning import (
+        ContextCandidateRole,
         ContextManifestInput,
         ContextManifestStatus,
         ContextModelProfile,
         ContextPlanningOutcome,
+        _analysis_unit,
         _authored_quote_predecessor,
+        _evidence_candidates_for_context,
         _manifest,
+        _persist_analysis_unit,
         _persist_outcome,
         _quote_only_predecessors,
+        _render_context,
         build_context_manifest,
         load_analysis_unit,
         load_context_manifest,
@@ -361,6 +366,75 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 verify_context_manifest(
                     forged.id, ledger, tokenizer, forged.prompt_bytes, forged.schema_bytes
                 )
+
+        # Rehash a valid-looking unit without its source-derived predecessor.
+        stripped = _analysis_unit(
+            representation_id=representation.id,
+            task_type=unit.task_type,
+            focus_nodes=(quote,),
+            dependency_nodes=(),
+            policy_id=unit.planner_policy_id,
+        )
+        _persist_analysis_unit(stripped, ledger)
+        full_request = replace(
+            request, model_profile=ContextModelProfile("quote-rehash", 4096, 16, 2)
+        )
+        omitted_unit = build_context_manifest(
+            replace(full_request, analysis_unit=stripped), ledger, tokenizer
+        ).manifest
+        with pytest.raises(ValueError, match="authored quote predecessor dependency"):
+            verify_context_manifest(
+                omitted_unit.id,
+                ledger,
+                tokenizer,
+                omitted_unit.prompt_bytes,
+                omitted_unit.schema_bytes,
+            )
+
+        # Even with an otherwise valid predecessor record, it cannot be a
+        # second source of focus evidence.
+        fake_focus = replace(
+            candidate,
+            role=ContextCandidateRole.FOCUS,
+            reason_code="focus_node",
+            required=True,
+            priority=1,
+            dependency_path=(),
+        )
+        both = (*manifest.selected_candidates, fake_focus)
+        # Remove the paragraph-segment policy too, so the generic one-evidence
+        # check cannot be the reason for refusing this disguised predecessor.
+        full_request = replace(full_request, source_segment_policy_id=None)
+        evidence = _evidence_candidates_for_context(
+            full_request.evidence_selection_policy_id, both, bundle
+        )
+        assert prior.id in {item.node_id for item in evidence}
+        rendered, segments = _render_context(
+            both,
+            evidence,
+            bundle,
+            prompt_bytes=full_request.prompt_bytes,
+            schema_bytes=full_request.schema_bytes,
+            evidence_selection_policy_id=full_request.evidence_selection_policy_id,
+            source_segment_policy_id=full_request.source_segment_policy_id,
+            source_segment_label=None,
+        )
+        disguised = _manifest(
+            full_request,
+            tokenizer,
+            selected=both,
+            excluded=(),
+            rendered_input=rendered,
+            input_token_count=tokenizer.count_tokens(rendered),
+            segments=segments,
+            status=ContextManifestStatus.READY,
+            evidence_candidates=evidence,
+        )
+        _persist_outcome(ContextPlanningOutcome(disguised), ledger)
+        with pytest.raises(ValueError, match="authored quote predecessor source binding"):
+            verify_context_manifest(
+                disguised.id, ledger, tokenizer, disguised.prompt_bytes, disguised.schema_bytes
+            )
 
         # Source-ordered structural context is never confused with an unrelated
         # adjacent or future paragraph, competing reading order, or forged native edge.

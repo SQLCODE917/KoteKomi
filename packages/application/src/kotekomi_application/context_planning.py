@@ -1847,11 +1847,21 @@ def _verify_quote_predecessor_candidates(
 ) -> None:
     focus_ids = _string_tuple(manifest.analysis_unit_payload, "focus_node_ids")
     declared = set(_string_tuple(manifest.analysis_unit_payload, "dependency_node_ids"))
-    expected = {
-        key: path
-        for key, path in _quote_only_predecessors(bundle, focus_ids).items()
-        if key in declared
-    }
+    source_predecessors = _quote_only_predecessors(bundle, focus_ids)
+    in_scope = (
+        manifest.evidence_selection_policy_id == HYBRID_MENTION_EVIDENCE_SELECTION_V1
+        and len(focus_ids) == 1
+    )
+    # Whole-node retrieval units must carry current authored source dependencies.
+    # A historical source without the native edge, or an explicitly segment-local
+    # unit, does not acquire a new dependency on read.
+    if (
+        in_scope
+        and manifest.source_segment_label is None
+        and not (source_predecessors.keys() <= declared)
+    ):
+        raise ValueError("ContextManifest authored quote predecessor dependency is missing.")
+    expected = {key: path for key, path in source_predecessors.items() if key in declared}
     actual: set[str] = set()
     for candidate in (
         *manifest.selected_candidates,
@@ -1860,6 +1870,10 @@ def _verify_quote_predecessor_candidates(
         if candidate.role is not ContextCandidateRole.QUOTE_PREDECESSOR and (
             candidate.reason_code != AUTHORED_QUOTE_PREDECESSOR
         ):
+            if candidate.node_id in source_predecessors:
+                raise ValueError(
+                    "ContextManifest authored quote predecessor source binding is invalid."
+                )
             continue
         if (
             candidate.role is not ContextCandidateRole.QUOTE_PREDECESSOR
@@ -1875,10 +1889,6 @@ def _verify_quote_predecessor_candidates(
         actual.add(candidate.node_id)
     if actual != set(expected):
         raise ValueError("ContextManifest authored quote predecessor coverage is incomplete.")
-    in_scope = (
-        manifest.evidence_selection_policy_id == HYBRID_MENTION_EVIDENCE_SELECTION_V1
-        and len(focus_ids) == 1
-    )
     if any(
         c.role is ContextCandidateRole.QUOTE_PREDECESSOR for c in manifest.selected_candidates
     ) and (not in_scope or manifest.status is not ContextManifestStatus.READY):
