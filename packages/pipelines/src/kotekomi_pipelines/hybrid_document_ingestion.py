@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -955,7 +955,7 @@ class HybridStageExecutionError(ValueError):
 @contextmanager
 def _hybrid_stage_transaction(
     ledger_path: Path, stage: HybridStageId, ordinal: int
-) -> Iterator[SQLiteLedgerRepository]:
+) -> Generator[SQLiteLedgerRepository]:
     try:
         with sqlite_ledger_transaction(ledger_path) as ledger:
             yield ledger

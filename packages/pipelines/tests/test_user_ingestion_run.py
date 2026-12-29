@@ -2218,23 +2218,24 @@ def test_user_ingest_reports_safe_stage_validation_failure_after_rollback(
         HybridStandingFactResult,
         StandingFactDecision,
         StandingFactEventAlternative,
+        run_hybrid_standing_fact_plan,
     )
     from kotekomi_pipelines import hybrid_document_ingestion, ingestion_workflow
 
     from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
 
     paragraphs = ("The library opens today.", "The report is available at the archive.")
-    monkeypatch.setattr(
-        ingestion_workflow,
-        "DoclingPdfParser",
-        lambda _: QuotationPdfParser("\n\n".join(paragraphs), paragraphs),
-    )
+
+    def parser(_: object) -> QuotationPdfParser:
+        return QuotationPdfParser("\n\n".join(paragraphs), paragraphs)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     config_path = write_fixture_ingestion_config(tmp_path)
     stderr = StringIO()
     stage_events: list[HybridParagraphStageProgress] = []
     rolled_back_runs: list[str] = []
     failed_ordinal: int | None = None
-    original = hybrid_document_ingestion.run_hybrid_standing_fact_plan
+    original = run_hybrid_standing_fact_plan
     private_input = "private fixture model output must not leak"
 
     def fail_after_response(*args: Any, **kwargs: Any) -> HybridStandingFactResult:
