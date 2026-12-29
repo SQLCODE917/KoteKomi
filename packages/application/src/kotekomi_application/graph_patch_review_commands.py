@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
     ReviewPatch,
+    ReviewPatchAcceptanceValidator,
     ReviewPatchBoard,
     ReviewPatchMember,
     ReviewPatchProof,
@@ -37,7 +38,6 @@ from kotekomi_application.graph_patch_review_plan import (
     preview_review_patch_edit,
     review_proof_preflight_blockers,
 )
-from kotekomi_application.proposed_change_review import ProposalAcceptanceValidator
 
 
 class ReviewPatchRunInput(BaseModel):
@@ -266,7 +266,7 @@ def _selection(board: ReviewPatchBoard, patch_id: str | None) -> ReviewPatchView
 @dataclass(frozen=True)
 class ReviewPatchCommandSession:
     ledger: ReviewPatchCommitLedger
-    validate_acceptance: ProposalAcceptanceValidator
+    validate_acceptance: ReviewPatchAcceptanceValidator
 
 
 type ReviewPatchSessionFactory = Callable[[bool], AbstractContextManager[ReviewPatchCommandSession]]

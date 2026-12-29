@@ -8,7 +8,10 @@ from typing import Literal, Protocol, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
-from kotekomi_application.graph_patch_review import _sha  # pyright: ignore[reportPrivateUsage]
+from kotekomi_application.graph_patch_review import (
+    ReviewPatchAcceptanceValidator,
+    _sha,  # pyright: ignore[reportPrivateUsage]
+)
 from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlan,
     ReviewPatchPlanInput,
@@ -18,7 +21,6 @@ from kotekomi_application.graph_patch_review_plan import (
     review_request_intent,
 )
 from kotekomi_application.proposed_change_review import (
-    ProposalAcceptanceValidator,
     ReviewProposedChangeInput,
     ReviewProposedChangeResult,
     apply_prepared_proposed_change_acceptance,
@@ -144,7 +146,7 @@ def commit_review_patch(
     displayed_plan: ReviewPatchPlan,
     ledger: ReviewPatchCommitLedger,
     archive: CommittedGraphArchive,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
 ) -> ReviewPatchDecisionReceipt:
     """Re-prepare all exact inputs in one write transaction, then apply or roll back."""
     # A model_copy or external JSON cannot bypass exact plan/reason validation.

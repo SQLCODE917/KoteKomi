@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, Self, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
@@ -746,13 +746,24 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
+if TYPE_CHECKING:
+    from kotekomi_application.graph_patch_review import VerifiedAssertionPublication
+
+
 def validate_reconciled_assertion_parents(
     proposals: tuple[ProposedChange, ...],
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
+    *,
+    verified_publication: VerifiedAssertionPublication | None = None,
 ) -> dict[str, PlannedProposedChange]:
     """Verify each requested Assertion and return exact qualified HP10 bindings."""
     replays: dict[str, _ReplayedDocumentPlan] = {}
+    if verified_publication is not None:
+        if len(proposals) != 1:
+            raise ValueError("Verified review publication requires its exact selected Assertion.")
+        retained = verified_publication.retained_for(proposals[0], ledger, archive)
+        replays[retained.preview.id] = retained
     bindings: dict[str, PlannedProposedChange] = {}
     for proposal in proposals:
         if proposal.proposed_json.get("record_type") != "Assertion":
@@ -954,11 +965,9 @@ def load_document_entity_reconciliation_preview(
 
 
 @dataclass(frozen=True)
-class RetainedDocumentPlan:
-    """The exact HP9 closure read from already verified paragraph parents."""
+class RetainedDocumentPlan(_ReplayedDocumentPlan):
+    """The exact HP9 closure and parents read from already verified paragraph proofs."""
 
-    preview: DocumentEntityReconciliationPreview
-    plan: ReconciledDocumentProposalPlan
     preview_sha256: str
     plan_sha256: str
 
@@ -992,6 +1001,7 @@ def read_document_plan_from_parents(
         raise ValueError("IngestionChangeSet does not match its HP-9 Document Plan.")
     return RetainedDocumentPlan(
         preview,
+        plans,
         plan,
         hashlib.sha256(preview_bytes).hexdigest(),
         hashlib.sha256(payload).hexdigest(),

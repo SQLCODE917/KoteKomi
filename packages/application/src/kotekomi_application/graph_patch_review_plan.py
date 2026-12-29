@@ -21,12 +21,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
+    ReviewPatchAcceptanceValidator,
     ReviewPatchBoard,
     ReviewPatchLedger,
     ReviewPatchMember,
     ReviewPatchProof,
+    VerifiedAssertionPublication,
+    VerifiedReviewSource,
     _sha,  # pyright: ignore[reportPrivateUsage]
-    build_review_patch_board,
+    read_verified_review_source,
 )
 from kotekomi_application.graph_patch_review_edits import (
     ResolvedReviewPatchEdits,
@@ -404,7 +407,7 @@ def plan_review_patch(
     request: ReviewPatchPlanInput,
     ledger: ReviewPatchPlanLedger,
     archive: CommittedGraphArchive,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
 ) -> ReviewPatchPlan:
     return prepare_review_patch(request, ledger, archive, validate_acceptance).plan
 
@@ -413,24 +416,25 @@ def prepare_review_patch(
     request: ReviewPatchPlanInput,
     ledger: ReviewPatchPlanLedger,
     archive: CommittedGraphArchive,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
 ) -> PreparedReviewPatch:
     """Reopen the current board, select one exact proof, and prepare a dry run."""
-    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
-    return _prepare_review_patch_for_board(request, board, ledger, validate_acceptance)
+    source = read_verified_review_source(request.ingestion_run_id, ledger, archive)
+    return _prepare_review_patch_for_board(request, source, ledger, validate_acceptance)
 
 
 def prepare_review_patch_for_commit(
     displayed_plan: ReviewPatchPlan,
     ledger: ReviewPatchPlanLedger,
     archive: CommittedGraphArchive,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
 ) -> PreparedReviewPatch:
     """Regenerate in the owning write transaction; allow only proven unrelated advance."""
     request = displayed_plan.request
-    board = build_review_patch_board(request.ingestion_run_id, ledger, archive)
+    source = read_verified_review_source(request.ingestion_run_id, ledger, archive)
+    board = source.board
     if board.revision_sha256 == request.expected_revision_sha256:
-        prepared = _prepare_review_patch_for_board(request, board, ledger, validate_acceptance)
+        prepared = _prepare_review_patch_for_board(request, source, ledger, validate_acceptance)
         if prepared.plan != displayed_plan:
             raise ValueError("Review patch plan changed; preview the exact new revision.")
         return prepared
@@ -442,7 +446,7 @@ def prepare_review_patch_for_commit(
     current_request = request.model_copy(update={"expected_revision_sha256": board.revision_sha256})
     try:
         prepared = _prepare_review_patch_for_board(
-            current_request, board, ledger, validate_acceptance, rederive_edit_base=True
+            current_request, source, ledger, validate_acceptance, rederive_edit_base=True
         )
     except ValueError as error:
         raise ValueError(f"Review patch board revision is stale: {error}") from error
@@ -483,12 +487,13 @@ def review_proof_preflight_blockers(
 
 def _prepare_review_patch_for_board(
     request: ReviewPatchPlanInput,
-    board: ReviewPatchBoard,
+    source: VerifiedReviewSource,
     ledger: ReviewPatchPlanLedger,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
     *,
     rederive_edit_base: bool = False,
 ) -> PreparedReviewPatch:
+    board = source.board
     if not request.reviewer.strip() or not request.canonical_predicate.strip():
         raise ValueError("Review plan requires reviewer and canonical predicate.")
     if request.reviewed_at.utcoffset() is None:
@@ -513,9 +518,16 @@ def _prepare_review_patch_for_board(
     if review_proof_preflight_blockers(proof, root, dependencies):
         raise ValueError("Selected proof is held: " + ", ".join(proof.blocked_reasons))
 
+    publication = VerifiedAssertionPublication(source, proof)
+
+    def validate_selected(current: ProposedChange) -> None:
+        validate_acceptance(
+            current, verified_publication=publication if current.id == root.proposal_id else None
+        )
+
     base_request = request.model_copy(update={"edit": None})
     original = _prepare_selected_review_patch(
-        base_request, board, proof, root, dependencies, ledger, validate_acceptance
+        base_request, board, proof, root, dependencies, ledger, validate_selected
     )
     if request.edit is None:
         return original
@@ -548,7 +560,7 @@ def _prepare_review_patch_for_board(
         root,
         dependencies,
         ledger,
-        validate_acceptance,
+        validate_selected,
         edits=edits,
     )
 
@@ -558,7 +570,7 @@ def preview_review_patch_edit(
     edit: ReviewPatchEditInput,
     ledger: ReviewPatchPlanLedger,
     archive: CommittedGraphArchive,
-    validate_acceptance: ProposalAcceptanceValidator,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
 ) -> ReviewPatchPlan:
     """Produce a new exact human revision; no proposal or accepted write."""
     displayed_plan = ReviewPatchPlan.model_validate_json(displayed_plan.model_dump_json())

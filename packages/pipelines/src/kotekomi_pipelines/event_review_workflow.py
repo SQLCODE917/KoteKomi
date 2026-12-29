@@ -81,6 +81,10 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
+from kotekomi_application.graph_patch_review import (
+    ReviewPatchAcceptanceValidator,
+    VerifiedAssertionPublication,
+)
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
 from kotekomi_application.hybrid_entity_grounding import (
     EntityGroundingEligibilityStatus,
@@ -1503,12 +1507,28 @@ def validate_event_proposals_acceptance(
 
 def validate_event_proposal_acceptance(
     ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
-) -> ProposalAcceptanceValidator:
-    """Recheck one proposal freshly for each review decision."""
+) -> ReviewPatchAcceptanceValidator:
+    """Recheck the exact proposal, using a carried source only in its owned review command."""
     validate_scope = _event_proposal_scope_validator(ledger_path, archive_path, repository)
 
-    def validate(proposal: ProposedChange) -> None:
-        validate_assertion_publications((proposal,), repository, LocalArchiveStore(archive_path))
+    def validate(
+        proposal: ProposedChange,
+        *,
+        verified_publication: VerifiedAssertionPublication | None = None,
+    ) -> None:
+        archive = (
+            verified_publication.archive
+            if verified_publication is not None
+            else LocalArchiveStore(archive_path)
+        )
+        if verified_publication is not None and (
+            not isinstance(archive, LocalArchiveStore)
+            or archive.archive_root.resolve() != archive_path.resolve()
+        ):
+            raise ValueError("Verified review publication uses a foreign local Archive.")
+        validate_assertion_publications(
+            (proposal,), repository, archive, verified_publication=verified_publication
+        )
         validate_scope(proposal)
 
     return validate

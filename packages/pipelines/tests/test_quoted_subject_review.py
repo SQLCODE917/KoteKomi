@@ -421,8 +421,20 @@ def _assert_review_ui_transport(
                 status, _, body = request("POST", "/api/workspace", "{}")
             assert status == 500 and b"private raw diagnostic" not in body
             assert server.first_unexpected_failure == "command:RuntimeError"
-            status, _, body = request("POST", "/api/plan", preview.request.model_dump_json())
+            from kotekomi_application import document_entity_reconciliation as hp9
+
+            replayed_previews: list[str] = []
+            replay_document = hp9._replay_document_preview
+
+            def count_legacy_replay(preview_id: str, *args: Any, **kwargs: Any):
+                replayed_previews.append(preview_id)
+                return replay_document(preview_id, *args, **kwargs)
+
+            with monkeypatch.context() as trace:
+                trace.setattr(hp9, "_replay_document_preview", count_legacy_replay)
+                status, _, body = request("POST", "/api/plan", preview.request.model_dump_json())
             assert status == 200 and ReviewPatchPlan.model_validate_json(body) == preview
+            assert not replayed_previews, "Plan replays HP9 parents already verified by its board."
             assert revised.request.edit is not None
             edit_request = ReviewPatchEditCommandInput(
                 original_plan=preview, edit=revised.request.edit
@@ -444,6 +456,124 @@ def _assert_review_ui_transport(
             assert request("POST", "/api/commit", stale.model_dump_json())[0] == 409
             assert hashlib.sha256(db.read_bytes()).hexdigest() == before
             commit = ReviewPatchCommitCommandInput(displayed_plan=preview, decision=decision)
+            from kotekomi_application.graph_patch_review import (
+                VerifiedAssertionPublication,
+                VerifiedReviewSource,
+            )
+            from kotekomi_application.hybrid_document_orchestration import HybridStageId
+
+            # The ordinary board has already validated the source in this
+            # exact transaction when the selected publication check runs.
+            # Change a real retained parent file at that boundary, not a
+            # fabricated typed stage. Restore it before any later test action.
+            verify_pins = VerifiedReviewSource.verify_retained_pins
+
+            def parent_fault(source: VerifiedReviewSource, *, missing: bool) -> None:
+                parent = next(
+                    p
+                    for p in source.retained.parents
+                    if any(
+                        change.id == preview.selected_proof.parent_proposal_id
+                        for change in p.proposed_changes
+                    )
+                )
+                path = archive_path / LocalArchiveStore(archive_path).ingestion_evidence_path(
+                    HybridStageId.HP10_STANDING_FACTS.value, parent.id
+                )
+                original_bytes = path.read_bytes()
+                try:
+                    if missing:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original_bytes + b" ")
+                    verify_pins(source)
+                finally:
+                    path.write_bytes(original_bytes)
+
+            for remove_parent, expected_status in ((False, 409), (True, 503)):
+
+                def verify_changed_parent(
+                    source: VerifiedReviewSource, remove: bool = remove_parent
+                ) -> None:
+                    parent_fault(source, missing=remove)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(
+                        VerifiedReviewSource, "verify_retained_pins", verify_changed_parent
+                    )
+                    assert (
+                        request("POST", "/api/commit", commit.model_dump_json())[0]
+                        == expected_status
+                    )
+                assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+            # Reject a spliced typed parent sequence, policy pin, foreign run
+            # and selected-proof identity even though the underlying files are
+            # all genuine. The exact successful commit remains usable after.
+            from collections.abc import Callable
+
+            def reverse_parents(source: VerifiedReviewSource) -> VerifiedReviewSource:
+                return replace(
+                    source,
+                    retained=replace(
+                        source.retained, parents=tuple(reversed(source.retained.parents))
+                    ),
+                )
+
+            def foreign_manifest(source: VerifiedReviewSource) -> VerifiedReviewSource:
+                return replace(source, manifest_sha256="f" * 64)
+
+            def foreign_run(source: VerifiedReviewSource) -> VerifiedReviewSource:
+                return replace(
+                    source, run=source.run.model_copy(update={"source_id": "src_foreign"})
+                )
+
+            splices = (reverse_parents, foreign_manifest, foreign_run)
+            for splice in splices:
+
+                def verify_spliced(
+                    source: VerifiedReviewSource,
+                    transform: Callable[[VerifiedReviewSource], VerifiedReviewSource] = splice,
+                ) -> None:
+                    verify_pins(transform(source))
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(VerifiedReviewSource, "verify_retained_pins", verify_spliced)
+                    assert request("POST", "/api/commit", commit.model_dump_json())[0] == 409
+                assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+            original_retained_for = VerifiedAssertionPublication.retained_for
+
+            def wrong_proof(publication: VerifiedAssertionPublication, *args: Any, **kwargs: Any):
+                foreign = replace(
+                    publication,
+                    proof=publication.proof.model_copy(
+                        update={"parent_proposal_id": "pcg_foreign"}
+                    ),
+                )
+                return original_retained_for(foreign, *args, **kwargs)
+
+            def wrong_archive(publication: VerifiedAssertionPublication, *args: Any, **kwargs: Any):
+                foreign = replace(
+                    publication,
+                    source=replace(publication.source, archive=LocalArchiveStore(archive_path)),
+                )
+                return original_retained_for(foreign, *args, **kwargs)
+
+            def wrong_snapshot(
+                publication: VerifiedAssertionPublication, *args: Any, **kwargs: Any
+            ):
+                with sqlite_ledger_transaction(db, create=False) as another:
+                    foreign = replace(
+                        publication, source=replace(publication.source, ledger=another)
+                    )
+                    return original_retained_for(foreign, *args, **kwargs)
+
+            for foreign_authority in (wrong_proof, wrong_archive, wrong_snapshot):
+                with monkeypatch.context() as fault:
+                    fault.setattr(VerifiedAssertionPublication, "retained_for", foreign_authority)
+                    assert request("POST", "/api/commit", commit.model_dump_json())[0] == 409
+                assert hashlib.sha256(db.read_bytes()).hexdigest() == before
             status, _, body = request("POST", "/api/commit", commit.model_dump_json())
             assert status == 200
             receipt = ReviewPatchDecisionReceipt.model_validate_json(body)

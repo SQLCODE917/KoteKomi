@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 
-from kotekomi_domain import IngestionRunStatus, ProposedChange, ReviewStatus
+from kotekomi_domain import (
+    IngestionChangeSet,
+    IngestionRun,
+    IngestionRunStatus,
+    ProposedChange,
+    ReviewStatus,
+)
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -27,16 +33,27 @@ from kotekomi_application.committed_graph_delta import (
 )
 from kotekomi_application.document_entity_reconciliation import (
     ProposalEvidenceSelector,
+    RetainedDocumentPlan,
+    canonical_document_entity_reconciliation_preview_bytes,
+    canonical_reconciled_document_proposal_plan_bytes,
     read_document_plan_from_parents,
     require_committed_document_activity,
 )
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
+    IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+    canonical_hybrid_paragraph_receipt_bytes,
     hybrid_document_coverage_report_from_bytes,
     load_hybrid_pipeline_policy_manifest,
 )
 from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger, PlannedProposedChange
-from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.hybrid_standing_facts import (
+    HybridStandingFactLedger,
+    StandingFactPlan,
+    StandingFactPublicationArchive,
+    canonical_standing_fact_plan_bytes,
+)
 from kotekomi_application.ingestion_inspection_reader import (
     load_committed_paragraph_receipt_bindings,
 )
@@ -280,11 +297,199 @@ def _stable_root_id(change: PlannedProposedChange, proof: _RootProof | None) -> 
     return "grp_" + _sha(value)[:24]
 
 
+@dataclass(frozen=True)
+class VerifiedReviewSource:
+    """One internal, same-command committed source proof and its exact board."""
+
+    board: ReviewPatchBoard
+    retained: RetainedDocumentPlan
+    run: IngestionRun
+    change_set: IngestionChangeSet
+    manifest_id: str
+    manifest_sha256: str
+    coverage_id: str
+    bindings: tuple[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt], ...]
+    ledger: ReviewPatchLedger
+    archive: CommittedGraphArchive
+
+    def verify_retained_pins(self) -> None:
+        """Recheck carried byte authority, not the derived parent semantics twice.
+
+        The full board reader already validated all lower source/model artifacts
+        in this command. These are the exact persisted boundaries of the
+        carried proof; the Archive is not an atomic filesystem snapshot.
+        """
+        ledger, archive = self.ledger, self.archive
+        error = "Verified review source authority differs from its retained proof."
+        if (
+            ledger.get_ingestion_run(self.run.id) != self.run
+            or self.board.ingestion_run_id != self.run.id
+            or self.board.change_set_id != self.change_set.id
+            or self.board.change_set_sha256 != self.change_set.change_set_digest
+            or self.retained.preview.representation_id != self.change_set.representation_id
+            or self.run.representation_id != self.change_set.representation_id
+            or self.board.hp9_plan_id != self.retained.plan.id
+            or self.board.hp9_plan_sha256 != self.retained.plan_sha256
+            or self.board.pinned_base_sha256 != self.run.accepted_graph_base_sha256
+        ):
+            raise ValueError(error)
+        analysis = require_ingestion_analysis(self.run, ledger)
+        if require_ingestion_change_set(self.run, analysis, ledger) != self.change_set:
+            raise ValueError(error)
+        if (
+            hashlib.sha256(
+                archive.read_hybrid_document_coverage_report(self.coverage_id)
+            ).hexdigest()
+            != self.change_set.coverage_report_digest
+            or hashlib.sha256(
+                archive.read_hybrid_pipeline_policy_manifest(self.manifest_id)
+            ).hexdigest()
+            != self.manifest_sha256
+            or hashlib.sha256(
+                archive.read_accepted_graph_base(self.board.pinned_base_sha256)
+            ).hexdigest()
+            != self.board.pinned_base_sha256
+        ):
+            raise ValueError(error)
+        checkpoints = tuple(checkpoint for checkpoint, _ in self.bindings)
+        if (
+            ledger.list_ingestion_paragraph_checkpoints(self.run.id) != checkpoints
+            or tuple(checkpoint.graph_delta_sha256 for checkpoint in checkpoints)
+            != self.board.committed_delta_sha256s
+        ):
+            raise ValueError(error)
+        parents: list[StandingFactPlan] = []
+        parent_refs: list[tuple[str, str, str]] = []
+        for checkpoint, validated in self.bindings:
+            receipt = validated.receipt
+            raw = archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
+            if (
+                receipt.id != checkpoint.receipt_id
+                or hashlib.sha256(raw).hexdigest() != checkpoint.receipt_sha256
+                or raw != canonical_hybrid_paragraph_receipt_bytes(receipt)
+                or receipt.policy_manifest_id != self.manifest_id
+                or receipt.policy_manifest_sha256 != self.manifest_sha256
+                or receipt.representation_id != self.run.representation_id
+                or checkpoint.graph_delta_sha256 is None
+                or hashlib.sha256(
+                    archive.read_committed_graph_delta(checkpoint.graph_delta_sha256)
+                ).hexdigest()
+                != checkpoint.graph_delta_sha256
+            ):
+                raise ValueError(error)
+            parent = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+            stage = next(
+                (
+                    item
+                    for item in receipt.stages
+                    if item.stage_id is HybridStageId.HP10_STANDING_FACTS
+                ),
+                None,
+            )
+            if (
+                stage is not None
+                and stage.output_id is not None
+                and not isinstance(parent, StandingFactPlan)
+            ):
+                raise ValueError(error)
+            if isinstance(parent, StandingFactPlan):
+                raw_parent = archive.read_standing_fact_plan(parent.id)
+                parent_digest = hashlib.sha256(raw_parent).hexdigest()
+                if (
+                    stage is None
+                    or stage.output_id != parent.id
+                    or parent_digest != stage.output_sha256
+                    or raw_parent != canonical_standing_fact_plan_bytes(parent)
+                ):
+                    raise ValueError(error)
+                parents.append(parent)
+                parent_refs.append((parent.id, parent_digest, parent.paragraph_node_id))
+        preview, plan = self.retained.preview, self.retained.plan
+        expected_parent_refs = {
+            (ref.plan_id, ref.sha256, ref.paragraph_node_id) for ref in preview.parent_plans
+        }
+        if (
+            tuple(parents) != self.retained.parents
+            or len(parent_refs) != len(preview.parent_plans)
+            or set(parent_refs) != expected_parent_refs
+            or plan.parent_plans != preview.parent_plans
+        ):
+            raise ValueError(error)
+        preview_raw = archive.read_document_entity_reconciliation_preview(preview.id)
+        plan_raw = archive.read_reconciled_document_proposal_plan(plan.id)
+        if (
+            hashlib.sha256(preview_raw).hexdigest() != self.retained.preview_sha256
+            or preview_raw != canonical_document_entity_reconciliation_preview_bytes(preview)
+            or hashlib.sha256(plan_raw).hexdigest() != self.retained.plan_sha256
+            or plan_raw != canonical_reconciled_document_proposal_plan_bytes(plan)
+            or tuple(item.id for item in plan.proposed_changes)
+            != self.change_set.proposed_change_ids
+        ):
+            raise ValueError(error)
+
+
+@dataclass(frozen=True)
+class VerifiedAssertionPublication:
+    """The exact selected proof within its internal verified review source."""
+
+    source: VerifiedReviewSource
+    proof: ReviewPatchProof
+
+    @property
+    def archive(self) -> CommittedGraphArchive:
+        return self.source.archive
+
+    def retained_for(
+        self,
+        proposal: ProposedChange,
+        ledger: HybridStandingFactLedger,
+        archive: StandingFactPublicationArchive,
+    ) -> RetainedDocumentPlan:
+        error = "Verified review publication differs from its exact selected source proof."
+        source, proof = self.source, self.proof
+        if ledger is not source.ledger or archive is not source.archive:
+            raise ValueError(error)
+        if not any(proof in patch.proofs for patch in source.board.patches):
+            raise ValueError(error)
+        reconciliation = proposal.proposed_json.get("identity_reconciliation")
+        if (
+            proposal.id != proof.proposal_id
+            or proposal.source_id != source.run.source_id
+            or proposal.document_id != source.run.document_id
+            or proposal.proposed_json.get("record_type") != "Assertion"
+            or _sha(proposal.proposed_json) != proof.proposed_body_sha256
+            or not isinstance(reconciliation, dict)
+            or reconciliation.get("preview_id") != source.retained.preview.id
+            or reconciliation.get("parent_proposed_change_id") != proof.parent_proposal_id
+        ):
+            raise ValueError(error)
+        source.verify_retained_pins()
+        return source.retained
+
+
+class ReviewPatchAcceptanceValidator(Protocol):
+    def __call__(
+        self,
+        proposal: ProposedChange,
+        *,
+        verified_publication: VerifiedAssertionPublication | None = None,
+    ) -> None: ...
+
+
 def build_review_patch_board(
     ingestion_run_id: str,
     ledger: ReviewPatchLedger,
     archive: CommittedGraphArchive,
 ) -> ReviewPatchBoard:
+    """Display the existing verified source board without exposing its internal authority."""
+    return read_verified_review_source(ingestion_run_id, ledger, archive).board
+
+
+def read_verified_review_source(
+    ingestion_run_id: str,
+    ledger: ReviewPatchLedger,
+    archive: CommittedGraphArchive,
+) -> VerifiedReviewSource:
     """Reopen one captured run's exact committed prefix and HP9 closure, never write."""
     run = ledger.get_ingestion_run(ingestion_run_id)
     if run is None or run.id != ingestion_run_id or run.status is not IngestionRunStatus.CAPTURED:
@@ -380,7 +585,7 @@ def build_review_patch_board(
         record_id for patch in patches for record_id in patch.accepted_context_record_ids
     }
     current_head, current_status = read_accepted_graph_head_revision(ledger)
-    return ReviewPatchBoard(
+    board = ReviewPatchBoard(
         ingestion_run_id=run.id,
         change_set_id=change_set.id,
         change_set_sha256=change_set.change_set_digest,
@@ -397,6 +602,18 @@ def build_review_patch_board(
             if record.id in context_ids
         ),
         patches=patches,
+    )
+    return VerifiedReviewSource(
+        board,
+        retained,
+        run,
+        change_set,
+        manifest.id,
+        report.policy_manifest_sha256,
+        report_id,
+        bindings,
+        ledger,
+        archive,
     )
 
 

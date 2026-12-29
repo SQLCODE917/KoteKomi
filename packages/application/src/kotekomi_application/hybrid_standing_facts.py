@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, Self, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     Actor,
@@ -2997,17 +2997,25 @@ class StandingFactPublicationArchive(HybridStandingFactArchive, Protocol):
     def read_document_entity_reconciliation_preview(self, preview_id: str) -> bytes: ...
 
 
+if TYPE_CHECKING:
+    from kotekomi_application.graph_patch_review import VerifiedAssertionPublication
+
+
 def validate_assertion_publications(
     proposals: tuple[ProposedChange, ...],
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
+    *,
+    verified_publication: VerifiedAssertionPublication | None = None,
 ) -> None:
     """Verify exact Assertion members within the caller's single unchanged Ledger snapshot."""
     from kotekomi_application.document_entity_reconciliation import (
         validate_reconciled_assertion_parents,
     )
 
-    bindings = validate_reconciled_assertion_parents(proposals, ledger, archive)
+    bindings = validate_reconciled_assertion_parents(
+        proposals, ledger, archive, verified_publication=verified_publication
+    )
     for proposal in proposals:
         if proposal.proposed_json.get("record_type") == "Assertion":
             _validate_standing_fact_publication(
