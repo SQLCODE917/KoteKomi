@@ -1914,11 +1914,10 @@ def _finalize_layout_items(
 ) -> tuple[_LayoutItem, ...]:
     if not layout_items:
         raise ValueError("PDF processing produced no usable text items.")
-    recurring = _repeated_furniture_keys(layout_items)
-    classified_items = _classify_repeated_furniture(layout_items, recurring)
-    leveled_items = _assign_heading_levels(
-        _restore_corroborated_headings(classified_items, recurring)
-    )
+    # Only exact corroborating native furniture can repair a missing
+    # embedded label; text recurrence never demotes body.
+    items = _corroborate_native_furniture(layout_items)
+    leveled_items = _assign_heading_levels(_restore_corroborated_headings(items))
     return _order_layout_items(leveled_items, page_geometry)
 
 
@@ -2156,33 +2155,6 @@ def _furniture_key(text: str) -> str:
     return re.sub(r"\d+", "#", " ".join(text.casefold().split()))
 
 
-def _repeated_furniture_keys(layout_items: tuple[_LayoutItem, ...]) -> set[str]:
-    occurrences: dict[str, set[int]] = {}
-    for item in layout_items:
-        if item.node_type.startswith("table_"):
-            continue
-        region = item.regions[0]
-        near_page_edge = region.top <= region.page_height * 0.1 or (
-            region.bottom >= region.page_height * 0.9
-        )
-        if not near_page_edge:
-            continue
-        key = _furniture_key(item.text)
-        occurrences.setdefault(key, set()).add(region.page_number)
-    return {key for key, pages in occurrences.items() if len(pages) >= 2}
-
-
-def _classify_repeated_furniture(
-    layout_items: tuple[_LayoutItem, ...], repeated_keys: set[str]
-) -> tuple[_LayoutItem, ...]:
-    return tuple(
-        replace(item, node_type="furniture")
-        if not item.node_type.startswith("table_") and _furniture_key(item.text) in repeated_keys
-        else item
-        for item in layout_items
-    )
-
-
 def _heading_position(region: _LayoutRegion) -> tuple[float, float, int, float, float, float]:
     return (
         region.page_width,
@@ -2194,18 +2166,72 @@ def _heading_position(region: _LayoutRegion) -> tuple[float, float, int, float, 
     )
 
 
-def _restore_corroborated_headings(
-    layout_items: tuple[_LayoutItem, ...], recurring: set[str]
+def _corroborate_native_furniture(
+    layout_items: tuple[_LayoutItem, ...],
 ) -> tuple[_LayoutItem, ...]:
-    """Keep an exact header item when a leading heading corroborates its placement."""
+    """Repair a missing embedded furniture label using another page's native label."""
 
-    first_body_top: dict[int, float] = {}
+    def key(item: _LayoutItem) -> tuple[str, tuple[float, float, int, float, float, float], float]:
+        region = item.regions[0]
+        return item.text, _heading_position(region), region.right
+
+    native_pages: dict[
+        tuple[str, tuple[float, float, int, float, float, float], float], set[int]
+    ] = {}
     for item in layout_items:
-        if item.node_type != "furniture":
+        if item.node_type == "furniture" and len(item.regions) == 1:
+            native_pages.setdefault(key(item), set()).add(item.regions[0].page_number)
+
+    candidates = {
+        index
+        for index, item in enumerate(layout_items)
+        if item.node_type == "paragraph"
+        and item.extraction_path is PdfExtractionPath.EMBEDDED
+        and len(item.regions) == 1
+        and native_pages.get(key(item), set()) - {item.regions[0].page_number}
+    }
+    # Do not let multiple possible furniture repairs corroborate each other;
+    # each affected page must still contain independent, nonoverlapping body.
+    body_regions: dict[int, list[_LayoutRegion]] = {}
+    for index, item in enumerate(layout_items):
+        if item.node_type != "furniture" and index not in candidates:
+            for region in item.regions:
+                body_regions.setdefault(region.page_number, []).append(region)
+
+    def corroborated(index: int, item: _LayoutItem) -> bool:
+        if index not in candidates:
+            return False
+        region = item.regions[0]
+        return any(
+            region.bottom <= body.top or body.bottom <= region.top
+            for body in body_regions.get(region.page_number, ())
+        )
+
+    return tuple(
+        replace(item, node_type="furniture") if corroborated(index, item) else item
+        for index, item in enumerate(layout_items)
+    )
+
+
+def _restore_corroborated_headings(
+    layout_items: tuple[_LayoutItem, ...],
+) -> tuple[_LayoutItem, ...]:
+    """Keep an exact native header when a leading heading corroborates its placement."""
+    first_body_top: dict[int, float] = {}
+    furniture_pages: dict[str, set[int]] = {}
+    for item in layout_items:
+        if item.node_type == "furniture":
+            # This existing recurrence guard protects native furniture from
+            # heading promotion. It never classifies body or uses margins.
+            furniture_pages.setdefault(_furniture_key(item.text), set()).update(
+                region.page_number for region in item.regions
+            )
+        else:
             for region in item.regions:
                 first_body_top[region.page_number] = min(
                     region.top, first_body_top.get(region.page_number, region.top)
                 )
+    recurring = {key for key, pages in furniture_pages.items() if len(pages) >= 2}
     leading_heading_positions = {
         _heading_position(item.regions[0])
         for item in layout_items
@@ -2213,8 +2239,8 @@ def _restore_corroborated_headings(
         and len(item.regions) == 1
         and item.regions[0].top == first_body_top[item.regions[0].page_number]
     }
-    # Recurring marginal text must stay furniture even if another page uses that position
-    # for a heading. Use the same recurrence keys and bounds as the furniture classifier.
+    # Repeated native furniture must stay furniture when another page
+    # uses its position for a heading.
     candidates: dict[int, list[int]] = {}
     for index, item in enumerate(layout_items):
         if (

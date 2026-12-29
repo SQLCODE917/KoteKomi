@@ -144,6 +144,36 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for node in ast.walk(statement)
     ), "Follow the source add-file command to its actual source capture."
     calls("add_source_file", "commit_authoritative_pdf_capture")
+    calls("add_source_file", "DoclingPdfParser")
+    calls("ingest_pdf", "parse")
+    docling = ast.parse(
+        (packages / "adapters/src/kotekomi_adapters/docling_pdf_parser.py").read_text()
+    )
+    for node in docling.body:
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "_finalize_layout_items",
+            "_corroborate_native_furniture",
+            "_restore_corroborated_headings",
+        }:
+            declarations.setdefault(node.name, []).append(node)
+    calls("_finalize_layout_items", "_corroborate_native_furniture")
+    owner("_corroborate_native_furniture")
+    (native_parser,) = [
+        node
+        for node in docling.body
+        if isinstance(node, ast.ClassDef) and node.name == "DoclingPdfParser"
+    ]
+    (native_parse,) = [
+        node
+        for node in native_parser.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_parse_in_process"
+    ]
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_finalize_layout_items"
+        for node in ast.walk(native_parse)
+    ), "Follow the native PDF parser to the actual layout authority."
     calls("commit_authoritative_pdf_capture", "ingest_pdf")
     calls("ingest_pdf", "_build_pdf_page_accounting")
     calls("ingest_pdf", "_archive_pdf_transformation_payloads")

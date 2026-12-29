@@ -87,6 +87,17 @@ that page, even when another page has identical bytes. Document-level source
 or repair inputs remain valid for their covered pages.
 Historical unique-output transformation IDs remain unchanged.
 
+## Native furniture and repeated body text
+
+Docling's explicit page header, footer or furniture content-layer label is
+the normal furniture authority. Text recurrence alone cannot demote a body
+paragraph, including OCR text and the only body occurrence on a page.
+A missing embedded furniture label can be corroborated only by explicit
+native furniture with the same literal text and exact source geometry on a
+different page, and independently retained nonoverlapping body on the
+candidate page. Ambiguous or differently placed body stays in the logical
+view. The existing exact corroborated-heading restoration remains separate.
+
 ## Native source references
 
 QPDF retains the PDF-authored link object and its destination.
