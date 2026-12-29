@@ -207,10 +207,18 @@ def native_auxiliary_presentation_policy(
     dependents = direct_dependents(head, evidence.tokens)
     # Another native auxiliary, subordinate marker, or explicit outer
     # negation is not this narrowly qualified presentation candidate.
-    if tuple(t for t in dependents if t.part_of_speech == "AUX") != (aux,) or any(
-        t.dependency_relation in {"aux:pass", "cop", "mark", "neg"}
-        or "Polarity=Neg" in (t.ud_features or "").split("|")
-        for t in (*dependents, *direct_dependents(aux, evidence.tokens))
+    auxiliary_dependents = direct_dependents(aux, evidence.tokens)
+    if (
+        tuple(t for t in dependents if t.part_of_speech == "AUX") != (aux,)
+        or any(
+            t.part_of_speech == "AUX" or t.dependency_relation == "aux"
+            for t in auxiliary_dependents
+        )
+        or any(
+            t.dependency_relation in {"aux:pass", "cop", "mark", "neg"}
+            or "Polarity=Neg" in (t.ud_features or "").split("|")
+            for t in (head, *dependents, *auxiliary_dependents)
+        )
     ):
         return None
     return NATIVE_AUXILIARY_PRESENTATION_POLICY_ID

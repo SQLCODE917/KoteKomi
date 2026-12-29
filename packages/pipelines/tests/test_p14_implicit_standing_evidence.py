@@ -2094,7 +2094,17 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
 
 
 @pytest.mark.parametrize(
-    "case", ("actual", "uncertain", "unsupported", "nli_neutral", "modal", "negated", "future")
+    "case",
+    (
+        "actual",
+        "uncertain",
+        "unsupported",
+        "nli_neutral",
+        "modal",
+        "negated",
+        "future",
+        "modal_chain_hostile",
+    ),
 )
 def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
@@ -2119,6 +2129,7 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
 
     auxiliary = {
         "modal": ("could", "have"),
+        "modal_chain_hostile": ("could", "have"),
         "future": ("will", "have"),
         "negated": ("has", "not"),
     }.get(case, ("has",))
@@ -2127,7 +2138,12 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
     head = words.index("announced") + 1
     rows = [("Mira", "PROPN", "nsubj", head)]
     rows.extend(
-        (word, "ADV" if word == "not" else "AUX", "advmod" if word == "not" else "aux", head)
+        (
+            word,
+            "ADV" if word == "not" else "AUX",
+            "advmod" if word == "not" else "aux",
+            3 if case == "modal_chain_hostile" and word == "could" else head,
+        )
         for word in auxiliary
     )
     rows.extend(
@@ -2147,7 +2163,11 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
             analyzed = super().analyze(request)
             tags = {
                 "has": ("have", "VBZ", "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin"),
-                "have": ("have", "VB", "VerbForm=Inf"),
+                "have": (
+                    ("have", "VBP", "Mood=Ind|Tense=Pres|VerbForm=Fin")
+                    if case == "modal_chain_hostile"
+                    else ("have", "VB", "VerbForm=Inf")
+                ),
                 "could": ("can", "MD", "VerbForm=Fin"),
                 "will": ("will", "MD", "VerbForm=Fin"),
                 "not": ("not", "RB", "Polarity=Neg"),
@@ -2225,7 +2245,9 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
         manner_start = i - (2 if case == "negated" else 1)
         return (
             (
-                PredicateRoleInterval(label="ARG0", start=0, end=1),
+                PredicateRoleInterval(
+                    label="ARG0", start=0, end=2 if case == "modal_chain_hostile" else 1
+                ),
                 PredicateRoleInterval(label="PRED", start=i, end=i + 1),
                 PredicateRoleInterval(label="ARGM-MNR", start=manner_start, end=i),
                 PredicateRoleInterval(label="ARG1", start=i + 1, end=len(window) - 1),
@@ -2262,7 +2284,7 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
             if p.proposed_json.get("record_type") == "Assertion"
         )
         assert not ledger.list_assertions()
-        if case in ("modal", "future", "negated"):
+        if case in ("modal", "future", "negated", "modal_chain_hostile"):
             assert not present and not support and not pending and not hp6.direct_assessments
             return
         assert len(present) == 1 and b"predicate_expression | has publicly announced" in present[0]
