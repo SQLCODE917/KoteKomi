@@ -29,7 +29,7 @@ from kotekomi_application.ingestion_execution import (
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 INTERRUPTED_EXIT_CODE = 130
 _FRAME_LIMIT = 16 * 1024 * 1024
@@ -117,18 +117,19 @@ def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> Non
     try:
         if not connection.poll(0):
             return
-        event = _EVENT_ADAPTER.validate_json(connection.recv_bytes(_SHUTDOWN_FRAME_LIMIT))
-    except (EOFError, OSError, ValidationError):
+        event = _EVENT_ADAPTER.validate_json(connection.recv_bytes(_SHUTDOWN_FRAME_LIMIT - 4))
+        if not isinstance(event, ShutdownDiagnosticEvent):
+            return
+        err.write(
+            "Post-terminal worker diagnostic: "
+            f"workflow_ms={event.workflow_elapsed_ms}; "
+            f"docling_cleanup_ms={event.docling_cleanup_ms}; "
+            f"docling_cleanup_succeeded={str(event.docling_cleanup_succeeded).lower()}; "
+            f"post_terminal_ms={event.post_terminal_ms}; " + "; ".join(event.stacks) + "\n"
+        )
+    except (EOFError, OSError, ValueError):
+        # Optional diagnostic parsing/output cannot replace reaping or finalization.
         return
-    if not isinstance(event, ShutdownDiagnosticEvent):
-        return
-    err.write(
-        "Post-terminal worker diagnostic: "
-        f"workflow_ms={event.workflow_elapsed_ms}; "
-        f"docling_cleanup_ms={event.docling_cleanup_ms}; "
-        f"docling_cleanup_succeeded={str(event.docling_cleanup_succeeded).lower()}; "
-        f"post_terminal_ms={event.post_terminal_ms}; " + "; ".join(event.stacks) + "\n"
-    )
 
 
 class ProcessOutput(StringIO):

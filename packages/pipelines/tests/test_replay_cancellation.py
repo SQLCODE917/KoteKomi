@@ -769,6 +769,41 @@ def test_clean_slow_worker_shutdown_does_not_report_a_failure_diagnostic(
     assert err.getvalue() == ""
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_shutdown_diagnostic_stream_failure_cannot_replace_reaped_outcome(
+    fresh_process_root: Path, error_type: type[OSError] | type[ValueError]
+) -> None:
+    process = controller(fresh_process_root)
+    process.worker = stuck_worker_after_terminal
+    stopped: list[StoppedExecutionInput] = []
+    finalize = process.on_stopped
+
+    def record(execution: StoppedExecutionInput) -> None:
+        stopped.append(execution)
+        finalize(execution)
+
+    process.on_stopped = record
+
+    class RejectDiagnostic(io.StringIO):
+        def write(self, text: str) -> int:
+            if text.startswith("Post-terminal worker diagnostic:"):
+                raise error_type("controlled diagnostic stream failure")
+            return super().write(text)
+
+    with pytest.raises(IngestionWorkerStopped) as failure:
+        process.run(lambda snapshot: None, io.StringIO(), RejectDiagnostic())
+    assert failure.value.worker_exit is not None
+    assert failure.value.worker_exit.code == -15
+    assert failure.value.worker_exit.cli_code == 143
+    assert failure.value.worker_exit.supervisor_terminated
+    assert len(stopped) == 1 and stopped[0].worker_exit == failure.value.worker_exit
+    with sqlite_ledger_transaction(fresh_process_root / "kotekomi.db", create=False) as ledger:
+        run = ledger.get_ingestion_run(process.request.ingestion_run_id)
+        assert run is not None and run.status is IngestionRunStatus.CAPTURED
+        assert run.safe_failure_message is None
+
+
 def test_installed_cli_supervises_named_context_and_reuses_exact_receipts(
     fresh_process_root: Path,
 ) -> None:
