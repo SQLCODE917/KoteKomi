@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from multiprocessing import get_context
@@ -251,6 +252,13 @@ def fatal_worker_after_terminal(request: IngestionProcessRequest, connection: Co
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     run_ingestion_worker(request, connection)
     os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Connection) -> None:
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    Event().wait()
 
 
 def _write_process_inputs(root: Path) -> Path:
@@ -574,12 +582,24 @@ def test_fatal_worker_signal_preserves_committed_prefix_and_exact_exit(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
-@pytest.mark.parametrize("admitted", [False, True], ids=["before-admission", "after-terminal"])
+@pytest.mark.parametrize(
+    ("worker", "admitted", "exit_code", "signal_number"),
+    [
+        (fatal_worker_before_admission, False, 139, 11),
+        (fatal_worker_after_terminal, True, 139, 11),
+        (stuck_worker_after_terminal, True, 143, 15),
+    ],
+    ids=["before-admission", "after-terminal", "cleanup-after-terminal"],
+)
 def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
-    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool
+    fresh_process_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: Callable[[IngestionProcessRequest, Connection], None],
+    admitted: bool,
+    exit_code: int,
+    signal_number: int,
 ) -> None:
     root = fresh_process_root
-    worker = fatal_worker_after_terminal if admitted else fatal_worker_before_admission
     monkeypatch.setattr(ingestion_workflow, "run_ingestion_worker", worker)
     err = io.StringIO()
     assert (
@@ -590,9 +610,10 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
             stdout=io.StringIO(),
             stderr=err,
         )
-        == 139
+        == exit_code
     )
-    assert "signal 11" in err.getvalue()
+    assert f"signal {signal_number}" in err.getvalue()
+    assert ("after supervisor cleanup" in err.getvalue()) == (worker is stuck_worker_after_terminal)
     path = root / "kotekomi.db"
     if admitted:
         with sqlite_ledger_transaction(path, create=False) as ledger:
@@ -699,10 +720,7 @@ def test_ordinary_parent_signal_reaps_owned_worker_and_records_interruption(
             assert run is not None and run.status is IngestionRunStatus.ERROR
             assert run.failure_code is IngestionFailureCode.USER_INTERRUPTED
             assert run.safe_failure_message is not None
-            if signum == signal.SIGTERM:
-                assert "supervisor signal 15" in run.safe_failure_message
-            else:
-                assert "interrupted by the user" in run.safe_failure_message
+            assert f"supervisor signal {int(signum)}" in run.safe_failure_message
             assert "worker exit code -9" in run.safe_failure_message
             assert ledger.get_ingestion_run(active.id + "_uncommitted") is None
             assert ledger.get_ingestion_run(prior.id) == prior

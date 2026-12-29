@@ -93,6 +93,18 @@ class WorkerExit:
         if self.signal is not None and (self.signal <= 0 or self.code != -self.signal):
             raise ValueError("Worker exit signal must match its raw negative exit code.")
 
+    @classmethod
+    def from_reaped(
+        cls, code: int, *, posix_signals: bool, delivered_signals: frozenset[int]
+    ) -> WorkerExit:
+        observed_signal = -code if posix_signals and code < 0 else None
+        # A signal sent to the process group is not proof that it killed the
+        # leader. A different raw signal (or a normal POSIX exit) is independent.
+        terminated = (
+            observed_signal in delivered_signals if posix_signals else bool(delivered_signals)
+        )
+        return cls(code, observed_signal, terminated)
+
     @property
     def diagnostic(self) -> str:
         message = f"worker exit code {self.code}"

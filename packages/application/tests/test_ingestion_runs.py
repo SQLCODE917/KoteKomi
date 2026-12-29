@@ -11,6 +11,7 @@ from kotekomi_application import (
     list_ingestion_runs,
     start_ingestion_run,
 )
+from kotekomi_application.ingestion_execution import WorkerExit
 from kotekomi_domain import (
     IngestionFailureCode,
     IngestionFailureStage,
@@ -143,3 +144,27 @@ def test_conflicting_terminal_completion_fails_and_retries_have_new_ids() -> Non
 
     assert first.id != second.id
     assert tuple(run.id for run in list_ingestion_runs(repository)) == (second.id, first.id)
+
+
+@pytest.mark.parametrize(
+    ("raw_code", "posix", "delivered", "attributed", "signal_number", "cli_code"),
+    [
+        (-11, True, frozenset({9, 15}), False, 11, 139),
+        (-9, True, frozenset({9}), True, 9, 137),
+        (1, True, frozenset({15}), False, None, 1),
+        (-1073741819, False, frozenset(), False, None, 1),
+    ],
+)
+def test_worker_exit_distinguishes_observed_signal_from_supervisor_attempt(
+    raw_code: int,
+    posix: bool,
+    delivered: frozenset[int],
+    attributed: bool,
+    signal_number: int | None,
+    cli_code: int,
+) -> None:
+    observed = WorkerExit.from_reaped(raw_code, posix_signals=posix, delivered_signals=delivered)
+    assert observed.code == raw_code
+    assert observed.signal == signal_number
+    assert observed.supervisor_terminated is attributed
+    assert observed.cli_code == cli_code

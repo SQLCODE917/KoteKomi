@@ -163,11 +163,12 @@ def run_supervised_ingestion(
     )
     # The ordinary console owns its worker session. A catchable supervisor
     # termination requests cleanup on the normal run loop, never in a signal handler.
-    previous_handler = None
+    previous_handlers = {}
     if current_thread() is main_thread():
-        previous_handler = signal.signal(
-            signal.SIGTERM, lambda signum, _frame: process.request_interruption(signum)
-        )
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(
+                signum, lambda signum, _frame: process.request_interruption(signum)
+            )
     try:
         result = process.run(lambda _snapshot: None, stdout, stderr)
     except IngestionWorkerStopped as error:
@@ -178,8 +179,9 @@ def run_supervised_ingestion(
         )
         return error.worker_exit.cli_code if error.worker_exit else 1
     finally:
-        if previous_handler is not None:
-            signal.signal(signal.SIGTERM, previous_handler)
+        for signum, handler in previous_handlers.items():
+            if handler is not None:
+                signal.signal(signum, handler)
     return result.code if isinstance(result, FinishedEvent) else result
 
 

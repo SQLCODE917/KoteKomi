@@ -12,6 +12,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic
 from typing import TextIO
 
 from kotekomi_application.ingestion_execution import (
@@ -29,6 +30,7 @@ from pydantic import TypeAdapter
 
 INTERRUPTED_EXIT_CODE = 130
 _FRAME_LIMIT = 16 * 1024 * 1024
+_EXIT_GRACE_SECONDS = 2.0
 
 
 _EVENT_ADAPTER: TypeAdapter[ProcessEvent] = TypeAdapter(ProcessEvent)
@@ -109,7 +111,7 @@ class IngestionProcess:
         self.lock = Lock()
         self.process: BaseProcess | None = None
         self.group_id: int | None = None
-        self.signalled = False
+        self.delivered_signals: set[int] = set()
         self.supervisor_signal: int | None = None
 
     def request_interruption(self, signal_number: int) -> None:
@@ -131,7 +133,7 @@ class IngestionProcess:
         with self.lock:
             # A model call cannot reliably handle a graceful interrupt. Stop the
             # entire owned group together before reaping its leader.
-            self.signalled = self._signal(signal.SIGKILL) or self.signalled
+            self._signal(signal.SIGKILL)
 
     def _signal(self, sig: signal.Signals) -> bool:
         process = self.process
@@ -143,6 +145,7 @@ class IngestionProcess:
                     self.group_id = process.pid
                 if self.group_id is not None:
                     os.killpg(self.group_id, sig)
+                    self.delivered_signals.add(int(sig))
                     return True
             except ProcessLookupError:
                 return False
@@ -151,8 +154,37 @@ class IngestionProcess:
                 process.terminate()
             else:
                 process.kill()
+            self.delivered_signals.add(int(sig))
             return True
         return False
+
+    def _reap(self, process: BaseProcess, *, terminal_or_eof: bool) -> WorkerExit | None:
+        """Allow natural exit after protocol completion, then confirm owned cleanup."""
+        with self.lock:
+            if process.pid is None:
+                self.process = None
+                return None
+            if terminal_or_eof:
+                deadline = monotonic() + _EXIT_GRACE_SECONDS
+                while process.is_alive() and not self._interrupted() and monotonic() < deadline:
+                    process.join(timeout=0.05)
+            if process.is_alive() and not self._interrupted():
+                self._signal(signal.SIGTERM)
+                process.join(timeout=0.25)
+            if process.is_alive():
+                self._signal(signal.SIGKILL)
+                process.join(timeout=0.25)
+            # Do not confuse a wait deadline with an observed death.
+            if process.is_alive() or process.exitcode is None:
+                raise RuntimeError("Unable to reap the ingestion worker.")
+            outcome = WorkerExit.from_reaped(
+                process.exitcode,
+                posix_signals=os.name == "posix",
+                delivered_signals=frozenset(self.delivered_signals),
+            )
+            self.process = None
+            process.close()
+            return outcome
 
     def run(
         self, publish: Callable[[ParagraphSnapshot], None], out: TextIO, err: TextIO
@@ -160,7 +192,6 @@ class IngestionProcess:
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         process = context.Process(target=self.worker, args=(self.request, send))
-        started = False
         terminal: FinishedEvent | None = None
         stopped: IngestionWorkerStopped | None = None
         try:
@@ -169,7 +200,6 @@ class IngestionProcess:
                     return self._interruption_code()
                 self.process = process
                 process.start()
-                started = True
             send.close()
             while not self._interrupted():
                 if not receive.poll(0.05):
@@ -203,44 +233,24 @@ class IngestionProcess:
                             "Ingestion worker Composition failure belongs to another IngestionRun."
                         )
                     terminal = event
-                    return event
-            return self._interruption_code()
+                    break
         except KeyboardInterrupt:
             self.cancel()
-            return self._interruption_code()
         except (EOFError, OSError) as error:
             if not self._interrupted():
                 stopped = IngestionWorkerStopped(
                     "Ingestion worker progress channel closed unexpectedly."
                 )
                 raise stopped from error
-            return self._interruption_code()
         finally:
-            # Reap before closing the process handle (which discards its exit code).
-            # A closed pipe can precede publication of the actual child exit.
-            worker_exit: WorkerExit | None = None
-            with self.lock:
-                if started and process.pid is not None:
-                    terminated = self.signalled
-                    process.join(timeout=0.25)
-                    if process.is_alive() and terminal is None and not self._interrupted():
-                        terminated = self._signal(signal.SIGTERM)
-                        process.join(timeout=0.25)
-                    if process.is_alive():
-                        terminated = self._signal(signal.SIGKILL) or terminated
-                        process.join(timeout=0.25)
-                    if process.is_alive() or process.exitcode is None:
-                        raise RuntimeError("Unable to reap the ingestion worker.")
-                    raw_code = process.exitcode
-                    worker_exit = WorkerExit(
-                        raw_code,
-                        signal=-raw_code if os.name == "posix" and raw_code < 0 else None,
-                        supervisor_terminated=terminated,
-                    )
-                    self.process = None
-                    process.close()
-            receive.close()
-            send.close()
+            try:
+                worker_exit = self._reap(
+                    process, terminal_or_eof=terminal is not None or stopped is not None
+                )
+            finally:
+                receive.close()
+                send.close()
+            abnormal_exit = worker_exit is not None and worker_exit.code != 0
             unexpected_exit = (
                 worker_exit is not None
                 and worker_exit.code != 0
@@ -249,7 +259,7 @@ class IngestionProcess:
             interrupted = self._interrupted() and not unexpected_exit
             should_finalize = (
                 terminal is None
-                or unexpected_exit
+                or abnormal_exit
                 or (not terminal.admission_refused and (interrupted or terminal.code != 0))
             )
             if worker_exit is not None and should_finalize:
@@ -263,11 +273,12 @@ class IngestionProcess:
                 )
             if stopped is not None:
                 stopped.worker_exit = worker_exit
-            if (
-                unexpected_exit
-                and stopped is None
-                and (terminal is not None or self._interrupted())
-            ):
-                failure = IngestionWorkerStopped("Ingestion worker exited abnormally.")
-                failure.worker_exit = worker_exit
-                raise failure
+        if interrupted:
+            return self._interruption_code()
+        if abnormal_exit:
+            failure = IngestionWorkerStopped("Ingestion worker exited abnormally.")
+            failure.worker_exit = worker_exit
+            raise failure
+        if terminal is None:
+            raise RuntimeError("Ingestion worker exited without a terminal result.")
+        return terminal
