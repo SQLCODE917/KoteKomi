@@ -654,6 +654,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     err = StringIO()
     from kotekomi_application.committed_graph_delta import (
         CommittedGraphPrefix,
+        canonical_committed_graph_delta_bytes,
+        open_committed_graph_fold,
         read_committed_graph_prefix,
     )
     from kotekomi_application.ingestion_inspection import HybridParagraphProgress
@@ -706,6 +708,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert first_delta.event_drafts
     assert first_delta.stages and first_delta.planned_records
     assert len(first_delta.qualified_subject_edges) == (1 if supported and not wrong_kind else 0)
+    assert len(first_prefix.qualified_event_neighborhoods) == (
+        1 if supported and not wrong_kind else 0
+    )
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
     if supported and not wrong_kind:
         (link,) = links
         assert link.status.value == "pending"
@@ -720,6 +729,57 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         assert link.complete_proposition_id == preview.direct_assessments[0].proposition.id
         (early_edge,) = first_delta.qualified_subject_edges
+        (neighborhood,) = first_prefix.qualified_event_neighborhoods
+        assert neighborhood.subject_edge_id == early_edge.id
+        assert neighborhood.complete_proposition_id == link.complete_proposition_id
+        assert neighborhood.status == "qualified_pending"
+        assert neighborhood.epistemic_scope is link.assertion.epistemic_scope
+        assert neighborhood.attribution_basis is link.assertion.attribution_basis
+        assert neighborhood.literal_object.text == link.assertion.object_value
+        assert neighborhood.predicate_expression.text == "announced"
+        assert neighborhood.time is not None and neighborhood.time.text == "In June 2024"
+        assert neighborhood.manner is None
+        for span in (
+            neighborhood.literal_object,
+            neighborhood.predicate_expression,
+            neighborhood.time,
+        ):
+            assert (
+                link.support.exact_text[
+                    span.start - link.support.start_char : span.end - link.support.start_char
+                ]
+                == span.text
+            )
+        assert neighborhood.source_context.location.start_char == link.support.start_char
+        assert neighborhood.source_context.location.end_char == link.support.end_char
+        assert neighborhood.source_context.exact_text == link.support.exact_text
+        from kotekomi_application.ingestion_inspection_reader import (
+            load_committed_paragraph_receipt_bindings,
+        )
+
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            ((checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                outcome.ingestion_run_id, ledger, archive
+            )
+            assert checkpoint.graph_delta_sha256 is not None
+            fold = open_committed_graph_fold(outcome.ingestion_run_id, ledger, archive)
+            with pytest.raises(ValueError, match="exact prepared receipt"):
+                fold.apply(first_delta, checkpoint.graph_delta_sha256)
+            prepared = fold.prepare(
+                checkpoint, validated, source_id=link.support.source_id, ledger=ledger
+            )
+            assert prepared == first_delta
+            assert not fold.snapshot().qualified_event_neighborhoods
+            altered = prepared.model_copy(update={"qualified_subject_edges": ()})
+            with pytest.raises(ValueError, match="exact prepared receipt"):
+                fold.apply(
+                    altered, sha256(canonical_committed_graph_delta_bytes(altered)).hexdigest()
+                )
+            assert not fold.snapshot().qualified_event_neighborhoods
+            fold.apply(prepared, checkpoint.graph_delta_sha256)
+            assert fold.snapshot() == first_prefix
+            fold.apply(prepared, checkpoint.graph_delta_sha256)
+            assert fold.snapshot() == first_prefix
         stable_edge_key = "\x1f".join(
             (
                 early_edge.event_mention_id,
@@ -793,9 +853,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
         (work,) = manifest.work_items
-        for tamper in ("change", "omit", "duplicate"):
+        for tamper in ("change", "qualifier", "omit", "duplicate"):
             body = json.loads(json.dumps(original_direct.proposed_json))
-            body["record"]["relation_label"] = "misreported"
+            if tamper == "qualifier":
+                body["record"]["qualifiers"]["time"] = "In July 2024"
+            else:
+                body["record"]["relation_label"] = "misreported"
             forged_change = _planned_change(
                 original_plan.provenance_activity_id,
                 original_direct.source_id,
@@ -1084,6 +1147,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert rejected.status.value == "held"
         assert rejected.event_review_status is ReviewStatus.REJECTED
         assert not ledger.list_assertions()
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
 
     edited_db = tmp_path / "qualified-edited.db"
     copy2(original_db, edited_db)
@@ -1114,6 +1180,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert edited.assertion.subject_entity_id == link.assertion.subject_entity_id
         edited_claim = ledger.get_assertion(claim.id)
         assert edited_claim is not None and edited_claim.subject_entity_id == other.id
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
 
     # The plan's immutable source identity cannot be replaced with an extant foreign row.
     with sqlite_ledger_transaction(original_db, create=False) as ledger:

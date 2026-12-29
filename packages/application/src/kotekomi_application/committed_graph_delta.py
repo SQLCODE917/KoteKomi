@@ -7,7 +7,13 @@ import json
 from dataclasses import replace
 from typing import Annotated, Literal, Protocol, cast
 
-from kotekomi_domain import DocumentRepresentationBundle, Event, EventMention
+from kotekomi_domain import (
+    AttributionBasis,
+    DocumentRepresentationBundle,
+    EpistemicScope,
+    Event,
+    EventMention,
+)
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,7 +23,11 @@ from kotekomi_application.accepted_graph_base import (
     PinnedIdentityReadLedger,
     load_accepted_graph_base,
 )
-from kotekomi_application.document_entity_reconciliation import bind_direct_event_subject
+from kotekomi_application.document_entity_reconciliation import (
+    DirectEventSubjectBinding,
+    ProposalEvidenceSelector,
+    bind_direct_event_subject,
+)
 from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphContextPacket,
     HybridParagraphStageRecord,
@@ -36,10 +46,16 @@ from kotekomi_application.hybrid_document_references import (
     NamedSourceContextPolicyId,
 )
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    DirectEventAssessment,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
-from kotekomi_application.hybrid_proposed_changes import HybridProposalPlan
+from kotekomi_application.hybrid_proposed_changes import (
+    HybridProposalPlan,
+    pinned_text_evidence_selector,
+)
 from kotekomi_application.hybrid_standing_facts import StandingFactPlan
 from kotekomi_application.ingestion_inspection_reader import (
     RunningInspectionLedger,
@@ -54,6 +70,7 @@ from kotekomi_application.local_identity_projection import (
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.record_serialization import canonical_record_json
+from kotekomi_application.source_ranges import SourceRange
 
 _SHA256 = r"^[a-f0-9]{64}$"
 
@@ -106,6 +123,29 @@ class ProvisionalQualifiedSubjectEdge(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
+class QualifiedEventNeighborhood(BaseModel):
+    """Source-bound literal roles of one qualified Event at its original commit.
+
+    Ranges are absolute logical TextView offsets within the retained source
+    context. This read projection is not an accepted or later reviewed graph.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    subject_edge_id: str
+    complete_proposition_id: str
+    assessment_preview_id: str
+    source_context: ProposalEvidenceSelector
+    predicate_expression: SourceRange
+    literal_object: SourceRange
+    time: SourceRange | None
+    manner: SourceRange | None
+    epistemic_scope: EpistemicScope
+    attribution_basis: AttributionBasis
+    polarity: Literal["affirmed"] = "affirmed"
+    modality: Literal["actual"] = "actual"
+    status: Literal["qualified_pending"] = "qualified_pending"
+
+
 class CommittedGraphDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     schema_version: Literal["committed_graph_delta_v1"] = "committed_graph_delta_v1"
@@ -133,6 +173,7 @@ class CommittedGraphPrefix(BaseModel):
     delta_sha256s: tuple[str, ...]
     deltas: tuple[CommittedGraphDelta, ...]
     identities: LocalIdentityProjection
+    qualified_event_neighborhoods: tuple[QualifiedEventNeighborhood, ...]
 
 
 class CommittedGraphArchive(AcceptedGraphBaseArchive, IngestionObservabilityArchive, Protocol):
@@ -178,6 +219,10 @@ class CommittedGraphFold:
         self._identities = LocalIdentityFold(ingestion_run_id, PinnedIdentityReadLedger(base))
         self._digests: list[str] = []
         self._deltas: list[CommittedGraphDelta] = []
+        self._qualified_event_neighborhoods: list[QualifiedEventNeighborhood] = []
+        self._prepared_neighborhoods: (
+            tuple[CommittedGraphDelta, tuple[QualifiedEventNeighborhood, ...]] | None
+        ) = None
         self._document_scope: tuple[str, str] | None = None
         self._named_context: NamedSourceContextIndex | None = None
         self._prepared_named: (
@@ -307,8 +352,10 @@ class CommittedGraphFold:
             plan = validated.stage_outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
             plan_stage = HybridStageId.HP7_PROPOSAL_PLAN
         planned, events = _draft_record_references(plan)
-        edges = _qualified_subject_edges(plan, identity, ledger)
-        return CommittedGraphDelta(
+        edges, neighborhoods = _qualified_subject_edges(
+            plan, identity, ledger, validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+        )
+        delta = CommittedGraphDelta(
             ingestion_run_id=self._run_id,
             base_sha256=self._base_sha256,
             previous_delta_sha256=self._digests[-1] if self._digests else None,
@@ -328,6 +375,8 @@ class CommittedGraphFold:
             event_drafts=events,
             qualified_subject_edges=edges,
         )
+        self._prepared_neighborhoods = (delta, neighborhoods)
+        return delta
 
     def apply(self, delta: CommittedGraphDelta, sha256: str) -> None:
         ordinal = delta.identity.ordinal
@@ -352,6 +401,11 @@ class CommittedGraphFold:
             self._prepared_named is None or self._prepared_named[0] != delta.identity
         ):
             raise ValueError("Named source context requires its exact prepared committed receipt.")
+        prepared = self._prepared_neighborhoods
+        if (prepared is not None and prepared[0] != delta) or (
+            delta.qualified_subject_edges and prepared is None
+        ):
+            raise ValueError("Qualified Event neighborhood requires its exact prepared receipt.")
         self._identities.apply(delta.identity)
         if self._named_context is not None:
             assert self._prepared_named is not None
@@ -360,6 +414,9 @@ class CommittedGraphFold:
         self._document_scope = (delta.source_id, delta.document_id)
         self._digests.append(sha256)
         self._deltas.append(delta)
+        if prepared is not None:
+            self._qualified_event_neighborhoods.extend(prepared[1])
+            self._prepared_neighborhoods = None
 
     def snapshot(self) -> CommittedGraphPrefix:
         identities = self._identities.snapshot().model_copy(
@@ -372,6 +429,7 @@ class CommittedGraphFold:
             delta_sha256s=tuple(self._digests),
             deltas=tuple(self._deltas),
             identities=identities,
+            qualified_event_neighborhoods=tuple(self._qualified_event_neighborhoods),
         )
 
 
@@ -438,14 +496,21 @@ def _qualified_subject_edges(
     plan: object,
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
-) -> tuple[ProvisionalQualifiedSubjectEdge, ...]:
+    semantics: object,
+) -> tuple[tuple[ProvisionalQualifiedSubjectEdge, ...], tuple[QualifiedEventNeighborhood, ...]]:
     if not isinstance(plan, StandingFactPlan):
-        return ()
+        return (), ()
     # The same already validated HP10 member occurrences as the identity fold;
     # no new name or selector task and no canonical HP9 mapping yet.
     members = {row.occurrence.proposed_change_id: row for row in identity.mentions}
     occurrences = {key: row.occurrence for key, row in members.items()}
     edges: list[ProvisionalQualifiedSubjectEdge] = []
+    neighborhoods: list[QualifiedEventNeighborhood] = []
+    assessments = (
+        {item.proposition.id: item for item in semantics.direct_assessments}
+        if isinstance(semantics, HybridEventSemanticsPreview)
+        else {}
+    )
     for parent in plan.proposed_changes:
         lineage = parent.proposed_json.get("hybrid_lineage")
         if (
@@ -458,26 +523,89 @@ def _qualified_subject_edges(
         subject = members[binding.subject.proposed_change_id]
         mention = binding.event.mentions[0]
         key = "\x1f".join((mention.id, binding.complete_proposition_id, subject.mention_id))
-        edges.append(
-            ProvisionalQualifiedSubjectEdge(
-                id="pge_" + hashlib.sha256(key.encode()).hexdigest()[:24],
-                event_id=binding.event.id,
-                event_mention_id=mention.id,
-                source_grounded_event_id=binding.source_grounded_event_id,
-                complete_proposition_id=binding.complete_proposition_id,
-                subject_mention_id=subject.mention_id,
-                subject_provisional_entity_id=subject.provisional_entity_id,
-                relation_label=binding.assertion.relation_label,
-                subject_proposal_id=binding.subject.proposed_change_id,
-                event_proposal_id=binding.event_change.id,
-                assertion_proposal_id=parent.id,
-                support_evidence_target_id=binding.support.id,
-                support_validation_attempt_id=binding.support_validation_attempt_id,
-                role_reference_decision_ids=binding.role_reference_decision_ids,
-                source_citation_reference_ids=binding.source_citation_reference_ids,
-            )
+        edge = ProvisionalQualifiedSubjectEdge(
+            id="pge_" + hashlib.sha256(key.encode()).hexdigest()[:24],
+            event_id=binding.event.id,
+            event_mention_id=mention.id,
+            source_grounded_event_id=binding.source_grounded_event_id,
+            complete_proposition_id=binding.complete_proposition_id,
+            subject_mention_id=subject.mention_id,
+            subject_provisional_entity_id=subject.provisional_entity_id,
+            relation_label=binding.assertion.relation_label,
+            subject_proposal_id=binding.subject.proposed_change_id,
+            event_proposal_id=binding.event_change.id,
+            assertion_proposal_id=parent.id,
+            support_evidence_target_id=binding.support.id,
+            support_validation_attempt_id=binding.support_validation_attempt_id,
+            role_reference_decision_ids=binding.role_reference_decision_ids,
+            source_citation_reference_ids=binding.source_citation_reference_ids,
         )
-    return tuple(edges)
+        assessment = assessments.get(binding.complete_proposition_id)
+        if (
+            assessment is None
+            or not isinstance(semantics, HybridEventSemanticsPreview)
+            or lineage.get("hp6_preview_id") != semantics.id
+        ):
+            raise ValueError("Qualified Event neighborhood lacks its verified HP-6 assessment.")
+        neighborhoods.append(
+            _project_qualified_event_neighborhood(edge, binding, assessment, semantics.id)
+        )
+        edges.append(edge)
+    return tuple(edges), tuple(neighborhoods)
+
+
+def _project_qualified_event_neighborhood(
+    edge: ProvisionalQualifiedSubjectEdge,
+    binding: DirectEventSubjectBinding,
+    assessment: DirectEventAssessment,
+    preview_id: str,
+) -> QualifiedEventNeighborhood:
+    """Carry exact already-qualified roles; no new role or identity decision."""
+    support, claim, bound = binding.support, binding.assertion, assessment.bound
+    if (
+        assessment.proposition.id != binding.complete_proposition_id
+        or assessment.source_grounded_event_id != binding.source_grounded_event_id
+        or assessment.subject_candidate_id != edge.subject_mention_id
+        or assessment.proposition.evidence_target_id != support.id
+        or assessment.decision.disposition.value != "supported"
+        or assessment.role_reference_decision_ids != binding.role_reference_decision_ids
+        or {marker.reference_id for marker in bound.citation_markers}
+        != set(binding.source_citation_reference_ids)
+        or hashlib.sha256(support.exact_text.encode()).hexdigest() != assessment.source_text_sha256
+        or claim.relation_label != bound.predicate_label
+        or claim.object_value != bound.object.text
+        or claim.qualifiers.get("time") != (bound.time.text if bound.time else None)
+        or claim.qualifiers.get("manner") != (bound.manner.text if bound.manner else None)
+        or claim.qualifiers.get("predicate_expression")
+        != (bound.predicate_expression.text if assessment.auxiliary_presentation_policy else None)
+    ):
+        raise ValueError(
+            "Qualified Event neighborhood differs from its exact supported proposition."
+        )
+
+    def absolute(span: SourceRange) -> SourceRange:
+        if support.exact_text[span.start : span.end] != span.text:
+            raise ValueError("Qualified Event role range differs from its exact Source.")
+        return SourceRange(
+            start=support.start_char + span.start,
+            end=support.start_char + span.end,
+            text=span.text,
+        )
+
+    return QualifiedEventNeighborhood(
+        subject_edge_id=edge.id,
+        complete_proposition_id=binding.complete_proposition_id,
+        assessment_preview_id=preview_id,
+        source_context=ProposalEvidenceSelector.model_validate_json(
+            json.dumps(pinned_text_evidence_selector(support))
+        ),
+        predicate_expression=absolute(bound.predicate_expression),
+        literal_object=absolute(bound.object),
+        time=absolute(bound.time) if bound.time else None,
+        manner=absolute(bound.manner) if bound.manner else None,
+        epistemic_scope=claim.epistemic_scope,
+        attribution_basis=claim.attribution_basis,
+    )
 
 
 def open_committed_graph_fold(
