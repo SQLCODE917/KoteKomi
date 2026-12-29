@@ -1020,7 +1020,10 @@ def mention_interpretation_schema_bytes() -> bytes:
 def _parse_mention_proposal_line(line: str) -> MentionOccurrenceSelection:
     if not line or line != line.strip():
         raise ValueError("untrimmed_or_empty_line")
-    if not line.startswith("mention: "):
+    if (
+        not line.startswith("mention: ")
+        and re.fullmatch(r"s[1-9][0-9]* \| o[1-9][0-9]* \| o[1-9][0-9]*", line) is None
+    ):
         raise ValueError("unknown_line")
     parts = line.removeprefix("mention: ").split(" | ")
     if len(parts) != 3 or any(not part for part in parts):

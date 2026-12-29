@@ -605,11 +605,15 @@ class FixtureRunIdFactory:
         return f"mrn_{self.prefix}_{self.ordinal}"
 
 
-def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change() -> None:
+@pytest.mark.parametrize("prefix", [b"mention: ", b""])
+def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change(
+    prefix: bytes,
+) -> None:
     ledger = FixtureLedger()
     archive = FixtureArchive()
     proposer = FixtureProposer()
-    runtime = FixtureModelRuntime()
+    raw = prefix + b"s1 | o2 | o3\n"
+    runtime = FixtureModelRuntime(proposal_output=raw)
 
     result = _run(ledger, archive, proposer, runtime)
 
@@ -670,7 +674,7 @@ def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change(
         "selection_unit": "source_occurrence_range",
     }
     qwen_output = archive.model_outputs[str(qwen_trace.output["model_run_id"])]
-    assert qwen_output == b"mention: s1 | o2 | o3\n"
+    assert qwen_output == raw
     assert b"European Union" not in qwen_output
     assert b"organization" not in qwen_output
 
@@ -796,6 +800,7 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
     assert gliner_trace.diagnostics == tuple(invalid)
 
 
+@pytest.mark.parametrize("prefix", [b"mention: ", b""])
 @pytest.mark.parametrize(
     ("invalid_selection", "segment_bound"),
     [
@@ -806,11 +811,11 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
     ids=["unknown-segment", "unknown-endpoint", "reversed-range"],
 )
 def test_source_invalid_qwen_selection_keeps_valid_observations_in_partial_preview(
-    invalid_selection: bytes, segment_bound: bool
+    invalid_selection: bytes, segment_bound: bool, prefix: bytes
 ) -> None:
     archive = FixtureArchive()
     ledger = FixtureLedger()
-    raw = b"mention: s1 | o2 | o3\n" + invalid_selection
+    raw = prefix + b"s1 | o2 | o3\n" + prefix + invalid_selection.removeprefix(b"mention: ")
     runtime = FixtureModelRuntime(proposal_output=raw)
 
     result = _run(ledger, archive, FixtureProposer(), runtime)

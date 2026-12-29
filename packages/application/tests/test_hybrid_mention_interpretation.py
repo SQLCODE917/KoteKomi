@@ -43,9 +43,10 @@ from kotekomi_application.hybrid_mention_interpretation import (
 from kotekomi_application.mention_proposer import MentionProposal
 
 
-def test_qwen_occurrence_selections_map_to_exact_source_ranges() -> None:
+@pytest.mark.parametrize("prefix", [b"mention: ", b""])
+def test_qwen_occurrence_selections_map_to_exact_source_ranges(prefix: bytes) -> None:
     segment = SourceSegment("s1", 0, 31, "Anthropic met Anthropic again.")
-    parsed = parse_mention_proposal_output(b"mention: s1 | o1 | o1\nmention: s1 | o3 | o3\n")
+    parsed = parse_mention_proposal_output(prefix + b"s1 | o1 | o1\n" + prefix + b"s1 | o3 | o3\n")
     assert isinstance(parsed, MentionOccurrenceSelectionBatch)
 
     observations = map_occurrence_selections_to_observations(
@@ -73,6 +74,25 @@ def test_malformed_proposal_line_does_not_erase_a_valid_line() -> None:
     assert [(item.line_number, item.code) for item in parsed.rejections] == [
         (2, "invalid_source_occurrence_id"),
         (3, "unknown_line"),
+    ]
+
+
+def test_bare_mention_selectors_preserve_duplicate_and_unknown_line_rejections() -> None:
+    parsed = parse_mention_proposal_output(
+        b"s1 | o1 | o1\nmention: s1 | o3 | o3\nmention: s1 | o1 | o1\n"
+        b"s0 | o1 | o1\ns01 | o1 | o1\ns1 | o0 | o1\ns1|o1|o1\n"
+        b"s1 | o1 | o1 | extra\nprefix s1 | o1 | o1\ns1 | o1 | o1 # comment\n"
+        b"abstain: no mention\n s1 | o1 | o1\n"
+    )
+    assert isinstance(parsed, MentionOccurrenceSelectionBatch)
+    assert parsed.selections == (
+        MentionOccurrenceSelection("s1", "o1", "o1"),
+        MentionOccurrenceSelection("s1", "o3", "o3"),
+    )
+    assert [(item.line_number, item.code) for item in parsed.rejections] == [
+        (3, "duplicate_proposal"),
+        *((number, "unknown_line") for number in range(4, 12)),
+        (12, "untrimmed_or_empty_line"),
     ]
 
 
