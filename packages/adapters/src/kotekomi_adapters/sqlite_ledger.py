@@ -570,13 +570,16 @@ class SQLiteLedgerInitializer:
 
 @contextmanager
 def sqlite_ledger_transaction(
-    ledger_path: Path, *, create: bool = True, immediate: bool = False
+    ledger_path: Path, *, create: bool = True, immediate: bool = False, rollback_only: bool = False
 ) -> Generator[SQLiteLedgerRepository]:
     connection = _connect(ledger_path, create=create)
     try:
         connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield SQLiteLedgerRepository(connection)
-        connection.commit()
+        if rollback_only:
+            connection.rollback()
+        else:
+            connection.commit()
     except Exception:
         connection.rollback()
         raise
@@ -606,6 +609,18 @@ class SQLiteLedgerRepository:
         self._connection = connection
         self._has_graph_delta_column: bool | None = None
         self._verified_representation_reads: _VerifiedRepresentationReadScope | None = None
+
+    @contextmanager
+    def preview_event_construction(self) -> Generator[None]:
+        """Run the existing construction effects provisionally; always roll them back."""
+        if not self._connection.in_transaction:
+            raise RuntimeError("Event preview requires an owned transaction.")
+        self._connection.execute("SAVEPOINT event_construction_preview")
+        try:
+            yield
+        finally:
+            self._connection.execute("ROLLBACK TO SAVEPOINT event_construction_preview")
+            self._connection.execute("RELEASE SAVEPOINT event_construction_preview")
 
     @contextmanager
     def reuse_verified_document_representation_bundles(self) -> Generator[None]:

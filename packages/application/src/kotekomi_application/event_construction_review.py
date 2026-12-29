@@ -935,10 +935,18 @@ class EventConstructionReviewLedger(IdentityOccurrenceAcceptanceLedger, Protocol
 
 
 def ensure_packet_evidence(
-    packet: EventReviewPacket, start: int, end: int, repository: EventConstructionReviewLedger
+    packet: EventReviewPacket,
+    start: int,
+    end: int,
+    repository: EventConstructionReviewLedger,
+    *,
+    now: datetime | None = None,
 ) -> EvidenceTarget:
     """Persist one source span with the same binding as the review packet."""
-    return _save_packet_evidence(_packet_evidence(packet, start, end), repository)
+    target = _packet_evidence(packet, start, end)
+    if now is not None:
+        target = target.model_copy(update={"created_at": now})
+    return _save_packet_evidence(target, repository)
 
 
 def _packet_evidence(packet: EventReviewPacket, start: int, end: int) -> EvidenceTarget:
@@ -1033,7 +1041,9 @@ def bind_review_decision(
             "An approved review for this Event records a different decision or source binding."
         )
 
-    statement = _packet_evidence(packet, packet.statement_start, packet.statement_end)
+    statement = _packet_evidence(packet, packet.statement_start, packet.statement_end).model_copy(
+        update={"created_at": now}
+    )
     review = EventConstructionReview.model_validate(
         {
             **prior.model_dump(),
@@ -1243,7 +1253,7 @@ def record_event_construction_decision(
         raise EventConstructionReviewError("Event participants must have distinct identities.")
     occurrence = occurrences[0]
     statement_target = ensure_packet_evidence(
-        packet, packet.statement_start, packet.statement_end, repository
+        packet, packet.statement_start, packet.statement_end, repository, now=now
     )
 
     review_id = "ecr_" + digest[:24]

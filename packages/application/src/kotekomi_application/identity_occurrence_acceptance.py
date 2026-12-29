@@ -386,7 +386,9 @@ def accept_identity_occurrence(
             IdentityOccurrenceHoldReason.EVIDENCE_UNREPLAYABLE,
             "The proposal occurrence payload is malformed.",
         )
-    evidence_target = build_identity_occurrence_evidence_target(occurrence_json)
+    evidence_target = build_identity_occurrence_evidence_target(occurrence_json).model_copy(
+        update={"created_at": now}
+    )
     bindings = repository.list_identity_occurrences_for_evidence(evidence_target.id)
     if len(bindings) > 1:
         raise IdentityOccurrenceHold(

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from kotekomi_adapters import sqlite_ledger_transaction
+from kotekomi_adapters import SQLiteLedgerRepository, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionRecord,
@@ -33,6 +33,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.event_construction_review import decision_sha256
 from kotekomi_application.identity_occurrence_acceptance import propose_reviewed_identity_occurrence
+from kotekomi_application.proposed_change_review import ReviewProposedChangeInput
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
@@ -43,6 +44,8 @@ from kotekomi_domain import (
 from kotekomi_pipelines import cli
 from kotekomi_pipelines.event_review_workflow import (
     build_event_review_packet,
+    held_event_packet_sha256,
+    preview_held_event_construction,
     recompose_reviewed_event,
     record_review_decision,
 )
@@ -946,3 +949,70 @@ def test_role_boundaries_use_the_complete_selected_span() -> None:
     assert ranges[DecontextualizationRoleKind.OBJECT] == SourceRange(
         start=19, end=32, text="the agreement"
     )
+
+
+def test_held_event_preview_does_not_commit_prerequisites(
+    journey: Journey, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packet = journey.packet()
+    before = journey.ledger.read_bytes()
+    outcome_path = journey.state / "composition-outcomes" / f"{journey.event_id}.json"
+    outcome_before = outcome_path.read_bytes()
+    decision = journey.decision(packet)
+
+    def archive_digest() -> dict[Path, str]:
+        return {
+            p.relative_to(journey.archive): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in journey.archive.rglob("*")
+            if p.is_file()
+        }
+
+    archive_before = archive_digest()
+
+    def preview(choice: EventConstructionDecisionInput = decision):
+        return preview_held_event_construction(
+            ledger_path=journey.ledger,
+            archive_path=journey.archive,
+            ingestion_run_id=journey.run_id,
+            event_id=journey.event_id,
+            decision=choice,
+            expected_packet_sha256=held_event_packet_sha256(packet),
+            now=NOW,
+        )
+
+    first = preview()
+    assert first.review.subject_identity_id
+    assert first.composition.assertion is not None
+    assert first.prepared_assertion.accepted_record.id == first.composition.assertion.id
+    assert first.identity_proposal.review_status.value == "approved"
+    assert first.assertion_proposal.review_status.value == "pending"
+    assert first.revision_sha256 == preview().revision_sha256
+    # The same retained bytes and derived outcome remain unchanged.
+    assert journey.ledger.read_bytes() == before
+    assert outcome_path.read_bytes() == outcome_before
+    with pytest.raises(EventConstructionReviewError):
+        preview(replace(decision, candidate_end=decision.candidate_end + 1))
+    assert journey.ledger.read_bytes() == before
+    assert outcome_path.read_bytes() == outcome_before
+
+    def fail_after_staged_construction(
+        review_input: ReviewProposedChangeInput, repository: SQLiteLedgerRepository
+    ) -> None:
+        assert repository.list_event_construction_reviews()
+        assert repository.list_identity_occurrences()
+        assert repository.get_proposed_change(review_input.proposed_change_id) is not None
+        raise RuntimeError("late staged acceptance fault")
+
+    monkeypatch.setattr(
+        "kotekomi_pipelines.event_review_workflow.prepare_proposed_change_approval",
+        fail_after_staged_construction,
+    )
+    with pytest.raises(RuntimeError, match="late staged acceptance fault"):
+        preview()
+    assert journey.ledger.read_bytes() == before
+    assert outcome_path.read_bytes() == outcome_before
+    assert archive_digest() == archive_before
+    with sqlite_ledger_transaction(journey.ledger) as repository:
+        assert repository.list_identity_occurrences() == ()
+        assert repository.list_event_construction_reviews() == ()
+        assert repository.list_assertions() == ()
