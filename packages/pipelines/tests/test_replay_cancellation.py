@@ -303,7 +303,7 @@ def worker_with_failed_docling_cleanup(
     def fail_cleanup() -> None:
         raise OSError("controlled close failure")
 
-    setattr(ingestion_worker, "close_docling_workers", fail_cleanup)
+    ingestion_worker.close_docling_workers = fail_cleanup  # pyright: ignore[reportPrivateImportUsage]
     ingestion_worker.run_ingestion_worker(request, connection)
 
 
