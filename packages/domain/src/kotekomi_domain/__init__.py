@@ -185,6 +185,7 @@ from kotekomi_domain.models import (
     document_exact_lexical_representation_fingerprint,
     document_retrieval_unit_fingerprint,
     document_semantic_representation_fingerprint,
+    pdf_transformation_output_blob_ids,
 )
 from kotekomi_domain.standing_fact_ontology import StandingFactQualificationOutcome
 
@@ -300,6 +301,7 @@ __all__ = [
     "PdfPageQualityStatus",
     "PdfPreflightReport",
     "PdfTransformationArtifact",
+    "pdf_transformation_output_blob_ids",
     "PdfTransformationType",
     "Place",
     "ProcessingAttempt",

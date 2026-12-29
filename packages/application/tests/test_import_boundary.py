@@ -127,6 +127,27 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_read_legacy_candidate_mappings", "document_proposed_change_id")
     calls("_document_planned_change", "document_proposed_change_id")
     calls("run_user_ingestion", "pin_accepted_graph_base")
+    calls("run_user_ingestion", "commit_authoritative_pdf_capture")
+    source_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test)
+        == "args.command == 'source' and args.source_command == 'add-file'"
+    ]
+    assert len(source_branches) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "add_source_file"
+        for statement in source_branches[0].body
+        for node in ast.walk(statement)
+    ), "Follow the source add-file command to its actual source capture."
+    calls("add_source_file", "commit_authoritative_pdf_capture")
+    calls("commit_authoritative_pdf_capture", "ingest_pdf")
+    calls("ingest_pdf", "_build_pdf_page_accounting")
+    calls("ingest_pdf", "_archive_pdf_transformation_payloads")
+    calls("_build_pdf_page_accounting", "_pdf_transformation_occurrence_id")
     calls("run_user_ingestion", "start_ingestion_run")
     calls("pin_accepted_graph_base", "build_accepted_graph_base")
     calls("project_working_graph", "load_accepted_graph_base")

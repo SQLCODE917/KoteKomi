@@ -256,3 +256,99 @@ def test_pdf_page_accounting_rejects_disagreeing_ocr_confidence() -> None:
 def test_inaccessible_page_cannot_claim_an_acceptable_representation() -> None:
     with pytest.raises(ValueError, match="must be blocked"):
         _status(1, extraction_path=PdfExtractionPath.INACCESSIBLE)
+
+
+def test_pdf_transform_occurrences_share_content_not_page_authority() -> None:
+    def blob(name: str, digest: str) -> RawBlob:
+        return RawBlob(
+            id=f"blb_{name}",
+            hash_algorithm="sha256",
+            digest=digest * 64,
+            byte_length=10,
+            media_type="application/octet-stream",
+            storage_locator=f"transformations/blb_{name}.bin",
+        )
+
+    render, side1, side2 = blob("render", "a"), blob("side1", "b"), blob("side2", "c")
+
+    def artifact(
+        page: int, output: RawBlob, input_id: str, kind: PdfTransformationType
+    ) -> PdfTransformationArtifact:
+        is_ocr = kind is PdfTransformationType.OCR
+        return PdfTransformationArtifact(
+            id=f"pta_{page}_{kind.value}",
+            preflight_report_id="pfr_fixture",
+            input_blob_id=input_id,
+            output_blob_id=output.id,
+            activity_type=kind,
+            tool_name="fixture",
+            tool_version="1",
+            model_name="fixture",
+            model_version="1",
+            model_digest="b" * 64,
+            configuration_digest="c" * 64,
+            page_scope=(page,),
+            language_set=("eng",) if is_ocr else (),
+            confidence=0.95 if is_ocr else None,
+        )
+
+    r1 = artifact(1, render, "blb_fixture", PdfTransformationType.RENDER)
+    o1 = artifact(1, side1, render.id, PdfTransformationType.OCR)
+    r2 = artifact(2, render, "blb_fixture", PdfTransformationType.RENDER)
+    o2 = artifact(2, side2, render.id, PdfTransformationType.OCR)
+    report = _report().model_copy(
+        update={"transformation_artifact_ids": (r1.id, o1.id, r2.id, o2.id)}
+    )
+    statuses = tuple(
+        _status(
+            page,
+            extraction_path=PdfExtractionPath.OCR,
+            transformation_artifact_ids=(r.id, o.id),
+            ocr_confidence=0.95,
+        )
+        for page, r, o in ((1, r1, o1), (2, r2, o2))
+    )
+    accounting = PdfPageAccountingBundle(
+        preflight_report=report,
+        page_inventory=(_page(1), _page(2)),
+        page_extraction_statuses=statuses,
+        transformation_artifacts=(r1, o1, r2, o2),
+        transformation_blobs=(render, side1, side2),
+    )
+    assert (
+        accounting.transformation_artifacts[0].output_blob_id
+        == accounting.transformation_artifacts[2].output_blob_id
+    )
+    # The same raster content from page 1 cannot stand in for a missing page 2 render occurrence.
+    no_r2 = report.model_copy(update={"transformation_artifact_ids": (r1.id, o1.id, o2.id)})
+    page2 = statuses[1].model_copy(update={"transformation_artifact_ids": (o2.id,)})
+    with pytest.raises(ValueError, match="input.*page scope"):
+        PdfPageAccountingBundle(
+            preflight_report=no_r2,
+            page_inventory=accounting.page_inventory,
+            page_extraction_statuses=(statuses[0], page2),
+            transformation_artifacts=(r1, o1, o2),
+            transformation_blobs=accounting.transformation_blobs,
+        )
+    for defect, match in (
+        ({"transformation_blobs": (render, side1)}, "blobs must match"),
+        (
+            {
+                "transformation_artifacts": (
+                    r1,
+                    o1,
+                    r2,
+                    o2.model_copy(update={"input_blob_id": "blb_foreign"}),
+                )
+            },
+            "input must be archived",
+        ),
+        (
+            {"transformation_artifacts": (r1, o1, r2, o2.model_copy(update={"page_scope": (1,)}))},
+            "unrelated transformation",
+        ),
+    ):
+        data = accounting.model_dump()
+        data.update(defect)
+        with pytest.raises(ValueError, match=match):
+            PdfPageAccountingBundle.model_validate(data)

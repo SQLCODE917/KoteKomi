@@ -1003,6 +1003,13 @@ class PdfTransformationArtifact(DomainModel):
         return self
 
 
+def pdf_transformation_output_blob_ids(
+    artifacts: tuple[PdfTransformationArtifact, ...],
+) -> tuple[RawBlobId, ...]:
+    """Content blobs in first-use order, distinct from transformation occurrences."""
+    return tuple(dict.fromkeys(artifact.output_blob_id for artifact in artifacts))
+
+
 class PdfPageAccountingBundle(DomainModel):
     """Complete authoritative PDF page accounting, validated as one commit unit."""
 
@@ -1046,7 +1053,7 @@ class PdfPageAccountingBundle(DomainModel):
             artifact.id: artifact for artifact in self.transformation_artifacts
         }
         transformation_blobs_by_id = {blob.id: blob for blob in self.transformation_blobs}
-        if tuple(artifact.output_blob_id for artifact in self.transformation_artifacts) != tuple(
+        if pdf_transformation_output_blob_ids(self.transformation_artifacts) != tuple(
             blob.id for blob in self.transformation_blobs
         ):
             raise ValueError("PDF transformation blobs must match artifact outputs in order.")
@@ -1080,12 +1087,32 @@ class PdfPageAccountingBundle(DomainModel):
                     )
                 if status.ocr_confidence != ocr_artifacts[0].confidence:
                     raise ValueError("PDF page OCR confidence must match its OCR transformation.")
-        available_inputs = {report.raw_blob_id}
+        # The source (and document-level derivatives) can supply every page.
+        # Page-derived identical bytes are usable only for pages whose earlier
+        # transformation occurrence actually produced them.
+        available_inputs: dict[str, set[int] | None] = {report.raw_blob_id: None}
+        occurrences: set[tuple[PdfTransformationType, str, str, tuple[int, ...]]] = set()
         for artifact in self.transformation_artifacts:
             if artifact.preflight_report_id != report.id:
                 raise ValueError("PdfTransformationArtifact must belong to its preflight report.")
             if artifact.input_blob_id not in available_inputs:
                 raise ValueError("PDF transformation input must be archived before its output.")
+            input_pages = available_inputs[artifact.input_blob_id]
+            if input_pages is not None and (
+                not artifact.page_scope or not set(artifact.page_scope).issubset(input_pages)
+            ):
+                raise ValueError(
+                    "PDF transformation input lacks an earlier occurrence for its page scope."
+                )
+            occurrence = (
+                artifact.activity_type,
+                artifact.input_blob_id,
+                artifact.output_blob_id,
+                artifact.page_scope,
+            )
+            if occurrence in occurrences:
+                raise ValueError("PDF transformation occurrence must be unique.")
+            occurrences.add(occurrence)
             if artifact.output_blob_id not in transformation_blobs_by_id:
                 raise ValueError("PDF transformation output must be an archived RawBlob.")
             if report.page_count is None and artifact.page_scope:
@@ -1096,7 +1123,15 @@ class PdfPageAccountingBundle(DomainModel):
                 page > report.page_count for page in artifact.page_scope
             ):
                 raise ValueError("PDF transformation page scope exceeds the page denominator.")
-            available_inputs.add(artifact.output_blob_id)
+            output = artifact.output_blob_id
+            if not artifact.page_scope:
+                available_inputs[output] = None
+            elif output not in available_inputs:
+                available_inputs[output] = set(artifact.page_scope)
+            else:
+                output_pages = available_inputs[output]
+                if output_pages is not None:
+                    output_pages.update(artifact.page_scope)
         return self
 
 
