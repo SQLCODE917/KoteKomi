@@ -22,8 +22,8 @@ from kotekomi_application.accepted_graph_base import (
     AcceptedGraphBase,
     AcceptedGraphBaseArchive,
     PinnedIdentityReadLedger,
-    accepted_graph_base_sha256,
     load_accepted_graph_base,
+    read_accepted_graph_head_revision,
 )
 from kotekomi_application.document_entity_reconciliation import (
     EntityIdentityDecision,
@@ -210,15 +210,7 @@ def project_working_graph(
     identities = _project_local_identity_authority(
         ingestion_run_id, ledger, archive, PinnedIdentityReadLedger(base), "pinned_accepted_base"
     )
-    # Current head is a separate revision indicator, never an identity/body fallback.
-    head = None
-    status: Literal["available", "validation_failed", "storage_unavailable"] = "available"
-    try:
-        head = accepted_graph_base_sha256(ledger.read_current_accepted_graph_base())
-    except ValueError:
-        status = "validation_failed"
-    except OSError:
-        status = "storage_unavailable"
+    head, status = read_accepted_graph_head_revision(ledger)
     return WorkingGraphProjection(
         base_sha256=run.accepted_graph_base_sha256,
         base=base,

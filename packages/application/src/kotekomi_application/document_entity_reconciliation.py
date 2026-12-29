@@ -953,6 +953,51 @@ def load_document_entity_reconciliation_preview(
     return preview
 
 
+@dataclass(frozen=True)
+class RetainedDocumentPlan:
+    """The exact HP9 closure read from already verified paragraph parents."""
+
+    preview: DocumentEntityReconciliationPreview
+    plan: ReconciledDocumentProposalPlan
+    preview_sha256: str
+    plan_sha256: str
+
+
+def read_document_plan_from_parents(
+    plans: tuple[ParagraphProposalPlan, ...],
+    *,
+    representation_id: str,
+    proposed_change_ids: tuple[str, ...],
+    ledger: HybridProposalLedger,
+    archive: DocumentEntityReconciliationArchive,
+    legacy_unreconciled_ids: tuple[str, ...] | None = None,
+) -> RetainedDocumentPlan | None:
+    """Verify the archived HP9 bytes and exact closure membership, with one legacy read path."""
+    preview = build_document_entity_reconciliation_preview(
+        plans, ledger, representation_id=representation_id
+    )
+    try:
+        preview_bytes = archive.read_document_entity_reconciliation_preview(preview.id)
+    except FileNotFoundError:
+        if legacy_unreconciled_ids is not None and proposed_change_ids == legacy_unreconciled_ids:
+            return None
+        raise ValueError("Ingestion HP-9 reconciliation evidence is missing.") from None
+    if preview_bytes != canonical_document_entity_reconciliation_preview_bytes(preview):
+        raise ValueError("Stored HP-9 Preview no longer matches its parent evidence.")
+    plan = build_reconciled_document_proposal_plan(preview, plans, ledger)
+    payload = archive.read_reconciled_document_proposal_plan(plan.id)
+    if payload != canonical_reconciled_document_proposal_plan_bytes(plan):
+        raise ValueError("Stored HP-9 Document Plan no longer matches its parent evidence.")
+    if proposed_change_ids != tuple(item.id for item in plan.proposed_changes):
+        raise ValueError("IngestionChangeSet does not match its HP-9 Document Plan.")
+    return RetainedDocumentPlan(
+        preview,
+        plan,
+        hashlib.sha256(preview_bytes).hexdigest(),
+        hashlib.sha256(payload).hexdigest(),
+    )
+
+
 def load_reconciled_document_proposal_plan(
     plan_id: str,
     *,

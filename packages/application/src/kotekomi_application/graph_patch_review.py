@@ -1,0 +1,542 @@
+"""Read-only review board over one ordinary committed document graph."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Literal, Protocol, Self, cast
+
+from kotekomi_domain import IngestionRunStatus, ProposedChange, ReviewStatus
+from kotekomi_domain.models import JsonValue
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from kotekomi_application.accepted_graph_base import (
+    AcceptedGraphHeadReader,
+    read_accepted_graph_head_revision,
+)
+from kotekomi_application.committed_graph_delta import (
+    CommittedGraphArchive,
+    CommittedGraphLedger,
+    CommittedGraphPrefix,
+    QualifiedAuthoredQuoteNeighborhood,
+    QualifiedEventNeighborhood,
+    QualifiedStandingFactNeighborhood,
+    _replay_committed_graph_bindings,  # pyright: ignore[reportPrivateUsage]
+)
+from kotekomi_application.document_entity_reconciliation import (
+    ProposalEvidenceSelector,
+    read_document_plan_from_parents,
+    require_committed_document_activity,
+)
+from kotekomi_application.hybrid_document_orchestration import (
+    HybridStageId,
+    hybrid_document_coverage_report_from_bytes,
+    load_hybrid_pipeline_policy_manifest,
+)
+from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger, PlannedProposedChange
+from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.ingestion_inspection_reader import (
+    load_committed_paragraph_receipt_bindings,
+)
+from kotekomi_application.ingestion_observability import (
+    read_ingestion_coverage_bytes,
+    require_ingestion_analysis,
+    require_ingestion_change_set,
+)
+from kotekomi_application.review_queue_packet import (
+    ReviewPacketRecord,
+    proposed_record_from_json,
+    review_record_references,
+)
+
+
+class ReviewPatchLedger(
+    CommittedGraphLedger, HybridProposalLedger, AcceptedGraphHeadReader, Protocol
+):
+    """Read ports from existing committed graph and HP9 replay owners."""
+
+
+class ReviewPatchMember(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    proposal_id: str
+    record_type: str
+    record_id: str
+    review_status: ReviewStatus
+    disposition: Literal["root", "dependency", "held", "history", "context"]
+    parent_proposal_ids: tuple[str, ...]
+    source_receipt_ids: tuple[str, ...]
+    proposed_body_sha256: str
+    proposed_body: dict[str, JsonValue]
+    held_reason: str | None = None
+
+
+type ReviewRootNeighborhood = (
+    QualifiedEventNeighborhood
+    | QualifiedAuthoredQuoteNeighborhood
+    | QualifiedStandingFactNeighborhood
+)
+
+
+class ReviewPatchProof(BaseModel):
+    """One exact retained source witness; alternative proofs never become one raw proposal."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    proposal_id: str
+    parent_proposal_id: str
+    proposed_body_sha256: str
+    neighborhood: ReviewRootNeighborhood
+
+
+class ReviewPatch(BaseModel):
+    """One coherent decision root; shared prerequisites are references, not duplicate items."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    id: str
+    source_kind: Literal["direct_event", "authored_quote", "standing_fact", "unqualified"]
+    status: Literal["ready", "held", "history"]
+    root_proposal_ids: tuple[str, ...]
+    dependency_proposal_ids: tuple[str, ...]
+    accepted_context_record_ids: tuple[str, ...]
+    source_contexts: tuple[ProposalEvidenceSelector, ...]
+    proofs: tuple[ReviewPatchProof, ...]
+    blocked_reasons: tuple[str, ...]
+
+
+class ReviewPatchBoard(BaseModel):
+    """Every final HP9 proposal exactly once, with read-only source-root views."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    ingestion_run_id: str
+    change_set_id: str
+    change_set_sha256: str
+    hp9_plan_id: str
+    hp9_plan_sha256: str
+    pinned_base_sha256: str
+    current_head_sha256: str | None
+    current_head_status: Literal["available", "validation_failed", "storage_unavailable"]
+    committed_delta_sha256s: tuple[str, ...]
+    members: tuple[ReviewPatchMember, ...]
+    accepted_context: tuple[dict[str, JsonValue], ...]
+    patches: tuple[ReviewPatch, ...]
+
+    @model_validator(mode="after")
+    def validate_membership(self) -> Self:
+        ids = {member.proposal_id for member in self.members}
+        if (self.current_head_sha256 is not None) != (self.current_head_status == "available"):
+            raise ValueError("Current head revision and status disagree.")
+        if len(ids) != len(self.members):
+            raise ValueError("Review board repeats a final proposal.")
+        root_ids = [
+            proposal_id for patch in self.patches for proposal_id in patch.root_proposal_ids
+        ]
+        if len(set(root_ids)) != len(root_ids) or not set(root_ids) <= ids:
+            raise ValueError("Review board roots do not partition their exact proposals.")
+        if any(not set(patch.dependency_proposal_ids) <= ids for patch in self.patches):
+            raise ValueError("Review board has a foreign dependency.")
+        return self
+
+
+@dataclass(frozen=True)
+class _RootProof:
+    kind: Literal["direct_event", "authored_quote", "standing_fact"]
+    contexts: tuple[ProposalEvidenceSelector, ...]
+    neighborhood: ReviewRootNeighborhood
+    parent_dependency_ids: tuple[str, ...] = ()
+    held_reason: str | None = None
+
+
+def _sha(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _object(value: object, label: str) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise ValueError(f"Review board requires exact {label}.")
+    return cast(dict[str, JsonValue], value)
+
+
+def _parent_ids(change: PlannedProposedChange) -> tuple[str, ...]:
+    reconciliation = _object(change.proposed_json.get("identity_reconciliation"), "HP9 lineage")
+    members = reconciliation.get("member_proposed_change_ids")
+    if isinstance(members, list) and all(isinstance(x, str) for x in members):
+        return tuple(cast(list[str], members))
+    parent = reconciliation.get("parent_proposed_change_id")
+    if not isinstance(parent, str):
+        raise ValueError("Review board requires exact HP9 parent proposal membership.")
+    return (parent,)
+
+
+def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
+    roots: dict[str, _RootProof] = {}
+
+    def bind(parent_id: str, proof: _RootProof) -> None:
+        if parent_id in roots:
+            raise ValueError("Committed graph repeats a qualified source root.")
+        roots[parent_id] = proof
+
+    edges = {edge.id: edge for delta in prefix.deltas for edge in delta.qualified_subject_edges}
+    for neighborhood in prefix.qualified_event_neighborhoods:
+        edge = edges.get(neighborhood.subject_edge_id)
+        if edge is None or edge.complete_proposition_id != neighborhood.complete_proposition_id:
+            raise ValueError("Qualified Event neighborhood lacks its committed subject edge.")
+        bind(
+            edge.assertion_proposal_id,
+            _RootProof(
+                "direct_event",
+                (neighborhood.source_context,),
+                neighborhood,
+                (edge.subject_proposal_id, edge.event_proposal_id),
+            ),
+        )
+    for neighborhood in prefix.qualified_authored_quote_neighborhoods:
+        bind(
+            neighborhood.assertion_proposal_id,
+            _RootProof(
+                "authored_quote",
+                (neighborhood.carrier.source_context, neighborhood.quote.source_context),
+                neighborhood,
+                (neighborhood.subject_proposal_id, neighborhood.event_proposal_id),
+            ),
+        )
+    for neighborhood in prefix.qualified_standing_fact_neighborhoods:
+        held = (
+            "source_identity_held"
+            if "identity_held"
+            in (neighborhood.subject.binding_status, neighborhood.object.binding_status)
+            else None
+        )
+        bind(
+            neighborhood.assertion_proposal_id,
+            _RootProof(
+                "standing_fact", (neighborhood.source_context,), neighborhood, held_reason=held
+            ),
+        )
+    return roots
+
+
+def _stable_root_id(change: PlannedProposedChange, proof: _RootProof | None) -> str:
+    """Same exact source occurrence and semantic body, never a cross-source meaning cluster."""
+    body = change.proposed_json
+    value = {
+        "source_id": change.source_id,
+        "document_id": change.document_id,
+        "record": body.get("record"),
+        "evidence_links": body.get("evidence_links"),
+        "source_kind": proof.kind if proof else "unqualified",
+        "source_contexts": [context.model_dump(mode="json") for context in proof.contexts]
+        if proof
+        else [],
+    }
+    # An unqualified root cannot silently group unrelated unknown proof.
+    if proof is None:
+        value["unqualified_proposal_id"] = change.id
+    return "grp_" + _sha(value)[:24]
+
+
+def build_review_patch_board(
+    ingestion_run_id: str,
+    ledger: ReviewPatchLedger,
+    archive: CommittedGraphArchive,
+) -> ReviewPatchBoard:
+    """Reopen one captured run's exact committed prefix and HP9 closure, never write."""
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None or run.id != ingestion_run_id or run.status is not IngestionRunStatus.CAPTURED:
+        raise ValueError("Review board requires one captured ingestion with a closed change set.")
+    analysis = require_ingestion_analysis(run, ledger)
+    change_set = require_ingestion_change_set(run, analysis, ledger)
+    bindings = load_committed_paragraph_receipt_bindings(run.id, ledger, archive)
+    coverage = read_ingestion_coverage_bytes(change_set, archive)
+    if coverage is None:
+        raise ValueError("Review board requires the retained document coverage.")
+    report_id, payload, digest = coverage
+    report = hybrid_document_coverage_report_from_bytes(payload)
+    if (
+        report.id != report_id
+        or digest != change_set.coverage_report_digest
+        or report.representation_id != change_set.representation_id
+        or tuple(
+            (
+                checkpoint.ordinal,
+                checkpoint.paragraph_node_id,
+                checkpoint.receipt_id,
+                checkpoint.receipt_sha256,
+            )
+            for checkpoint, _ in bindings
+        )
+        != tuple(
+            (r.ordinal, r.paragraph_node_id, r.receipt_id, r.receipt_sha256) for r in report.records
+        )
+        or report.required_paragraph_count != len(bindings)
+        or any(
+            (
+                record.input_fingerprint,
+                record.status,
+                record.proposed_change_ids,
+                record.gap_reasons,
+            )
+            != (
+                validated.receipt.input_fingerprint,
+                validated.receipt.status,
+                validated.receipt.proposed_change_ids,
+                validated.receipt.gap_reasons,
+            )
+            for record, (_, validated) in zip(report.records, bindings, strict=True)
+        )
+    ):
+        raise ValueError("Review board coverage differs from the actual committed prefix.")
+    manifest = load_hybrid_pipeline_policy_manifest(report.policy_manifest_id, archive)
+    if (
+        report.policy_manifest_sha256
+        != hashlib.sha256(archive.read_hybrid_pipeline_policy_manifest(manifest.id)).hexdigest()
+        or len(manifest.work_items) != len(bindings)
+        or any(v.receipt.policy_manifest_id != manifest.id for _, v in bindings)
+    ):
+        raise ValueError("Review board coverage differs from its retained policy.")
+    prefix = _replay_committed_graph_bindings(run.id, ledger, archive, bindings)
+    parents = tuple(
+        plan
+        for _, validated in bindings
+        if isinstance(
+            plan := validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS), StandingFactPlan
+        )
+    )
+    retained = read_document_plan_from_parents(
+        parents,
+        representation_id=change_set.representation_id,
+        proposed_change_ids=change_set.proposed_change_ids,
+        ledger=ledger,
+        archive=archive,
+    )
+    if retained is None:
+        raise ValueError("Review board requires exact ordinary HP9 closure.")
+    plan = retained.plan
+    require_committed_document_activity(
+        ledger.get_provenance_activity(plan.provenance_activity_id),
+        change_set.proposed_change_ids,
+        expected_preview_id=plan.parent_preview_id,
+    )
+    actual: dict[str, ProposedChange] = {}
+    for change in plan.proposed_changes:
+        current = ledger.get_proposed_change(change.id)
+        if (
+            current is None
+            or current.id != change.id
+            or current.source_id != run.source_id
+            or current.document_id != run.document_id
+            or current.provenance_activity_id != plan.provenance_activity_id
+            or (current.original_proposed_json or current.proposed_json) != change.proposed_json
+        ):
+            raise ValueError("Review board proposal differs from exact HP9 publication.")
+        actual[change.id] = current
+    members, patches = _project_board(plan.proposed_changes, actual, prefix)
+    context_ids = {
+        record_id for patch in patches for record_id in patch.accepted_context_record_ids
+    }
+    current_head, current_status = read_accepted_graph_head_revision(ledger)
+    return ReviewPatchBoard(
+        ingestion_run_id=run.id,
+        change_set_id=change_set.id,
+        change_set_sha256=change_set.change_set_digest,
+        hp9_plan_id=plan.id,
+        hp9_plan_sha256=retained.plan_sha256,
+        pinned_base_sha256=prefix.base_sha256,
+        current_head_sha256=current_head,
+        current_head_status=current_status,
+        committed_delta_sha256s=prefix.delta_sha256s,
+        members=members,
+        accepted_context=tuple(
+            record.model_dump(mode="json")
+            for record in prefix.base.records
+            if record.id in context_ids
+        ),
+        patches=patches,
+    )
+
+
+def _project_board(
+    changes: tuple[PlannedProposedChange, ...],
+    actual: dict[str, ProposedChange],
+    prefix: CommittedGraphPrefix,
+) -> tuple[tuple[ReviewPatchMember, ...], tuple[ReviewPatch, ...]]:
+    parent_to_final: dict[str, str] = {}
+    records: dict[str, ReviewPacketRecord] = {}
+    by_record: dict[str, list[str]] = {}
+    parent_ids: dict[str, tuple[str, ...]] = {}
+    proofs = _qualified_roots(prefix)
+    receipts_by_parent: dict[str, set[str]] = {}
+    for delta in prefix.deltas:
+        for ref in delta.planned_records:
+            receipts_by_parent.setdefault(ref.proposal_id, set()).add(delta.identity.receipt_id)
+    retained_ids = set(receipts_by_parent)
+    for change in changes:
+        record_type = change.proposed_json.get("record_type")
+        if not isinstance(record_type, str):
+            raise ValueError("Review board requires exact proposed record type.")
+        record = proposed_record_from_json(
+            record_type=record_type,
+            record_json=_object(change.proposed_json.get("record"), "record"),
+        )
+        records[change.id] = record
+        by_record.setdefault(record.id, []).append(change.id)
+        parent_ids[change.id] = _parent_ids(change)
+        for parent_id in parent_ids[change.id]:
+            if parent_id in parent_to_final:
+                raise ValueError("HP9 maps one parent proposal to multiple final members.")
+            parent_to_final[parent_id] = change.id
+    if set(parent_to_final) != retained_ids or not proofs.keys() <= parent_to_final.keys():
+        raise ValueError(
+            "Review board HP9 membership differs from committed graph plan references."
+        )
+
+    base_ids = {record.id for record in prefix.base.records}
+    dependency_members: set[str] = set()
+    root_groups: dict[str, list[tuple[PlannedProposedChange, _RootProof | None]]] = {}
+    for change in changes:
+        if change.proposed_json["record_type"] != "Assertion":
+            continue
+        root_proofs = tuple(proofs[p] for p in parent_ids[change.id] if p in proofs)
+        if len(root_proofs) > 1:
+            raise ValueError("Review board Assertion has competing qualified source roots.")
+        proof = root_proofs[0] if root_proofs else None
+        root_groups.setdefault(_stable_root_id(change, proof), []).append((change, proof))
+
+    patches: list[ReviewPatch] = []
+    for root_id, group in root_groups.items():
+        root_ids = {change.id for change, _ in group}
+        dependency_ids: set[str] = set()
+        context_ids: set[str] = set()
+        blocked: set[str] = set()
+        states = {actual[proposal_id].review_status for proposal_id in root_ids}
+        if not any(state == ReviewStatus.PENDING for state in states):
+            status: Literal["ready", "held", "history"] = "history"
+        else:
+            status = "ready"
+        pending_roots = [
+            change for change, _ in group if actual[change.id].review_status == ReviewStatus.PENDING
+        ]
+        for change, proof in group:
+            if proof is None:
+                blocked.add("no_committed_qualified_source_root")
+            elif proof.held_reason:
+                blocked.add(proof.held_reason)
+            if actual[change.id].review_status != ReviewStatus.PENDING:
+                continue
+            # Exact linked Event/subject comes from the committed source root;
+            # do not infer it by co-occurrence or a shared actor.
+            queue = [change.id]
+            if proof is not None:
+                queue.extend(parent_to_final[p] for p in proof.parent_dependency_ids)
+            seen: set[str] = set()
+            while queue:
+                proposal_id = queue.pop()
+                if proposal_id in seen:
+                    continue
+                seen.add(proposal_id)
+                if proposal_id not in root_ids:
+                    record_id = records[proposal_id].id
+                    if record_id in base_ids:
+                        context_ids.add(record_id)
+                        continue
+                    dependency_ids.add(proposal_id)
+                    if actual[proposal_id].review_status != ReviewStatus.PENDING:
+                        blocked.add(
+                            f"dependency_{actual[proposal_id].review_status.value}:{proposal_id}"
+                        )
+                for kind, record_id in review_record_references(records[proposal_id]):
+                    if kind in {"Source", "Document", "EvidenceTarget"}:
+                        # Exact evidence/source parents are already verified by HP9.
+                        continue
+                    if record_id in base_ids:
+                        context_ids.add(record_id)
+                        continue
+                    choices = by_record.get(record_id, [])
+                    if len(choices) != 1:
+                        blocked.add(
+                            f"{'ambiguous' if choices else 'missing'}_dependency:{kind}:{record_id}"
+                        )
+                    else:
+                        queue.append(choices[0])
+        if pending_roots and blocked:
+            status = "held"
+        dependency_members.update(dependency_ids)
+        proof = group[0][1]
+        patches.append(
+            ReviewPatch(
+                id=root_id,
+                source_kind=proof.kind if proof else "unqualified",
+                status=status,
+                root_proposal_ids=tuple(sorted(root_ids)),
+                dependency_proposal_ids=tuple(sorted(dependency_ids - root_ids)),
+                accepted_context_record_ids=tuple(sorted(context_ids)),
+                source_contexts=proof.contexts if proof else (),
+                proofs=tuple(
+                    ReviewPatchProof(
+                        proposal_id=change.id,
+                        parent_proposal_id=next(
+                            parent for parent in parent_ids[change.id] if parent in proofs
+                        ),
+                        proposed_body_sha256=_sha(change.proposed_json),
+                        neighborhood=member_proof.neighborhood,
+                    )
+                    for change, member_proof in group
+                    if member_proof is not None
+                ),
+                blocked_reasons=tuple(sorted(blocked)),
+            )
+        )
+    all_root_ids = {pid for patch in patches for pid in patch.root_proposal_ids}
+    members: list[ReviewPatchMember] = []
+    for change in changes:
+        review_status = actual[change.id].review_status
+        reason = None
+        if review_status != ReviewStatus.PENDING:
+            disposition: Literal["root", "dependency", "held", "history", "context"] = "history"
+        elif change.id in all_root_ids:
+            disposition = "root"
+        elif records[change.id].id in base_ids:
+            disposition = "context"
+        elif change.id in dependency_members:
+            disposition = "dependency"
+        else:
+            disposition, reason = "held", "candidate_without_qualified_source_root"
+        members.append(
+            ReviewPatchMember(
+                proposal_id=change.id,
+                record_type=cast(str, change.proposed_json["record_type"]),
+                record_id=records[change.id].id,
+                review_status=review_status,
+                disposition=disposition,
+                parent_proposal_ids=parent_ids[change.id],
+                source_receipt_ids=tuple(
+                    sorted(
+                        {
+                            receipt_id
+                            for parent_id in parent_ids[change.id]
+                            for receipt_id in receipts_by_parent[parent_id]
+                        }
+                    )
+                ),
+                proposed_body_sha256=_sha(change.proposed_json),
+                proposed_body=change.proposed_json,
+                held_reason=reason,
+            )
+        )
+    return tuple(members), tuple(
+        sorted(
+            patches,
+            key=lambda patch: (
+                min(
+                    (context.location.start_char for context in patch.source_contexts),
+                    default=2**63,
+                ),
+                patch.id,
+            ),
+        )
+    )

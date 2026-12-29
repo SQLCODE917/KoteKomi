@@ -68,6 +68,22 @@ class AcceptedGraphBaseArchive(Protocol):
     def read_accepted_graph_base(self, sha256: str) -> bytes: ...
 
 
+class AcceptedGraphHeadReader(Protocol):
+    def read_current_accepted_graph_base(self) -> AcceptedGraphBase: ...
+
+
+def read_accepted_graph_head_revision(
+    ledger: AcceptedGraphHeadReader,
+) -> tuple[str | None, Literal["available", "validation_failed", "storage_unavailable"]]:
+    """Current revision is a separate hint, never a fallback for a pinned base."""
+    try:
+        return accepted_graph_base_sha256(ledger.read_current_accepted_graph_base()), "available"
+    except ValueError:
+        return None, "validation_failed"
+    except OSError:
+        return None, "storage_unavailable"
+
+
 class AcceptedGraphBase(BaseModel):
     """Exact accepted bodies and direct immutable evidence membership, not retrieval index."""
 

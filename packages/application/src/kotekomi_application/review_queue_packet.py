@@ -332,7 +332,7 @@ def get_review_packet(
     record_type = _proposal_record_type(proposed_change)
     stable_label = _proposal_stable_label(proposed_change)
     record_json = _proposal_record_json(proposed_change)
-    record = _proposed_record_from_json(record_type=record_type, record_json=record_json)
+    record = proposed_record_from_json(record_type=record_type, record_json=record_json)
     return ReviewPacket(
         proposed_change_id=proposed_change.id,
         review_status=proposed_change.review_status,
@@ -362,7 +362,7 @@ def export_review_editable_record(
     record_type = _proposal_record_type(proposed_change)
     stable_label = _proposal_stable_label(proposed_change)
     record_json = _proposal_record_json(proposed_change)
-    _proposed_record_from_json(record_type=record_type, record_json=record_json)
+    proposed_record_from_json(record_type=record_type, record_json=record_json)
     return ReviewEditableRecordExport(
         proposed_change_id=proposed_change.id,
         record_type=record_type,
@@ -737,7 +737,7 @@ def _proposal_record_json(proposed_change: ProposedChange) -> dict[str, JsonValu
     return cast(dict[str, JsonValue], record)
 
 
-def _proposed_record_from_json(
+def proposed_record_from_json(
     *,
     record_type: str,
     record_json: dict[str, JsonValue],
@@ -901,7 +901,7 @@ def _reference_contexts(
     record: ReviewPacketRecord,
     ledger_repository: ReviewQueuePacketLedger,
 ) -> tuple[ReviewReferenceContext, ...]:
-    references = _record_references(record)
+    references = review_record_references(record)
     return tuple(
         ReviewReferenceContext(
             referenced_id=referenced_id,
@@ -912,7 +912,7 @@ def _reference_contexts(
     )
 
 
-def _record_references(record: ReviewPacketRecord) -> tuple[tuple[str, str], ...]:
+def review_record_references(record: ReviewPacketRecord) -> tuple[tuple[str, str], ...]:
     references: list[tuple[str, str]] = []
     if isinstance(record, Actor):
         references.extend(("Organization", record_id) for record_id in record.organization_ids)
@@ -939,6 +939,7 @@ def _record_references(record: ReviewPacketRecord) -> tuple[tuple[str, str], ...
             )
         references.extend(("Source", record_id) for record_id in record.source_ids)
         references.extend(("EvidenceTarget", record_id) for record_id in record.evidence_target_ids)
+        references.extend(("Assertion", record_id) for record_id in record.supporting_assertion_ids)
         references.extend(("Source", record_id) for record_id in record.authority_source_ids)
         references.extend(
             ("EvidenceTarget", record_id) for record_id in record.authority_evidence_target_ids

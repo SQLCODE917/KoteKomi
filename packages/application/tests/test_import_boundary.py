@@ -333,7 +333,9 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_project_local_identity_authority", "_fold_local_identity_receipts")
     calls("_project_local_identity_authority", "load_committed_paragraph_receipt_bindings")
     calls("_project_local_identity_authority", "_replay_committed_graph_bindings")
-    calls("project_working_graph", "read_current_accepted_graph_base")
+    calls("project_working_graph", "read_accepted_graph_head_revision")
+    calls("read_accepted_graph_head_revision", "read_current_accepted_graph_base")
+    calls("build_review_patch_board", "read_accepted_graph_head_revision")
     calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
     calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
     calls("run_hybrid_document_ingestion", "bind_committed_graph_delta")
@@ -374,6 +376,26 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("bind_committed_graph_delta", "prepare")
     calls("read_committed_graph_prefix", "load_committed_paragraph_receipt_bindings")
     calls("read_committed_graph_prefix", "_replay_committed_graph_bindings")
+    review_board_branches = [
+        node
+        for node in ast.walk(cli)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "args.command == 'review' and args.review_command == 'board'"
+    ]
+    assert len(review_board_branches) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "build_review_patch_board"
+        for node in ast.walk(review_board_branches[0])
+    ), "Follow review board dispatch to the one committed graph patch owner."
+    calls("build_review_patch_board", "load_committed_paragraph_receipt_bindings")
+    calls("build_review_patch_board", "_replay_committed_graph_bindings")
+    calls("build_review_patch_board", "read_document_plan_from_parents")
+    calls("build_review_patch_board", "require_committed_document_activity")
+    calls("build_review_patch_board", "_project_board")
+    calls("_project_board", "_qualified_roots")
+    calls("_project_board", "review_record_references")
     calls("_replay_committed_graph_bindings", "prepare")
     calls("_replay_committed_graph_bindings", "apply")
     calls("_qualified_subject_edges", "bind_direct_event_subject")

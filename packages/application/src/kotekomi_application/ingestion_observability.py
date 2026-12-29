@@ -23,10 +23,7 @@ from kotekomi_application.analysis_coverage import (
     load_frozen_analysis_plan,
 )
 from kotekomi_application.document_entity_reconciliation import (
-    build_document_entity_reconciliation_preview,
-    build_reconciled_document_proposal_plan,
-    canonical_document_entity_reconciliation_preview_bytes,
-    canonical_reconciled_document_proposal_plan_bytes,
+    read_document_plan_from_parents,
 )
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageTrace,
@@ -527,49 +524,36 @@ def _load_hybrid_evidence(
         )
     # Coverage replay and the receipt digests bind these Plans to the selected run.
     plans = tuple(proposal_plans)
-    reconciliation = build_document_entity_reconciliation_preview(
-        plans, hybrid_ledger, representation_id=report.representation_id
+    retained = read_document_plan_from_parents(
+        plans,
+        representation_id=report.representation_id,
+        proposed_change_ids=change_set.proposed_change_ids,
+        ledger=hybrid_ledger,
+        archive=archive,
+        legacy_unreconciled_ids=report.proposed_change_ids,
     )
-    try:
-        reconciliation_bytes = archive.read_document_entity_reconciliation_preview(
-            reconciliation.id
-        )
-    except FileNotFoundError:
-        if change_set.proposed_change_ids != report.proposed_change_ids:
-            raise ValueError("Ingestion HP-9 reconciliation evidence is missing.") from None
-    else:
-        if reconciliation_bytes != canonical_document_entity_reconciliation_preview_bytes(
-            reconciliation
-        ):
-            raise ValueError("Stored HP-9 Preview no longer matches its parent evidence.")
-        evidence.append(
-            IngestionEvidenceEntry(
-                "derived",
-                "DocumentEntityReconciliationPreview",
-                reconciliation.id,
-                hashlib.sha256(reconciliation_bytes).hexdigest(),
-                archive.ingestion_evidence_path(
-                    "DocumentEntityReconciliationPreview", reconciliation.id
+    if retained is not None:
+        reconciliation, document_plan = retained.preview, retained.plan
+        evidence.extend(
+            (
+                IngestionEvidenceEntry(
+                    "derived",
+                    "DocumentEntityReconciliationPreview",
+                    reconciliation.id,
+                    retained.preview_sha256,
+                    archive.ingestion_evidence_path(
+                        "DocumentEntityReconciliationPreview", reconciliation.id
+                    ),
                 ),
-            )
-        )
-        document_plan = build_reconciled_document_proposal_plan(
-            reconciliation, plans, hybrid_ledger
-        )
-        document_plan_bytes = archive.read_reconciled_document_proposal_plan(document_plan.id)
-        if document_plan_bytes != canonical_reconciled_document_proposal_plan_bytes(document_plan):
-            raise ValueError("Stored HP-9 Document Plan no longer matches its parent evidence.")
-        if change_set.proposed_change_ids != tuple(
-            item.id for item in document_plan.proposed_changes
-        ):
-            raise ValueError("IngestionChangeSet does not match its HP-9 Document Plan.")
-        evidence.append(
-            IngestionEvidenceEntry(
-                "derived",
-                "ReconciledDocumentProposalPlan",
-                document_plan.id,
-                hashlib.sha256(document_plan_bytes).hexdigest(),
-                archive.ingestion_evidence_path("ReconciledDocumentProposalPlan", document_plan.id),
+                IngestionEvidenceEntry(
+                    "derived",
+                    "ReconciledDocumentProposalPlan",
+                    document_plan.id,
+                    retained.plan_sha256,
+                    archive.ingestion_evidence_path(
+                        "ReconciledDocumentProposalPlan", document_plan.id
+                    ),
+                ),
             )
         )
         traces.extend(reconciliation.traces)

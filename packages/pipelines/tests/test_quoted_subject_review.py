@@ -663,7 +663,30 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         prefix = read_committed_graph_prefix(run.id, ledger, archive)
         quote_neighborhoods = prefix.qualified_authored_quote_neighborhoods
         assert len(quote_neighborhoods) == int(positive)
+        from kotekomi_application.graph_patch_review import build_review_patch_board
+
+        board = build_review_patch_board(run.id, ledger, archive)
+        report_patches = [patch for patch in board.patches if patch.source_kind == "authored_quote"]
+        assert len(report_patches) == int(positive)
+        assert run.ingestion_change_set_id is not None
+        change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+        assert change_set is not None
+        assert {member.proposal_id for member in board.members} == set(
+            change_set.proposed_change_ids
+        )
+        assert not ledger.list_assertions()
         if positive:
+            (report_patch,) = report_patches
+            assert len(report_patch.root_proposal_ids) == 1
+            assert len(report_patch.dependency_proposal_ids) >= 2
+            assert {context.exact_text for context in report_patch.source_contexts} == {
+                preceding,
+                quote_text,
+            }
+            assert (
+                report_patch.proofs[0].parent_proposal_id
+                == quote_neighborhoods[0].assertion_proposal_id
+            )
             (neighborhood,) = quote_neighborhoods
             assert packet.candidate is not None and hp6.authored_quote_attribution is not None
             carrier = packet.candidate

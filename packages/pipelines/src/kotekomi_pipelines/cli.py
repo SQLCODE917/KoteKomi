@@ -720,6 +720,23 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
     if args.command == "review" and args.review_command == "recompose":
         return _review_recompose(args)
 
+    if args.command == "review" and args.review_command == "board":
+        from kotekomi_application.graph_patch_review import build_review_patch_board
+
+        config = load_config(
+            config_path=args.config,
+            ledger_path_override=args.ledger_path,
+            archive_path_override=args.archive_path,
+        )
+        if not config.ledger_path.is_file():
+            raise ValueError("A review board requires an existing Ledger.")
+        with sqlite_ledger_transaction(config.ledger_path, create=False) as ledger_repository:
+            board = build_review_patch_board(
+                args.ingestion_run_id, ledger_repository, LocalArchiveStore(config.archive_path)
+            )
+        print(board.model_dump_json(indent=2))
+        return 0
+
     if args.command == "review" and args.review_command == "list":
         config = load_config(
             config_path=args.config,
@@ -1528,6 +1545,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", dest="output_format", choices=("json", "text"), default="json"
     )
 
+    board_parser = review_subparsers.add_parser(
+        "board", help="Read the source-root review patch board for one completed ingestion."
+    )
+    board_parser.add_argument("--run", dest="ingestion_run_id", required=True)
+    board_parser.add_argument("--ledger-path", type=Path, default=None)
+    board_parser.add_argument("--archive-path", type=Path, default=None)
     list_parser = review_subparsers.add_parser(
         "list",
         help="List ProposedChange records awaiting review.",

@@ -436,6 +436,111 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             item.relation_label: item for item in graph.qualified_standing_fact_neighborhoods
         }
         assert set(standing) == {"classification", "associated with"}
+        from kotekomi_application.graph_patch_review import build_review_patch_board
+
+        board = build_review_patch_board(ingestion.id, ledger, archive)
+        patches = [patch for patch in board.patches if patch.source_kind == "standing_fact"]
+        assert len(patches) == 2
+        assert all(len(patch.root_proposal_ids) == 1 for patch in patches)
+        assert set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids)
+        assert len({member.proposal_id for member in board.members}) == len(board.members)
+        assert not ledger.list_assertions()
+        # Pure projection controls: new proofs may share the exact semantic
+        # root, but no inferred approval transfer or cross-source clustering.
+        from kotekomi_application.document_entity_reconciliation import document_proposed_change_id
+        from kotekomi_application.graph_patch_review import (
+            _project_board,  # pyright: ignore[reportPrivateUsage]
+        )
+        from kotekomi_application.hybrid_proposed_changes import PlannedProposedChange
+
+        actual = {
+            member.proposal_id: ledger.get_proposed_change(member.proposal_id)
+            for member in board.members
+        }
+        assert all(change is not None for change in actual.values())
+        actual = {key: change for key, change in actual.items() if change is not None}
+        planned = tuple(
+            PlannedProposedChange(
+                id=change.id,
+                proposed_json=change.proposed_json,
+                source_id=str(change.source_id),
+                document_id=str(change.document_id),
+                provenance_activity_id=str(change.provenance_activity_id),
+            )
+            for change in actual.values()
+        )
+        shared = next(
+            iter(set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids))
+        )
+        for status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+            reviewed = {
+                **actual,
+                shared: actual[shared].model_copy(update={"review_status": status}),
+            }
+            _, held_patches = _project_board(planned, reviewed, graph)
+            assert all(
+                p.status == "held" and f"dependency_{status.value}:{shared}" in p.blocked_reasons
+                for p in held_patches
+                if shared in p.dependency_proposal_ids
+            )
+        class_root = next(
+            patch
+            for patch in patches
+            if patch.proofs[0].parent_proposal_id
+            == standing["classification"].assertion_proposal_id
+        )
+        original_change = next(
+            change for change in planned if change.id == class_root.root_proposal_ids[0]
+        )
+        alternate_parent = "pcg_" + "d" * 24
+        alternate_body = json.loads(json.dumps(original_change.proposed_json))
+        alternate_body["identity_reconciliation"]["parent_proposed_change_id"] = alternate_parent
+        alternate_body["hybrid_lineage"]["model_run_ids"] = ["mrn_" + "a" * 24]
+        alternate = PlannedProposedChange(
+            id=document_proposed_change_id(original_change.provenance_activity_id, alternate_body),
+            proposed_json=alternate_body,
+            source_id=original_change.source_id,
+            document_id=original_change.document_id,
+            provenance_activity_id=original_change.provenance_activity_id,
+        )
+        alternate_actual = actual[original_change.id].model_copy(
+            update={"id": alternate.id, "proposed_json": alternate_body}
+        )
+        origin = standing["classification"]
+        (delta,) = graph.deltas
+        raw = next(
+            ref for ref in delta.planned_records if ref.proposal_id == origin.assertion_proposal_id
+        )
+        more_proof = graph.model_copy(
+            update={
+                "deltas": (
+                    delta.model_copy(
+                        update={
+                            "planned_records": (
+                                *delta.planned_records,
+                                raw.model_copy(update={"proposal_id": alternate_parent}),
+                            )
+                        }
+                    ),
+                ),
+                "qualified_standing_fact_neighborhoods": (
+                    *graph.qualified_standing_fact_neighborhoods,
+                    origin.model_copy(update={"assertion_proposal_id": alternate_parent}),
+                ),
+            }
+        )
+        alt_members, alt_patches = _project_board(
+            (*planned, alternate), {**actual, alternate.id: alternate_actual}, more_proof
+        )
+        assert len(alt_members) == len(board.members) + 1 and len(alt_patches) == len(board.patches)
+        (grouped,) = [patch for patch in alt_patches if alternate.id in patch.root_proposal_ids]
+        assert grouped.id == class_root.id and set(grouped.root_proposal_ids) == {
+            original_change.id,
+            alternate.id,
+        }
+        assert {proof.proposal_id for proof in grouped.proofs} == {original_change.id, alternate.id}
+        assert len({proof.proposed_body_sha256 for proof in grouped.proofs}) == 2
+        assert not ledger.list_assertions()
         class_neighborhood = standing["classification"]
         association_neighborhood = standing["associated with"]
         assert class_neighborhood.subject == association_neighborhood.subject

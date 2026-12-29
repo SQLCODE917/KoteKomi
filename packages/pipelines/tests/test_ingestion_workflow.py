@@ -299,6 +299,53 @@ def fresh_cli_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
+def test_review_board_reads_exact_completed_ingestion_without_writes(
+    tmp_path: Path,
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from kotekomi_application.graph_patch_review import ReviewPatchBoard
+
+    original, _ = fresh_worker_capture
+    state = shutil.copytree(original, tmp_path / "state")
+    config_path = write_fixture_ingestion_config(tmp_path)
+    before = hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest()
+    argv = [
+        "--config",
+        str(config_path),
+        "review",
+        "board",
+        "--run",
+        "igr_isc01_worker",
+        "--ledger-path",
+        str(state / "kotekomi.db"),
+        "--archive-path",
+        str(state / "archive"),
+    ]
+    assert cli.main(argv) == 0
+    board = ReviewPatchBoard.model_validate_json(capsys.readouterr().out)
+    assert cli.main(argv) == 0
+    assert ReviewPatchBoard.model_validate_json(capsys.readouterr().out) == board
+    assert board.current_head_sha256 == board.pinned_base_sha256
+    assert all(member.source_receipt_ids for member in board.members)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        run = ledger.get_ingestion_run("igr_isc01_worker")
+        assert run is not None and run.ingestion_change_set_id is not None
+        change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+        assert change_set is not None
+        assert {member.proposal_id for member in board.members} == set(
+            change_set.proposed_change_ids
+        )
+        assert any(
+            member.record_type == "Event" and member.disposition == "held"
+            for member in board.members
+        )
+        assert not ledger.list_assertions()
+    assert hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest() == before
+    with pytest.raises(ValueError, match="captured ingestion"):
+        cli.main([*argv[:4], "--run", "igr_missing", *argv[6:]])
+
+
 def test_ingestion_extraction_is_interface_independent(
     tmp_path: Path, fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:
