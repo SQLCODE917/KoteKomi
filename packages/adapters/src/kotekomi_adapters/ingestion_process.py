@@ -328,7 +328,7 @@ class IngestionProcess:
                 while process.is_alive() and not self._interrupted() and monotonic() < deadline:
                     process.join(timeout=0.05)
             if process.is_alive() and not self._interrupted():
-                if terminal_observed and process.pid is not None:
+                if terminal_observed:
                     wait_state = _owned_child_wait_state(process.pid)
                 self._signal(signal.SIGTERM)
                 process.join(timeout=0.25)
