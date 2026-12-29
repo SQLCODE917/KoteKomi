@@ -30,11 +30,16 @@ from kotekomi_application.analysis_coverage import (
     freeze_analysis_plan,
     load_frozen_analysis_plan,
 )
+from kotekomi_application.authored_quote_context import (
+    CommittedQuotePredecessor,
+    build_authored_quote_context_packet,
+)
 from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
     PARAGRAPH_SEGMENT_V3,
     AnalysisUnitPlanningInput,
     ContextManifest,
+    authored_quote_predecessor,
     load_context_manifest,
     paragraph_source_segments,
     plan_analysis_units_for_bundle,
@@ -64,7 +69,12 @@ from kotekomi_application.hybrid_document_references import (
     named_source_prompt_id,
 )
 from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding_preview_from_bytes
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    AUTHORED_QUOTE_CARRIER_POLICY_ID,
+    AuthoredQuoteContextPacket,
+    HybridEventSemanticsPreview,
+    HybridEventSemanticsStatus,
+)
 from kotekomi_application.hybrid_event_triggers import (
     HYBRID_EVENT_TRIGGER_POLICY_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
@@ -255,11 +265,54 @@ class HybridParagraphContextPacket(BaseModel):
         extra="forbid", frozen=True, strict=True, revalidate_instances="always"
     )
 
-    schema_version: Literal["hybrid_paragraph_context_packet_v1"] = (
-        "hybrid_paragraph_context_packet_v1"
-    )
+    schema_version: Literal[
+        "hybrid_paragraph_context_packet_v1", "hybrid_paragraph_context_packet_v2"
+    ] = "hybrid_paragraph_context_packet_v1"
     work_input_fingerprint: Annotated[str, Field(pattern=_SHA256)]
     semantic_packet_sha256: Annotated[str, Field(pattern=_SHA256)]
+    authored_quote: AuthoredQuoteContextPacket | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    named_source_semantic_sha256: Annotated[str, Field(pattern=_SHA256)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_quote_packet(self) -> HybridParagraphContextPacket:
+        if (self.authored_quote is not None) != (
+            self.schema_version == "hybrid_paragraph_context_packet_v2"
+        ):
+            raise ValueError("Paragraph context version differs from its authored quote packet.")
+        if self.authored_quote is None:
+            if self.named_source_semantic_sha256 is not None:
+                raise ValueError("Named digest wrapper requires authored quote context.")
+        elif self.semantic_packet_sha256 != _quote_context_digest(
+            self.authored_quote, self.named_source_semantic_sha256
+        ):
+            raise ValueError("Paragraph context digest differs from its exact quote evidence.")
+        return self
+
+
+def _quote_context_digest(quote: AuthoredQuoteContextPacket, named_digest: str | None) -> str:
+    return _digest({"quote": quote.semantic_sha256, "named_source": named_digest})
+
+
+def bind_paragraph_context(
+    work_fingerprint: str, named_digest: str | None, quote: AuthoredQuoteContextPacket | None
+) -> HybridParagraphContextPacket | None:
+    if quote is not None:
+        return HybridParagraphContextPacket(
+            schema_version="hybrid_paragraph_context_packet_v2",
+            work_input_fingerprint=work_fingerprint,
+            semantic_packet_sha256=_quote_context_digest(quote, named_digest),
+            authored_quote=quote,
+            named_source_semantic_sha256=named_digest,
+        )
+    if named_digest is None:
+        return None
+    return HybridParagraphContextPacket(
+        work_input_fingerprint=work_fingerprint, semantic_packet_sha256=named_digest
+    )
 
 
 class HybridParagraphReceipt(BaseModel):
@@ -573,6 +626,23 @@ def plan_hybrid_document(
         for unit, paragraph in zip(frozen.units, paragraphs, strict=True)
     ):
         raise ValueError("Hybrid document plan does not match the paragraph scope.")
+    pins = input.pins
+    if any(authored_quote_predecessor(paragraph, bundle) is not None for paragraph in paragraphs):
+        pins = tuple(
+            sorted(
+                (
+                    *pins,
+                    HybridPolicyPin(
+                        kind="policy",
+                        identity=AUTHORED_QUOTE_CARRIER_POLICY_ID,
+                        sha256=hashlib.sha256(
+                            AUTHORED_QUOTE_CARRIER_POLICY_ID.encode()
+                        ).hexdigest(),
+                    ),
+                ),
+                key=lambda pin: (pin.kind, pin.identity),
+            )
+        )
     base = {
         "schema_version": "hybrid_pipeline_policy_manifest_v1",
         "policy_id": HYBRID_DOCUMENT_POLICY_ID,
@@ -585,7 +655,7 @@ def plan_hybrid_document(
         "generation_parameters": input.generation_parameters,
         "mention_proposer_identity": input.mention_proposer_identity,
         "entity_linker_identity": input.entity_linker_identity,
-        "pins": [item.model_dump(mode="json") for item in input.pins],
+        "pins": [item.model_dump(mode="json") for item in pins],
     }
     policy_digest = _digest(base)
     works: list[HybridParagraphWork] = []
@@ -697,6 +767,72 @@ class ValidatedHybridParagraphReceipt:
     stage_outputs: Mapping[HybridStageId, object]
 
 
+def authored_quote_context_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
+    pins = tuple(pin for pin in manifest.pins if pin.identity == AUTHORED_QUOTE_CARRIER_POLICY_ID)
+    if not pins:
+        return False
+    if (
+        len(pins) != 1
+        or pins[0].kind != "policy"
+        or pins[0].sha256 != hashlib.sha256(AUTHORED_QUOTE_CARRIER_POLICY_ID.encode()).hexdigest()
+    ):
+        raise ValueError("Authored quote carrier policy is invalid.")
+    return True
+
+
+def authored_quote_context_for_work(
+    manifest: HybridPipelinePolicyManifest,
+    work: HybridParagraphWork,
+    bundle: DocumentRepresentationBundle,
+    prior: tuple[ValidatedHybridParagraphReceipt, str] | None,
+    ledger: HybridDocumentLedger,
+) -> AuthoredQuoteContextPacket | None:
+    if not authored_quote_context_enabled(manifest):
+        return None
+    node = next(item for item in bundle.nodes if item.id == work.paragraph_node_id)
+    predecessor = None
+    if prior is not None:
+        previous, prior_digest = prior
+        if (
+            work.ordinal == 0
+            or previous.node.id != manifest.work_items[work.ordinal - 1].paragraph_node_id
+            or previous.receipt.input_fingerprint
+            != manifest.work_items[work.ordinal - 1].input_fingerprint
+            or previous.receipt.policy_manifest_id != manifest.id
+            or previous.receipt.representation_id != bundle.representation.id
+            or hashlib.sha256(
+                canonical_hybrid_paragraph_receipt_bytes(previous.receipt)
+            ).hexdigest()
+            != prior_digest
+        ):
+            raise ValueError("Authored quote requires its exact prior committed source receipt.")
+        predecessor = CommittedQuotePredecessor(
+            receipt_id=previous.receipt.id,
+            receipt_sha256=prior_digest,
+            node_id=previous.node.id,
+            triggers=previous.stage_outputs.get(HybridStageId.HP4_EVENT_TRIGGERS),
+            semantics=previous.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS),
+            standing_plan=previous.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS),
+        )
+    document = ledger.get_document(bundle.representation.document_id)
+    if document is None:
+        raise ValueError("Authored quote Source Document is missing.")
+    return build_authored_quote_context_packet(
+        bundle, node, predecessor, document.source_id, ledger
+    )
+
+
+def verify_authored_quote_prefix(
+    quote: AuthoredQuoteContextPacket | None, prior: tuple[str, str, str] | None
+) -> None:
+    if quote is not None and prior != (
+        quote.prior_node_id,
+        quote.prior_receipt_id,
+        quote.prior_receipt_sha256,
+    ):
+        raise ValueError("Authored quote source differs from its actual committed predecessor.")
+
+
 type ReplayedParagraphStages = tuple[HybridParagraphReceipt, Mapping[HybridStageId, object]]
 
 
@@ -708,13 +844,20 @@ def read_validated_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
     source_bundle: DocumentRepresentationBundle | None = None,
     context_packet: HybridParagraphContextPacket | None = None,
+    verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
-    """Validate a receipt and return its digest, optionally using the same Ledger snapshot."""
+    """Validate a receipt and reuse prior proof only from the same ordered read."""
     receipt_id = _receipt_id(
         paragraph_execution_fingerprint(work.input_fingerprint, context_packet)
     )
     loaded = _read_bound_hybrid_paragraph_receipt(
-        manifest, work, receipt_id, ledger, archive, source_bundle=source_bundle
+        manifest,
+        work,
+        receipt_id,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        verified_predecessor=verified_predecessor,
     )
     if loaded is None:
         return None
@@ -733,6 +876,7 @@ def _read_bound_hybrid_paragraph_receipt(
     *,
     expected_sha256: str | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, str] | None:
     """Read the exact selected immutable receipt, never infer a cache choice."""
     try:
@@ -746,7 +890,13 @@ def _read_bound_hybrid_paragraph_receipt(
     if receipt.id != receipt_id:
         raise ValueError("Paragraph Receipt identity does not match its selected Archive path.")
     return validate_hybrid_paragraph_receipt(
-        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+        receipt,
+        manifest,
+        work,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        verified_predecessor=verified_predecessor,
     ), digest
 
 
@@ -1246,8 +1396,9 @@ def validate_hybrid_paragraph_receipt(
     archive: HybridDocumentArchive,
     *,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> ValidatedHybridParagraphReceipt:
-    """Validate one receipt, optionally reusing a bundle from the same Ledger snapshot."""
+    """Validate one receipt, reusing only the ordered same-snapshot prior receipt proof."""
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
     if (
         hybrid_pipeline_policy_manifest_from_bytes(manifest_payload) != manifest
@@ -1300,26 +1451,63 @@ def validate_hybrid_paragraph_receipt(
     _validate_stage_lineage(receipt, outputs)
     named_policy = named_source_policy(manifest)
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
+    hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
     named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
+    quote = receipt.context_packet.authored_quote if receipt.context_packet else None
+    quote_enabled = authored_quote_context_enabled(manifest)
+    if quote_enabled:
+        structural = authored_quote_predecessor(node, bundle)
+        if (structural is None) != (quote is None):
+            raise ValueError("Authored quote receipt is missing or outside its source dependency.")
+        if quote is not None:
+            if work.ordinal == 0 or structural is None:
+                raise ValueError("Authored quote requires its earlier source paragraph.")
+            prior_work = manifest.work_items[work.ordinal - 1]
+            if prior_work.paragraph_node_id != structural[0].id:
+                raise ValueError("Authored quote predecessor Work is invalid.")
+            previous = verified_predecessor
+            if previous is None:
+                previous = _read_bound_hybrid_paragraph_receipt(
+                    manifest,
+                    prior_work,
+                    quote.prior_receipt_id,
+                    ledger,
+                    archive,
+                    expected_sha256=quote.prior_receipt_sha256,
+                    source_bundle=bundle,
+                )
+            if previous is None:
+                raise ValueError("Authored quote predecessor receipt is missing.")
+            verify_authored_quote_prefix(
+                quote, (previous[0].node.id, previous[0].receipt.id, previous[1])
+            )
+            expected_quote = authored_quote_context_for_work(
+                manifest, work, bundle, previous, ledger
+            )
+            if expected_quote != quote:
+                raise ValueError("Authored quote packet differs from its exact retained carrier.")
+    elif quote is not None:
+        raise ValueError("Authored quote context lacks its pinned policy.")
+    if isinstance(hp6, HybridEventSemanticsPreview) and hp6.authored_quote_context != (
+        quote if hp6.terminal_status is not HybridEventSemanticsStatus.BLOCKED else None
+    ):
+        raise ValueError("HP-6 authored quote candidate differs from its exact receipt context.")
     if named_policy is not None:
         if named is not None and named.policy_id != named_policy:
             raise ValueError("Named source context packet differs from its pinned policy.")
-        expected = (
-            HybridParagraphContextPacket(
-                work_input_fingerprint=work.input_fingerprint,
-                semantic_packet_sha256=named.semantic_packet_sha256,
-            )
-            if named is not None
-            else None
-        )
-        if receipt.context_packet != expected:
-            raise ValueError("Named source context receipt differs from its HP2 packet.")
         if isinstance(hp2, HybridReferencePreview):
             verify_named_source_decisions(hp2, manifest, bundle, ledger, archive)
     elif named is not None:
         raise ValueError("Named source context lacks its pinned policy.")
-    hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
-    hp6 = outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    if named_policy is not None or quote is not None:
+        expected = bind_paragraph_context(
+            work.input_fingerprint,
+            named.semantic_packet_sha256 if named is not None else None,
+            quote,
+        )
+        if receipt.context_packet != expected:
+            raise ValueError("Paragraph Receipt differs from its exact named/quote context.")
     if isinstance(hp4, HybridEventTriggerPreview):
         validate_native_linguistic_metadata_policy(manifest.pins, hp4)
         validate_event_trigger_route_policy(manifest.pins, hp4, source_text)
@@ -1447,6 +1635,7 @@ def _reconcile_hybrid_document_coverage_report(
     manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
     records: list[HybridDocumentCoverageRecord] = []
     source_bundle: DocumentRepresentationBundle | None = None
+    previous: tuple[ValidatedHybridParagraphReceipt, str] | None = None
     if len(bindings) < len(manifest.work_items):
         raise ValueError(f"Hybrid document coverage is missing paragraph {len(bindings)}.")
     if len(bindings) != len(manifest.work_items):
@@ -1462,11 +1651,13 @@ def _reconcile_hybrid_document_coverage_report(
             archive,
             expected_sha256=bound.receipt_sha256,
             source_bundle=source_bundle,
+            verified_predecessor=previous,
         )
         if loaded is None:
             raise ValueError(f"Hybrid document coverage is missing paragraph {work.ordinal}.")
         validated, receipt_sha256 = loaded
         source_bundle = validated.bundle
+        previous = loaded
         receipt = validated.receipt
         if replayed_stages is not None:
             replayed_stages.append((receipt, validated.stage_outputs))

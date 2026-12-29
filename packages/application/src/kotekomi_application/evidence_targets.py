@@ -95,6 +95,39 @@ class ReanchoringOutcome:
     relation: EvidenceReanchoringRelation
 
 
+def source_span_evidence_target(
+    *,
+    target_id: str,
+    bundle: DocumentRepresentationBundle,
+    node: DocumentNode,
+    source_id: str,
+    start: int,
+    end: int,
+    created_at: datetime,
+) -> EvidenceTarget:
+    """Construct an exact source selector contained by one authoritative node."""
+    view = next(item for item in bundle.text_views if item.id == node.text_view_id)
+    if not node.start_char <= start < end <= node.end_char:
+        raise ValueError("Source evidence must be contained by its exact DocumentNode.")
+    return EvidenceTarget(
+        id=target_id,
+        source_id=source_id,
+        document_id=bundle.representation.document_id,
+        representation_id=bundle.representation.id,
+        text_view_id=view.id,
+        text_view_digest=view.content_digest,
+        start_char=start,
+        end_char=end,
+        exact_text=view.text[start:end],
+        normalization_policy=view.normalization_policy,
+        prefix_text=view.text[max(0, start - 32) : start],
+        suffix_text=view.text[end : min(len(view.text), end + 32)],
+        node_ids=(node.id,),
+        pdf_region_ids=node.source_region_ids,
+        created_at=created_at,
+    )
+
+
 def validate_evidence_target(
     validation_input: EvidenceValidationInput,
     ledger_repository: EvidenceTargetLedger,

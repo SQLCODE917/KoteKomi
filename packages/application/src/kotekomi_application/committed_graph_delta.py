@@ -29,14 +29,15 @@ from kotekomi_application.document_entity_reconciliation import (
     bind_direct_event_subject,
 )
 from kotekomi_application.hybrid_document_orchestration import (
-    HybridParagraphContextPacket,
     HybridParagraphStageRecord,
     HybridParagraphStatus,
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    bind_paragraph_context,
     load_hybrid_pipeline_policy_manifest,
     named_source_policy,
+    verify_authored_quote_prefix,
 )
 from kotekomi_application.hybrid_document_references import (
     NAMED_SOURCE_CONTEXT_POLICY_ID,
@@ -303,6 +304,11 @@ class CommittedGraphFold:
             return prior
         if checkpoint.ordinal != len(self._deltas):
             raise ValueError("Graph delta requires the next contiguous paragraph.")
+        quote = receipt.context_packet.authored_quote if receipt.context_packet else None
+        last = self._deltas[-1].identity if self._deltas else None
+        verify_authored_quote_prefix(
+            quote, (last.paragraph_node_id, last.receipt_id, last.receipt_sha256) if last else None
+        )
         hp2 = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
         named = hp2.named_source_context if isinstance(hp2, HybridReferencePreview) else None
         if self._named_context is not None:
@@ -317,13 +323,10 @@ class CommittedGraphFold:
                 checkpoint.ordinal,
                 source_id,
             )
-            expected_binding = (
-                HybridParagraphContextPacket(
-                    work_input_fingerprint=receipt.input_fingerprint,
-                    semantic_packet_sha256=expected.semantic_packet_sha256,
-                )
-                if expected is not None
-                else None
+            expected_binding = bind_paragraph_context(
+                receipt.input_fingerprint,
+                expected.semantic_packet_sha256 if expected is not None else None,
+                quote,
             )
             if named != expected or receipt.context_packet != expected_binding:
                 raise ValueError(

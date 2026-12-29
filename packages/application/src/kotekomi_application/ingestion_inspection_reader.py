@@ -421,6 +421,7 @@ def _validate_linked_checkpoint(
     *,
     manifest: HybridPipelinePolicyManifest | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, HybridPipelinePolicyManifest]:
     if checkpoint.ingestion_run_id != ingestion_run_id:
         raise ValueError(
@@ -440,7 +441,13 @@ def _validate_linked_checkpoint(
     if work.paragraph_node_id != checkpoint.paragraph_node_id:
         raise ValueError("Paragraph checkpoint does not match its manifest work.")
     validated = validate_hybrid_paragraph_receipt(
-        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+        receipt,
+        manifest,
+        work,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        verified_predecessor=verified_predecessor,
     )
     return validated, manifest
 
@@ -471,8 +478,15 @@ def load_committed_paragraph_receipt_bindings(
     for ordinal, checkpoint in enumerate(ledger.list_ingestion_paragraph_checkpoints(run.id)):
         if checkpoint.ordinal != ordinal:
             raise ValueError("Committed paragraph checkpoints must form one ordered prefix.")
+        previous = receipts[-1] if receipts else None
         validated, manifest = _validate_linked_checkpoint(
-            checkpoint, run.id, ledger, archive, manifest=manifest, source_bundle=bundle
+            checkpoint,
+            run.id,
+            ledger,
+            archive,
+            manifest=manifest,
+            source_bundle=bundle,
+            verified_predecessor=(previous[1], previous[0].receipt_sha256) if previous else None,
         )
         bundle = validated.bundle
         if (

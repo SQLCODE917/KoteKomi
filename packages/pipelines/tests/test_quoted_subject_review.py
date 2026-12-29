@@ -168,8 +168,9 @@ class QuotationPdfParser(FixturePdfParser):
         )
 
 
+@pytest.mark.parametrize("case", ("held", "native", "competing"))
 def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     from kotekomi_application import ModelTaskRequest, ModelTaskResponse
     from kotekomi_application.context_planning import (
@@ -179,13 +180,13 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         ContextModelProfile,
         ContextPlanningOutcome,
         _analysis_unit,
-        _authored_quote_predecessor,
         _evidence_candidates_for_context,
         _manifest,
         _persist_analysis_unit,
         _persist_outcome,
         _quote_only_predecessors,
         _render_context,
+        authored_quote_predecessor,
         build_context_manifest,
         load_analysis_unit,
         load_context_manifest,
@@ -205,7 +206,14 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         write_fixture_ingestion_config,
     )
 
-    paragraphs = ("Mira wrote the note:", "The permit remains open.", "The library closes today.")
+    preceding = (
+        "Mira and Leo wrote:"
+        if case == "competing"
+        else "Mira wrote:"
+        if case == "native"
+        else "Mira wrote the note:"
+    )
+    paragraphs = (preceding, "The permit remains open.", "The library closes today.")
     text = "\n\n".join(paragraphs)
 
     class AuthoredQuoteParser(QuotationPdfParser):
@@ -242,6 +250,96 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         return AuthoredQuoteParser(text, paragraphs)
 
     monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    config = write_fixture_ingestion_config(tmp_path)
+    if case != "held":
+        from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+
+        from packages.pipelines.tests.support.operator_journey_fixtures import (
+            dependency_analysis,
+            install_ingestion_analysis_fixtures,
+            install_predicate_argument_fixture,
+        )
+
+        rows = (
+            [
+                ("Mira", "PROPN", "nsubj", 4),
+                ("and", "CCONJ", "cc", 3),
+                ("Leo", "PROPN", "conj", 1),
+                ("wrote", "VERB", "root", 0),
+                (":", "PUNCT", "punct", 4),
+            ]
+            if case == "competing"
+            else [
+                ("Mira", "PROPN", "nsubj", 2),
+                ("wrote", "VERB", "root", 0),
+                (":", "PUNCT", "punct", 2),
+            ]
+        )
+        names = ("Mira", "Leo") if case == "competing" else ("Mira",)
+
+        class ReportingAnalyzer(ChosenAnalyzer):
+            def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+                if request.source_text == preceding:
+                    return dependency_analysis(request.source_text, rows, "write")
+                if request.source_text == paragraphs[1]:
+                    return dependency_analysis(
+                        request.source_text,
+                        [
+                            ("The", "DET", "det", 2),
+                            ("permit", "NOUN", "nsubj", 3),
+                            ("remains", "VERB", "root", 0),
+                            ("open", "ADJ", "xcomp", 3),
+                            (".", "PUNCT", "punct", 3),
+                        ],
+                        "remain",
+                    )
+                if request.source_text == paragraphs[2]:
+                    return dependency_analysis(
+                        request.source_text,
+                        [
+                            ("The", "DET", "det", 2),
+                            ("library", "NOUN", "nsubj", 3),
+                            ("closes", "VERB", "root", 0),
+                            ("today", "ADV", "advmod", 3),
+                            (".", "PUNCT", "punct", 3),
+                        ],
+                        "close",
+                    )
+                return super().analyze(request)
+
+        install_ingestion_analysis_fixtures(
+            monkeypatch, analyzer=ReportingAnalyzer(), event_verb="wrote"
+        )
+        empty_proposer = _FixtureMentionProposer.propose
+
+        def propose(
+            runtime: _FixtureMentionProposer, req: MentionProposalInput
+        ) -> MentionProposalBatch:
+            pinned = empty_proposer(runtime, req)
+            if req.source_segments and req.source_segments[0].exact_text == preceding:
+                return replace(pinned, proposals=named_mentions(names, req).proposals)
+            return pinned
+
+        monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
+
+        def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+            if "wrote" not in window:
+                return ()
+            index = window.index("wrote")
+            return (
+                (
+                    *(
+                        PredicateRoleInterval(
+                            label="ARG0", start=window.index(name), end=window.index(name) + 1
+                        )
+                        for name in names
+                    ),
+                    PredicateRoleInterval(label="PRED", start=index, end=index + 1),
+                ),
+            )
+
+        config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+
     original = FixtureModelTaskRuntime.run_model_task
     inputs: list[ModelTaskRequest] = []
 
@@ -255,10 +353,30 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                         "select ordinal from ingestion_paragraph_checkpoints order by ordinal"
                     ).fetchall() == [(0,)]
             inputs.append(task)
-        return original(runtime, task)
+        response = original(runtime, task)
+        if (
+            case != "held"
+            and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and any(
+                name in task.rendered_input
+                for name in (b"candidate_text: Mira", b"candidate_text: Leo")
+            )
+        ):
+            support = next(
+                line.removeprefix("candidate_source: ")
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("candidate_source: ")
+            )
+            return replace(
+                response,
+                raw_output=(
+                    "referentiality: specific_entity\ncontextual_kind: person\n"
+                    f"discourse_role: participant\nsupport: {support}\n"
+                ).encode(),
+            )
+        return response
 
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", observe)
-    config = write_fixture_ingestion_config(tmp_path)
     err = StringIO()
     result = run_ingestion_workflow(
         config_path=config,
@@ -299,6 +417,121 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             for node in (prior, future)
             for c in manifests[node.id].selected_candidates
         )
+        # A current authored quote carries the exact committed predecessor
+        # receipt and independent quote evidence, even when no native carrier
+        # or speaker was admitted by the empty fixture.
+        from kotekomi_application.hybrid_document_orchestration import (
+            HybridDocumentPlan,
+            HybridStageId,
+            bind_paragraph_context,
+            build_hybrid_paragraph_receipt,
+            canonical_hybrid_paragraph_receipt_bytes,
+            load_hybrid_pipeline_policy_manifest,
+            validate_hybrid_paragraph_receipt,
+        )
+        from kotekomi_application.ingestion_inspection_reader import (
+            load_committed_paragraph_receipts,
+        )
+
+        (run,) = ledger.list_ingestion_runs()
+        archive = LocalArchiveStore(tmp_path / "state/archive")
+        receipt_reads: list[str] = []
+        original_read = LocalArchiveStore.read_hybrid_paragraph_receipt
+
+        def count_receipt_read(store: LocalArchiveStore, receipt_id: str) -> bytes:
+            receipt_reads.append(receipt_id)
+            return original_read(store, receipt_id)
+
+        with monkeypatch.context() as spy:
+            spy.setattr(LocalArchiveStore, "read_hybrid_paragraph_receipt", count_receipt_read)
+            first, second, third = load_committed_paragraph_receipts(run.id, ledger, archive)
+        assert receipt_reads == [first.receipt.id, second.receipt.id, third.receipt.id]
+        hp6 = second.stage_outputs[HybridStageId.HP6_EVENT_SEMANTICS]
+        from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+
+        assert isinstance(hp6, HybridEventSemanticsPreview)
+        packet = hp6.authored_quote_context
+        assert packet is not None
+        assert packet.prior_receipt_id == first.receipt.id
+        assert packet.quote_node_id == quote.id
+        if case == "native":
+            carrier = packet.candidate
+            assert carrier is not None, hp6.model_dump_json()
+            assert packet.hold_reason is None
+            assert (carrier.subject.text, carrier.predicate.text) == ("Mira", "wrote")
+            assert carrier.predicate_lemma == "write"
+            support_target = ledger.get_evidence_target(carrier.carrier_evidence_target_id)
+            assert support_target is not None
+            assert (support_target.node_ids, support_target.exact_text) == ((prior.id,), preceding)
+            assert support_target.id != packet.quote_evidence_target_id
+            assert carrier.subject_proposal_id in first.receipt.proposed_change_ids
+            assert carrier.event_proposal_id in first.receipt.proposed_change_ids
+        else:
+            assert (
+                packet.candidate is None
+                and packet.hold_reason == "no_unique_admitted_reporting_carrier"
+            )
+        assert third.receipt.context_packet is None
+        target = ledger.get_evidence_target(packet.quote_evidence_target_id)
+        assert target is not None
+        assert (target.node_ids, target.exact_text) == ((quote.id,), paragraphs[1])
+        assert second.receipt.context_packet is not None
+        assert second.receipt.context_packet.authored_quote == packet
+        both_contexts = bind_paragraph_context(second.receipt.input_fingerprint, "b" * 64, packet)
+        assert both_contexts is not None and both_contexts.authored_quote == packet
+        assert both_contexts.named_source_semantic_sha256 == "b" * 64
+        assert (
+            both_contexts.semantic_packet_sha256
+            != second.receipt.context_packet.semantic_packet_sha256
+        )
+        assert (
+            packet.prior_receipt_sha256
+            == hashlib.sha256(canonical_hybrid_paragraph_receipt_bytes(first.receipt)).hexdigest()
+        )
+        manifest_policy = load_hybrid_pipeline_policy_manifest(
+            second.receipt.policy_manifest_id, archive
+        )
+        work = manifest_policy.work_items[1]
+        plan = HybridDocumentPlan(manifest_policy, second.receipt.policy_manifest_sha256, "")
+        future_digest = hashlib.sha256(
+            canonical_hybrid_paragraph_receipt_bytes(third.receipt)
+        ).hexdigest()
+        tampered_packets = [
+            None,
+            packet.model_copy(
+                update={
+                    "prior_receipt_id": third.receipt.id,
+                    "prior_receipt_sha256": future_digest,
+                    "prior_node_id": future.id,
+                }
+            ),
+            packet.model_copy(update={"quote_evidence_sha256": "f" * 64}),
+            packet.model_copy(update={"prior_receipt_sha256": "f" * 64}),
+        ]
+        if packet.candidate is not None:
+            tampered_packets.append(
+                packet.model_copy(
+                    update={
+                        "candidate": packet.candidate.model_copy(
+                            update={"subject_record_id": "act_" + "a" * 24}
+                        )
+                    }
+                )
+            )
+        for forged_packet in tampered_packets:
+            forged = build_hybrid_paragraph_receipt(
+                plan=plan,
+                work=work,
+                context_manifest_id=second.receipt.context_manifest_id,
+                stages=second.receipt.stages,
+                proposed_change_ids=second.receipt.proposed_change_ids,
+                context_packet=bind_paragraph_context(work.input_fingerprint, None, forged_packet),
+            )
+            with pytest.raises(
+                ValueError,
+                match="Authored quote|Paragraph Receipt does not match|Stored Hybrid coverage",
+            ):
+                validate_hybrid_paragraph_receipt(forged, manifest_policy, work, ledger, archive)
         assert not ledger.list_assertions()
 
         # Use the existing context budget and cold verifier: an exact tiny profile
@@ -442,7 +675,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         reading_edge = next(
             e for e in bundle.edges if e.edge_type == "reading_order" and e.to_node_id == quote.id
         )
-        assert _authored_quote_predecessor(prior, bundle) is None
+        assert authored_quote_predecessor(prior, bundle) is None
         assert not _quote_only_predecessors(bundle, (prior.id, quote.id))
         from kotekomi_application.context_planning import (
             FOCUS_NODE_EVIDENCE_SELECTION_V1,
@@ -476,7 +709,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             for c in grouped_manifest.selected_candidates
         )
         assert (
-            _authored_quote_predecessor(
+            authored_quote_predecessor(
                 quote,
                 bundle.model_copy(
                     update={"edges": tuple(e for e in bundle.edges if e != quote_edge)}
@@ -486,7 +719,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         )
         future_edge = reading_edge.model_copy(update={"from_node_id": future.id})
         assert (
-            _authored_quote_predecessor(
+            authored_quote_predecessor(
                 quote,
                 bundle.model_copy(
                     update={
@@ -499,7 +732,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             is None
         )
         assert (
-            _authored_quote_predecessor(
+            authored_quote_predecessor(
                 quote, bundle.model_copy(update={"edges": (*bundle.edges, future_edge)})
             )
             is None
@@ -508,7 +741,7 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             update={"provenance_kind": DocumentEdgeProvenanceKind.PROPOSED}
         )
         with pytest.raises(ValueError, match="authored BlockQuote"):
-            _authored_quote_predecessor(
+            authored_quote_predecessor(
                 quote,
                 bundle.model_copy(
                     update={
@@ -516,6 +749,54 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     }
                 ),
             )
+
+    if case == "native":
+        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+        from kotekomi_application.hybrid_document_orchestration import (
+            HybridParagraphContextPacket,
+            HybridParagraphWork,
+        )
+
+        observed_hp1 = len(inputs)
+
+        def prior_variant(work: HybridParagraphWork) -> HybridParagraphContextPacket | None:
+            return (
+                HybridParagraphContextPacket(
+                    work_input_fingerprint=work.input_fingerprint,
+                    semantic_packet_sha256="a" * 64,
+                )
+                if work.ordinal == 0
+                else None
+            )
+
+        for callback in (None, prior_variant):
+            retry_err = StringIO()
+            retry = ingestion_workflow.run_user_ingestion(
+                config_path=config,
+                source_file_path=PDF_FIXTURE,
+                source_url="https://example.test/authored-quote-context",
+                stdout=StringIO(),
+                stderr=retry_err,
+                paragraph_context_packet=callback,
+            )
+            assert retry.code == 0, retry_err.getvalue()
+            with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+                assert retry.run is not None
+                a, b, c = load_committed_paragraph_receipts(retry.run.id, ledger, archive)
+                assert c.receipt == third.receipt
+                assert a.receipt.stages[0].output_id == first.receipt.stages[0].output_id
+                assert b.receipt.stages[0].output_id == second.receipt.stages[0].output_id
+                assert b.receipt.context_packet is not None
+                assert b.receipt.context_packet.authored_quote is not None
+                assert b.receipt.context_packet.authored_quote.prior_receipt_id == a.receipt.id
+                if callback is None:
+                    assert (a.receipt, b.receipt) == (first.receipt, second.receipt)
+                else:
+                    assert a.receipt.id != first.receipt.id and b.receipt.id != second.receipt.id
+                    assert b.receipt.input_fingerprint == second.receipt.input_fingerprint
+                prefix = read_committed_graph_prefix(retry.run.id, ledger, archive)
+                assert len(prefix.deltas) == 3 and not ledger.list_assertions()
+        assert len(inputs) == observed_hp1
 
 
 def _fresh_review_cli(

@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self, cast
 
 from kotekomi_domain import (
     HYBRID_EVENT_SEMANTICS_V4,
     AssignmentOrigin,
+    DocumentNode,
+    DocumentRepresentationBundle,
     EventMention,
+    EvidenceTarget,
     SemanticArgumentTargetKind,
     TemporalRelation,
     UpperRole,
@@ -20,6 +24,7 @@ from kotekomi_domain import (
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.evidence_targets import source_span_evidence_target
 from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
@@ -625,6 +630,84 @@ class DirectEventAssessment(BaseModel):
         return self
 
 
+AUTHORED_QUOTE_CARRIER_POLICY_ID = "authored_quote_carrier_context_v1"
+
+
+class AuthoredQuoteCarrierCandidate(BaseModel):
+    """One earlier admitted reporting occurrence; not a qualified attribution."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    source_grounded_event_id: str
+    event_mention_id: str
+    event_proposal_id: str
+    subject_candidate_id: str
+    subject_record_id: str
+    subject_proposal_id: str
+    predicate_argument_trace_id: str
+    linguistic_trace_id: str
+    predicate_lemma: str
+    subject: SourceRange
+    predicate: SourceRange
+    carrier_evidence_target_id: str
+    carrier_evidence_sha256: Annotated[str, Field(pattern=_SHA256)]
+    carrier_validation_attempt_id: str
+
+
+class AuthoredQuoteContextPacket(BaseModel):
+    """Exact prior receipt plus separate source quote. Candidate, never a claim."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    schema_version: Literal["authored_quote_carrier_context_v1"] = AUTHORED_QUOTE_CARRIER_POLICY_ID
+    representation_id: str
+    prior_receipt_id: str
+    prior_receipt_sha256: Annotated[str, Field(pattern=_SHA256)]
+    prior_node_id: str
+    quote_node_id: str
+    quote_edge_id: str
+    reading_order_edge_id: str
+    quote_evidence_target_id: str
+    quote_evidence_sha256: Annotated[str, Field(pattern=_SHA256)]
+    candidate: AuthoredQuoteCarrierCandidate | None = None
+    hold_reason: Literal["no_unique_admitted_reporting_carrier"] | None = None
+
+    @model_validator(mode="after")
+    def validate_disposition(self) -> Self:
+        if (self.candidate is None) != (self.hold_reason is not None):
+            raise ValueError("Authored quote context requires one candidate or explicit hold.")
+        if self.prior_node_id == self.quote_node_id:
+            raise ValueError("Authored quote context requires two distinct source nodes.")
+        return self
+
+    @property
+    def semantic_sha256(self) -> str:
+        return hashlib.sha256(_canonical_json(self.model_dump(mode="json")).encode()).hexdigest()
+
+
+def authored_quote_evidence_target(
+    bundle: DocumentRepresentationBundle, node: DocumentNode, source_id: str
+) -> EvidenceTarget:
+    """Bind the entire authored quote node, never the preceding speaker node."""
+    view = next(item for item in bundle.text_views if item.id == node.text_view_id)
+    return source_span_evidence_target(
+        target_id=_id(
+            "etg",
+            AUTHORED_QUOTE_CARRIER_POLICY_ID,
+            bundle.representation.id,
+            view.id,
+            node.id,
+            str(node.start_char),
+            str(node.end_char),
+            view.text[node.start_char : node.end_char],
+        ),
+        bundle=bundle,
+        node=node,
+        source_id=source_id,
+        start=node.start_char,
+        end=node.end_char,
+        created_at=datetime.now(UTC),
+    )
+
+
 class HybridEventSemanticsPreview(BaseModel):
     """Immutable derived HP-6 evidence for one terminal HP-4 trigger Preview."""
 
@@ -652,6 +735,9 @@ class HybridEventSemanticsPreview(BaseModel):
     support_schema_sha256: Annotated[str, Field(pattern=_SHA256)]
     source_grounded_events: tuple[SourceGroundedEventDraft, ...] = ()
     governed_enrichment_requested: bool = True
+    authored_quote_context: AuthoredQuoteContextPacket | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     direct_assessments: tuple[DirectEventAssessment, ...] = Field(
         default=(), exclude_if=lambda values: not values
     )
@@ -710,6 +796,21 @@ class HybridEventSemanticsPreview(BaseModel):
             _ordered_distinct(label, values)
         if len(self.extraction_task_ids) != len(self.model_run_ids):
             raise ValueError("HP-6 task and ModelRun coverage must match.")
+        quote = self.authored_quote_context
+        if quote is not None and (
+            quote.representation_id != self.representation_id
+            or quote.quote_node_id != self.paragraph_node_id
+            or quote.quote_evidence_target_id not in self.evidence_target_ids
+            or (
+                quote.candidate is not None
+                and (
+                    quote.candidate.carrier_evidence_target_id not in self.evidence_target_ids
+                    or quote.candidate.carrier_validation_attempt_id
+                    not in self.evidence_validation_attempt_ids
+                )
+            )
+        ):
+            raise ValueError("HP-6 authored quote context has foreign or missing source evidence.")
         source_subject_ids = {item.event_subject_id for item in self.source_grounded_events}
         if len(source_subject_ids) != len(self.source_grounded_events):
             raise ValueError("HP-6 Preview repeats one source-grounded Event subject.")
@@ -776,6 +877,7 @@ class HybridEventSemanticsPreview(BaseModel):
         if self.terminal_status is HybridEventSemanticsStatus.BLOCKED:
             if (
                 self.semantic_events
+                or self.authored_quote_context is not None
                 or self.direct_assessments
                 or self.source_grounded_events
                 or self.event_type_assignments
@@ -1559,6 +1661,11 @@ def build_hybrid_event_semantics_preview(**values: object) -> HybridEventSemanti
         ]
     else:
         payload.pop("direct_assessments", None)
+    if quote := payload.get("authored_quote_context"):
+        assert isinstance(quote, AuthoredQuoteContextPacket)
+        payload["authored_quote_context"] = quote.model_dump(mode="json")
+    else:
+        payload.pop("authored_quote_context", None)
     normalized = cast(dict[str, JsonValue], _json_copy(payload))
     normalized["id"] = _preview_id(normalized)
     return HybridEventSemanticsPreview.model_validate_json(_canonical_json(normalized))

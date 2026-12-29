@@ -73,6 +73,9 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    authored_quote_context_enabled,
+    authored_quote_context_for_work,
+    bind_paragraph_context,
     bind_static_mention_receipt,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
@@ -108,6 +111,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID,
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
+    AuthoredQuoteContextPacket,
 )
 from kotekomi_application.hybrid_event_semantics_model_output import (
     event_frame_selection_schema_bytes,
@@ -246,7 +250,7 @@ from kotekomi_domain import (
     hybrid_event_ontology_slice_sha256,
     hybrid_event_semantics_profile_sha256,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import PDF_TAGGED_BLOCKQUOTE_EDGE, JsonValue
 
 from kotekomi_pipelines.config import PipelineConfig
 from kotekomi_pipelines.model_runtime import (
@@ -666,6 +670,25 @@ def run_hybrid_document_ingestion(
                     raise ValueError(
                         "Named source context requires the exact Source representation."
                     )
+            quote_bundle = None
+            if authored_quote_context_enabled(plan.manifest):
+                quote_bundle = named_bundle or ledger.get_document_representation_bundle(
+                    plan.manifest.representation_id
+                )
+                if quote_bundle is None:
+                    raise ValueError(
+                        "Authored quote context requires the exact Source representation."
+                    )
+        quote_nodes = (
+            {
+                edge.to_node_id
+                for edge in quote_bundle.edges
+                if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE
+            }
+            if quote_bundle is not None
+            else set()
+        )
+        previous_checked: tuple[ValidatedHybridParagraphReceipt, str] | None = None
         reused_count = 0
         total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
@@ -707,9 +730,26 @@ def run_hybrid_document_ingestion(
                         hp1, hp1_digest, named_bundle, work.ordinal, input.source_id
                     )
                 if named_source_context is not None:
-                    context_packet = HybridParagraphContextPacket(
-                        work_input_fingerprint=work.input_fingerprint,
-                        semantic_packet_sha256=named_source_context.semantic_packet_sha256,
+                    context_packet = bind_paragraph_context(
+                        work.input_fingerprint, named_source_context.semantic_packet_sha256, None
+                    )
+            if work.paragraph_node_id in quote_nodes:
+                assert quote_bundle is not None
+                with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                    quote_context = authored_quote_context_for_work(
+                        plan.manifest, work, quote_bundle, previous_checked, ledger
+                    )
+                if quote_context is not None:
+                    if paragraph_context_packet is not None and context_packet is not None:
+                        raise ValueError(
+                            "Authored quote context owns its paragraph variant selection."
+                        )
+                    context_packet = bind_paragraph_context(
+                        work.input_fingerprint,
+                        named_source_context.semantic_packet_sha256
+                        if named_source_context is not None
+                        else None,
+                        quote_context,
                     )
             if (
                 static_mention_receipt is not None
@@ -724,6 +764,7 @@ def run_hybrid_document_ingestion(
                         ledger=ledger,
                         archive=archive,
                         context_packet=context_packet,
+                        verified_predecessor=previous_checked,
                     )
             reused = checked is not None
             published_digest = None
@@ -763,6 +804,7 @@ def run_hybrid_document_ingestion(
                         ledger=ledger,
                         archive=archive,
                         context_packet=context_packet,
+                        verified_predecessor=previous_checked,
                     )
                     if checked is None or checked[1] != published_digest:
                         raise ValueError(
@@ -796,6 +838,7 @@ def run_hybrid_document_ingestion(
             if checkpoint.graph_delta_sha256 is None:
                 raise ValueError("New committed paragraph requires its graph delta.")
             graph_fold.apply(delta, checkpoint.graph_delta_sha256)
+            previous_checked = checked
             if reused:
                 reused_count += 1
                 _emit_stage_progress(
@@ -1103,6 +1146,7 @@ def _run_paragraph(
         profile=profile,
         generation=generation,
         stage_completed=record_stage,
+        authored_quote_context=context_packet.authored_quote if context_packet else None,
     )
     return build_hybrid_paragraph_receipt(
         plan=plan,
@@ -1125,6 +1169,7 @@ def run_hybrid_paragraph_composition(
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
     predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = (),
+    authored_quote_context: AuthoredQuoteContextPacket | None = None,
     stage_completed: Callable[[HybridParagraphStageRecord, object], None] | None = None,
 ) -> HybridStandingFactResult:
     """Compose one complete HP7/HP10 Paragraph Plan from the retained HP4 parent.
@@ -1146,6 +1191,7 @@ def run_hybrid_paragraph_composition(
                 governed_enrichment_requested=False,
                 direct_source_assertions_requested=True,
                 predicate_argument_receipts=predicate_argument_receipts,
+                authored_quote_context=authored_quote_context,
             ),
             ledger=ledger,
             archive=archive,

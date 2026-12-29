@@ -812,7 +812,7 @@ def _context_candidates(
         if dependency_id in unit.focus_node_ids and any(
             match[0].id == dependency_id
             for focus in unit.focus_node_ids
-            if (match := _authored_quote_predecessor(nodes[focus], bundle)) is not None
+            if (match := authored_quote_predecessor(nodes[focus], bundle)) is not None
         ):
             continue
         focus_id = unit.focus_node_ids[0]
@@ -1088,7 +1088,7 @@ def _tagged_headers(
     }
 
 
-def _authored_quote_predecessor(
+def authored_quote_predecessor(
     focus: DocumentNode, bundle: DocumentRepresentationBundle
 ) -> tuple[DocumentNode, tuple[str, ...]] | None:
     """An exact preceding source block, never a quotation speaker or claim."""
@@ -1153,7 +1153,7 @@ def _quote_only_predecessors(
     matches = tuple(
         match
         for focus_id in focus_ids
-        if (match := _authored_quote_predecessor(_node_by_id(bundle, focus_id), bundle)) is not None
+        if (match := authored_quote_predecessor(_node_by_id(bundle, focus_id), bundle)) is not None
     )
     if not matches:
         return {}
@@ -1169,7 +1169,7 @@ def _dependency_nodes_for_focus(
     focus_node: DocumentNode, bundle: DocumentRepresentationBundle
 ) -> tuple[DocumentNode, ...]:
     dependencies = _ordinary_dependency_nodes_for_focus(focus_node, bundle)
-    quote = _authored_quote_predecessor(focus_node, bundle)
+    quote = authored_quote_predecessor(focus_node, bundle)
     if quote is not None and quote[0] not in dependencies:
         dependencies = (*dependencies, quote[0])
     return tuple(sorted(dependencies, key=lambda node: node.id))

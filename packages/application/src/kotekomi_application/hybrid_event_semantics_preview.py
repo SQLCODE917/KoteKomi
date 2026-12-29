@@ -39,6 +39,7 @@ from kotekomi_application.context_planning import (
     SourceCopyView,
     SourceSegment,
     SourceSegmentAnalysisUnitInput,
+    authored_quote_predecessor,
     build_context_manifest,
     create_analysis_unit_from_source_segment,
     derive_source_copy_view,
@@ -55,6 +56,7 @@ from kotekomi_application.event_entity_connections import (
 )
 from kotekomi_application.evidence_targets import (
     EvidenceTargetReplayLedger,
+    source_span_evidence_target,
     validate_evidence_target_record,
     verify_evidence_target,
 )
@@ -84,6 +86,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
+    AuthoredQuoteContextPacket,
     DirectEventAssessment,
     EventArgumentAssignmentDraft,
     EventArgumentTargetDraft,
@@ -102,6 +105,7 @@ from kotekomi_application.hybrid_event_semantics import (
     SemanticSupportJudgment,
     SourceGroundedEventDraft,
     SupportOutcome,
+    authored_quote_evidence_target,
     build_event_argument_assignment_draft,
     build_event_argument_target_draft,
     build_event_semantic_draft,
@@ -266,6 +270,7 @@ class HybridEventSemanticsCommand:
     governed_enrichment_requested: bool = True
     direct_source_assertions_requested: bool = False
     predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = ()
+    authored_quote_context: AuthoredQuoteContextPacket | None = None
 
 
 @dataclass(frozen=True)
@@ -384,6 +389,8 @@ def run_hybrid_event_semantics_preview(
     parent_sha256 = hashlib.sha256(
         canonical_hybrid_event_trigger_preview_bytes(context.parent)
     ).hexdigest()
+    if command.authored_quote_context is not None and command.governed_enrichment_requested:
+        raise ValueError("Authored quote context requires the ordinary direct source route.")
     common = _preview_common(
         context,
         parent_sha256,
@@ -467,6 +474,23 @@ def run_hybrid_event_semantics_preview(
     source_event_by_subject = {item.event_subject_id: item for item in source_grounded_events}
 
     if not command.governed_enrichment_requested:
+        quote_packet = command.authored_quote_context
+        if quote_packet is not None:
+            quote_targets, quote_attempts = _authored_quote_evidence(
+                quote_packet,
+                context.bundle,
+                context.parent.paragraph_node_id,
+                context.source_id,
+                ledger,
+            )
+            _persist_evidence_records(quote_targets, quote_attempts, ledger)
+            evidence_targets.update({target.id: target for target in quote_targets})
+            evidence_attempts.update({attempt.id: attempt for attempt in quote_attempts})
+            diagnostics.append(
+                "authored_quote_carrier_held"
+                if quote_packet.candidate is None
+                else "authored_quote_attribution_not_qualified"
+            )
         direct_assessments: list[DirectEventAssessment] = []
         if command.direct_source_assertions_requested:
             for source_event in source_grounded_events:
@@ -760,6 +784,7 @@ def run_hybrid_event_semantics_preview(
             **common,
             source_grounded_events=source_grounded_events,
             governed_enrichment_requested=False,
+            authored_quote_context=quote_packet,
             direct_assessments=tuple(
                 sorted(direct_assessments, key=lambda record: record.source_grounded_event_id)
             ),
@@ -1508,6 +1533,20 @@ def load_hybrid_event_semantics_with_trigger(
         if not replay.valid:
             raise ValueError(f"HP-6 EvidenceTarget replay failed: {replay.error_message}")
         evidence_by_id[target.id] = target
+    if (quote := preview.authored_quote_context) is not None:
+        bundle = ledger.get_document_representation_bundle(preview.representation_id)
+        if bundle is None:
+            raise ValueError("HP-6 authored quote context lacks its exact Source bundle.")
+        document = ledger.get_document(bundle.representation.document_id)
+        if document is None:
+            raise ValueError("HP-6 authored quote context lacks its exact Source Document.")
+        quote_targets, quote_attempts = _authored_quote_evidence(
+            quote, bundle, preview.paragraph_node_id, document.source_id, ledger
+        )
+        if any(evidence_by_id.get(target.id) != target for target in quote_targets) or any(
+            attempts.get(attempt.evidence_target_id) != attempt for attempt in quote_attempts
+        ):
+            raise ValueError("HP-6 authored quote context lacks exact retained EvidenceTargets.")
     receipt_traces = tuple(t for t in preview.traces if t.stage_id == PREDICATE_ARGUMENT_STAGE)
     has_observations = any(
         t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in parent.traces
@@ -1976,8 +2015,8 @@ def _build_segment_evidence(
     text_view = next(item for item in bundle.text_views if item.id == node.text_view_id)
     start = node.start_char + segment.start_char
     end = node.start_char + segment.end_char
-    target = EvidenceTarget(
-        id=_id(
+    target = source_span_evidence_target(
+        target_id=_id(
             "etg",
             bundle.representation.id,
             text_view.id,
@@ -1986,27 +2025,75 @@ def _build_segment_evidence(
             str(end),
             segment.exact_text,
         ),
+        bundle=bundle,
+        node=node,
         source_id=source_id,
-        document_id=bundle.representation.document_id,
-        representation_id=bundle.representation.id,
-        text_view_id=text_view.id,
-        text_view_digest=text_view.content_digest,
-        start_char=start,
-        end_char=end,
-        exact_text=segment.exact_text,
-        normalization_policy=text_view.normalization_policy,
-        prefix_text=text_view.text[max(0, start - 32) : start],
-        suffix_text=text_view.text[end : min(len(text_view.text), end + 32)],
-        node_ids=(node.id,),
-        pdf_region_ids=node.source_region_ids,
+        start=start,
+        end=end,
         created_at=datetime.now(UTC),
     )
+    if target.exact_text != segment.exact_text:
+        raise ValueError("HP-6 SourceSegment does not match its exact source span.")
     return _validate_evidence_records(
         target,
         ledger,
         target_conflict="HP-6 conflicts with an existing SourceSegment EvidenceTarget.",
         attempt_conflict="HP-6 conflicts with an existing evidence validation attempt.",
     )
+
+
+def _authored_quote_evidence(
+    packet: AuthoredQuoteContextPacket,
+    bundle: DocumentRepresentationBundle,
+    node_id: str,
+    source_id: str,
+    ledger: EvidenceTargetReplayLedger,
+) -> tuple[tuple[EvidenceTarget, ...], tuple[EvidenceValidationAttempt, ...]]:
+    node = next((item for item in bundle.nodes if item.id == node_id), None)
+    if node is None or packet.representation_id != bundle.representation.id:
+        raise ValueError("HP-6 authored quote evidence belongs to another Source.")
+    structural = authored_quote_predecessor(node, bundle)
+    if structural is None or structural[1] != (
+        packet.quote_node_id,
+        packet.quote_edge_id,
+        packet.reading_order_edge_id,
+        packet.prior_node_id,
+    ):
+        raise ValueError("HP-6 authored quote context differs from exact structural Source.")
+    quote = authored_quote_evidence_target(bundle, node, source_id)
+    if (quote.id, canonical_evidence_target_digest(quote)) != (
+        packet.quote_evidence_target_id,
+        packet.quote_evidence_sha256,
+    ):
+        raise ValueError("HP-6 authored quote EvidenceTarget differs from exact Source.")
+    quote, attempt = _validate_evidence_records(
+        quote,
+        ledger,
+        target_conflict="HP-6 authored quote target conflicts with retained Source.",
+        attempt_conflict="HP-6 authored quote attempt conflicts with retained Source.",
+    )
+    candidate = packet.candidate
+    if candidate is None:
+        return (quote,), (attempt,)
+    carrier = ledger.get_evidence_target(candidate.carrier_evidence_target_id)
+    support = ledger.get_evidence_validation_attempt(candidate.carrier_validation_attempt_id)
+    if (
+        carrier is None
+        or support is None
+        or carrier.node_ids != (packet.prior_node_id,)
+        or (carrier.source_id, carrier.document_id, carrier.representation_id, carrier.text_view_id)
+        != (quote.source_id, quote.document_id, quote.representation_id, quote.text_view_id)
+        or carrier.end_char > quote.start_char
+        or canonical_evidence_target_digest(carrier) != candidate.carrier_evidence_sha256
+        or support.id != hybrid_event_evidence_attempt_id(carrier.id)
+        or not verify_evidence_target(carrier, support, ledger).valid
+        or any(
+            carrier.exact_text[span.start : span.end] != span.text
+            for span in (candidate.subject, candidate.predicate)
+        )
+    ):
+        raise ValueError("HP-6 authored quote carrier differs from retained exact evidence.")
+    return (carrier, quote), (support, attempt)
 
 
 def _construct_event(
