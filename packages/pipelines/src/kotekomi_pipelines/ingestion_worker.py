@@ -8,6 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from multiprocessing.connection import Connection
 from pathlib import Path
 
+from kotekomi_adapters.docling_pdf_parser import close_docling_workers
 from kotekomi_adapters.ingestion_process import ProcessOutput, send_event
 from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
@@ -90,6 +91,13 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
         code = 1
         composition_failure = None
     finally:
+        # This process owns the cached PDF workers. Release them before the
+        # terminal protocol starts the supervisor's short post-result exit wait.
+        try:
+            close_docling_workers()
+        except Exception as error:
+            err.write(f"Ingestion worker resource cleanup failed ({type(error).__name__}).\n")
+            code = 1
         out.flush()
         err.flush()
     send_event(

@@ -261,6 +261,50 @@ def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Co
     Event().wait()
 
 
+def worker_with_slow_docling_cleanup(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_adapters.docling_pdf_parser import _DOCLING_WORKER_CLIENTS
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    # Exercise the actual registered process client, without loading Docling or a model.
+    # Its graceful subprocess exit exceeds the supervisor's post-terminal allowance.
+    marker = Path(request.ledger_path).parent / "docling-cleanup-finished"
+    child_code = (
+        "import signal,sys,time; from pathlib import Path\n"
+        "def finish(_signum, _frame):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    time.sleep(3)\n"
+        "    Path(sys.argv[1]).write_text('closed')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM,finish)\n"
+        "print('ready',flush=True)\n"
+        "while True: time.sleep(.1)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(marker)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+    client = _DOCLING_WORKER_CLIENTS["embedded"]
+    assert client._process is None  # pyright: ignore[reportPrivateUsage]
+    client._process = child  # pyright: ignore[reportPrivateUsage]
+    run_ingestion_worker(request, connection)
+
+
+def worker_with_failed_docling_cleanup(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_pipelines import ingestion_worker
+
+    def fail_cleanup() -> None:
+        raise OSError("controlled close failure")
+
+    ingestion_worker.close_docling_workers = fail_cleanup
+    ingestion_worker.run_ingestion_worker(request, connection)
+
+
 def _write_process_inputs(root: Path) -> Path:
     config = root / "kotekomi.toml"
     config.write_text(
@@ -579,6 +623,60 @@ def test_fatal_worker_signal_preserves_committed_prefix_and_exact_exit(
         prefix = read_committed_graph_prefix(run.id, ledger, archive)
         assert checkpoint.ordinal == 0
         assert prefix.delta_sha256s == (checkpoint.graph_delta_sha256,)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+def test_ordinary_worker_closes_owned_docling_before_terminal(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = fresh_process_root
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", worker_with_slow_docling_cleanup
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 0
+    ), err.getvalue()
+    assert (root / "docling-cleanup-finished").read_text() == "closed"
+    assert err.getvalue() == ""
+    with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.CAPTURED
+        assert run.safe_failure_message is None
+
+
+def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    root = fresh_process_root
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", worker_with_failed_docling_cleanup
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 1
+    )
+    assert "Ingestion worker resource cleanup failed (OSError)." in capfd.readouterr().err
+    assert "signal" not in err.getvalue()
+    # This is a controlled cleanup failure, not a fabricated child signal.
+    with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.CAPTURED
+        assert run.safe_failure_message is None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unicodedata
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
@@ -783,8 +784,16 @@ _DOCLING_WORKER_CLIENTS = {
     "ocr": _DoclingWorkerClient(),
     "table": _DoclingWorkerClient(),
 }
-for _worker_client in _DOCLING_WORKER_CLIENTS.values():
-    atexit.register(_worker_client.close)
+
+
+def close_docling_workers() -> None:
+    """Close the cached native PDF subprocesses owned by this process."""
+    with ExitStack() as cleanup:
+        for client in _DOCLING_WORKER_CLIENTS.values():
+            cleanup.callback(client.close)
+
+
+atexit.register(close_docling_workers)
 
 
 def _one_shot_worker_request(request_bytes: bytes, timeout_seconds: float) -> bytes:

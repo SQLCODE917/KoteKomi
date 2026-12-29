@@ -109,6 +109,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     ), "Follow the installed ingest command and its flag to the shared supervisor."
     calls("run_supervised_ingestion", "IngestionProcess")
     calls("run_ingestion_worker", "run_ingestion_workflow")
+    calls("run_ingestion_worker", "close_docling_workers")
     calls("run_supervised_ingestion", "finalize_stopped_ingestion")
     calls("finalize_stopped_ingestion", "finalize_ingestion_execution")
     calls("finalize_ingestion_execution", "complete_ingestion_run_as_error")
@@ -188,6 +189,13 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     docling = ast.parse(
         (packages / "adapters/src/kotekomi_adapters/docling_pdf_parser.py").read_text()
     )
+    assert (
+        sum(
+            isinstance(node, ast.FunctionDef) and node.name == "close_docling_workers"
+            for node in docling.body
+        )
+        == 1
+    ), "Follow the worker cleanup command to its one cached PDF subprocess owner."
     for node in docling.body:
         if isinstance(node, ast.FunctionDef) and node.name in {
             "_finalize_layout_items",
