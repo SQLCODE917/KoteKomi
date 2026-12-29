@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -51,9 +51,6 @@ from kotekomi_application.decontextualization_composition import (
     derive_object_title_option,
     derive_unrepresented_governed_actions,
     signing_title_trigger,
-)
-from kotekomi_application.document_entity_reconciliation import (
-    validate_reconciled_direct_event_assertion,
 )
 from kotekomi_application.event_construction_review import (
     RECORD_EVENT_CONSTRUCTION_REVIEW,
@@ -98,7 +95,7 @@ from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_even
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
-from kotekomi_application.hybrid_standing_facts import validate_standing_fact_publication
+from kotekomi_application.hybrid_standing_facts import validate_assertion_publications
 from kotekomi_application.identity_occurrence_acceptance import source_local_actor_id
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
@@ -1481,10 +1478,46 @@ def _assertion_proposal_id(assertion_id: str, review: EventConstructionReview) -
     return "pcg_" + hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
+def validate_event_proposals_acceptance(
+    ledger_path: Path, archive_path: Path, proposal_ids: Sequence[str]
+) -> None:
+    """Verify stored proposals together in one read-only Ledger snapshot."""
+    with closing(
+        sqlite3.connect(f"{ledger_path.absolute().as_uri()}?mode=ro", uri=True)
+    ) as connection:
+        connection.execute("BEGIN")
+        repository = SQLiteLedgerRepository(connection)
+        proposals: list[ProposedChange] = []
+        for proposal_id in proposal_ids:
+            proposal = repository.get_proposed_change(proposal_id)
+            if proposal is None:
+                raise ValueError("The requested proposal is absent from the Ledger.")
+            proposals.append(proposal)
+        validate_assertion_publications(
+            tuple(proposals), repository, LocalArchiveStore(archive_path)
+        )
+        validate = _event_proposal_scope_validator(ledger_path, archive_path, repository)
+        for proposal in proposals:
+            validate(proposal)
+
+
 def validate_event_proposal_acceptance(
     ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
 ) -> ProposalAcceptanceValidator:
-    """Recheck source-bound Event proposals against their retained dependency evidence."""
+    """Recheck one proposal freshly for each review decision."""
+    validate_scope = _event_proposal_scope_validator(ledger_path, archive_path, repository)
+
+    def validate(proposal: ProposedChange) -> None:
+        validate_assertion_publications((proposal,), repository, LocalArchiveStore(archive_path))
+        validate_scope(proposal)
+
+    return validate
+
+
+def _event_proposal_scope_validator(
+    ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
+) -> ProposalAcceptanceValidator:
+    """Recheck lexical Event scope and exact historical Event review bindings."""
 
     def validate(proposal: ProposedChange) -> None:
         if proposal.proposed_json.get("record_type") == "Event":
@@ -1492,9 +1525,6 @@ def validate_event_proposal_acceptance(
             return
         if proposal.proposed_json.get("record_type") != "Assertion":
             return
-        archive = LocalArchiveStore(archive_path)
-        validate_reconciled_direct_event_assertion(proposal, repository, archive)
-        validate_standing_fact_publication(proposal, repository, archive)
         links = proposal.proposed_json.get("evidence_links")
         if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
             return

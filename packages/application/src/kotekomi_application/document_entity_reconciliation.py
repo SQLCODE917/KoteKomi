@@ -744,13 +744,14 @@ def submit_reconciled_document_proposal_plan(
     )
 
 
-def validate_reconciled_standing_fact_parent(
+def _validate_reconciled_standing_fact_parent(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
     *,
     implicit: bool,
     error: str,
+    replays: dict[str, _ReplayedDocumentPlan],
 ) -> PlannedProposedChange:
     """Reopen the actual HP9 batch and return its exact qualified HP10 parent claim."""
 
@@ -766,13 +767,16 @@ def validate_reconciled_standing_fact_parent(
             for draft in plan.drafts
         )
 
-    return _validate_reconciled_assertion_parent(proposal, ledger, archive, eligible, error=error)
+    return _validate_reconciled_assertion_parent(
+        proposal, ledger, archive, eligible, error=error, replays=replays
+    )
 
 
-def validate_reconciled_direct_event_assertion(
+def _validate_reconciled_direct_event_assertion(
     proposal: ProposedChange,
     ledger: HybridStandingFactLedger,
     archive: StandingFactPublicationArchive,
+    replays: dict[str, _ReplayedDocumentPlan],
 ) -> None:
     """Reopen the same HP9 parent path; HP10 carries the exact parent HP7 Event proposition."""
     lineage = proposal.proposed_json.get("hybrid_lineage")
@@ -814,6 +818,7 @@ def validate_reconciled_direct_event_assertion(
         archive,
         _direct_event_parent,
         error="The direct Event Assertion differs from its exact published source proposition.",
+        replays=replays,
     )
 
 
@@ -829,7 +834,7 @@ def _validate_reconciled_assertion_parent(
     eligible: Callable[[ParagraphProposalPlan, PlannedProposedChange], bool],
     *,
     error: str,
-    replayed: _ReplayedDocumentPlan | None = None,
+    replays: dict[str, _ReplayedDocumentPlan],
 ) -> PlannedProposedChange:
     reconciliation = proposal.proposed_json.get("identity_reconciliation")
     if not isinstance(reconciliation, dict):
@@ -850,7 +855,10 @@ def _validate_reconciled_assertion_parent(
         or proposal.id not in activity.output_ids
     ):
         raise ValueError(error)
-    proof = replayed or _replay_document_preview(preview_id, ledger, archive)
+    proof = replays.get(preview_id)
+    if proof is None:
+        proof = _replay_document_preview(preview_id, ledger, archive)
+        replays[preview_id] = proof
     if proof.preview.id != preview_id:
         raise ValueError(error)
     parents = [
@@ -1132,6 +1140,7 @@ def _project_qualified_event_subject_links(
     }
 
     result: list[QualifiedEventSubjectLink] = []
+    replays = {proof.preview.id: proof}
     for planned in plan.proposed_changes:
         lineage = planned.proposed_json.get("hybrid_lineage")
         if (
@@ -1147,7 +1156,7 @@ def _project_qualified_event_subject_links(
             archive,
             _direct_event_parent,
             error="The direct Event Assertion differs from its exact published source proposition.",
-            replayed=proof,
+            replays=replays,
         )
         claim = ProposedAssertion.model_validate_json(
             _canonical_json(planned.proposed_json["record"])

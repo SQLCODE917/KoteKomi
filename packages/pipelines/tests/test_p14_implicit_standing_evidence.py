@@ -24,6 +24,7 @@ from kotekomi_application.hybrid_standing_facts import (
     canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
     standing_fact_plan_from_bytes,
+    validate_assertion_publications,
 )
 from kotekomi_application.mention_proposer import (
     MentionProposal,
@@ -34,7 +35,10 @@ from kotekomi_application.standing_fact_implicit_evidence import ImplicitProduct
 from kotekomi_domain import ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
-from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+from kotekomi_pipelines.event_review_workflow import (
+    validate_event_proposal_acceptance,
+    validate_event_proposals_acceptance,
+)
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
@@ -441,6 +445,39 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         )
         assert parent.proposed_json["stable_label"] != association_record.id
         validate(assoc)
+        # One cold snapshot may prove both exact members without rebuilding
+        # their shared HP9 parent graph separately.
+        from kotekomi_application import document_entity_reconciliation as hp9
+
+        replay = hp9._replay_document_preview  # pyright: ignore[reportPrivateUsage]
+        replayed_preview_ids: list[str] = []
+
+        def count_replay(
+            preview_id: str,
+            ledger: hp9.HybridProposalLedger,
+            archive: hp9.StandingFactPublicationArchive | hp9.DocumentEntityReconciliationArchive,
+        ):
+            replayed_preview_ids.append(preview_id)
+            return replay(preview_id, ledger, archive)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(hp9, "_replay_document_preview", count_replay)
+            for _ in range(2):
+                replayed_preview_ids.clear()
+                validate_event_proposals_acceptance(
+                    state / "kotekomi.db", state / "archive", (cls.id, assoc.id)
+                )
+                assert replayed_preview_ids == [rebind["preview_id"]]
+            replayed_preview_ids.clear()
+            validate(cls)
+            validate(assoc)
+            assert replayed_preview_ids == [rebind["preview_id"]] * 2
+            replayed_preview_ids.clear()
+            with pytest.raises(ValueError, match="requested proposal is absent"):
+                validate_event_proposals_acceptance(
+                    state / "kotekomi.db", state / "archive", (cls.id, "pcg_missing")
+                )
+            assert not replayed_preview_ids
         # Reopen the exact pre-HP9 body for the existing standalone lexical
         # contract; it is a test-only candidate, never saved or accepted.
         standalone = ProposedChange.model_validate(
@@ -479,7 +516,7 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             if field != "source":
                 altered = assoc.model_copy(update={"proposed_json": data})
             with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
-                validate(altered)
+                validate_assertion_publications((cls, altered), ledger, archive)
         data = json.loads(json.dumps(standalone.proposed_json))
         data["record"]["relation_label"] = "encouraged"
         with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
@@ -501,7 +538,7 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             if field != "source":
                 altered = cls.model_copy(update={"proposed_json": data})
             with pytest.raises(ValueError):
-                validate(altered)
+                validate_assertion_publications((assoc, altered), ledger, archive)
         (trace,) = [
             item
             for item in plan.traces
