@@ -58,6 +58,35 @@ async function prepare(page) {
   return plan;
 }
 
+async function previewEdit(page) {
+  const plan = await responseFor(page, "/api/edit", () => clickVisible(page, "#preview-edit"));
+  await page.waitForFunction(rev => document.querySelector("#plan-revision")?.dataset.revision === rev,
+    plan.revision_sha256);
+  return plan;
+}
+
+async function assertEditPreservation(page, quote) {
+  await assertEvidence(page, await selectPatch(page, quote));
+  await page.locator("#predicate").fill("wrote");
+  const original = await prepare(page);
+  await clickVisible(page, "#edit-toggle");
+  await page.locator("#edit-predicate").fill("reported");
+  await page.locator("#edit-reason").fill("Mechanical mapping test");
+  const mapped = await previewEdit(page);
+  assert.equal(mapped.request.edit.canonical_predicate, "reported");
+  await clickVisible(page, "#edit-toggle");
+  assert.equal(await page.locator("#edit-predicate").inputValue(), "reported",
+    "Reopening a revised plan must preserve the human canonical mapping");
+  await page.locator("#edit-connection").check();
+  const composed = await previewEdit(page);
+  assert.equal(composed.request.edit.canonical_predicate, "reported");
+  assert.equal(composed.request.edit.subject_connection.present, true);
+  assert.equal(composed.request.edit.base_plan_revision_sha256, original.revision_sha256);
+  assert.deepEqual(await page.locator("#graph-diff .operation[data-proposal-id]").evaluateAll(
+    nodes => nodes.map(node => node.dataset.proposalId)), composed.operations.map(op => op.proposal_id));
+  return [mapped.revision_sha256, composed.revision_sha256];
+}
+
 async function commit(page, plan, action) {
   if (action === "reject") await page.locator("#reject-reason").fill("Mechanical disposable test only");
   const receipt = await responseFor(page, "/api/commit", () => clickVisible(page, "#" + action));
@@ -100,6 +129,12 @@ async function main() {
     assert(await page.locator("#graph-diff .graph-relation").isVisible());
     await assertEvidence(page, initialWorkspace.workspace.selection);
     if (screenshot) await page.screenshot({path:screenshot});
+    if (scenario === "edit-preservation") {
+      const revisions = await assertEditPreservation(page, quote);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({receipts, requests, revisions}));
+      return;
+    }
     if (scenario === "all") {
       receipts.push(await commit(page, await prepare(page), "approve"));
       await page.locator("#prepare").waitFor({state:"visible"});
@@ -112,9 +147,7 @@ async function main() {
       await clickVisible(page, "#edit-toggle");
       await page.locator("#edit-connection").check();
       await page.locator("#edit-reason").fill("Mechanical source-bound connection test");
-      const revised = await responseFor(page, "/api/edit", () => clickVisible(page, "#preview-edit"));
-      await page.waitForFunction(rev => document.querySelector("#plan-revision")?.dataset.revision === rev,
-        revised.revision_sha256);
+      const revised = await previewEdit(page);
       assert.notEqual(revised.revision_sha256, original.revision_sha256);
       assert.equal(revised.request.edit.subject_connection.present, true);
       assert.equal(await source.count(), 2);
@@ -131,9 +164,7 @@ async function main() {
     const value = await choice.locator("option").nth(1).getAttribute("value");
     await choice.selectOption(value);
     await page.locator("#edit-reason").fill("Mechanical exact label test");
-    const labelRev = await responseFor(page, "/api/edit", () => clickVisible(page, "#preview-edit"));
-    await page.waitForFunction(rev => document.querySelector("#plan-revision")?.dataset.revision === rev,
-      labelRev.revision_sha256);
+    const labelRev = await previewEdit(page);
     assert.notEqual(labelRev.revision_sha256, labelPlan.revision_sha256);
     assert.equal(labelRev.request.edit.labels[0].name, value);
     receipts.push(await commit(page, labelRev, "approve"));

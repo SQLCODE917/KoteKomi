@@ -235,6 +235,7 @@ function operationRow(parent, m, op, names) {
   const action = op ? op.action : m.review_status;
   const box = add(parent, "article", "", "operation" +
     (op?.action === "reuse_accepted" ? " accepted" : m.disposition === "held" ? " held" : ""));
+  box.dataset.proposalId = m.proposal_id;
   const head = add(box, "div", "", "operation-title");
   badge(head, action);
   const body = op?.accepted_record || currentRecord(m);
@@ -298,7 +299,8 @@ function renderGraph() {
       ". Original source proof remains unchanged; edited meaning is not a new model qualification.", "meta");
   }
   add(target, "h3", "Required operations · " + (deps.length + 1));
-  for (const m of [...deps, root]) operationRow(target, m, operations.get(m.proposal_id), names);
+  const ordered = state.plan ? state.plan.operations.map(op => member(op.proposal_id)) : [...deps, root];
+  for (const m of ordered) operationRow(target, m, operations.get(m.proposal_id), names);
   add(target, "h3", "Accepted context · " + accepted.length);
   for (const r of accepted) {
     const box = add(target, "article", "", "operation accepted");
@@ -387,7 +389,7 @@ function openEdit() {
     const input = add(field, "input");
     input.id = "edit-predicate";
     input.type = "text";
-    input.value = state.plan.request.canonical_predicate;
+    input.value = existing?.canonical_predicate ?? state.original.request.canonical_predicate;
   }
   const labels = new Map();
   for (const entry of allowed.labels) {
