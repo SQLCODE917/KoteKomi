@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass
 from typing import Protocol, cast
@@ -20,9 +19,11 @@ from kotekomi_application.context_planning import (
     ContextModelProfile,
     ContextTokenizer,
     RetrievalSelectionAnalysisUnitInput,
+    SourceCopyView,
     SourceSegment,
     build_context_manifest,
     create_analysis_unit_from_retrieval_selection,
+    derive_source_copy_view,
     paragraph_source_segments,
     verify_context_manifest,
 )
@@ -35,13 +36,14 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_SCHEMA_ID,
     MAX_BOUNDARY_ADJUDICATION_CANDIDATES,
-    BoundaryCandidateJudgmentBatch,
+    NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
     MentionBoundaryAdjudication,
-    MentionBoundaryAdjudicationJudgment,
-    MentionBoundaryAdjudicationLineRejection,
-    MentionBoundaryCandidateStatus,
+    boundary_adjudication_task_input,
     build_mention_boundary_adjudication,
+    crossing_boundary_candidates,
     effective_mention_candidate_ids,
+    map_boundary_judgments,
+    native_case_boundary_evidence,
     unresolved_mention_candidate_ids,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
@@ -71,6 +73,14 @@ from kotekomi_application.hybrid_mention_interpretation import (
     observation_from_proposal,
     reconcile_mention_boundaries,
     run_recorded_mention_proposer,
+)
+from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
+    LinguisticAnalysis,
+    LinguisticAnalysisInput,
+    LinguisticAnalyzer,
+    build_linguistic_analysis_trace,
+    decode_linguistic_analysis_trace,
 )
 from kotekomi_application.mention_proposer import (
     MentionProposal,
@@ -174,8 +184,17 @@ def run_hybrid_mention_preview(
     proposal_schema_registry: TaskSchemaRegistry | None = None,
     boundary_adjudication_schema_registry: TaskSchemaRegistry | None = None,
     interpretation_schema_registry: TaskSchemaRegistry | None = None,
+    native_boundary_analyzer: LinguisticAnalyzer | None = None,
 ) -> HybridMentionPreviewResult:
     """Run HP-1 and publish one immutable terminal preview."""
+    native_resource = getattr(native_boundary_analyzer, "resource_identity", None)
+    if native_boundary_analyzer is not None and (
+        not isinstance(native_resource, str)
+        or re.fullmatch(r"[a-f0-9]{64}", native_resource) is None
+        or getattr(native_boundary_analyzer, "native_metadata_policy", None)
+        != NATIVE_TOKEN_METADATA_POLICY_ID
+    ):
+        raise ValueError("Native mention boundary requires a pinned linguistic resource.")
     if (
         not proposal_prompt_bytes
         or not boundary_adjudication_prompt_bytes
@@ -420,6 +439,9 @@ def run_hybrid_mention_preview(
             traces=traces,
             terminal_status=HybridPreviewStatus.BLOCKED,
             diagnostics=diagnostics,
+            native_boundary_policy_id=NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
+            if native_boundary_analyzer is not None
+            else None,
         )
     observations: list[MentionObservation] = []
     seen_observation_ids: set[str] = set()
@@ -628,6 +650,75 @@ def run_hybrid_mention_preview(
         reconciliation_trace_by_segment[segment_id] = trace.id
     ambiguous_decisions = tuple(item for item in decisions if item.status.value == "ambiguous")
     observations_by_id = {item.id: item for item in ordered_observations}
+    native_analyses: dict[str, tuple[LinguisticAnalysis, SourceCopyView]] = {}
+    boundary_parent_by_segment = dict(reconciliation_trace_by_segment)
+    first_boundary_ordinal = {segment_id: 5 for segment_id in source_text_by_id}
+    if native_boundary_analyzer is not None:
+        by_id = {item.id: item for item in candidates}
+        for segment_id in sorted(
+            {
+                decision.source_segment_id
+                for decision in ambiguous_decisions
+                if crossing_boundary_candidates(
+                    tuple(by_id[item] for item in decision.candidate_ids)
+                )
+            }
+        ):
+            source_text = source_text_by_id[segment_id]
+            source_copy = derive_source_copy_view(source_text)
+            try:
+                analysis = native_boundary_analyzer.analyze(
+                    LinguisticAnalysisInput(source_copy.text)
+                )
+                if (
+                    analysis.native_metadata_policy != NATIVE_TOKEN_METADATA_POLICY_ID
+                    or analysis.resource_identity != native_resource
+                ):
+                    raise ValueError(
+                        "Native mention evidence requires configured resource and metadata."
+                    )
+                native = build_linguistic_analysis_trace(
+                    trace_run_id=trace_runs[segment_id],
+                    source_segment_id=segment_id,
+                    source_text=source_text,
+                    source_copy=source_copy,
+                    analysis=analysis,
+                    input_record_id=proposal_manifest.id,
+                    ordinal=5,
+                    parent_trace_ids=(reconciliation_trace_by_segment[segment_id],),
+                    include_authoritative_source=True,
+                )
+                native_analyses[segment_id] = decode_linguistic_analysis_trace(
+                    native, source_text=source_text
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                native = build_extraction_stage_trace(
+                    trace_run_id=trace_runs[segment_id],
+                    ordinal=5,
+                    stage_id="linguistic_analysis",
+                    stage_version=NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
+                    producer_id="kotekomi_application",
+                    source_segment_id=segment_id,
+                    source_text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
+                    parent_trace_ids=(reconciliation_trace_by_segment[segment_id],),
+                    input_record_ids=(proposal_manifest.id,),
+                    configuration={
+                        "policy_id": NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
+                        "resource_identity": native_resource,
+                        "token_metadata_policy": NATIVE_TOKEN_METADATA_POLICY_ID,
+                    },
+                    input_payload={
+                        "source_text": source_text,
+                        "source_copy_text": source_copy.text,
+                    },
+                    output_payload={"error_type": type(error).__name__},
+                    status=ExtractionStageStatus.FAILED,
+                    diagnostics=("native_boundary_analysis_unavailable",),
+                )
+                diagnostics.append(f"native_boundary_analysis_unavailable:{segment_id}")
+            traces.append(native)
+            boundary_parent_by_segment[segment_id] = native.id
+            first_boundary_ordinal[segment_id] = 6
     boundary_manifest: ContextManifest | None = None
     boundary_manifest_diagnostic: str | None = None
     if ambiguous_decisions:
@@ -666,8 +757,10 @@ def run_hybrid_mention_preview(
         observations_by_id=observations_by_id,
         source_text_by_id=source_text_by_id,
         source_label_by_id=source_label_by_id,
-        reconciliation_trace_by_segment=reconciliation_trace_by_segment,
+        reconciliation_trace_by_segment=boundary_parent_by_segment,
         trace_runs=trace_runs,
+        first_boundary_ordinal=first_boundary_ordinal,
+        native_analyses=native_analyses,
         manifest=boundary_manifest,
         manifest_diagnostic=boundary_manifest_diagnostic,
         prompt_bytes=boundary_adjudication_prompt_bytes,
@@ -873,6 +966,7 @@ def run_hybrid_mention_preview(
             or proposal_line_rejections
             or invalid_observations
             or boundary_result.diagnostics
+            or any(item.startswith("native_boundary_analysis_unavailable:") for item in diagnostics)
             or failed_interpretations
             or unresolved_boundary_ids
         )
@@ -894,6 +988,9 @@ def run_hybrid_mention_preview(
         traces=traces,
         terminal_status=terminal_status,
         diagnostics=diagnostics,
+        native_boundary_policy_id=NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
+        if native_boundary_analyzer is not None
+        else None,
     )
 
 
@@ -906,6 +1003,8 @@ def _run_boundary_adjudications(
     source_label_by_id: dict[str, str],
     reconciliation_trace_by_segment: dict[str, str],
     trace_runs: dict[str, str],
+    first_boundary_ordinal: dict[str, int],
+    native_analyses: dict[str, tuple[LinguisticAnalysis, SourceCopyView]],
     manifest: ContextManifest | None,
     manifest_diagnostic: str | None,
     prompt_bytes: bytes,
@@ -929,7 +1028,7 @@ def _run_boundary_adjudications(
     model_run_ids: list[str] = []
     parent_trace_by_candidate: dict[str, str] = {}
     diagnostics: list[str] = []
-    next_ordinal = {source_segment_id: 5 for source_segment_id in source_text_by_id}
+    next_ordinal = dict(first_boundary_ordinal)
     for decision in decisions:
         component_candidates = tuple(
             sorted(
@@ -960,9 +1059,16 @@ def _run_boundary_adjudications(
         source_digest = hashlib.sha256(source_text.encode()).hexdigest()
         ordinal = next_ordinal[decision.source_segment_id]
         next_ordinal[decision.source_segment_id] += 1
-        task_input, candidate_labels = _boundary_adjudication_task_input(
+        native = native_analyses.get(decision.source_segment_id)
+        evidence = (
+            native_case_boundary_evidence(semantic_candidates, source_text, *native)
+            if native
+            else None
+        )
+        task_input, candidate_labels = boundary_adjudication_task_input(
             candidates=semantic_candidates,
             source_segment_label=source_label_by_id[decision.source_segment_id],
+            native_evidence=evidence,
         )
         blocked_reason: str | None = None
         if len(semantic_candidates) > MAX_BOUNDARY_ADJUDICATION_CANDIDATES:
@@ -1032,7 +1138,7 @@ def _run_boundary_adjudications(
         )
         extraction_task_ids.append(outcome.extraction_task.id)
         model_run_ids.append(outcome.model_run.id)
-        mapped, rejected_lines, trace_diagnostics = _map_boundary_judgments(
+        mapped, rejected_lines, trace_diagnostics = map_boundary_judgments(
             outcome.boundary_candidate_judgments,
             candidate_labels,
             deterministic_complete_candidates=deterministic_complete_candidates,
@@ -1109,85 +1215,6 @@ def _run_boundary_adjudications(
         parent_trace_by_candidate=parent_trace_by_candidate,
         next_ordinal_by_segment=next_ordinal,
         diagnostics=tuple(diagnostics),
-    )
-
-
-def _boundary_adjudication_task_input(
-    *,
-    candidates: tuple[MentionCandidate, ...],
-    source_segment_label: str,
-) -> tuple[bytes, dict[str, MentionCandidate]]:
-    labels = {f"c{index}": item for index, item in enumerate(candidates, start=1)}
-    lines = [
-        "task: judge_mention_boundary_completeness",
-        f"source_segment: {source_segment_label}",
-        "candidate_catalog:",
-    ]
-    lines.extend(
-        f"{label} | {json.dumps(candidate.text, ensure_ascii=False)}"
-        for label, candidate in labels.items()
-    )
-    lines.append("required_output_prefixes:")
-    lines.extend(f"{label} |" for label in labels)
-    return "\n".join(lines).encode(), labels
-
-
-def _map_boundary_judgments(
-    batch: BoundaryCandidateJudgmentBatch | None,
-    candidate_labels: dict[str, MentionCandidate],
-    *,
-    deterministic_complete_candidates: tuple[MentionCandidate, ...] = (),
-) -> tuple[
-    tuple[MentionBoundaryAdjudicationJudgment, ...],
-    tuple[MentionBoundaryAdjudicationLineRejection, ...],
-    tuple[str, ...],
-]:
-    by_candidate: dict[str, MentionBoundaryCandidateStatus] = {
-        item.id: MentionBoundaryCandidateStatus.COMPLETE
-        for item in deterministic_complete_candidates
-    }
-    rejected: list[MentionBoundaryAdjudicationLineRejection] = []
-    if batch is not None:
-        rejected.extend(
-            MentionBoundaryAdjudicationLineRejection(
-                line_number=item.line_number,
-                line=item.line,
-                code=item.code,
-            )
-            for item in batch.rejections
-        )
-        for item in batch.judgments:
-            candidate = candidate_labels.get(item.candidate_label)
-            if candidate is None:
-                rejected.append(
-                    MentionBoundaryAdjudicationLineRejection(
-                        line_number=item.line_number,
-                        line=item.line,
-                        code="unknown_candidate_label",
-                    )
-                )
-                continue
-            by_candidate[candidate.id] = MentionBoundaryCandidateStatus(item.judgment.value)
-    diagnostics = [f"boundary_line_rejected:{item.line_number}:{item.code}" for item in rejected]
-    judgments: list[MentionBoundaryAdjudicationJudgment] = []
-    all_candidates = tuple(
-        sorted(
-            (*deterministic_complete_candidates, *candidate_labels.values()),
-            key=lambda item: (item.start, item.end, item.id),
-        )
-    )
-    label_by_candidate_id = {candidate.id: label for label, candidate in candidate_labels.items()}
-    for candidate in all_candidates:
-        status = by_candidate.get(candidate.id, MentionBoundaryCandidateStatus.UNRESOLVED)
-        if status is MentionBoundaryCandidateStatus.UNRESOLVED:
-            diagnostics.append(f"boundary_candidate_omitted:{label_by_candidate_id[candidate.id]}")
-        judgments.append(
-            MentionBoundaryAdjudicationJudgment(candidate_id=candidate.id, status=status)
-        )
-    return (
-        tuple(judgments),
-        tuple(sorted(rejected, key=lambda item: item.line_number)),
-        tuple(sorted(set(diagnostics))),
     )
 
 
@@ -1531,12 +1558,18 @@ def _publish_preview(
     decisions: tuple[MentionBoundaryDecision, ...] = (),
     adjudications: tuple[MentionBoundaryAdjudication, ...] = (),
     interpretations: tuple[MentionInterpretation, ...] = (),
+    native_boundary_policy_id: str | None = None,
 ) -> HybridMentionPreviewResult:
     preview = build_hybrid_extraction_preview(
         representation_id=representation_id,
         paragraph_node_id=paragraph_node_id,
         context_manifest_id=manifest.id,
         ontology_card_sha256=card_digest,
+        **(
+            {"native_boundary_policy_id": native_boundary_policy_id}
+            if native_boundary_policy_id
+            else {}
+        ),
         observations=observations,
         candidates=candidates,
         boundary_decisions=decisions,

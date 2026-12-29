@@ -126,6 +126,279 @@ def _install_apposition_source(
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
 
 
+@pytest.mark.parametrize(
+    "case", ("possessive", "lexical_apostrophe", "competing", "failed_analysis")
+)
+def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from kotekomi_adapters.model_resources import stanza_expected_resource_identity
+    from kotekomi_application.hybrid_document_orchestration import HybridStageId
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+
+    source = "The Harbor Bureau's records confirm permits."
+    clean = "The Harbor Bureau"
+    other = "Harbor Bureau's"
+    rows = [
+        ("The", "DET", "det", 3),
+        ("Harbor", "PROPN", "compound", 3),
+        ("Bureau", "PROPN", "nmod:poss", 5),
+        ("'s", "PART", "case", 3),
+        ("records", "NOUN", "nsubj", 6),
+        ("confirm", "VERB", "root", 0),
+        ("permits", "NOUN", "obj", 6),
+        (".", "PUNCT", "punct", 6),
+    ]
+    if case == "lexical_apostrophe":
+        source = "The Dorian's menu confirms availability."
+        clean, other = "The Dorian", "Dorian's"
+        rows = [
+            ("The", "DET", "det", 2),
+            ("Dorian", "PROPN", "nmod:poss", 4),
+            ("'s", "PART", "case", 2),
+            ("menu", "NOUN", "nsubj", 5),
+            ("confirms", "VERB", "root", 0),
+            ("availability", "NOUN", "obj", 5),
+            (".", "PUNCT", "punct", 5),
+        ]
+    competing = "Harbor Bureau's records"
+    names = (clean, competing) if case == "competing" else (clean,)
+    observed = (*names, other)
+
+    class NativeAnalyzer(ChosenAnalyzer):
+        native_metadata_policy = NATIVE_TOKEN_METADATA_POLICY_ID
+        resource_identity = stanza_expected_resource_identity()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            self.calls.append(request.source_text)
+            if case == "failed_analysis":
+                raise RuntimeError("controlled unavailable native analysis")
+            analysis = dependency_analysis(request.source_text, rows, "confirm")
+            return replace(
+                analysis,
+                resource_identity=stanza_expected_resource_identity(),
+                native_metadata_policy=self.native_metadata_policy,
+                tokens=tuple(
+                    replace(token, xpos="POS") if token.dependency_relation == "case" else token
+                    for token in analysis.tokens
+                ),
+            )
+
+    analyzer = NativeAnalyzer()
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("confirm", "confirms"), subjects=observed
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+    boundaries: list[bytes] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_mention_proposal":
+            return replace(
+                reply,
+                raw_output=(
+                    b"mention: s1 | o2 | o2\n"
+                    if case == "lexical_apostrophe"
+                    else b"mention: s1 | o2 | o3\n"
+                ),
+            )
+        if task.task_type == "hybrid_mention_boundary_adjudication":
+            boundaries.append(task.rendered_input)
+            return replace(
+                reply,
+                raw_output=(
+                    b"c1 | unclear\nc2 | unclear\n"
+                    if case == "lexical_apostrophe"
+                    else b"c1 | complete\nc2 | complete\nc3 | complete\n"
+                    if case == "competing"
+                    else b"c1 | complete\nc2 | incomplete\n"
+                    if b"native_boundary_evidence:" in task.rendered_input
+                    else b"c1 | complete\nc2 | complete\n"
+                ),
+            )
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    result = ingestion_workflow.run_user_ingestion(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        source_url="https://example.test/native-crossing-boundary",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.code == 0, err.getvalue()
+    assert result.run is not None
+    assert len(boundaries) == 1
+    assert (b"native_boundary_evidence:" in boundaries[0]) == (
+        case in {"possessive", "lexical_apostrophe"}
+    )
+    assert analyzer.calls == [source]
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+    from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
+
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (loaded,) = load_committed_paragraph_receipts(result.run.id, ledger, archive)
+        hp1 = loaded.stage_outputs[HybridStageId.HP1_MENTIONS]
+        hp4 = loaded.stage_outputs[HybridStageId.HP4_EVENT_TRIGGERS]
+        assert isinstance(hp1, HybridExtractionPreview)
+        assert isinstance(hp4, HybridEventTriggerPreview)
+        assert {item.text for item in hp1.candidates} >= set(observed)
+        early = [trace for trace in hp1.traces if trace.stage_id == "linguistic_analysis"]
+        selected = {item.candidate_id for item in hp1.interpretations}
+        by_text = {item.text: item.id for item in hp1.candidates}
+        if case == "competing":
+            assert not early
+            assert selected == {by_text[name] for name in observed}
+            assert (
+                len([trace for trace in hp4.traces if trace.stage_id == "linguistic_analysis"]) == 1
+            )
+            return
+        (native,) = early
+        assert native.execution_record_ids == ()
+        if case == "failed_analysis":
+            assert native.status.value == "failed" and native.output == {
+                "error_type": "RuntimeError"
+            }
+            (failed,) = [
+                trace for trace in hp4.traces if trace.stage_id == "event_candidate_analysis"
+            ]
+            assert (
+                failed.output["error_type"] == "RuntimeError"
+                and native.id in failed.input_record_ids
+            )
+            assert selected == {by_text[name] for name in observed}
+            return
+        (later,) = [trace for trace in hp4.traces if trace.stage_id == "linguistic_analysis"]
+        assert native.output == later.output and native.id in later.input_record_ids
+        if case == "lexical_apostrophe":
+            assert not selected
+            assert hp1.terminal_status.value == "partial"
+            return
+        assert selected == {by_text[clean]}
+        from kotekomi_application.hybrid_mention_interpretation import (
+            build_hybrid_extraction_preview,
+            validate_native_mention_boundary_evidence,
+        )
+
+        # Re-hash a legitimate HP1 with its current native policy marker removed.
+        # A new canonical identity cannot silently turn it into a legacy preview.
+        payload = hp1.model_dump(mode="json", exclude={"id", "native_boundary_policy_id"})
+        with pytest.raises(ValueError, match="lacks its pinned policy"):
+            build_hybrid_extraction_preview(**payload)
+
+        # Re-hashed boundary input with the supplied evidence removed must be
+        # refused by the native source-input owner, independently of outer IDs.
+        (boundary_trace,) = [
+            trace for trace in hp1.traces if trace.stage_id == "mention_boundary_adjudication"
+        ]
+        input_payload = dict(boundary_trace.input)
+        visible = input_payload["model_visible_input"]
+        assert isinstance(visible, str)
+        input_payload["model_visible_input"] = "\n".join(
+            line
+            for line in visible.splitlines()
+            if not line.startswith("native_boundary_evidence:")
+        )
+        removed = build_extraction_stage_trace(
+            trace_run_id=boundary_trace.trace_run_id,
+            ordinal=boundary_trace.ordinal,
+            stage_id=boundary_trace.stage_id,
+            stage_version=boundary_trace.stage_version,
+            producer_id=boundary_trace.producer_id,
+            source_segment_id=boundary_trace.source_segment_id,
+            source_text_sha256=boundary_trace.source_text_sha256,
+            configuration=boundary_trace.configuration,
+            input_payload=input_payload,
+            output_payload=boundary_trace.output,
+            status=boundary_trace.status,
+            parent_trace_ids=boundary_trace.parent_trace_ids,
+            input_record_ids=boundary_trace.input_record_ids,
+            execution_record_ids=boundary_trace.execution_record_ids,
+        )
+        with pytest.raises(ValueError, match="retained source evidence"):
+            validate_native_mention_boundary_evidence(
+                hp1.model_copy(
+                    update={
+                        "traces": tuple(
+                            removed if item.id == boundary_trace.id else item for item in hp1.traces
+                        )
+                    }
+                )
+            )
+        from kotekomi_application.hybrid_document_orchestration import (
+            validate_native_mention_boundary_receipt,
+        )
+        from kotekomi_application.hybrid_mention_boundary_adjudication import (
+            NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
+        )
+
+        manifest = load_hybrid_pipeline_policy_manifest(loaded.receipt.policy_manifest_id, archive)
+        with pytest.raises(ValueError, match="pinned policy"):
+            validate_native_mention_boundary_receipt(
+                tuple(
+                    pin
+                    for pin in manifest.pins
+                    if pin.identity != NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
+                ),
+                hp1,
+                hp4,
+                source,
+            )
+        with pytest.raises(ValueError, match="pinned Source or resource"):
+            validate_native_mention_boundary_receipt(
+                tuple(
+                    pin.model_copy(update={"sha256": "f" * 64})
+                    if pin.identity == "stanza_english_v1"
+                    else pin
+                    for pin in manifest.pins
+                ),
+                hp1,
+                hp4,
+                source,
+            )
+        with pytest.raises(ValueError, match="pinned Source or resource"):
+            validate_native_mention_boundary_receipt(
+                manifest.pins, hp1, hp4, source.replace("Harbor", "Marina")
+            )
+        forged = build_extraction_stage_trace(
+            trace_run_id=later.trace_run_id,
+            ordinal=later.ordinal,
+            stage_id=later.stage_id,
+            stage_version=later.stage_version,
+            producer_id=later.producer_id,
+            source_segment_id=later.source_segment_id,
+            source_text_sha256=later.source_text_sha256,
+            configuration=later.configuration,
+            input_payload=later.input,
+            output_payload=later.output,
+            status=later.status,
+            input_record_ids=tuple(item for item in later.input_record_ids if item != native.id),
+        )
+        with pytest.raises(ValueError, match="exact earlier native analysis"):
+            validate_native_mention_boundary_receipt(
+                manifest.pins,
+                hp1,
+                hp4.model_copy(
+                    update={
+                        "traces": tuple(
+                            forged if item.id == later.id else item for item in hp4.traces
+                        )
+                    }
+                ),
+                source,
+            )
+
+
 @pytest.mark.parametrize("kind", ("product", "person"))
 def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
     tmp_path: Path,

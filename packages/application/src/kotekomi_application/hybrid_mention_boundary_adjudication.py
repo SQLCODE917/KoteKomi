@@ -12,9 +12,18 @@ from typing import Annotated, Literal, Protocol, Self, cast
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from kotekomi_application.context_planning import SourceCopyView
+from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
+    LinguisticAnalysis,
+    LinguisticToken,
+    UniversalPartOfSpeech,
+)
+
 HYBRID_MENTION_BOUNDARY_ADJUDICATION_SCHEMA_ID = "hybrid_mention_boundary_adjudication_text_v2"
 HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID = "hybrid_mention_boundary_adjudication_v3"
 MAX_BOUNDARY_ADJUDICATION_CANDIDATES = 8
+NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID = "native_mention_boundary_evidence_v1"
 
 _ID_PATTERN = r"^[a-z]+_[a-f0-9]{24}$"
 _SHA256_PATTERN = r"^[a-f0-9]{64}$"
@@ -121,6 +130,145 @@ class BoundaryDecisionView(Protocol):
     id: str
     candidate_ids: tuple[str, ...]
     selected_candidate_ids: tuple[str, ...]
+
+
+class BoundaryCandidateSpan(Protocol):
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def start(self) -> int: ...
+
+    @property
+    def end(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+
+def crossing_boundary_candidates(candidates: tuple[BoundaryCandidateSpan, ...]) -> bool:
+    """Only two genuinely crossing observed ranges need this early native context."""
+    if len(candidates) != 2:
+        return False
+    left, right = sorted(candidates, key=lambda item: (item.start, item.end))
+    return left.start < right.start < left.end < right.end
+
+
+def native_case_boundary_evidence(
+    candidates: tuple[BoundaryCandidateSpan, ...],
+    source_text: str,
+    analysis: LinguisticAnalysis,
+    source_copy: SourceCopyView,
+) -> dict[str, JsonValue] | None:
+    """Describe exact parser roles for a shared observed core, never decide the name."""
+    if (
+        analysis.native_metadata_policy != NATIVE_TOKEN_METADATA_POLICY_ID
+        or not crossing_boundary_candidates(candidates)
+    ):
+        return None
+    left, right = sorted(candidates, key=lambda item: (item.start, item.end))
+    if any(source_text[c.start : c.end] != c.text for c in candidates):
+        return None
+    bounds = {
+        token.token_id: source_copy.authoritative_range(token.start, token.end)
+        for token in analysis.tokens
+    }
+    overlapping = tuple(
+        token
+        for token in analysis.tokens
+        if bounds[token.token_id][0] < right.end and left.start < bounds[token.token_id][1]
+    )
+    prefix: list[LinguisticToken] = []
+    core: list[LinguisticToken] = []
+    suffix: list[LinguisticToken] = []
+    for token in overlapping:
+        start, end = bounds[token.token_id]
+        if source_text[start:end] != token.text:
+            return None
+        if left.start <= start < end <= right.start:
+            prefix.append(token)
+        elif right.start <= start < end <= left.end:
+            core.append(token)
+        elif left.end <= start < end <= right.end:
+            suffix.append(token)
+        else:
+            return None
+    if len(prefix) != 1 or len(suffix) != 1 or not core:
+        return None
+    (det,), (case,) = prefix, suffix
+    final = core[-1]
+    external = next((t for t in analysis.tokens if t.token_id == final.head_token_id), None)
+    if (
+        bounds[core[0].token_id][0] != right.start
+        or bounds[final.token_id][1] != left.end
+        or bounds[det.token_id][0] != left.start
+        or bounds[case.token_id] != (left.end, right.end)
+        or any(
+            source_text[bounds[a.token_id][1] : bounds[b.token_id][0]].strip()
+            for a, b in zip(overlapping, overlapping[1:], strict=False)
+        )
+        or len({token.sentence_id for token in overlapping}) != 1
+        or det.part_of_speech is not UniversalPartOfSpeech.DETERMINER
+        or det.dependency_relation != "det"
+        or det.head_token_id not in {token.token_id for token in core}
+        or case.part_of_speech is not UniversalPartOfSpeech.PARTICLE
+        or case.xpos != "POS"
+        or case.dependency_relation != "case"
+        or case.head_token_id != final.token_id
+        or final.part_of_speech is not UniversalPartOfSpeech.PROPER_NOUN
+        or final.dependency_relation != "nmod:poss"
+        or external is None
+        or external.part_of_speech is not UniversalPartOfSpeech.NOUN
+        or bounds[external.token_id][0] < right.end
+    ):
+        return None
+
+    def describe(token: LinguisticToken) -> list[JsonValue]:
+        start, end = bounds[token.token_id]
+        return [
+            token.text,
+            start,
+            end,
+            token.part_of_speech.value,
+            token.xpos,
+            token.dependency_relation,
+        ]
+
+    return {
+        "columns": ["text", "start", "end", "upos", "xpos", "dependency"],
+        "shared_core": [right.start, left.end],
+        "det": describe(det),
+        "case_token": describe(case),
+        "case_head": describe(final),
+        "external_possessed_noun": describe(external),
+        "status": "native_annotation_not_name_completeness",
+    }
+
+
+def boundary_adjudication_task_input[Candidate: BoundaryCandidateSpan](
+    *,
+    candidates: tuple[Candidate, ...],
+    source_segment_label: str,
+    native_evidence: dict[str, JsonValue] | None = None,
+) -> tuple[bytes, dict[str, Candidate]]:
+    labels = {f"c{index}": item for index, item in enumerate(candidates, start=1)}
+    lines = [
+        "task: judge_mention_boundary_completeness",
+        f"source_segment: {source_segment_label}",
+        "candidate_catalog:",
+    ]
+    lines.extend(
+        f"{label} | {json.dumps(candidate.text, ensure_ascii=False)}"
+        for label, candidate in labels.items()
+    )
+    if native_evidence is not None:
+        lines.append(
+            "native_boundary_evidence: "
+            + json.dumps(native_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
+    lines.append("required_output_prefixes:")
+    lines.extend(f"{label} |" for label in labels)
+    return "\n".join(lines).encode(), labels
 
 
 def parse_boundary_candidate_judgments(
@@ -292,3 +440,62 @@ def _json_default(value: object) -> object:
     if isinstance(value, tuple):
         return list(cast(tuple[object, ...], value))
     raise TypeError(f"Unsupported boundary adjudication value: {type(value).__name__}")
+
+
+def map_boundary_judgments[Candidate: BoundaryCandidateSpan](
+    batch: BoundaryCandidateJudgmentBatch | None,
+    candidate_labels: dict[str, Candidate],
+    *,
+    deterministic_complete_candidates: tuple[Candidate, ...] = (),
+) -> tuple[
+    tuple[MentionBoundaryAdjudicationJudgment, ...],
+    tuple[MentionBoundaryAdjudicationLineRejection, ...],
+    tuple[str, ...],
+]:
+    by_candidate: dict[str, MentionBoundaryCandidateStatus] = {
+        item.id: MentionBoundaryCandidateStatus.COMPLETE
+        for item in deterministic_complete_candidates
+    }
+    rejected: list[MentionBoundaryAdjudicationLineRejection] = []
+    if batch is not None:
+        rejected.extend(
+            MentionBoundaryAdjudicationLineRejection(
+                line_number=item.line_number,
+                line=item.line,
+                code=item.code,
+            )
+            for item in batch.rejections
+        )
+        for item in batch.judgments:
+            candidate = candidate_labels.get(item.candidate_label)
+            if candidate is None:
+                rejected.append(
+                    MentionBoundaryAdjudicationLineRejection(
+                        line_number=item.line_number,
+                        line=item.line,
+                        code="unknown_candidate_label",
+                    )
+                )
+                continue
+            by_candidate[candidate.id] = MentionBoundaryCandidateStatus(item.judgment.value)
+    diagnostics = [f"boundary_line_rejected:{item.line_number}:{item.code}" for item in rejected]
+    judgments: list[MentionBoundaryAdjudicationJudgment] = []
+    all_candidates = tuple(
+        sorted(
+            (*deterministic_complete_candidates, *candidate_labels.values()),
+            key=lambda item: (item.start, item.end, item.id),
+        )
+    )
+    label_by_candidate_id = {candidate.id: label for label, candidate in candidate_labels.items()}
+    for candidate in all_candidates:
+        status = by_candidate.get(candidate.id, MentionBoundaryCandidateStatus.UNRESOLVED)
+        if status is MentionBoundaryCandidateStatus.UNRESOLVED:
+            diagnostics.append(f"boundary_candidate_omitted:{label_by_candidate_id[candidate.id]}")
+        judgments.append(
+            MentionBoundaryAdjudicationJudgment(candidate_id=candidate.id, status=status)
+        )
+    return (
+        tuple(judgments),
+        tuple(sorted(rejected, key=lambda item: item.line_number)),
+        tuple(sorted(set(diagnostics))),
+    )

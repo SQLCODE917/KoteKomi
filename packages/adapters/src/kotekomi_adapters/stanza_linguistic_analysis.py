@@ -63,6 +63,10 @@ class StanzaLinguisticAnalyzer:
         self._resource_identity = resource_identity
         self._pipeline = pipeline
 
+    @property
+    def resource_identity(self) -> str:
+        return self._resource_identity
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         pipeline = self._pipeline or _load_stanza_pipeline(self._model_directory)
         self._pipeline = pipeline

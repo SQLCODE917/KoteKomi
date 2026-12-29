@@ -15,16 +15,24 @@ from kotekomi_domain import ExtractionTask, ModelRun, ModelRunStatus
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.context_planning import SourceSegment
+from kotekomi_application.context_planning import SourceSegment, derive_source_copy_view
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
     validate_extraction_stage_trace_chain,
 )
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
+    NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
     MentionBoundaryAdjudication,
+    boundary_adjudication_task_input,
+    crossing_boundary_candidates,
     effective_mention_candidate_ids,
+    native_case_boundary_evidence,
     unresolved_mention_candidate_ids,
+)
+from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
+    decode_linguistic_analysis_trace,
 )
 from kotekomi_application.mention_proposer import (
     MentionProposal,
@@ -277,6 +285,9 @@ class HybridExtractionPreview(BaseModel):
     context_manifest_id: Annotated[str, Field(min_length=1)]
     policy_id: Literal["hybrid_mention_preview_v3"] = HYBRID_MENTION_PREVIEW_POLICY_ID
     ontology_card_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    native_boundary_policy_id: Literal["native_mention_boundary_evidence_v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     observations: tuple[MentionObservation, ...] = ()
     candidates: tuple[MentionCandidate, ...] = ()
     boundary_decisions: tuple[MentionBoundaryDecision, ...] = ()
@@ -495,9 +506,132 @@ class HybridExtractionPreview(BaseModel):
             traces_by_segment[trace.source_segment_id].append(trace)
         for segment_traces in traces_by_segment.values():
             validate_extraction_stage_trace_chain(tuple(segment_traces))
+        validate_native_mention_boundary_evidence(self)
         if self.id != _preview_id(self.model_dump(mode="json", exclude={"id"})):
             raise ValueError("HybridExtractionPreview ID does not match its contents.")
         return self
+
+
+def validate_native_mention_boundary_evidence(preview: HybridExtractionPreview) -> None:
+    """Cold proof of exact retained source analysis and supplied boundary context."""
+    native = tuple(trace for trace in preview.traces if trace.stage_id == "linguistic_analysis")
+    if preview.native_boundary_policy_id is None:
+        if native:
+            raise ValueError("Native mention boundary evidence lacks its pinned policy.")
+        return
+    candidate_by_id = {item.id: item for item in preview.candidates}
+    ambiguous = tuple(
+        item
+        for item in preview.boundary_decisions
+        if item.status is MentionBoundaryStatus.AMBIGUOUS
+    )
+    expected = {
+        decision.source_segment_id
+        for decision in ambiguous
+        if crossing_boundary_candidates(
+            tuple(candidate_by_id[item] for item in decision.candidate_ids)
+        )
+    }
+    if len(native) != len(expected) or {trace.source_segment_id for trace in native} != expected:
+        raise ValueError("Native mention boundary evidence differs from crossing segment coverage.")
+    for trace in native:
+        source = trace.input.get("source_text")
+        if (
+            not isinstance(source, str)
+            or hashlib.sha256(source.encode()).hexdigest() != trace.source_text_sha256
+            or trace.input.get("source_copy_text") != derive_source_copy_view(source).text
+        ):
+            raise ValueError("Native mention boundary evidence lacks exact Source.")
+        if any(
+            item.source_text_sha256 != trace.source_text_sha256
+            or source[item.start : item.end] != item.text
+            for item in preview.candidates
+            if item.source_segment_id == trace.source_segment_id
+        ):
+            raise ValueError("Native mention boundary evidence differs from its exact candidates.")
+        reconciliation = tuple(
+            item.id
+            for item in preview.traces
+            if item.source_segment_id == trace.source_segment_id
+            and item.stage_id == "mention_boundary_reconciliation"
+        )
+        if (
+            len(reconciliation) != 1
+            or trace.parent_trace_ids != reconciliation
+            or trace.execution_record_ids
+            or trace.input_record_ids != (preview.context_manifest_id,)
+            or trace.ordinal != 5
+        ):
+            raise ValueError("Native mention boundary evidence lacks exact source lineage.")
+        analysis = None
+        if trace.status is ExtractionStageStatus.COMPLETED:
+            analysis = decode_linguistic_analysis_trace(trace, source_text=source)
+            if analysis[0].native_metadata_policy != NATIVE_TOKEN_METADATA_POLICY_ID:
+                raise ValueError("Native mention boundary evidence lacks native metadata.")
+        elif (
+            trace.status is not ExtractionStageStatus.FAILED
+            or trace.stage_version != NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
+            or trace.configuration.get("policy_id") != NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID
+            or trace.configuration.get("token_metadata_policy") != NATIVE_TOKEN_METADATA_POLICY_ID
+            or not isinstance(trace.configuration.get("resource_identity"), str)
+            or trace.diagnostics != ("native_boundary_analysis_unavailable",)
+            or not isinstance(trace.output.get("error_type"), str)
+        ):
+            raise ValueError(
+                "Native mention boundary analysis failure differs from its source proof."
+            )
+        for decision in ambiguous:
+            if decision.source_segment_id != trace.source_segment_id:
+                continue
+            matches = tuple(
+                item
+                for item in preview.traces
+                if item.stage_id == "mention_boundary_adjudication"
+                and decision.id in item.input_record_ids
+            )
+            if len(matches) != 1:
+                raise ValueError(
+                    "Native mention boundary evidence lacks exact adjudication coverage."
+                )
+            (adjudication,) = matches
+            labels = adjudication.input.get("candidate_labels")
+            deterministic = adjudication.input.get("deterministic_complete_candidate_ids")
+            visible = adjudication.input.get("model_visible_input")
+            if (
+                adjudication.parent_trace_ids != (trace.id,)
+                or adjudication.input.get("source_text") != source
+                or not isinstance(labels, dict)
+                or not isinstance(deterministic, list)
+                or not isinstance(visible, str)
+                or not all(isinstance(item, str) for item in (*labels.values(), *deterministic))
+                or set(labels.values()) | set(deterministic) != set(decision.candidate_ids)
+                or set(labels.values()) & set(deterministic)
+            ):
+                raise ValueError("Native mention adjudication differs from its exact source input.")
+            selected = tuple(
+                sorted(
+                    (candidate_by_id[cast(str, item)] for item in labels.values()),
+                    key=lambda item: (item.start, item.end, item.id),
+                )
+            )
+            evidence = (
+                native_case_boundary_evidence(selected, source, *analysis) if analysis else None
+            )
+            task_local = visible.rsplit("\n\n[task]\n", 1)[-1]
+            fields = task_local.splitlines()
+            if len(fields) < 2 or not fields[1].startswith("source_segment: "):
+                raise ValueError("Native mention adjudication source segment is missing.")
+            expected_input, expected_labels = boundary_adjudication_task_input(
+                candidates=selected,
+                source_segment_label=fields[1].removeprefix("source_segment: "),
+                native_evidence=evidence,
+            )
+            if task_local.encode() != expected_input or labels != {
+                label: item.id for label, item in expected_labels.items()
+            }:
+                raise ValueError(
+                    "Native mention adjudication differs from retained source evidence."
+                )
 
 
 class PreviewStore(Protocol):

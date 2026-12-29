@@ -148,6 +148,7 @@ from kotekomi_application.hybrid_event_triggers import (
 )
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     HYBRID_MENTION_BOUNDARY_ADJUDICATION_POLICY_ID,
+    NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HYBRID_MENTION_INTERPRETATION_PROMPT_ID,
@@ -657,6 +658,11 @@ def run_hybrid_document_ingestion(
                     profile=profile,
                     generation=generation,
                     native_metadata_policy=resources.native_metadata_policy,
+                    native_boundary_evidence_requested=(
+                        resources.native_metadata_policy == NATIVE_TOKEN_METADATA_POLICY_ID
+                        and getattr(resources.linguistic_analyzer, "resource_identity", None)
+                        == stanza_expected_resource_identity()
+                    ),
                     named_source_context_requested=named_source_context_requested,
                 ),
                 ledger,
@@ -1006,6 +1012,11 @@ def _prepare_paragraph_mentions(
             model_runtime=resources.runtime,
             model_run_id_factory=model_run_id_factory,
             tokenizer=resources.runtime,
+            native_boundary_analyzer=resources.linguistic_analyzer
+            if any(
+                pin.identity == NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID for pin in manifest.pins
+            )
+            else None,
             proposal_prompt_bytes=prompts["hybrid_mention_occurrence_selection_v2.md"],
             boundary_adjudication_prompt_bytes=prompts[
                 "hybrid_mention_boundary_adjudication_v2.md"
@@ -1369,6 +1380,7 @@ def _policy_input(
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
     native_metadata_policy: str | None,
+    native_boundary_evidence_requested: bool = False,
     named_source_context_requested: bool = False,
 ) -> HybridPolicyManifestInput:
     identity = runtime.configured_identity
@@ -1459,6 +1471,14 @@ def _policy_input(
                 kind="policy",
                 identity=native_metadata_policy,
                 sha256=_sha(native_metadata_policy.encode()),
+            )
+        )
+    if native_boundary_evidence_requested:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
+                sha256=_sha(NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID.encode()),
             )
         )
     if config.hanlp is not None:
