@@ -558,7 +558,16 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         fold = open_committed_graph_fold(run.ingestion_run_id, ledger, archive)
         with pytest.raises(ValueError, match="cursor"):
             fold.apply(first_durable.deltas[1], first_durable.delta_sha256s[1])
-        fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        with pytest.raises(ValueError, match="exact prepared receipt"):
+            fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        prepared = fold.prepare(
+            first_checkpoint,
+            receipts[0],
+            source_id=first_durable.deltas[0].source_id,
+            ledger=ledger,
+        )
+        assert prepared == first_durable.deltas[0]
+        fold.apply(prepared, first_durable.delta_sha256s[0])
         snapshot = fold.snapshot()
         fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
         assert fold.snapshot() == snapshot

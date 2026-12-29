@@ -655,6 +655,97 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
         target = ledger.get_evidence_target(packet.quote_evidence_target_id)
         assert target is not None
         assert (target.node_ids, target.exact_text) == ((quote.id,), paragraphs[1])
+        from kotekomi_application.committed_graph_delta import (
+            open_committed_graph_fold,
+            read_committed_graph_prefix,
+        )
+
+        prefix = read_committed_graph_prefix(run.id, ledger, archive)
+        quote_neighborhoods = prefix.qualified_authored_quote_neighborhoods
+        assert len(quote_neighborhoods) == int(positive)
+        if positive:
+            (neighborhood,) = quote_neighborhoods
+            assert packet.candidate is not None and hp6.authored_quote_attribution is not None
+            carrier = packet.candidate
+            assert neighborhood.event_mention_id == carrier.event_mention_id
+            assert neighborhood.event_proposal_id == carrier.event_proposal_id
+            assert neighborhood.subject_mention_id == carrier.subject_candidate_id
+            assert neighborhood.subject_proposal_id == carrier.subject_proposal_id
+            assert (
+                neighborhood.complete_proposition_id
+                == hp6.authored_quote_attribution.proposition.id
+            )
+            assert neighborhood.carrier.evidence_target_id == carrier.carrier_evidence_target_id
+            assert neighborhood.quote.evidence_target_id == packet.quote_evidence_target_id
+            assert neighborhood.carrier.source_context.exact_text == preceding
+            assert neighborhood.quote.source_context.exact_text == quote_text
+            assert neighborhood.carrier.source_context.location.node_ids == (prior.id,)
+            assert neighborhood.quote.source_context.location.node_ids == (quote.id,)
+            assert neighborhood.subject_expression.text == "Mira"
+            assert neighborhood.predicate_expression.text == "wrote"
+            assert neighborhood.literal_object.text == quote_text
+            assert neighborhood.status == "qualified_pending"
+            assert neighborhood.epistemic_scope.value == "source_report"
+            assert neighborhood.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+            assert not any(
+                edge.id == neighborhood.subject_edge_id
+                for delta in prefix.deltas
+                for edge in delta.qualified_subject_edges
+            )
+        if case == "native":
+            # Prepare uses the same earlier committed delta, not a future
+            # mention or second HP-9 reconciliation. Read appears after apply.
+            from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+
+            checkpoints = ledger.list_ingestion_paragraph_checkpoints(run.id)
+            assert run.source_id is not None
+            source_id = run.source_id
+            assert packet.candidate is not None
+            carrier = packet.candidate
+            fold = open_committed_graph_fold(run.id, ledger, archive)
+            first_delta = fold.prepare(checkpoints[0], first, source_id=source_id, ledger=ledger)
+            assert checkpoints[0].graph_delta_sha256 is not None
+            fold.apply(first_delta, checkpoints[0].graph_delta_sha256)
+            assert not fold.snapshot().qualified_authored_quote_neighborhoods
+            quote_plan = second.stage_outputs[HybridStageId.HP10_STANDING_FACTS]
+            assert isinstance(quote_plan, StandingFactPlan)
+            (quote_change,) = [
+                change
+                for change in quote_plan.proposed_changes
+                if isinstance(hybrid := change.proposed_json.get("hybrid_lineage"), dict)
+                and "authored_quote_complete_proposition_id" in hybrid
+            ]
+            for wrong_targets in (
+                [packet.quote_evidence_target_id],
+                [packet.quote_evidence_target_id, carrier.carrier_evidence_target_id],
+                [carrier.carrier_evidence_target_id, "etg_" + "f" * 24],
+            ):
+                body = json.loads(json.dumps(quote_change.proposed_json))
+                body["record"]["evidence_target_ids"] = wrong_targets
+                altered = quote_change.model_copy(update={"proposed_json": body})
+                bad_plan = quote_plan.model_copy(
+                    update={
+                        "proposed_changes": tuple(
+                            altered if change.id == quote_change.id else change
+                            for change in quote_plan.proposed_changes
+                        )
+                    }
+                )
+                forged = replace(
+                    second,
+                    stage_outputs={
+                        **second.stage_outputs,
+                        HybridStageId.HP10_STANDING_FACTS: bad_plan,
+                    },
+                )
+                with pytest.raises(ValueError, match="Authored quote"):
+                    fold.prepare(checkpoints[1], forged, source_id=source_id, ledger=ledger)
+            second_delta = fold.prepare(checkpoints[1], second, source_id=source_id, ledger=ledger)
+            assert not fold.snapshot().qualified_authored_quote_neighborhoods
+            assert checkpoints[1].graph_delta_sha256 is not None
+            fold.apply(second_delta, checkpoints[1].graph_delta_sha256)
+            assert fold.snapshot().qualified_authored_quote_neighborhoods == quote_neighborhoods
+            assert fold.snapshot().deltas == prefix.deltas[:2]
         assert second.receipt.context_packet is not None
         assert second.receipt.context_packet.authored_quote == packet
         both_contexts = bind_paragraph_context(second.receipt.input_fingerprint, "b" * 64, packet)
@@ -975,6 +1066,14 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             assert (
                 rejected_quote is not None and rejected_quote.review_status is ReviewStatus.REJECTED
             )
+            # This is pinned commit history, not current accepted authority.
+            assert (
+                read_committed_graph_prefix(
+                    run.id, ledger, archive
+                ).qualified_authored_quote_neighborhoods
+                == quote_neighborhoods
+            )
+            assert not ledger.list_assertions()
 
         # Use the existing context budget and cold verifier: an exact tiny profile
         # must retain focus and explicitly exclude the full preceding source block.
@@ -1193,7 +1292,6 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             )
 
     if case == "native":
-        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
         from kotekomi_application.hybrid_document_orchestration import (
             HybridParagraphContextPacket,
             HybridParagraphWork,

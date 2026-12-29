@@ -13,6 +13,9 @@ from kotekomi_domain import (
     EpistemicScope,
     Event,
     EventMention,
+    EvidenceTarget,
+    ProposedAssertion,
+    canonical_evidence_target_digest,
 )
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field
@@ -51,6 +54,7 @@ from kotekomi_application.hybrid_event_semantics import (
     DirectEventAssessment,
     HybridEventSemanticsPreview,
 )
+from kotekomi_application.hybrid_event_semantics_preview import hybrid_event_evidence_attempt_id
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_proposed_changes import (
@@ -147,6 +151,46 @@ class QualifiedEventNeighborhood(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
+class QualifiedQuoteEvidence(BaseModel):
+    """One separately verified source role of a cross-paragraph report."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    evidence_target_id: str
+    validation_attempt_id: str
+    source_context: ProposalEvidenceSelector
+
+
+class QualifiedAuthoredQuoteNeighborhood(BaseModel):
+    """Original committed outer report, not a qualified proposition inside its quote."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    subject_edge_id: str
+    event_id: str
+    event_mention_id: str
+    source_grounded_event_id: str
+    complete_proposition_id: str
+    subject_mention_id: str
+    subject_provisional_entity_id: str
+    subject_proposal_id: str
+    event_proposal_id: str
+    assertion_proposal_id: str
+    relation_label: str
+    assessment_preview_id: str
+    prior_receipt_id: str
+    quote_receipt_id: str
+    carrier: QualifiedQuoteEvidence
+    quote: QualifiedQuoteEvidence
+    subject_expression: SourceRange
+    predicate_expression: SourceRange
+    literal_object: SourceRange
+    source_citation_reference_ids: tuple[str, ...]
+    epistemic_scope: EpistemicScope
+    attribution_basis: AttributionBasis
+    polarity: Literal["affirmed"] = "affirmed"
+    modality: Literal["actual"] = "actual"
+    status: Literal["qualified_pending"] = "qualified_pending"
+
+
 class CommittedGraphDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     schema_version: Literal["committed_graph_delta_v1"] = "committed_graph_delta_v1"
@@ -175,6 +219,7 @@ class CommittedGraphPrefix(BaseModel):
     deltas: tuple[CommittedGraphDelta, ...]
     identities: LocalIdentityProjection
     qualified_event_neighborhoods: tuple[QualifiedEventNeighborhood, ...]
+    qualified_authored_quote_neighborhoods: tuple[QualifiedAuthoredQuoteNeighborhood, ...] = ()
 
 
 class CommittedGraphArchive(AcceptedGraphBaseArchive, IngestionObservabilityArchive, Protocol):
@@ -221,8 +266,14 @@ class CommittedGraphFold:
         self._digests: list[str] = []
         self._deltas: list[CommittedGraphDelta] = []
         self._qualified_event_neighborhoods: list[QualifiedEventNeighborhood] = []
+        self._qualified_authored_quote_neighborhoods: list[QualifiedAuthoredQuoteNeighborhood] = []
         self._prepared_neighborhoods: (
-            tuple[CommittedGraphDelta, tuple[QualifiedEventNeighborhood, ...]] | None
+            tuple[
+                CommittedGraphDelta,
+                tuple[QualifiedEventNeighborhood, ...],
+                tuple[QualifiedAuthoredQuoteNeighborhood, ...],
+            ]
+            | None
         ) = None
         self._document_scope: tuple[str, str] | None = None
         self._named_context: NamedSourceContextIndex | None = None
@@ -355,8 +406,10 @@ class CommittedGraphFold:
             plan = validated.stage_outputs.get(HybridStageId.HP7_PROPOSAL_PLAN)
             plan_stage = HybridStageId.HP7_PROPOSAL_PLAN
         planned, events = _draft_record_references(plan)
-        edges, neighborhoods = _qualified_subject_edges(
-            plan, identity, ledger, validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+        semantics = validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+        edges, neighborhoods = _qualified_subject_edges(plan, identity, ledger, semantics)
+        quote_neighborhoods = _project_qualified_authored_quote_neighborhoods(
+            plan, semantics, self._deltas[-1] if self._deltas else None, receipt.id, ledger
         )
         delta = CommittedGraphDelta(
             ingestion_run_id=self._run_id,
@@ -378,7 +431,7 @@ class CommittedGraphFold:
             event_drafts=events,
             qualified_subject_edges=edges,
         )
-        self._prepared_neighborhoods = (delta, neighborhoods)
+        self._prepared_neighborhoods = (delta, neighborhoods, quote_neighborhoods)
         return delta
 
     def apply(self, delta: CommittedGraphDelta, sha256: str) -> None:
@@ -405,9 +458,9 @@ class CommittedGraphFold:
         ):
             raise ValueError("Named source context requires its exact prepared committed receipt.")
         prepared = self._prepared_neighborhoods
-        if (prepared is not None and prepared[0] != delta) or (
-            delta.qualified_subject_edges and prepared is None
-        ):
+        # A cross-parent report is derived from the verified receipt, not
+        # serialized in v1 deltas. Applying unprepared bytes would omit it.
+        if prepared is None or prepared[0] != delta:
             raise ValueError("Qualified Event neighborhood requires its exact prepared receipt.")
         self._identities.apply(delta.identity)
         if self._named_context is not None:
@@ -417,9 +470,9 @@ class CommittedGraphFold:
         self._document_scope = (delta.source_id, delta.document_id)
         self._digests.append(sha256)
         self._deltas.append(delta)
-        if prepared is not None:
-            self._qualified_event_neighborhoods.extend(prepared[1])
-            self._prepared_neighborhoods = None
+        self._qualified_event_neighborhoods.extend(prepared[1])
+        self._qualified_authored_quote_neighborhoods.extend(prepared[2])
+        self._prepared_neighborhoods = None
 
     def snapshot(self) -> CommittedGraphPrefix:
         identities = self._identities.snapshot().model_copy(
@@ -433,6 +486,9 @@ class CommittedGraphFold:
             deltas=tuple(self._deltas),
             identities=identities,
             qualified_event_neighborhoods=tuple(self._qualified_event_neighborhoods),
+            qualified_authored_quote_neighborhoods=tuple(
+                self._qualified_authored_quote_neighborhoods
+            ),
         )
 
 
@@ -525,9 +581,8 @@ def _qualified_subject_edges(
         binding = bind_direct_event_subject(plan, parent, occurrences, ledger)
         subject = members[binding.subject.proposed_change_id]
         mention = binding.event.mentions[0]
-        key = "\x1f".join((mention.id, binding.complete_proposition_id, subject.mention_id))
         edge = ProvisionalQualifiedSubjectEdge(
-            id="pge_" + hashlib.sha256(key.encode()).hexdigest()[:24],
+            id=_qualified_edge_id(mention.id, binding.complete_proposition_id, subject.mention_id),
             event_id=binding.event.id,
             event_mention_id=mention.id,
             source_grounded_event_id=binding.source_grounded_event_id,
@@ -586,15 +641,6 @@ def _project_qualified_event_neighborhood(
             "Qualified Event neighborhood differs from its exact supported proposition."
         )
 
-    def absolute(span: SourceRange) -> SourceRange:
-        if support.exact_text[span.start : span.end] != span.text:
-            raise ValueError("Qualified Event role range differs from its exact Source.")
-        return SourceRange(
-            start=support.start_char + span.start,
-            end=support.start_char + span.end,
-            text=span.text,
-        )
-
     return QualifiedEventNeighborhood(
         subject_edge_id=edge.id,
         complete_proposition_id=binding.complete_proposition_id,
@@ -602,12 +648,189 @@ def _project_qualified_event_neighborhood(
         source_context=ProposalEvidenceSelector.model_validate_json(
             json.dumps(pinned_text_evidence_selector(support))
         ),
-        predicate_expression=absolute(bound.predicate_expression),
-        literal_object=absolute(bound.object),
-        time=absolute(bound.time) if bound.time else None,
-        manner=absolute(bound.manner) if bound.manner else None,
+        predicate_expression=_absolute_source_range(support, bound.predicate_expression),
+        literal_object=_absolute_source_range(support, bound.object),
+        time=_absolute_source_range(support, bound.time) if bound.time else None,
+        manner=_absolute_source_range(support, bound.manner) if bound.manner else None,
         epistemic_scope=claim.epistemic_scope,
         attribution_basis=claim.attribution_basis,
+    )
+
+
+def _qualified_edge_id(mention_id: str, proposition_id: str, subject_id: str) -> str:
+    key = "\x1f".join((mention_id, proposition_id, subject_id))
+    return "pge_" + hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def _absolute_source_range(target: EvidenceTarget, span: SourceRange) -> SourceRange:
+    if target.exact_text[span.start : span.end] != span.text:
+        raise ValueError("Qualified Event role range differs from its exact Source.")
+    return SourceRange(
+        start=target.start_char + span.start,
+        end=target.start_char + span.end,
+        text=span.text,
+    )
+
+
+def _quote_evidence(target: EvidenceTarget, attempt_id: str) -> QualifiedQuoteEvidence:
+    return QualifiedQuoteEvidence(
+        evidence_target_id=target.id,
+        validation_attempt_id=attempt_id,
+        source_context=ProposalEvidenceSelector.model_validate_json(
+            json.dumps(pinned_text_evidence_selector(target))
+        ),
+    )
+
+
+def _project_qualified_authored_quote_neighborhoods(
+    plan: object,
+    semantics: object,
+    prior: CommittedGraphDelta | None,
+    quote_receipt_id: str,
+    ledger: CommittedGraphLedger,
+) -> tuple[QualifiedAuthoredQuoteNeighborhood, ...]:
+    """Bind the already validated quote record to its actually committed carrier."""
+    attribution = (
+        semantics.authored_quote_attribution
+        if isinstance(semantics, HybridEventSemanticsPreview)
+        else None
+    )
+    supported = attribution is not None and attribution.decision.disposition.value == "supported"
+    if not isinstance(plan, StandingFactPlan):
+        if supported:
+            raise ValueError("Authored quote graph lacks its verified HP-10 plan.")
+        return ()
+    changes = [
+        change
+        for change in plan.proposed_changes
+        if change.proposed_json.get("record_type") == "Assertion"
+        and isinstance(lineage := change.proposed_json.get("hybrid_lineage"), dict)
+        and "authored_quote_complete_proposition_id" in lineage
+    ]
+    if not supported:
+        if changes:
+            raise ValueError("Authored quote graph requires its supported outer report.")
+        return ()
+    assert attribution is not None and isinstance(semantics, HybridEventSemanticsPreview)
+    packet = semantics.authored_quote_context
+    if packet is None or packet.candidate is None or prior is None or len(changes) != 1:
+        raise ValueError("Authored quote graph lacks its exact committed carrier and Assertion.")
+    candidate = packet.candidate
+    (change,) = changes
+    lineage = change.proposed_json["hybrid_lineage"]
+    assert isinstance(lineage, dict)
+    claim = ProposedAssertion.model_validate_json(json.dumps(change.proposed_json["record"]))
+    subject = next(
+        (
+            row
+            for row in prior.identity.mentions
+            if row.occurrence.proposed_change_id == candidate.subject_proposal_id
+        ),
+        None,
+    )
+    event = next(
+        (row for row in prior.event_drafts if row.proposal_id == candidate.event_proposal_id), None
+    )
+    carrier = ledger.get_evidence_target(candidate.carrier_evidence_target_id)
+    quote = ledger.get_evidence_target(packet.quote_evidence_target_id)
+    if (
+        subject is None
+        or event is None
+        or carrier is None
+        or quote is None
+        or prior.proposal_plan_id != lineage.get("authored_quote_prior_plan_id")
+        or prior.identity.representation_id != packet.representation_id
+        or prior.identity.paragraph_node_id != packet.prior_node_id
+        or (prior.identity.receipt_id, prior.identity.receipt_sha256)
+        != (packet.prior_receipt_id, packet.prior_receipt_sha256)
+        or subject.mention_id != candidate.subject_candidate_id
+        or subject.occurrence.original_record_id != candidate.subject_record_id
+        or subject.occurrence.record_type not in {"Actor", "Organization"}
+        or event.source_grounded_event_id != candidate.source_grounded_event_id
+        or len(event.mentions) != 1
+        or event.mentions[0].id != candidate.event_mention_id
+        or lineage.get("authored_quote_complete_proposition_id") != attribution.proposition.id
+        or lineage.get("authored_quote_context_sha256") != packet.semantic_sha256
+        or lineage.get("hp6_preview_id") != semantics.id
+        or claim.subject_entity_id != candidate.subject_record_id
+        or claim.evidence_target_ids != (carrier.id, quote.id)
+        or claim.source_ids != (prior.source_id,)
+        or (change.source_id, change.document_id) != (prior.source_id, prior.document_id)
+        or (carrier.source_id, carrier.document_id, carrier.representation_id, carrier.node_ids)
+        != (prior.source_id, prior.document_id, packet.representation_id, (packet.prior_node_id,))
+        or (quote.source_id, quote.document_id, quote.representation_id, quote.node_ids)
+        != (prior.source_id, prior.document_id, packet.representation_id, (packet.quote_node_id,))
+        or canonical_evidence_target_digest(carrier) != candidate.carrier_evidence_sha256
+        or canonical_evidence_target_digest(quote) != packet.quote_evidence_sha256
+        or claim.relation_label != candidate.predicate_lemma.casefold()
+        or claim.object_value != quote.exact_text
+        or claim.epistemic_scope is not EpistemicScope.SOURCE_REPORT
+        or claim.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+        or claim.qualifiers
+        != {
+            "polarity": "affirmed",
+            "modality": "actual",
+            "predicate_expression": candidate.predicate.text,
+            "reported_content": "authored_quote",
+        }
+    ):
+        raise ValueError("Authored quote graph differs from its exact earlier carrier or evidence.")
+    subject_span = _absolute_source_range(carrier, candidate.subject)
+    member_location = subject.occurrence.evidence.location
+    if (
+        member_location.representation_id != packet.representation_id
+        or (member_location.start_char, member_location.end_char)
+        != (subject_span.start, subject_span.end)
+        or subject.occurrence.evidence.exact_text != subject_span.text
+    ):
+        raise ValueError("Authored quote graph subject differs from the exact prior occurrence.")
+    citations = lineage.get("source_citation_reference_ids")
+    if not isinstance(citations, list) or not all(isinstance(item, str) for item in citations):
+        raise ValueError("Authored quote graph lacks its retained citation proof.")
+    target_attempts = (
+        candidate.carrier_validation_attempt_id,
+        hybrid_event_evidence_attempt_id(quote.id),
+    )
+    if change.proposed_json.get("evidence_links") != [
+        {
+            "evidence_target_id": target.id,
+            "validation_attempt_id": attempt_id,
+            "role": "direct_support",
+            "polarity": "supports",
+            "necessity": "required",
+        }
+        for target, attempt_id in zip((carrier, quote), target_attempts, strict=True)
+    ]:
+        raise ValueError("Authored quote graph differs from its exact two-role evidence links.")
+    return (
+        QualifiedAuthoredQuoteNeighborhood(
+            subject_edge_id=_qualified_edge_id(
+                candidate.event_mention_id, attribution.proposition.id, subject.mention_id
+            ),
+            event_id=event.event_id,
+            event_mention_id=candidate.event_mention_id,
+            source_grounded_event_id=candidate.source_grounded_event_id,
+            complete_proposition_id=attribution.proposition.id,
+            subject_mention_id=subject.mention_id,
+            subject_provisional_entity_id=subject.provisional_entity_id,
+            subject_proposal_id=candidate.subject_proposal_id,
+            event_proposal_id=candidate.event_proposal_id,
+            assertion_proposal_id=change.id,
+            relation_label=claim.relation_label,
+            assessment_preview_id=semantics.id,
+            prior_receipt_id=packet.prior_receipt_id,
+            quote_receipt_id=quote_receipt_id,
+            carrier=_quote_evidence(carrier, target_attempts[0]),
+            quote=_quote_evidence(quote, target_attempts[1]),
+            subject_expression=subject_span,
+            predicate_expression=_absolute_source_range(carrier, candidate.predicate),
+            literal_object=SourceRange(
+                start=quote.start_char, end=quote.end_char, text=quote.exact_text
+            ),
+            source_citation_reference_ids=tuple(cast(list[str], citations)),
+            epistemic_scope=claim.epistemic_scope,
+            attribution_basis=claim.attribution_basis,
+        ),
     )
 
 

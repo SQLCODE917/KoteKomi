@@ -305,6 +305,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_replay_committed_graph_bindings", "apply")
     calls("_qualified_subject_edges", "bind_direct_event_subject")
     calls("_qualified_subject_edges", "_project_qualified_event_neighborhood")
+    calls("_project_qualified_authored_quote_neighborhoods", "_absolute_source_range")
     calls("run_hybrid_mention_preview", "build_context_manifest")
     calls("create_analysis_unit_from_retrieval_selection", "_dependency_nodes_for_focus")
     calls("_dependency_nodes_for_focus", "authored_quote_predecessor")
