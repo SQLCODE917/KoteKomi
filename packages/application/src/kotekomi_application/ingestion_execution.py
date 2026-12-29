@@ -70,7 +70,24 @@ class FinishedEvent(ProcessRecord):
         return self
 
 
-ProcessEvent = Annotated[ParagraphEvent | TextEvent | FinishedEvent, Field(discriminator="kind")]
+class ShutdownDiagnosticEvent(ProcessRecord):
+    """Bounded worker-local stack names sampled after the terminal event."""
+
+    kind: Literal["shutdown_diagnostic"] = "shutdown_diagnostic"
+    workflow_elapsed_ms: Annotated[int, Field(ge=0)]
+    docling_cleanup_ms: Annotated[int, Field(ge=0)]
+    docling_cleanup_succeeded: bool
+    post_terminal_ms: Annotated[int, Field(ge=0)]
+    stacks: Annotated[
+        tuple[Annotated[str, Field(max_length=600, pattern=r"^[A-Za-z0-9_.<>: >-]+$")], ...],
+        Field(max_length=4),
+    ]
+
+
+ProcessEvent = Annotated[
+    ParagraphEvent | TextEvent | FinishedEvent | ShutdownDiagnosticEvent,
+    Field(discriminator="kind"),
+]
 
 
 @dataclass(frozen=True)

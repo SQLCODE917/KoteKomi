@@ -5,11 +5,17 @@ from __future__ import annotations
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from multiprocessing import parent_process
 from multiprocessing.connection import Connection
 from pathlib import Path
+from time import monotonic
 
 from kotekomi_adapters.docling_pdf_parser import close_docling_workers
-from kotekomi_adapters.ingestion_process import ProcessOutput, send_event
+from kotekomi_adapters.ingestion_process import (
+    ProcessOutput,
+    arm_post_terminal_diagnostic,
+    send_event,
+)
 from kotekomi_application.ingestion_execution import (
     AssignedIngestionRunIdFactory,
     CompositionFailure,
@@ -34,6 +40,7 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
         else (sys.stdout, sys.stderr)
     )
     admission_refused = False
+    workflow_start = monotonic()
 
     def publish(snapshot: ParagraphSnapshot) -> None:
         send_event(connection, ParagraphEvent(snapshot=snapshot))
@@ -93,11 +100,15 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
     finally:
         # This process owns the cached PDF workers. Release them before the
         # terminal protocol starts the supervisor's short post-result exit wait.
+        cleanup_start = monotonic()
+        cleanup_succeeded = False
         try:
             close_docling_workers()
+            cleanup_succeeded = True
         except Exception as error:
             err.write(f"Ingestion worker resource cleanup failed ({type(error).__name__}).\n")
             code = 1
+        cleanup_ms = int((monotonic() - cleanup_start) * 1000)
         out.flush()
         err.flush()
     send_event(
@@ -106,4 +117,14 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
             code=code, composition_failure=composition_failure, admission_refused=admission_refused
         ),
     )
-    connection.close()
+    if parent_process() is None:
+        connection.close()
+    else:
+        # The daemon holds the owned pipe only until process teardown; it
+        # neither joins nor keeps the child alive. The OS closes it on exit.
+        arm_post_terminal_diagnostic(
+            connection,
+            workflow_elapsed_ms=int((cleanup_start - workflow_start) * 1000),
+            docling_cleanup_ms=cleanup_ms,
+            docling_cleanup_succeeded=cleanup_succeeded,
+        )

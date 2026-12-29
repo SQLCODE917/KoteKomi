@@ -110,6 +110,33 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_supervised_ingestion", "IngestionProcess")
     calls("run_ingestion_worker", "run_ingestion_workflow")
     calls("run_ingestion_worker", "close_docling_workers")
+    calls("run_ingestion_worker", "arm_post_terminal_diagnostic")
+    process_transport = ast.parse(
+        (packages / "adapters/src/kotekomi_adapters/ingestion_process.py").read_text()
+    )
+    for diagnostic_owner in ("arm_post_terminal_diagnostic", "_report_post_terminal_diagnostic"):
+        assert (
+            sum(
+                isinstance(node, ast.FunctionDef) and node.name == diagnostic_owner
+                for node in process_transport.body
+            )
+            == 1
+        ), f"{diagnostic_owner} must have one discoverable owned-process definition."
+    controller_run = [
+        method
+        for node in process_transport.body
+        if isinstance(node, ast.ClassDef) and node.name == "IngestionProcess"
+        for method in node.body
+        if isinstance(method, ast.FunctionDef) and method.name == "run"
+    ]
+    assert len(controller_run) == 1
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_report_post_terminal_diagnostic"
+        for node in ast.walk(controller_run[0])
+    ), "Follow the real worker supervisor to its diagnostic reader."
+
     calls("run_supervised_ingestion", "finalize_stopped_ingestion")
     calls("finalize_stopped_ingestion", "finalize_ingestion_execution")
     calls("finalize_ingestion_execution", "complete_ingestion_run_as_error")

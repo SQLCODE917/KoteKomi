@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import re
 import signal
+import sys
 from collections.abc import Callable
 from io import StringIO
 from multiprocessing import resource_tracker
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Timer, get_ident, main_thread
 from time import monotonic
 from typing import TextIO
 
@@ -20,17 +22,20 @@ from kotekomi_application.ingestion_execution import (
     IngestionProcessRequest,
     ParagraphEvent,
     ProcessEvent,
+    ShutdownDiagnosticEvent,
     StoppedExecutionInput,
     TextEvent,
     WorkerExit,
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_application.ingestion_runs import Uuid4IngestionRunIdFactory
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 INTERRUPTED_EXIT_CODE = 130
 _FRAME_LIMIT = 16 * 1024 * 1024
 _EXIT_GRACE_SECONDS = 2.0
+_SHUTDOWN_SAMPLE_SECONDS = 1.0
+_SHUTDOWN_FRAME_LIMIT = 4096
 
 
 _EVENT_ADAPTER: TypeAdapter[ProcessEvent] = TypeAdapter(ProcessEvent)
@@ -41,6 +46,88 @@ def send_event(connection: Connection, event: ProcessEvent) -> None:
     if len(payload) > _FRAME_LIMIT:
         raise ValueError("Ingestion progress frame exceeds its size limit.")
     connection.send_bytes(payload)
+
+
+def arm_post_terminal_diagnostic(
+    connection: Connection,
+    *,
+    workflow_elapsed_ms: int,
+    docling_cleanup_ms: int,
+    docling_cleanup_succeeded: bool,
+) -> None:
+    """Sample Python wait state without delaying natural child shutdown.
+
+    A bounded frame fits the otherwise idle owned pipe. The supervisor only
+    reports it after reaping an abnormally exited child. A native GIL stall
+    or interpreter finalization may prevent this optional sample entirely.
+    """
+    terminal_time = monotonic()
+
+    def safe_name(value: object) -> str:
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.<>-]{1,45}", value):
+            return value
+        return "unknown"
+
+    def sample() -> None:
+        try:
+            frames = sys._current_frames()
+            main = main_thread().ident
+            thread_ids = sorted(
+                (key for key in frames if key != get_ident()), key=lambda key: key != main
+            )
+            stacks: list[str] = []
+            for thread_id in thread_ids[:4]:
+                frame = frames[thread_id]
+                names: list[str] = []
+                for _ in range(6):
+                    module = safe_name(frame.f_globals.get("__name__"))
+                    name = safe_name(frame.f_code.co_name)
+                    names.append(f"{module}.{name}")
+                    previous = frame.f_back
+                    if previous is None:
+                        break
+                    frame = previous
+                stacks.append(("main: " if thread_id == main else "thread: ") + " > ".join(names))
+            event = ShutdownDiagnosticEvent(
+                workflow_elapsed_ms=workflow_elapsed_ms,
+                docling_cleanup_ms=docling_cleanup_ms,
+                docling_cleanup_succeeded=docling_cleanup_succeeded,
+                post_terminal_ms=int((monotonic() - terminal_time) * 1000),
+                stacks=tuple(stacks),
+            )
+            payload = _EVENT_ADAPTER.dump_json(event)
+            if len(payload) + 4 <= _SHUTDOWN_FRAME_LIMIT:
+                connection.send_bytes(payload)
+        except (OSError, RuntimeError, ValueError):
+            # Diagnostics never replace the actual observed worker exit.
+            pass
+
+    timer = Timer(_SHUTDOWN_SAMPLE_SECONDS, sample)
+    timer.daemon = True
+    try:
+        timer.start()
+    except (OSError, RuntimeError):
+        # A constrained worker need not be able to start a diagnostic thread.
+        pass
+
+
+def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> None:
+    """Read at most one bounded diagnostic after the owned child is reaped."""
+    try:
+        if not connection.poll(0):
+            return
+        event = _EVENT_ADAPTER.validate_json(connection.recv_bytes(_SHUTDOWN_FRAME_LIMIT))
+    except (EOFError, OSError, ValidationError):
+        return
+    if not isinstance(event, ShutdownDiagnosticEvent):
+        return
+    err.write(
+        "Post-terminal worker diagnostic: "
+        f"workflow_ms={event.workflow_elapsed_ms}; "
+        f"docling_cleanup_ms={event.docling_cleanup_ms}; "
+        f"docling_cleanup_succeeded={str(event.docling_cleanup_succeeded).lower()}; "
+        f"post_terminal_ms={event.post_terminal_ms}; " + "; ".join(event.stacks) + "\n"
+    )
 
 
 class ProcessOutput(StringIO):
@@ -223,6 +310,8 @@ class IngestionProcess:
                 elif isinstance(event, TextEvent):
                     stream = err if event.is_error else out
                     stream.write(event.text + "\n")
+                elif isinstance(event, ShutdownDiagnosticEvent):
+                    raise RuntimeError("Worker shutdown diagnostic arrived before terminal result.")
                 else:
                     failure = event.composition_failure
                     if (
@@ -247,6 +336,8 @@ class IngestionProcess:
                 worker_exit = self._reap(
                     process, terminal_or_eof=terminal is not None or stopped is not None
                 )
+                if terminal is not None and worker_exit is not None and worker_exit.code != 0:
+                    _report_post_terminal_diagnostic(receive, err)
             finally:
                 receive.close()
                 send.close()

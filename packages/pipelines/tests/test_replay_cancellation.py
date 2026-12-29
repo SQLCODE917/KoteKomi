@@ -258,7 +258,17 @@ def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Co
     from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     run_ingestion_worker(request, connection)
-    Event().wait()
+    # Real multiprocessing bootstrap must wait for this non-daemon thread.
+    Thread(target=Event().wait).start()
+
+
+def slow_clean_worker_after_terminal(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    Thread(target=Event().wait, args=(1.35,)).start()
 
 
 def worker_with_slow_docling_cleanup(
@@ -719,6 +729,14 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     )
     assert f"signal {signal_number}" in err.getvalue()
     assert ("after supervisor cleanup" in err.getvalue()) == (worker is stuck_worker_after_terminal)
+    if worker is stuck_worker_after_terminal:
+        assert err.getvalue().count("Post-terminal worker diagnostic:") == 1
+        assert "threading._shutdown" in err.getvalue()
+        assert "threading.wait" in err.getvalue()
+        assert "docling_cleanup_succeeded=true" in err.getvalue()
+        assert str(root) not in err.getvalue()
+    else:
+        assert "Post-terminal worker diagnostic:" not in err.getvalue()
     path = root / "kotekomi.db"
     if admitted:
         with sqlite_ledger_transaction(path, create=False) as ledger:
@@ -728,6 +746,27 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
             assert run.id in err.getvalue()
     else:
         assert not path.exists() and not (root / "archive").exists()
+
+
+def test_clean_slow_worker_shutdown_does_not_report_a_failure_diagnostic(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = fresh_process_root
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", slow_clean_worker_after_terminal
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 0
+    )
+    assert err.getvalue() == ""
 
 
 def test_installed_cli_supervises_named_context_and_reuses_exact_receipts(
