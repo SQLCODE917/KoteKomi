@@ -1075,221 +1075,232 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             )
             assert not ledger.list_assertions()
 
-        # Use the existing context budget and cold verifier: an exact tiny profile
-        # must retain focus and explicitly exclude the full preceding source block.
-        unit = load_analysis_unit(manifest.analysis_unit_id, ledger)
-        segment = next(s for s in manifest.rendered_segments if s.node_id == prior.id)
-        focused_bytes = (
-            manifest.rendered_input[: segment.start_byte]
-            + manifest.rendered_input[segment.end_byte :]
-        )
-        tokenizer = ExactWhitespaceTokenizer()
-        focus_count = tokenizer.count_tokens(focused_bytes)
-        request = ContextManifestInput(
-            analysis_unit=unit,
-            model_profile=ContextModelProfile("quote-control-tiny", focus_count + 18, 16, 2),
-            prompt_id=manifest.prompt_id,
-            prompt_bytes=manifest.prompt_bytes,
-            schema_id=manifest.schema_id,
-            schema_bytes=manifest.schema_bytes,
-            renderer_version=manifest.renderer_version,
-            evidence_selection_policy_id=manifest.evidence_selection_policy_id,
-            source_segment_policy_id=manifest.source_segment_policy_id,
-        )
-        tiny = build_context_manifest(request, ledger, tokenizer).manifest
-        assert tiny.status is ContextManifestStatus.READY
-        assert tiny.input_token_count == focus_count
-        assert paragraphs[0].encode() not in tiny.rendered_input
-        assert paragraphs[1].encode() in tiny.rendered_input
-        (held,) = [item for item in tiny.excluded_candidates if item.candidate.node_id == prior.id]
-        assert held.reason_code == "quote_predecessor_exceeds_budget"
-        assert tuple(e.node_id for e in tiny.evidence_candidates) == (quote.id,)
-        assert (
-            verify_context_manifest(
-                tiny.id, ledger, tokenizer, tiny.prompt_bytes, tiny.schema_bytes
-            ).manifest
-            == tiny
-        )
-
-        # Rehash omission and false budget hold through the actual manifest owner.
-        for omitted in (True, False):
-            forged_request = (
-                request
-                if omitted
-                else replace(
-                    request, model_profile=ContextModelProfile("false-quote-budget", 4096, 16, 2)
-                )
+        # The structural/budget adverses are independent of semantic outcome.
+        # Keep both the short unique carrier and longer competing carrier; all
+        # ten cases above still verify their live context, receipt and meaning.
+        if case in {"native", "competing"}:
+            # Use the existing context budget and cold verifier: an exact tiny profile
+            # must retain focus and explicitly exclude the full preceding source block.
+            unit = load_analysis_unit(manifest.analysis_unit_id, ledger)
+            segment = next(s for s in manifest.rendered_segments if s.node_id == prior.id)
+            focused_bytes = (
+                manifest.rendered_input[: segment.start_byte]
+                + manifest.rendered_input[segment.end_byte :]
             )
-            forged = _manifest(
-                forged_request,
-                tokenizer,
-                selected=tiny.selected_candidates,
-                excluded=tuple(item for item in tiny.excluded_candidates if item != held)
-                if omitted
-                else tiny.excluded_candidates,
-                rendered_input=tiny.rendered_input,
-                input_token_count=tiny.input_token_count,
-                segments=tiny.rendered_segments,
-                status=ContextManifestStatus.READY,
-                evidence_candidates=tiny.evidence_candidates,
+            tokenizer = ExactWhitespaceTokenizer()
+            focus_count = tokenizer.count_tokens(focused_bytes)
+            request = ContextManifestInput(
+                analysis_unit=unit,
+                model_profile=ContextModelProfile("quote-control-tiny", focus_count + 18, 16, 2),
+                prompt_id=manifest.prompt_id,
+                prompt_bytes=manifest.prompt_bytes,
+                schema_id=manifest.schema_id,
+                schema_bytes=manifest.schema_bytes,
+                renderer_version=manifest.renderer_version,
+                evidence_selection_policy_id=manifest.evidence_selection_policy_id,
+                source_segment_policy_id=manifest.source_segment_policy_id,
             )
-            _persist_outcome(ContextPlanningOutcome(forged), ledger)
-            with pytest.raises(
-                ValueError, match="authored quote predecessor (coverage|budget hold)"
-            ):
+            tiny = build_context_manifest(request, ledger, tokenizer).manifest
+            assert tiny.status is ContextManifestStatus.READY
+            assert tiny.input_token_count == focus_count
+            assert paragraphs[0].encode() not in tiny.rendered_input
+            assert paragraphs[1].encode() in tiny.rendered_input
+            (held,) = [
+                item for item in tiny.excluded_candidates if item.candidate.node_id == prior.id
+            ]
+            assert held.reason_code == "quote_predecessor_exceeds_budget"
+            assert tuple(e.node_id for e in tiny.evidence_candidates) == (quote.id,)
+            assert (
                 verify_context_manifest(
-                    forged.id, ledger, tokenizer, forged.prompt_bytes, forged.schema_bytes
+                    tiny.id, ledger, tokenizer, tiny.prompt_bytes, tiny.schema_bytes
+                ).manifest
+                == tiny
+            )
+
+            # Rehash omission and false budget hold through the actual manifest owner.
+            for omitted in (True, False):
+                forged_request = (
+                    request
+                    if omitted
+                    else replace(
+                        request,
+                        model_profile=ContextModelProfile("false-quote-budget", 4096, 16, 2),
+                    )
+                )
+                forged = _manifest(
+                    forged_request,
+                    tokenizer,
+                    selected=tiny.selected_candidates,
+                    excluded=tuple(item for item in tiny.excluded_candidates if item != held)
+                    if omitted
+                    else tiny.excluded_candidates,
+                    rendered_input=tiny.rendered_input,
+                    input_token_count=tiny.input_token_count,
+                    segments=tiny.rendered_segments,
+                    status=ContextManifestStatus.READY,
+                    evidence_candidates=tiny.evidence_candidates,
+                )
+                _persist_outcome(ContextPlanningOutcome(forged), ledger)
+                with pytest.raises(
+                    ValueError, match="authored quote predecessor (coverage|budget hold)"
+                ):
+                    verify_context_manifest(
+                        forged.id, ledger, tokenizer, forged.prompt_bytes, forged.schema_bytes
+                    )
+
+            # Rehash a valid-looking unit without its source-derived predecessor.
+            stripped = _analysis_unit(
+                representation_id=representation.id,
+                task_type=unit.task_type,
+                focus_nodes=(quote,),
+                dependency_nodes=(),
+                policy_id=unit.planner_policy_id,
+            )
+            _persist_analysis_unit(stripped, ledger)
+            full_request = replace(
+                request, model_profile=ContextModelProfile("quote-rehash", 4096, 16, 2)
+            )
+            omitted_unit = build_context_manifest(
+                replace(full_request, analysis_unit=stripped), ledger, tokenizer
+            ).manifest
+            with pytest.raises(ValueError, match="authored quote predecessor dependency"):
+                verify_context_manifest(
+                    omitted_unit.id,
+                    ledger,
+                    tokenizer,
+                    omitted_unit.prompt_bytes,
+                    omitted_unit.schema_bytes,
                 )
 
-        # Rehash a valid-looking unit without its source-derived predecessor.
-        stripped = _analysis_unit(
-            representation_id=representation.id,
-            task_type=unit.task_type,
-            focus_nodes=(quote,),
-            dependency_nodes=(),
-            policy_id=unit.planner_policy_id,
-        )
-        _persist_analysis_unit(stripped, ledger)
-        full_request = replace(
-            request, model_profile=ContextModelProfile("quote-rehash", 4096, 16, 2)
-        )
-        omitted_unit = build_context_manifest(
-            replace(full_request, analysis_unit=stripped), ledger, tokenizer
-        ).manifest
-        with pytest.raises(ValueError, match="authored quote predecessor dependency"):
-            verify_context_manifest(
-                omitted_unit.id,
+            # Even with an otherwise valid predecessor record, it cannot be a
+            # second source of focus evidence.
+            fake_focus = replace(
+                candidate,
+                role=ContextCandidateRole.FOCUS,
+                reason_code="focus_node",
+                required=True,
+                priority=1,
+                dependency_path=(),
+            )
+            both = (*manifest.selected_candidates, fake_focus)
+            # Remove the paragraph-segment policy too, so the generic one-evidence
+            # check cannot be the reason for refusing this disguised predecessor.
+            full_request = replace(full_request, source_segment_policy_id=None)
+            evidence = _evidence_candidates_for_context(
+                full_request.evidence_selection_policy_id, both, bundle
+            )
+            assert prior.id in {item.node_id for item in evidence}
+            rendered, segments = _render_context(
+                both,
+                evidence,
+                bundle,
+                prompt_bytes=full_request.prompt_bytes,
+                schema_bytes=full_request.schema_bytes,
+                evidence_selection_policy_id=full_request.evidence_selection_policy_id,
+                source_segment_policy_id=full_request.source_segment_policy_id,
+                source_segment_label=None,
+            )
+            disguised = _manifest(
+                full_request,
+                tokenizer,
+                selected=both,
+                excluded=(),
+                rendered_input=rendered,
+                input_token_count=tokenizer.count_tokens(rendered),
+                segments=segments,
+                status=ContextManifestStatus.READY,
+                evidence_candidates=evidence,
+            )
+            _persist_outcome(ContextPlanningOutcome(disguised), ledger)
+            with pytest.raises(ValueError, match="authored quote predecessor source binding"):
+                verify_context_manifest(
+                    disguised.id, ledger, tokenizer, disguised.prompt_bytes, disguised.schema_bytes
+                )
+
+            # Source-ordered structural context is never confused with an unrelated
+            # adjacent or future paragraph, competing reading order, or forged native edge.
+            quote_edge = next(e for e in bundle.edges if e.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE)
+            reading_edge = next(
+                e
+                for e in bundle.edges
+                if e.edge_type == "reading_order" and e.to_node_id == quote.id
+            )
+            assert authored_quote_predecessor(prior, bundle) is None
+            assert not _quote_only_predecessors(bundle, (prior.id, quote.id))
+            from kotekomi_application.context_planning import (
+                FOCUS_NODE_EVIDENCE_SELECTION_V1,
+                RetrievalSelectionAnalysisUnitInput,
+                create_analysis_unit_from_retrieval_selection,
+            )
+
+            grouped = create_analysis_unit_from_retrieval_selection(
+                RetrievalSelectionAnalysisUnitInput(
+                    representation.id, (prior.id, quote.id), "quote-group-control", "extract"
+                ),
+                ledger,
+            )
+            grouped_manifest = build_context_manifest(
+                replace(
+                    request,
+                    analysis_unit=grouped,
+                    model_profile=ContextModelProfile("quote-group-control", 4096, 16, 2),
+                    evidence_selection_policy_id=FOCUS_NODE_EVIDENCE_SELECTION_V1,
+                    source_segment_policy_id=None,
+                ),
                 ledger,
                 tokenizer,
-                omitted_unit.prompt_bytes,
-                omitted_unit.schema_bytes,
+            ).manifest
+            assert tuple(e.node_id for e in grouped_manifest.evidence_candidates) == (
+                prior.id,
+                quote.id,
             )
-
-        # Even with an otherwise valid predecessor record, it cannot be a
-        # second source of focus evidence.
-        fake_focus = replace(
-            candidate,
-            role=ContextCandidateRole.FOCUS,
-            reason_code="focus_node",
-            required=True,
-            priority=1,
-            dependency_path=(),
-        )
-        both = (*manifest.selected_candidates, fake_focus)
-        # Remove the paragraph-segment policy too, so the generic one-evidence
-        # check cannot be the reason for refusing this disguised predecessor.
-        full_request = replace(full_request, source_segment_policy_id=None)
-        evidence = _evidence_candidates_for_context(
-            full_request.evidence_selection_policy_id, both, bundle
-        )
-        assert prior.id in {item.node_id for item in evidence}
-        rendered, segments = _render_context(
-            both,
-            evidence,
-            bundle,
-            prompt_bytes=full_request.prompt_bytes,
-            schema_bytes=full_request.schema_bytes,
-            evidence_selection_policy_id=full_request.evidence_selection_policy_id,
-            source_segment_policy_id=full_request.source_segment_policy_id,
-            source_segment_label=None,
-        )
-        disguised = _manifest(
-            full_request,
-            tokenizer,
-            selected=both,
-            excluded=(),
-            rendered_input=rendered,
-            input_token_count=tokenizer.count_tokens(rendered),
-            segments=segments,
-            status=ContextManifestStatus.READY,
-            evidence_candidates=evidence,
-        )
-        _persist_outcome(ContextPlanningOutcome(disguised), ledger)
-        with pytest.raises(ValueError, match="authored quote predecessor source binding"):
-            verify_context_manifest(
-                disguised.id, ledger, tokenizer, disguised.prompt_bytes, disguised.schema_bytes
+            assert all(
+                c.reason_code != "authored_quote_predecessor_v1"
+                for c in grouped_manifest.selected_candidates
             )
-
-        # Source-ordered structural context is never confused with an unrelated
-        # adjacent or future paragraph, competing reading order, or forged native edge.
-        quote_edge = next(e for e in bundle.edges if e.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE)
-        reading_edge = next(
-            e for e in bundle.edges if e.edge_type == "reading_order" and e.to_node_id == quote.id
-        )
-        assert authored_quote_predecessor(prior, bundle) is None
-        assert not _quote_only_predecessors(bundle, (prior.id, quote.id))
-        from kotekomi_application.context_planning import (
-            FOCUS_NODE_EVIDENCE_SELECTION_V1,
-            RetrievalSelectionAnalysisUnitInput,
-            create_analysis_unit_from_retrieval_selection,
-        )
-
-        grouped = create_analysis_unit_from_retrieval_selection(
-            RetrievalSelectionAnalysisUnitInput(
-                representation.id, (prior.id, quote.id), "quote-group-control", "extract"
-            ),
-            ledger,
-        )
-        grouped_manifest = build_context_manifest(
-            replace(
-                request,
-                analysis_unit=grouped,
-                model_profile=ContextModelProfile("quote-group-control", 4096, 16, 2),
-                evidence_selection_policy_id=FOCUS_NODE_EVIDENCE_SELECTION_V1,
-                source_segment_policy_id=None,
-            ),
-            ledger,
-            tokenizer,
-        ).manifest
-        assert tuple(e.node_id for e in grouped_manifest.evidence_candidates) == (
-            prior.id,
-            quote.id,
-        )
-        assert all(
-            c.reason_code != "authored_quote_predecessor_v1"
-            for c in grouped_manifest.selected_candidates
-        )
-        assert (
-            authored_quote_predecessor(
-                quote,
-                bundle.model_copy(
-                    update={"edges": tuple(e for e in bundle.edges if e != quote_edge)}
-                ),
+            assert (
+                authored_quote_predecessor(
+                    quote,
+                    bundle.model_copy(
+                        update={"edges": tuple(e for e in bundle.edges if e != quote_edge)}
+                    ),
+                )
+                is None
             )
-            is None
-        )
-        future_edge = reading_edge.model_copy(update={"from_node_id": future.id})
-        assert (
-            authored_quote_predecessor(
-                quote,
-                bundle.model_copy(
-                    update={
-                        "edges": tuple(
-                            future_edge if e == reading_edge else e for e in bundle.edges
-                        )
-                    }
-                ),
+            future_edge = reading_edge.model_copy(update={"from_node_id": future.id})
+            assert (
+                authored_quote_predecessor(
+                    quote,
+                    bundle.model_copy(
+                        update={
+                            "edges": tuple(
+                                future_edge if e == reading_edge else e for e in bundle.edges
+                            )
+                        }
+                    ),
+                )
+                is None
             )
-            is None
-        )
-        assert (
-            authored_quote_predecessor(
-                quote, bundle.model_copy(update={"edges": (*bundle.edges, future_edge)})
+            assert (
+                authored_quote_predecessor(
+                    quote, bundle.model_copy(update={"edges": (*bundle.edges, future_edge)})
+                )
+                is None
             )
-            is None
-        )
-        malformed = quote_edge.model_copy(
-            update={"provenance_kind": DocumentEdgeProvenanceKind.PROPOSED}
-        )
-        with pytest.raises(ValueError, match="authored BlockQuote"):
-            authored_quote_predecessor(
-                quote,
-                bundle.model_copy(
-                    update={
-                        "edges": tuple(malformed if e == quote_edge else e for e in bundle.edges)
-                    }
-                ),
+            malformed = quote_edge.model_copy(
+                update={"provenance_kind": DocumentEdgeProvenanceKind.PROPOSED}
             )
+            with pytest.raises(ValueError, match="authored BlockQuote"):
+                authored_quote_predecessor(
+                    quote,
+                    bundle.model_copy(
+                        update={
+                            "edges": tuple(
+                                malformed if e == quote_edge else e for e in bundle.edges
+                            )
+                        }
+                    ),
+                )
 
     if case == "native":
         from kotekomi_application.hybrid_document_orchestration import (
