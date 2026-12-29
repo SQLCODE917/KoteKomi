@@ -66,6 +66,7 @@ from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
     StandingFactPublicationArchive,
     canonical_standing_fact_plan_bytes,
+    is_source_derived_standing_fact_lineage,
     load_standing_fact_plan,
 )
 from kotekomi_application.ports import ArchivePutOutcome
@@ -760,7 +761,7 @@ def validate_reconciled_assertion_parents(
         lineage = proposal.proposed_json.get("hybrid_lineage")
         if not isinstance(lineage, dict) or "hp10_standing_fact_draft_id" not in lineage:
             continue
-        implicit = "implicit_classification" in lineage or "role_assignment" in lineage
+        implicit = is_source_derived_standing_fact_lineage(lineage)
         if implicit or "identity_reconciliation" in proposal.proposed_json:
             bindings[proposal.id] = _validate_reconciled_standing_fact_parent(
                 proposal,
@@ -791,7 +792,7 @@ def _validate_reconciled_standing_fact_parent(
 
     def eligible(plan: ParagraphProposalPlan, change: PlannedProposedChange) -> bool:
         return isinstance(plan, StandingFactPlan) and any(
-            (draft.implicit_source_fact is not None) == implicit
+            draft.source_derived == implicit
             and any(
                 decision.draft_id == draft.id
                 and decision.disposition is StandingFactDisposition.PROPOSED

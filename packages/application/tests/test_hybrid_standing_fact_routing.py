@@ -20,6 +20,10 @@ from kotekomi_application.event_entity_connections import (
     EventEntityLinguisticEvidence,
     EventEntityLinguisticToken,
 )
+from kotekomi_application.extraction_stage_trace import (
+    ExtractionStageStatus,
+    build_extraction_stage_trace,
+)
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
@@ -41,8 +45,17 @@ from kotekomi_application.hybrid_standing_facts import (
     admits_standing_fact_source_value_subject,
     build_standing_fact_assertion,
     build_standing_fact_candidate_proposition,
+    native_literal_status_draft,
+)
+from kotekomi_application.predicate_argument_receipt import (
+    PredicateArgumentFrame,
+    PredicateArgumentOutput,
+    PredicateArgumentReceipt,
+    PredicateArgumentRole,
+    PredicateRoleInterval,
 )
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_token_windows import source_token_windows
 from kotekomi_domain import AttributionBasis
 
 
@@ -329,6 +342,126 @@ def test_plan_availability_maps_a_source_value_subject_to_a_pending_assertion() 
     assert assertion.object_entity_id is None
     assert assertion.object_value == "www.healthyjoco.com"
     assert assertion.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+
+
+@pytest.mark.parametrize(
+    "adverse",
+    (
+        None,
+        "no_reference",
+        "swapped",
+        "missing_negation",
+        "competing",
+        "wrong_source",
+        "noncopular",
+        "missing_receipt",
+        "ambiguous_reference",
+    ),
+)
+def test_native_literal_status_uses_only_complete_resolved_source_roles(
+    adverse: str | None,
+) -> None:
+    source = "The revised timetable is not final."
+    evidence = _subject_evidence(
+        source,
+        (
+            ("The", "DET", "det", "t3"),
+            ("revised", "ADJ", "amod", "t3"),
+            ("timetable", "NOUN", "nsubj", "t6"),
+            ("is", "AUX", "aux" if adverse == "noncopular" else "cop", "t6"),
+            ("not", "PART", "advmod", "t6"),
+            ("final", "ADJ", "root", None),
+            (".", "PUNCT", "punct", "t6"),
+        ),
+    )
+    candidate = _candidate(
+        source + " Changed." if adverse == "wrong_source" else source, start=4, end=21
+    )
+    candidates = () if adverse == "no_reference" else (candidate,)
+    if adverse == "ambiguous_reference":
+        candidates += (_candidate(source, start=12, end=21),)
+    roles = (
+        (("ARG1", 5, 6), ("PRED", 3, 4), ("ARGM-NEG", 4, 5), ("ARG2", 0, 3))
+        if adverse == "swapped"
+        else (("ARG1", 0, 3), ("PRED", 3, 4), ("ARGM-NEG", 4, 5), ("ARG2", 5, 6))
+    )
+    if adverse == "missing_negation":
+        roles = tuple(role for role in roles if role[0] != "ARGM-NEG")
+    (window,) = source_token_windows(source, evidence.tokens)
+    aligned = window.bind_echo(window.token_texts)
+    raw = PredicateArgumentOutput(
+        token_echo=window.token_texts,
+        frames=(
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in roles
+            ),
+        ),
+    )
+    frame = PredicateArgumentFrame(
+        status="complete",
+        roles=tuple(
+            PredicateArgumentRole(
+                label=role.label, source_range=role.source_range, token_ids=role.token_ids
+            )
+            for role in (aligned.project_role(label, start, end) for label, start, end in roles)
+        ),
+    )
+    receipt = PredicateArgumentReceipt(
+        parent_preview_id="fixture",
+        parent_preview_sha256="a" * 64,
+        linguistic_trace_id=evidence.trace_id,
+        source_segment_id=evidence.source_segment_id,
+        source_text_sha256=evidence.source_text_sha256,
+        sentence_id="s1",
+        model_fingerprint="c" * 64,
+        raw_result=raw,
+        raw_result_sha256=hashlib.sha256(raw.model_dump_json().encode()).hexdigest(),
+        frames=(frame, frame) if adverse == "competing" else (frame,),
+    )
+    trace = build_extraction_stage_trace(
+        trace_run_id="fixture",
+        ordinal=0,
+        stage_id="predicate_argument_candidates",
+        stage_version="1",
+        producer_id="fixture",
+        source_segment_id=evidence.source_segment_id,
+        source_text_sha256=evidence.source_text_sha256,
+        configuration={},
+        input_payload={},
+        output_payload={},
+        status=ExtractionStageStatus.COMPLETED,
+    )
+    draft = native_literal_status_draft(
+        source=source,
+        evidence=evidence,
+        candidates=candidates,
+        receipts=() if adverse == "missing_receipt" else ((trace, receipt),),
+    )
+    if adverse is not None:
+        assert draft is None
+        return
+    assert draft is not None
+    assert draft.subject_text == "The revised timetable"
+    assert draft.relation_label == "is not"
+    assert draft.object_text == "final"
+    assert draft.extraction_task_id is None and draft.model_run_id is None
+    assert draft.native_literal_role_binding is not None
+    assert StandingFactDraft.model_validate_json(draft.model_dump_json()) == draft
+    assert standing_fact_source_hold_reasons(draft, source) == ()
+    assert build_standing_fact_proposition(draft, source, "etg_" + "a" * 24).text == source
+    assertion = build_standing_fact_assertion(
+        draft=draft,
+        representation_id="rep_fixture",
+        subject_entity_id=None,
+        object_entity_id=None,
+        source_id="src_" + "b" * 24,
+        evidence_target_id="etg_" + "a" * 24,
+    )
+    assert assertion.subject_entity_id is None
+    assert assertion.subject_value == "The revised timetable"
+    assert assertion.relation_label == "is not"
+    assert assertion.object_value == "final"
 
 
 def test_literal_object_anchor_is_completed_from_the_relation_boundary() -> None:

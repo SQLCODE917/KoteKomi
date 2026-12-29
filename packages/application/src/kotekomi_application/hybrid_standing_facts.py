@@ -221,6 +221,17 @@ class ImplicitOrganizationClassification(BaseModel):
     linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
 
 
+class NativeLiteralRoleBinding(BaseModel):
+    """An exact native frame and resolved source-only subject, prior to qualification."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    reference_candidate_id: str
+    source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
+    linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
+    predicate_argument_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
+
+
 class StandingFactDraft(BaseModel):
     """One parsed model proposal with deterministic source mapping."""
 
@@ -245,6 +256,9 @@ class StandingFactDraft(BaseModel):
     role_assignment: RoleAssignmentEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    native_literal_role_binding: NativeLiteralRoleBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     rebound_relation_selector: (
         Annotated[str, Field(pattern=r"^o[1-9][0-9]*-o[1-9][0-9]*$")] | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -264,9 +278,23 @@ class StandingFactDraft(BaseModel):
     ) -> ImplicitOrganizationClassification | RoleAssignmentEvidence | None:
         return self.implicit_classification or self.role_assignment
 
+    @property
+    def source_derived(self) -> bool:
+        return self.implicit_source_fact is not None or self.native_literal_role_binding is not None
+
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
         proof = self.implicit_source_fact
+        binding = self.native_literal_role_binding
+        if binding is not None and (
+            proof is not None
+            or self.extraction_task_id is not None
+            or self.model_run_id is not None
+            or not self.subject_label.startswith("o")
+            or self.object_kind is not StandingFactObjectKind.LITERAL
+            or self.rebound_relation_selector is not None
+        ):
+            raise ValueError("Native literal binding requires exact source-only literal roles.")
         if self.implicit_classification is not None and self.role_assignment is not None:
             raise ValueError("Standing Fact can have only one implicit source relation.")
         if proof is None:
@@ -274,8 +302,10 @@ class StandingFactDraft(BaseModel):
                 self.relation_start is None
                 or self.relation_end is None
                 or self.relation_end - self.relation_start != len(self.relation_label)
-                or self.extraction_task_id is None
-                or self.model_run_id is None
+                or (
+                    binding is None
+                    and (self.extraction_task_id is None or self.model_run_id is None)
+                )
             ):
                 raise ValueError("StandingFactDraft requires its exact relation and execution.")
         elif (
@@ -372,6 +402,7 @@ class StandingFactDraft(BaseModel):
             self.extraction_task_id or "",
             self.model_run_id or "",
             *((self.rebound_relation_selector,) if self.rebound_relation_selector else ()),
+            *((binding.model_dump_json(),) if binding is not None else ()),
         )
         if proof is not None:
             expected = _implicit_fact_draft_id(
@@ -955,6 +986,7 @@ def run_hybrid_standing_fact_plan(
     source_syntax = _source_linguistic_evidence(
         context,
         set(candidates_by_segment)
+        | set(_source_only_reference_mentions(context))
         | {o.segment_id for o in observations if o.batch and o.batch.proposals},
     )
     mapped_drafts = list(_source_only_drafts(context, candidates_by_segment, source_syntax))
@@ -1669,6 +1701,7 @@ def _source_only_drafts(
 ) -> tuple[StandingFactDraft, ...]:
     """Bind existing source-only evidence through one literal/identity draft owner."""
     drafts: list[StandingFactDraft] = []
+    source_only = _source_only_reference_mentions(context)
     for segment_id, evidence in syntax.items():
         source = _segment_by_id(context, segment_id).exact_text
         copy = derive_source_copy_view(source)
@@ -1683,6 +1716,19 @@ def _source_only_drafts(
         receipts = tuple(
             r for r in context.native_role_candidates if r[1].source_segment_id == segment_id
         )
+        if (
+            segment_id in source_only
+            and not roles
+            and not admits_standing_fact_source_value_subject(source)
+        ):
+            draft = native_literal_status_draft(
+                source=source,
+                evidence=evidence,
+                candidates=source_only[segment_id],
+                receipts=receipts,
+            )
+            if draft is not None:
+                drafts.append(draft)
         for named in roles:
             mention = named.candidate
             focus = SourceRange(start=mention.start, end=mention.end, text=mention.text)
@@ -1752,6 +1798,143 @@ def _source_only_drafts(
                 )
             )
     return tuple(drafts)
+
+
+def _source_only_reference_mentions(
+    context: _SourceContext,
+) -> dict[str, tuple[MentionCandidate, ...]]:
+    selected = (
+        context.selected_mention_ids & context.references.source_only_reference_candidate_ids()
+    )
+    groups: dict[str, list[MentionCandidate]] = defaultdict(list)
+    for candidate in context.mentions.candidates:
+        if candidate.id in selected:
+            groups[candidate.source_segment_id].append(candidate)
+    return {key: tuple(values) for key, values in groups.items()}
+
+
+def native_literal_status_draft(
+    *,
+    source: str,
+    evidence: EventEntityLinguisticEvidence,
+    candidates: tuple[MentionCandidate, ...],
+    receipts: tuple[PredicateArgumentCandidate, ...],
+) -> StandingFactDraft | None:
+    """Select one unique, complete copular frame with an exact source-only nominal subject."""
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    if evidence.source_text_sha256 != digest:
+        return None
+    tokens = {token.token_id: token for token in evidence.tokens}
+    copy = derive_source_copy_view(source)
+    occurrences = source_occurrences(copy)
+    matches: list[StandingFactDraft] = []
+    for trace, receipt in receipts:
+        if (
+            receipt.source_segment_id != evidence.source_segment_id
+            or receipt.source_text_sha256 != digest
+            or receipt.linguistic_trace_id != evidence.trace_id
+            or len(receipt.frames) != 1
+        ):
+            continue
+        (frame,) = receipt.frames
+        roles = {role.label: role for role in frame.roles}
+        if (
+            frame.status != "complete"
+            or len(roles) != len(frame.roles)
+            or set(roles) not in ({"ARG1", "PRED", "ARG2"}, {"ARG1", "PRED", "ARGM-NEG", "ARG2"})
+        ):
+            continue
+        subject, predicate, value = (roles[name] for name in ("ARG1", "PRED", "ARG2"))
+        if any(
+            source[role.source_range.start : role.source_range.end] != role.source_range.text
+            or any(token not in tokens for token in role.token_ids)
+            for role in frame.roles
+        ):
+            continue
+        if len(predicate.token_ids) != 1:
+            continue
+        cop = tokens[predicate.token_ids[0]]
+        head = tokens.get(cop.head_token_id or "")
+        if (
+            cop.dependency_relation != "cop"
+            or head is None
+            or head.part_of_speech not in {"ADJ", "NOUN"}
+            or head.token_id not in value.token_ids
+        ):
+            continue
+        subjects = [
+            tokens[token_id]
+            for token_id in subject.token_ids
+            if tokens[token_id].dependency_relation == "nsubj"
+            and tokens[token_id].head_token_id == head.token_id
+            and tokens[token_id].part_of_speech == "NOUN"
+        ]
+        if len(subjects) != 1:
+            continue
+        (nominal,) = subjects
+        refs = [
+            c
+            for c in candidates
+            if c.source_segment_id == evidence.source_segment_id
+            and c.source_text_sha256 == digest
+            and source[c.start : c.end] == c.text
+            and subject.source_range.start <= c.start <= nominal.start
+            and nominal.end <= c.end <= subject.source_range.end
+        ]
+        if len(refs) != 1:
+            continue
+        negative = roles.get("ARGM-NEG")
+        relation_end = predicate.source_range.end
+        if negative is not None:
+            if (
+                predicate.source_range.end > negative.source_range.start
+                or source[predicate.source_range.end : negative.source_range.start].strip()
+                or any(
+                    tokens[token_id].head_token_id != head.token_id
+                    for token_id in negative.token_ids
+                )
+            ):
+                continue
+            relation_end = negative.source_range.end
+        relation_start = predicate.source_range.start
+        if (
+            subject.source_range.end > relation_start
+            or relation_end > value.source_range.start
+            or source[subject.source_range.end : relation_start].strip()
+            or source[relation_end : value.source_range.start].strip()
+        ):
+            continue
+        relation = SourceRange(
+            start=relation_start, end=relation_end, text=source[relation_start:relation_end]
+        )
+        selectors = tuple(
+            _exact_span_selector(copy, occurrences, span)
+            for span in (subject.source_range, relation, value.source_range)
+        )
+        if not all(selectors):
+            continue
+        subject_selector, relation_selector, object_selector = selectors
+        assert subject_selector and relation_selector and object_selector
+        proof = NativeLiteralRoleBinding(
+            reference_candidate_id=refs[0].id,
+            source_text_sha256=digest,
+            linguistic_trace_id=evidence.trace_id,
+            predicate_argument_trace_id=trace.id,
+        )
+        draft = build_standing_fact_draft(
+            source_segment_id=evidence.source_segment_id,
+            source_text=source,
+            occurrences=occurrences,
+            candidates_by_label={},
+            proposal=StandingFactProposal(
+                subject_selector, relation_selector, StandingFactObjectKind.LITERAL, object_selector
+            ),
+            extraction_task_id=None,
+            model_run_id=None,
+            native_literal_role_binding=proof,
+        )
+        matches.append(draft)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _exact_span_selector(
@@ -1955,9 +2138,10 @@ def build_standing_fact_draft(
     occurrences: tuple[SourceOccurrence, ...],
     candidates_by_label: Mapping[str, MentionCandidate],
     proposal: StandingFactProposal,
-    extraction_task_id: str,
-    model_run_id: str,
+    extraction_task_id: str | None,
+    model_run_id: str | None,
     linguistic_evidence: EventEntityLinguisticEvidence | None = None,
+    native_literal_role_binding: NativeLiteralRoleBinding | None = None,
 ) -> StandingFactDraft:
     """Map one fallible local-label proposal to exact authoritative source spans."""
     catalog = _validated_source_occurrence_catalog(source_text, occurrences)
@@ -2076,9 +2260,10 @@ def build_standing_fact_draft(
         str(object_start) if object_start is not None else "",
         str(object_end) if object_end is not None else "",
         object_candidate.id if object_candidate else "",
-        extraction_task_id,
-        model_run_id,
+        extraction_task_id or "",
+        model_run_id or "",
         *((original_selector,) if original_selector else ()),
+        *((native_literal_role_binding.model_dump_json(),) if native_literal_role_binding else ()),
     )
     return StandingFactDraft(
         id=_id("sfd", *identity_parts),
@@ -2092,6 +2277,7 @@ def build_standing_fact_draft(
         relation_start=relation.start,
         relation_end=relation.end,
         rebound_relation_selector=original_selector,
+        native_literal_role_binding=native_literal_role_binding,
         object_kind=proposal.object_kind,
         object_selector=proposal.object_selector,
         object_mapping=object_mapping,
@@ -2283,8 +2469,7 @@ def _validate_qualification_bindings(
     # requires full closure, independently of any single trace's declared version.
     traces = tuple(trace for trace in plan.traces if trace.stage_id == _QUALIFICATION_TASK)
     requires_bound = plan.schema_version == _BOUND_STANDING_FACT_PLAN_VERSION or any(
-        draft.rebound_relation_selector is not None or draft.implicit_source_fact is not None
-        for draft in plan.drafts
+        draft.rebound_relation_selector is not None or draft.source_derived for draft in plan.drafts
     )
     requires_rows = (
         requires_bound
@@ -2503,9 +2688,7 @@ def _validate_qualification_bindings(
 
 def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext) -> None:
     drafts = tuple(
-        d
-        for d in plan.drafts
-        if d.rebound_relation_selector is not None or d.implicit_source_fact is not None
+        d for d in plan.drafts if d.rebound_relation_selector is not None or d.source_derived
     )
     if not drafts:
         return
@@ -2521,7 +2704,7 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
         text = _segment_by_id(context, draft.source_segment_id).exact_text
         source_digest = hashlib.sha256(text.encode()).hexdigest()
         roles = {m.label: m for m in eligible.get(draft.source_segment_id, ())}
-        if draft.implicit_source_fact is not None:
+        if draft.source_derived:
             if implicit_facts.get(draft.id) != draft:
                 raise ValueError("Implicit standing fact differs from its source proof.")
         else:
@@ -2583,7 +2766,7 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
             continue
         if proposition is None or semantic is None or nli is None:
             raise ValueError("Rebound Standing Fact pending Assertion lacks its judges.")
-        if draft.implicit_source_fact is not None:
+        if draft.source_derived:
             qualification = next(
                 (q for q in plan.qualifications if q.id == decision.qualification_id), None
             )
@@ -2601,7 +2784,9 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
         assertion = build_standing_fact_assertion(
             draft=draft,
             representation_id=plan.representation_id,
-            subject_entity_id=_entity_id(plan.representation_id, roles[draft.subject_label]),
+            subject_entity_id=_entity_id(plan.representation_id, roles[draft.subject_label])
+            if draft.subject_candidate_id is not None
+            else None,
             object_entity_id=_entity_id(plan.representation_id, roles[draft.object_selector])
             if draft.object_candidate_id is not None
             else None,
@@ -2745,7 +2930,7 @@ def _hold_reasons(
             *((StandingFactHoldReason.EVENT_ROUTE_REQUIRED,) if trigger_ids else ()),
         )
     segment = _segment_by_id(context, draft.source_segment_id)
-    if draft.implicit_source_fact is not None and linguistic_evidence is None:
+    if draft.source_derived and linguistic_evidence is None:
         return (StandingFactHoldReason.SOURCE_SPAN_MISMATCH,)
     return _standing_fact_source_hold_reasons(
         draft,
@@ -2815,7 +3000,7 @@ def _validate_standing_fact_publication(
         DOCUMENT_PROPOSAL_ACTIVITY_TYPE,
     )
 
-    if "implicit_classification" in lineage or "role_assignment" in lineage:
+    if is_source_derived_standing_fact_lineage(lineage):
         # HP9 validates the source-qualified parent and exact published pending payload.
         if parent is None:
             raise ValueError(
@@ -3795,9 +3980,16 @@ def _candidate_evidence_json(
     }
 
 
+def is_source_derived_standing_fact_lineage(lineage: Mapping[str, JsonValue]) -> bool:
+    return any(
+        key in lineage
+        for key in ("implicit_classification", "role_assignment", "native_literal_role_binding")
+    )
+
+
 def _standing_fact_proposition_lineage_required(draft: StandingFactDraft) -> bool:
     """Retain the existing source-derived/rebound assertion byte contract."""
-    return draft.rebound_relation_selector is not None or draft.implicit_source_fact is not None
+    return draft.rebound_relation_selector is not None or draft.source_derived
 
 
 def _standing_fact_assertion_lineage(
@@ -3842,6 +4034,24 @@ def _lineage_json(
                 ),
             }
             if draft.role_assignment
+            else {}
+        ),
+        **(
+            {
+                "native_literal_role_binding": cast(
+                    JsonValue, draft.native_literal_role_binding.model_dump(mode="json")
+                ),
+                "source_trace_ids": cast(
+                    JsonValue,
+                    sorted(
+                        (
+                            draft.native_literal_role_binding.linguistic_trace_id,
+                            draft.native_literal_role_binding.predicate_argument_trace_id,
+                        )
+                    ),
+                ),
+            }
+            if draft.native_literal_role_binding is not None
             else {}
         ),
         **(
