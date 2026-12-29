@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -754,8 +755,6 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             assert [link["evidence_target_id"] for link in links if isinstance(link, dict)] == list(
                 claim.evidence_target_ids
             )
-            from datetime import UTC, datetime
-
             from kotekomi_application.hybrid_proposed_changes import (
                 HybridProposalPlan,
                 submit_hybrid_proposal_plan,
