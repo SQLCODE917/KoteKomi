@@ -17,7 +17,10 @@ from kotekomi_application import (
     load_hybrid_pipeline_policy_manifest,
     validate_hybrid_paragraph_receipt,
 )
-from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+from kotekomi_application.extraction_stage_trace import (
+    ExtractionStageStatus,
+    build_extraction_stage_trace,
+)
 from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
@@ -243,7 +246,13 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
     assert analyzer.calls == [source]
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
-    from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+    from kotekomi_application.hybrid_document_orchestration import (
+        validate_native_mention_boundary_receipt,
+    )
+    from kotekomi_application.hybrid_event_triggers import (
+        HybridEventTriggerPreview,
+        build_hybrid_event_trigger_preview,
+    )
     from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
@@ -266,6 +275,9 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
         (native,) = early
         assert native.execution_record_ids == ()
         if case == "failed_analysis":
+            manifest = load_hybrid_pipeline_policy_manifest(
+                loaded.receipt.policy_manifest_id, archive
+            )
             assert native.status.value == "failed" and native.output == {
                 "error_type": "RuntimeError"
             }
@@ -277,6 +289,26 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
                 and native.id in failed.input_record_ids
             )
             assert selected == {by_text[name] for name in observed}
+            forged_failure = build_extraction_stage_trace(
+                trace_run_id=failed.trace_run_id,
+                ordinal=failed.ordinal,
+                stage_id=failed.stage_id,
+                stage_version=failed.stage_version,
+                producer_id=failed.producer_id,
+                source_segment_id=failed.source_segment_id,
+                source_text_sha256=failed.source_text_sha256,
+                configuration=failed.configuration,
+                input_payload=failed.input,
+                output_payload=failed.output,
+                status=ExtractionStageStatus.COMPLETED,
+                input_record_ids=failed.input_record_ids,
+            )
+            payload = dict(hp4)
+            payload["traces"] = (forged_failure,)
+            with pytest.raises(ValueError, match="exact earlier native analysis"):
+                validate_native_mention_boundary_receipt(
+                    manifest.pins, hp1, build_hybrid_event_trigger_preview(**payload), source
+                )
             return
         (later,) = [trace for trace in hp4.traces if trace.stage_id == "linguistic_analysis"]
         assert native.output == later.output and native.id in later.input_record_ids
@@ -388,9 +420,6 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
                     )
                 )
 
-        from kotekomi_application.hybrid_document_orchestration import (
-            validate_native_mention_boundary_receipt,
-        )
         from kotekomi_application.hybrid_mention_boundary_adjudication import (
             NATIVE_MENTION_BOUNDARY_EVIDENCE_POLICY_ID,
         )
@@ -460,6 +489,26 @@ def test_ordinary_native_crossing_boundary_carries_source_case_evidence_once(
         with pytest.raises(ValueError, match="pinned Source or resource"):
             validate_native_mention_boundary_receipt(
                 manifest.pins, hp1, hp4, source.replace("Harbor", "Marina")
+            )
+        independent = build_extraction_stage_trace(
+            trace_run_id=later.trace_run_id + ":independent",
+            ordinal=0,
+            stage_id=later.stage_id,
+            stage_version=later.stage_version,
+            producer_id=later.producer_id,
+            source_segment_id=later.source_segment_id,
+            source_text_sha256=later.source_text_sha256,
+            configuration=later.configuration,
+            input_payload=later.input,
+            output_payload=later.output,
+            status=later.status,
+            input_record_ids=(hp4.parent_preview_id,),
+        )
+        payload = dict(hp4)
+        payload["traces"] = (*hp4.traces, independent)
+        with pytest.raises(ValueError, match="exact earlier native analysis"):
+            validate_native_mention_boundary_receipt(
+                manifest.pins, hp1, build_hybrid_event_trigger_preview(**payload), source
             )
         forged = build_extraction_stage_trace(
             trace_run_id=later.trace_run_id,

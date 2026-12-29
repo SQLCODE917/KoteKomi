@@ -1403,20 +1403,47 @@ def validate_native_mention_boundary_receipt(
             trace
             for trace in hp4.traces
             if trace.source_segment_id == early.source_segment_id
-            and trace.stage_id in {"linguistic_analysis", "event_candidate_analysis"}
-            and early.id in trace.input_record_ids
+            and (
+                trace.stage_id == "linguistic_analysis"
+                or (
+                    trace.stage_id == "event_candidate_analysis"
+                    and (trace.ordinal == 0 or not trace.parent_trace_ids)
+                )
+            )
         )
-        if len(later) != 1 or early.id not in later[0].input_record_ids:
+        if len(later) != 1:
             raise ValueError("HP4 did not retain its exact earlier native analysis.")
         (carried,) = later
+        if (
+            carried.ordinal != 0
+            or carried.parent_trace_ids
+            or carried.execution_record_ids
+            or carried.input_record_ids != tuple(sorted((hp4.parent_preview_id, early.id)))
+            or carried.source_text_sha256 != early.source_text_sha256
+            or carried.input.get("source_copy_text") != early.input.get("source_copy_text")
+            or (
+                carried.stage_id == "event_candidate_analysis"
+                and (
+                    carried.status is not ExtractionStageStatus.FAILED
+                    or (
+                        early.status is ExtractionStageStatus.FAILED
+                        and carried.output
+                        != {
+                            "error_type": early.output["error_type"],
+                            "error": "retained early native analysis unavailable",
+                        }
+                    )
+                )
+            )
+        ):
+            raise ValueError("HP4 did not retain its exact earlier native analysis.")
         if carried.stage_id == "linguistic_analysis" and (
-            early.status.value != "completed"
+            early.status is not ExtractionStageStatus.COMPLETED
+            or carried.status is not ExtractionStageStatus.COMPLETED
             or carried.producer_id != early.producer_id
             or carried.stage_version != early.stage_version
             or carried.configuration != early.configuration
             or carried.output != early.output
-            or carried.source_text_sha256 != early.source_text_sha256
-            or carried.input.get("source_copy_text") != early.input.get("source_copy_text")
         ):
             raise ValueError("HP4 native analysis differs from its original HP1 source receipt.")
 
