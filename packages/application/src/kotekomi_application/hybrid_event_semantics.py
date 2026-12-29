@@ -24,6 +24,7 @@ from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     CompleteProposition,
     DirectSourceEvent,
+    NativeAuxiliaryPresentationPolicy,
     NliObservation,
     PropositionDecision,
     PropositionKind,
@@ -536,6 +537,10 @@ class DirectEventAssessment(BaseModel):
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
 
+    auxiliary_presentation_policy: NativeAuxiliaryPresentationPolicy | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
     @property
     def specialist_judgment_trace_ids(self) -> tuple[str, ...]:
         return tuple(
@@ -553,9 +558,19 @@ class DirectEventAssessment(BaseModel):
             raise ValueError(
                 "Citation marker evidence requires the current specialist binding policy."
             )
-        if self.bound.predicate_auxiliaries:
+        if bool(self.bound.predicate_auxiliaries) != (
+            self.auxiliary_presentation_policy is not None
+        ) or (
+            self.auxiliary_presentation_policy is not None
+            and (
+                self.specialist_binding_policy != "native_literal_roles_v4"
+                or self.predicate_argument_trace_id is None
+                or self.presentation_trace_id is None
+                or self.literal_object_selection_trace_id is not None
+            )
+        ):
             raise ValueError(
-                "Direct Event auxiliary actuality has not been independently established."
+                "Direct Event auxiliary requires its exact qualified presentation policy."
             )
         if (self.predicate_argument_trace_id is None) != (self.presentation_trace_id is None) or (
             self.predicate_argument_trace_id is None

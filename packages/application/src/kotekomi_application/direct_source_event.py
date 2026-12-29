@@ -11,7 +11,11 @@ from kotekomi_application.decontextualization_composition import (
     ObjectComplementUnsupported,
     derive_object_content_completion,
 )
-from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticEvidence,
+    EventEntityLinguisticToken,
+)
+from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
@@ -23,7 +27,11 @@ from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
     has_quotation_delimiter,
 )
-from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+    DirectSourceEvent,
+    NativeAuxiliaryPresentationPolicy,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
@@ -153,6 +161,59 @@ def derive_direct_source_event(
     time = args.time.exact_range if args.time is not None else None
     name = name_after_subject_title(subject, tokens) or subject
     return _assemble_literal_event(source_text, tokens, head, subject, name, object_range, time)
+
+
+def native_auxiliary_presentation_policy(
+    bound: DirectSourceEvent, evidence: EventEntityLinguisticEvidence
+) -> NativeAuxiliaryPresentationPolicy | None:
+    """Select a bounded presentation task, never establish actuality from morphology."""
+    if (
+        evidence.native_metadata_policy != NATIVE_TOKEN_METADATA_POLICY_ID
+        or len(bound.predicate_auxiliaries) != 1
+    ):
+        return None
+    (auxiliary,) = bound.predicate_auxiliaries
+
+    def exact(span: SourceRange) -> EventEntityLinguisticToken | None:
+        matches = tuple(
+            token
+            for token in evidence.tokens
+            if (token.start, token.end, token.text) == (span.start, span.end, span.text)
+        )
+        return matches[0] if len(matches) == 1 else None
+
+    aux, head = exact(auxiliary), exact(bound.predicate)
+    if aux is None or head is None:
+        return None
+
+    def features_match(token: EventEntityLinguisticToken, **expected: str) -> bool:
+        fields = (token.ud_features or "").split("|")
+        return all(
+            tuple(f for f in fields if f.startswith(key + "=")) == (f"{key}={value}",)
+            for key, value in expected.items()
+        )
+
+    tense = {"VBZ": "Pres", "VBP": "Pres", "VBD": "Past"}.get(aux.xpos or "")
+    if (
+        tense is None
+        or (aux.lemma, aux.part_of_speech, aux.dependency_relation) != ("have", "AUX", "aux")
+        or aux.head_token_id != head.token_id
+        or aux.sentence_id != head.sentence_id
+        or (head.part_of_speech, head.dependency_relation, head.xpos) != ("VERB", "root", "VBN")
+        or not features_match(aux, Mood="Ind", Tense=tense, VerbForm="Fin")
+        or not features_match(head, Tense="Past", VerbForm="Part")
+    ):
+        return None
+    dependents = direct_dependents(head, evidence.tokens)
+    # Another native auxiliary, subordinate marker, or explicit outer
+    # negation is not this narrowly qualified presentation candidate.
+    if tuple(t for t in dependents if t.part_of_speech == "AUX") != (aux,) or any(
+        t.dependency_relation in {"aux:pass", "cop", "mark", "neg"}
+        or "Polarity=Neg" in (t.ud_features or "").split("|")
+        for t in (*dependents, *direct_dependents(aux, evidence.tokens))
+    ):
+        return None
+    return NATIVE_AUXILIARY_PRESENTATION_POLICY_ID
 
 
 def _uncovered_tokens(

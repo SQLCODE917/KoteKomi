@@ -213,6 +213,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentUnavailable,
 )
 from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
     NATIVE_LITERAL_ROLE_POLICY_ID,
     NaturalLanguageInferenceExecution,
     NaturalLanguageInferenceInput,
@@ -1345,6 +1346,13 @@ def _policy_input(
             )
         )
     if config.hanlp is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+                sha256=_sha(NATIVE_AUXILIARY_PRESENTATION_POLICY_ID.encode()),
+            )
+        )
         pins.append(
             HybridPolicyPin(
                 kind="policy",

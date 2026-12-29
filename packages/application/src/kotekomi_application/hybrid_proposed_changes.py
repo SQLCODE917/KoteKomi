@@ -962,6 +962,11 @@ def specialist_semantic_proof_sha256(
             else {}
         ),
         "role_reference_decision_ids": list(assessment.role_reference_decision_ids),
+        **(
+            {"auxiliary_presentation_policy": assessment.auxiliary_presentation_policy}
+            if assessment.auxiliary_presentation_policy is not None
+            else {}
+        ),
         "presentation": execution(*presentation.execution_record_ids),
         **(
             {"literal_object_selection": execution(*selection.execution_record_ids)}
@@ -1075,6 +1080,8 @@ def _direct_event_assertion_change(
     target = lineage.evidence_by_id[assessment.proposition.evidence_target_id]
     attempt = lineage.attempts_by_id[hybrid_event_evidence_attempt_id(target.id)]
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
+    if assessment.auxiliary_presentation_policy is not None:
+        qualifiers["predicate_expression"] = bound.predicate_expression.text
     if bound.time is not None:
         qualifiers["time"] = bound.time.text
     if bound.manner is not None:

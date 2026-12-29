@@ -8,8 +8,12 @@ import pytest
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     derive_direct_source_event,
+    native_auxiliary_presentation_policy,
 )
-from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticEvidence,
+    EventEntityLinguisticToken,
+)
 from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentFrame,
     PredicateArgumentOutput,
@@ -351,6 +355,65 @@ def test_native_auxiliary_context_is_exact_evidence_not_a_realization_decision(c
     )
     assert DirectSourceEvent.model_validate_json(value.model_dump_json()) == value
     assert value.manner is not None
+    # Geometry alone (legacy or modal) is never realization proof. Only
+    # the explicit native finite indicative HAVE and participle permit
+    # the independent presentation and source-support tasks.
+    native = tuple(
+        token.model_copy(
+            update={
+                "xpos": "VBZ" if case == "actual" else "MD",
+                "ud_features": "Mood=Ind|Tense=Pres|VerbForm=Fin",
+            }
+        )
+        if token == tokens[1]
+        else token.model_copy(
+            update={
+                "xpos": "VBN",
+                "ud_features": "Tense=Past|VerbForm=Part",
+            }
+        )
+        if token == head
+        else token
+        for token in tokens
+    )
+    evidence = EventEntityLinguisticEvidence(
+        trace_id="xst_" + "a" * 24,
+        source_segment_id="segment_source",
+        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
+        producer_id="fixture",
+        model_id="fixture",
+        model_version="1",
+        resource_identity="a" * 64,
+        native_metadata_policy="linguistic_native_metadata_v1",
+        tokens=native,
+    )
+    policy = native_auxiliary_presentation_policy(value, evidence)
+    assert (policy is not None) == (case == "actual")
+    assert (
+        native_auxiliary_presentation_policy(
+            value, evidence.model_copy(update={"native_metadata_policy": None})
+        )
+        is None
+    )
+    if case == "actual":
+        # Conflicting or incomplete morphology cannot be used even though
+        # the exact ordinary roles, text and head geometry still bind.
+        for changed in (
+            {"ud_features": "Mood=Ind|Mood=Cnd|Tense=Pres|VerbForm=Fin"},
+            {"ud_features": "Mood=Ind|VerbForm=Fin"},
+            {"xpos": "MD"},
+            {"head_token_id": "t1"},
+        ):
+            forged_tokens = tuple(
+                token.model_copy(update=changed) if token == native[1] else token
+                for token in native
+            )
+            assert (
+                native_auxiliary_presentation_policy(
+                    value, evidence.model_copy(update={"tokens": forged_tokens})
+                )
+                is None
+            )
     # A source range cannot be retagged to overlap the manner.
     forged = value.model_copy(update={"predicate_auxiliaries": (value.manner,)})
     with pytest.raises(ValueError, match="Direct Source Event ranges disagree"):
@@ -455,3 +518,78 @@ def test_native_citation_accounts_for_only_verified_whole_unrepresented_tokens()
         )
         is None
     )
+
+
+@pytest.mark.parametrize("case", ("conditional", "nested", "passive"))
+def test_nonactual_scope_or_patient_does_not_become_perfect_actor(case: str) -> None:
+    if case == "conditional":
+        specification = (
+            ("If", "if", "SCONJ", "mark", 4),
+            ("Mira", "Mira", "PROPN", "nsubj", 4),
+            ("has", "have", "AUX", "aux", 4),
+            ("praised", "praise", "VERB", "root", None),
+            ("the", "the", "DET", "det", 6),
+            ("plan", "plan", "NOUN", "obj", 4),
+        )
+        roles = (("ARG0", 0, 2), ("PRED", 3, 4), ("ARG1", 4, 6))
+        name_index, aux_index, head_index = 1, 2, 3
+    elif case == "nested":
+        specification = (
+            ("Nora", "Nora", "PROPN", "nsubj", 2),
+            ("said", "say", "VERB", "root", None),
+            ("Mira", "Mira", "PROPN", "nsubj", 5),
+            ("has", "have", "AUX", "aux", 5),
+            ("praised", "praise", "VERB", "ccomp", 2),
+            ("the", "the", "DET", "det", 7),
+            ("plan", "plan", "NOUN", "obj", 5),
+        )
+        roles = (("ARG0", 2, 3), ("PRED", 4, 5), ("ARG1", 5, 7))
+        name_index, aux_index, head_index = 2, 3, 4
+    else:
+        specification = (
+            ("Mira", "Mira", "PROPN", "nsubj:pass", 4),
+            ("has", "have", "AUX", "aux", 4),
+            ("been", "be", "AUX", "aux:pass", 4),
+            ("praised", "praise", "VERB", "root", None),
+            ("by", "by", "ADP", "case", 6),
+            ("staff", "staff", "NOUN", "obl:agent", 4),
+        )
+        roles = (("ARG1", 0, 1), ("PRED", 3, 4), ("ARG0", 4, 6))
+        name_index, aux_index, head_index = 0, 1, 3
+    source, tokens = _sentence(specification)
+    receipt = _native_receipt(source, tokens, roles)
+    name, head = tokens[name_index], tokens[head_index]
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(SourceRange(start=name.start, end=name.end, text=name.text),),
+        carry_source_context=True,
+    )
+    if case != "conditional":
+        assert bound is None
+        return
+    # Even a hostile source provider folding the conditional marker into a
+    # named subject cannot turn this fragment's perfect into an actual event.
+    assert bound is not None
+    native = tuple(
+        token.model_copy(update={"xpos": "VBZ", "ud_features": "Mood=Ind|Tense=Pres|VerbForm=Fin"})
+        if index == aux_index
+        else token.model_copy(update={"xpos": "VBN", "ud_features": "Tense=Past|VerbForm=Part"})
+        if index == head_index
+        else token
+        for index, token in enumerate(tokens)
+    )
+    evidence = EventEntityLinguisticEvidence(
+        trace_id="xst_" + "b" * 24,
+        source_segment_id="segment_scope",
+        source_text_sha256=hashlib.sha256(source.encode()).hexdigest(),
+        producer_id="fixture",
+        model_id="fixture",
+        model_version="1",
+        resource_identity="b" * 64,
+        native_metadata_policy="linguistic_native_metadata_v1",
+        tokens=native,
+    )
+    assert native_auxiliary_presentation_policy(bound, evidence) is None

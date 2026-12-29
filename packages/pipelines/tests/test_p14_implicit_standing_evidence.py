@@ -2091,3 +2091,198 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                 tuple(exact_document_proposal_key(p) for p in ledger.list_proposed_changes())
                 == before
             )
+
+
+@pytest.mark.parametrize(
+    "case", ("actual", "uncertain", "unsupported", "nli_neutral", "modal", "negated", "future")
+)
+def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import HybridStageId
+    from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.semantic_proposition import (
+        NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+        NaturalLanguageInferenceExecution,
+        NaturalLanguageInferenceInput,
+    )
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureNli,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    auxiliary = {
+        "modal": ("could", "have"),
+        "future": ("will", "have"),
+        "negated": ("has", "not"),
+    }.get(case, ("has",))
+    words = ("Mira", *auxiliary, "publicly", "announced", "a", "plan", ".")
+    source = " ".join(words[:-1]) + "."
+    head = words.index("announced") + 1
+    rows = [("Mira", "PROPN", "nsubj", head)]
+    rows.extend(
+        (word, "ADV" if word == "not" else "AUX", "advmod" if word == "not" else "aux", head)
+        for word in auxiliary
+    )
+    rows.extend(
+        [
+            ("publicly", "ADV", "advmod", head),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", head + 2),
+            ("plan", "NOUN", "obj", head),
+            (".", "PUNCT", "punct", head),
+        ]
+    )
+
+    class PerfectAnalyzer(AppositionAnalyzer):
+        native_metadata_policy = NATIVE_TOKEN_METADATA_POLICY_ID
+
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            analyzed = super().analyze(request)
+            tags = {
+                "has": ("have", "VBZ", "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin"),
+                "have": ("have", "VB", "VerbForm=Inf"),
+                "could": ("can", "MD", "VerbForm=Fin"),
+                "will": ("will", "MD", "VerbForm=Fin"),
+                "not": ("not", "RB", "Polarity=Neg"),
+                "announced": ("announce", "VBN", "Tense=Past|VerbForm=Part"),
+            }
+            tokens = tuple(
+                replace(
+                    token,
+                    lemma=tags[token.text][0],
+                    xpos=tags[token.text][1],
+                    ud_features=tags[token.text][2],
+                )
+                if token.text in tags
+                else token
+                for token in analyzed.tokens
+            )
+            return replace(
+                analyzed, tokens=tokens, native_metadata_policy=self.native_metadata_policy
+            )
+
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=PerfectAnalyzer(source, rows, "announce"), event_verb="announced"
+    )
+    _install_apposition_source(monkeypatch, source, ("Mira",), kinds={"Mira": "person"})
+    old_runtime = FixtureModelTaskRuntime.run_model_task
+    present: list[bytes] = []
+    support: list[bytes] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = old_runtime(runtime, task)
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            return replace(
+                reply,
+                raw_output=b"referentiality: specific_entity\ncontextual_kind: person\n"
+                b"discourse_role: participant\nsupport: s1\n",
+            )
+        if task.task_type == "hybrid_event_presentation":
+            present.append(task.rendered_input)
+            return replace(
+                reply,
+                raw_output=(
+                    "polarity: affirmed\n"
+                    f"modality: {'uncertain' if case == 'uncertain' else 'actual'}\n"
+                    "attribution: source_narrator\nreason: Fixture source presentation.\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            support.append(task.rendered_input)
+            return replace(
+                reply,
+                raw_output=(
+                    f"outcome: {'unsupported' if case == 'unsupported' else 'directly_supported'}\n"
+                    "reason: Fixture source support.\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    original_nli = _FixtureNli.classify
+
+    def nli(
+        runtime: _FixtureNli, request: NaturalLanguageInferenceInput
+    ) -> NaturalLanguageInferenceExecution:
+        result = original_nli(runtime, request)
+        if case == "nli_neutral":
+            return replace(result, entailment_score=0.01, neutral_score=0.98)
+        return result
+
+    monkeypatch.setattr(_FixtureNli, "classify", nli)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        i = window.index("announced")
+        manner_start = i - (2 if case == "negated" else 1)
+        return (
+            (
+                PredicateRoleInterval(label="ARG0", start=0, end=1),
+                PredicateRoleInterval(label="PRED", start=i, end=i + 1),
+                PredicateRoleInterval(label="ARGM-MNR", start=manner_start, end=i),
+                PredicateRoleInterval(label="ARG1", start=i + 1, end=len(window) - 1),
+            ),
+        )
+
+    config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingest",
+                str(PDF_FIXTURE),
+                "--url",
+                "https://example.test/finite-perfect",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        (receipt,) = load_committed_paragraph_receipts(run.id, ledger, archive)
+        hp6 = receipt.stage_outputs[HybridStageId.HP6_EVENT_SEMANTICS]
+        assert isinstance(hp6, HybridEventSemanticsPreview)
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.receipt.policy_manifest_id, archive)
+        assert any(pin.identity == NATIVE_AUXILIARY_PRESENTATION_POLICY_ID for pin in manifest.pins)
+        pending = tuple(
+            p
+            for p in ledger.list_proposed_changes()
+            if p.proposed_json.get("record_type") == "Assertion"
+        )
+        assert not ledger.list_assertions()
+        if case in ("modal", "future", "negated"):
+            assert not present and not support and not pending and not hp6.direct_assessments
+            return
+        assert len(present) == 1 and b"predicate_expression | has publicly announced" in present[0]
+        if case == "uncertain":
+            assert not support and not pending and not hp6.direct_assessments
+            return
+        assert len(support) == 1 and b"A realized direct Event" in support[0]
+        assert b"Mira has publicly announced a plan" in support[0]
+        (assessment,) = hp6.direct_assessments
+        assert assessment.auxiliary_presentation_policy == NATIVE_AUXILIARY_PRESENTATION_POLICY_ID
+        assert assessment.proposition.text == source.rstrip(".")
+        if case != "actual":
+            assert not pending
+            return
+        (claim,) = pending
+        asserted = ProposedAssertion.model_validate_json(json.dumps(claim.proposed_json["record"]))
+        assert asserted.relation_label == "announce"
+        assert asserted.object_value == "a plan"
+        assert asserted.qualifiers["predicate_expression"] == "has publicly announced"
+        assert asserted.qualifiers["modality"] == "actual"
+        from kotekomi_pipelines.event_review_workflow import validate_event_proposals_acceptance
+
+        validate_event_proposals_acceptance(state / "kotekomi.db", state / "archive", (claim.id,))

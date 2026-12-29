@@ -288,6 +288,8 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     end=item.end,
                     lemma=("announce" if predicate in ("announced", "announce") else "see")
                     if item.text == predicate
+                    else "have"
+                    if item.text == "has"
                     else item.text.casefold(),
                     part_of_speech=(
                         UniversalPartOfSpeech.VERB
@@ -3381,7 +3383,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assertions = tuple(
         p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
     )
-    expected = (
+    expected = metadata or (
         not missing_arguments
         and auxiliary is None
         and time_mode in (None, "owned")
@@ -3392,7 +3394,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     ) == int(gap_selection not in (None, "known", "known_complete"))
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
-    if auxiliary is not None:
+    if auxiliary is not None and not metadata:
         # Even a scripted erroneous affirmative/actual presentation must not
         # publish an unproved modal or perfect occurrence. Exact role and
         # parser candidates remain retained; no redundant model call.
@@ -3469,7 +3471,32 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         assert isinstance(context, list) and isinstance(context[0], dict)
         assert context[0]["text"] == "has" and context[0]["xpos"] == "VBZ"
         assert context[0]["ud_features"] == "Mood=Ind|Tense=Pres|VerbForm=Fin"
-        assert not assertions
+        (claim,) = assertions
+        record = claim.proposed_json["record"]
+        assert isinstance(record, dict) and record["relation_label"] == "announce"
+        qualifiers = record["qualifiers"]
+        assert isinstance(qualifiers, dict)
+        assert qualifiers["predicate_expression"] == "has publicly announced"
+        assert qualifiers["modality"] == "actual" and qualifiers["polarity"] == "affirmed"
+        (assessment,) = result.preview.direct_assessments
+        (aux,) = assessment.bound.predicate_auxiliaries
+        from kotekomi_application.source_ranges import SourceRange
+
+        shortened = SourceRange(start=aux.start, end=aux.end - 1, text=aux.text[:-1])
+        forged_bound = assessment.bound.model_copy(update={"predicate_auxiliaries": (shortened,)})
+        altered = assessment.model_copy(update={"bound": forged_bound})
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if time_mode == "owned" and auxiliary is None:
         (assessment,) = result.preview.direct_assessments
         changed = {"time_attachment_token_id": "t1"}

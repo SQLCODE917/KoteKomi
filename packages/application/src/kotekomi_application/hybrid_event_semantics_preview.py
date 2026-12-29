@@ -48,6 +48,7 @@ from kotekomi_application.context_planning import (
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     derive_direct_source_event,
+    native_auxiliary_presentation_policy,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -178,6 +179,7 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_LITERAL_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
+    NativeAuxiliaryPresentationPolicy,
     NaturalLanguageInferenceInput,
     NaturalLanguageInferencePort,
     NliObservation,
@@ -478,6 +480,7 @@ def run_hybrid_event_semantics_preview(
                 presentation_trace = None
                 literal_selection_trace = None
                 missing_object = False
+                auxiliary_policy: NativeAuxiliaryPresentationPolicy | None = None
                 reference_ids: tuple[str, ...] = ()
                 if direct is None:
                     specialist = _specialist_literal_candidate(
@@ -501,12 +504,11 @@ def run_hybrid_event_semantics_preview(
                         missing_object = specialist is not None
                     if specialist is None:
                         continue
-                    direct, receipt_trace, reference_ids = specialist
+                    direct, receipt_trace, reference_ids, auxiliary_policy = specialist
                 bound, candidate_id, linguistic_trace_id = direct
-                if bound.predicate_auxiliaries:
-                    # Exact auxiliary geometry is retained as source candidate
-                    # evidence. The current literal NLI hypothesis does not
-                    # independently establish actual occurrence for modal scope.
+                if bound.predicate_auxiliaries and auxiliary_policy is None:
+                    # Preserve unqualified auxiliary geometry; do not infer actuality
+                    # from parser tags or the literal NLI hypothesis.
                     diagnostics.append(f"direct_auxiliary_actuality_held:{source_event.id}")
                     continue
                 unit = create_analysis_unit_from_source_segment(
@@ -746,6 +748,7 @@ def run_hybrid_event_semantics_preview(
                         literal_object_selection_trace_id=literal_selection_trace.id
                         if literal_selection_trace
                         else None,
+                        auxiliary_presentation_policy=auxiliary_policy,
                         specialist_binding_policy=NATIVE_LITERAL_ROLE_POLICY_ID
                         if receipt_trace is not None and binding_policy is not None
                         else None,
@@ -1563,7 +1566,7 @@ def load_hybrid_event_semantics_with_trigger(
             )
             if specialist is None:
                 raise ValueError("Specialist direct assessment has no retained source candidate.")
-            direct, receipt_trace, reference_ids = specialist
+            direct, receipt_trace, reference_ids, auxiliary_policy = specialist
             if (
                 direct
                 != (
@@ -1573,6 +1576,7 @@ def load_hybrid_event_semantics_with_trigger(
                 )
                 or receipt_trace.id != assessment.predicate_argument_trace_id
                 or reference_ids != assessment.role_reference_decision_ids
+                or auxiliary_policy != assessment.auxiliary_presentation_policy
             ):
                 raise ValueError("Specialist direct assessment differs from retained source roles.")
             local = _local_inputs(context, segment)
@@ -2916,6 +2920,8 @@ def _event_presentation_task_input(
         )
     elif literal is not None:
         lines.extend((f"subject | {literal.subject.text}", f"object | {literal.object.text}"))
+        if literal.predicate_auxiliaries:
+            lines.append(f"predicate_expression | {literal.predicate_expression.text}")
         if literal.time is not None:
             lines.append(f"time | {literal.time.text}")
         if literal.manner is not None:
@@ -2999,6 +3005,14 @@ def _literal_presentation_supported(
         return False
 
 
+type _SpecialistLiteralBinding = tuple[
+    tuple[DirectSourceEvent, str, str],
+    ExtractionStageTrace,
+    tuple[str, ...],
+    NativeAuxiliaryPresentationPolicy | None,
+]
+
+
 def _specialist_literal_candidate(
     context: _SourceContext,
     source_event: SourceGroundedEventDraft,
@@ -3008,7 +3022,7 @@ def _specialist_literal_candidate(
     *,
     binding_policy: str | None = None,
     missing_object_candidate: bool = False,
-) -> tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]] | None:
+) -> _SpecialistLiteralBinding | None:
     if source_event.scope_prerequisite is not None:
         return None
     text = segment.support_target.exact_text
@@ -3020,18 +3034,15 @@ def _specialist_literal_candidate(
         if names is not None
         else None
     )
-    matches: list[
-        tuple[tuple[DirectSourceEvent, str, str], ExtractionStageTrace, tuple[str, ...]]
-    ] = []
+    matches: list[_SpecialistLiteralBinding] = []
     for trace, receipt in candidates:
         if receipt.source_segment_id != segment.segment_id:
             continue
         (linguistic_trace,) = [
             t for t in context.parent.traces if t.id == receipt.linguistic_trace_id
         ]
-        tokens = event_entity_linguistic_evidence_from_trace(
-            linguistic_trace, source_text=text
-        ).tokens
+        linguistic = event_entity_linguistic_evidence_from_trace(linguistic_trace, source_text=text)
+        tokens = linguistic.tokens
         bound = bind_complete_predicate_arguments(
             receipt=receipt,
             source_text=text,
@@ -3085,7 +3096,12 @@ def _specialist_literal_candidate(
                 references.extend(d.id for d in binding.decisions)
         except ValueError:
             continue
-        matches.append((direct, trace, tuple(sorted(set(references)))))
+        auxiliary_policy = (
+            native_auxiliary_presentation_policy(bound, linguistic)
+            if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID and not missing_object_candidate
+            else None
+        )
+        matches.append((direct, trace, tuple(sorted(set(references))), auxiliary_policy))
     return matches[0] if len(matches) == 1 else None
 
 

@@ -87,6 +87,10 @@ class NaturalLanguageInferencePort(Protocol):
 
 
 NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v4"
+NativeAuxiliaryPresentationPolicy = Literal["native_finite_perfect_presentation_v1"]
+NATIVE_AUXILIARY_PRESENTATION_POLICY_ID: NativeAuxiliaryPresentationPolicy = (
+    "native_finite_perfect_presentation_v1"
+)
 NATIVE_LITERAL_ROLE_POLICIES = (
     "native_literal_roles_v2",
     "native_literal_roles_v3",
@@ -114,6 +118,21 @@ class DirectSourceEvent(BaseModel):
         default=(), exclude_if=lambda v: not v
     )
     statement: SourceRange
+
+    @property
+    def predicate_expression(self) -> SourceRange:
+        """The exact verbal interval, retaining auxiliaries and intervening source words."""
+        start = (
+            self.predicate_auxiliaries[0].start
+            if self.predicate_auxiliaries
+            else self.predicate.start
+        )
+        end = self.predicate.end
+        return SourceRange(
+            start=start,
+            end=end,
+            text=self.statement.text[start - self.statement.start : end - self.statement.start],
+        )
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:

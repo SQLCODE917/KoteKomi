@@ -100,7 +100,11 @@ from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_RESOURCE_PIN,
     validate_predicate_argument_policy,
 )
-from kotekomi_application.semantic_proposition import NATIVE_LITERAL_ROLE_POLICIES
+from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+    NATIVE_LITERAL_ROLE_POLICIES,
+    NATIVE_LITERAL_ROLE_POLICY_ID,
+)
 from kotekomi_application.semantic_reference_validation_model_output import (
     SEMANTIC_REFERENCE_VALIDATION_SCHEMA_ID,
     parse_semantic_reference_candidate_validation_output,
@@ -1354,6 +1358,27 @@ def validate_hybrid_paragraph_receipt(
             or discovery is None
         ):
             raise ValueError("Paragraph Receipt native literal role policy is invalid.")
+        auxiliary_pin = next(
+            (
+                pin
+                for pin in manifest.pins
+                if pin.identity == NATIVE_AUXILIARY_PRESENTATION_POLICY_ID
+            ),
+            None,
+        )
+        if auxiliary_pin is not None and (
+            auxiliary_pin.kind != "policy"
+            or auxiliary_pin.sha256
+            != hashlib.sha256(NATIVE_AUXILIARY_PRESENTATION_POLICY_ID.encode()).hexdigest()
+            or binding is None
+            or binding.identity != NATIVE_LITERAL_ROLE_POLICY_ID
+        ):
+            raise ValueError("Paragraph Receipt auxiliary presentation policy is invalid.")
+        if any(
+            item.auxiliary_presentation_policy is not None and auxiliary_pin is None
+            for item in hp6.direct_assessments
+        ):
+            raise ValueError("Paragraph Receipt auxiliary presentation lacks its pinned policy.")
         if any(
             item.specialist_binding_policy != (binding.identity if binding is not None else None)
             for item in hp6.direct_assessments
