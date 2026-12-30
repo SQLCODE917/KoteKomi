@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import pytest
 from kotekomi_application import (
@@ -120,6 +121,38 @@ def test_error_completion_preserves_safe_typed_failure() -> None:
 
     assert completed.status is IngestionRunStatus.ERROR
     assert completed.failure_code is IngestionFailureCode.FILE_NOT_FOUND
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_terminal_completion_after_wall_rollback_uses_durable_start(
+    captured: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    repository = FakeRepository()
+    started_clock = FakeClock()
+    started = _start(repository, FakeIdFactory(), started_clock)
+    terminal_clock = FakeClock()
+    terminal_clock.value = started.started_at - timedelta(seconds=1)
+    if captured:
+        request = _captured_input(started)
+        complete = partial(complete_ingestion_run_as_captured, request, repository, terminal_clock)
+    else:
+        error_request = CompleteIngestionRunErrorInput(
+            ingestion_run_id=started.id,
+            failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
+            failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
+            safe_failure_message="The worker stopped unexpectedly.",
+        )
+        complete = partial(
+            complete_ingestion_run_as_error, error_request, repository, terminal_clock
+        )
+    completed = complete()
+    assert completed.completed_at == started.started_at
+    assert completed.status is (
+        IngestionRunStatus.CAPTURED if captured else IngestionRunStatus.ERROR
+    )
+    assert "rollback_seconds=1.000000" in caplog.text
+    assert complete() == completed
+    assert repository.get_ingestion_run(started.id) == completed
 
 
 def test_conflicting_terminal_completion_fails_and_retries_have_new_ids() -> None:

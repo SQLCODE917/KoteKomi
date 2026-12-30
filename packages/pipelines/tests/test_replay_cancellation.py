@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from multiprocessing import get_context
 from multiprocessing.connection import Connection
@@ -587,11 +588,33 @@ def test_worker_refuses_ledger_mismatch_before_writes(
         assert not requested.parent.exists() and not configured.parent.exists()
 
 
-@pytest.mark.parametrize("reports_terminal", [True, False], ids=["error-status", "missing-status"])
+@pytest.mark.parametrize(
+    ("reports_terminal", "rollback"),
+    [(True, False), (False, False), (True, True)],
+    ids=["error-status", "missing-status", "supervisor-clock-rollback"],
+)
 def test_unexpected_worker_failure_closes_its_running_ingestion_record(
     initialized_process_root: Path,
     reports_terminal: bool,
+    rollback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    if rollback:
+        # The worker uses its own ordinary UTC clock. The independently
+        # started supervisor clock can regress behind that durable timestamp.
+        from kotekomi_application.operation_clock import OperationClock
+
+        earlier = datetime.now(UTC) - timedelta(seconds=1)
+        monkeypatch.setattr(
+            ingestion_workflow,
+            "UtcIngestionRunClock",
+            lambda: OperationClock(
+                read_wall_time=lambda: earlier,
+                read_monotonic=monotonic,
+                on_rollback=lambda: None,
+            ),
+        )
     process = controller(initialized_process_root)
     process.worker = terminal_failure_worker if reports_terminal else missing_terminal_worker
     out, err = io.StringIO(), io.StringIO()
@@ -610,6 +633,12 @@ def test_unexpected_worker_failure_closes_its_running_ingestion_record(
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.ERROR
         assert run.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+        assert run.completed_at is not None and run.completed_at >= run.started_at
+        if rollback:
+            assert run.completed_at == run.started_at
+            assert "IngestionRun completion wall clock precedes durable start" in caplog.text
+            assert run.safe_failure_message is not None
+            assert "Observed worker exit code 0." in run.safe_failure_message
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")

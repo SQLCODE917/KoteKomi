@@ -856,24 +856,6 @@ def prepare_proposed_change_edit(
             connection is None or given_relation != connection.relation.model_dump(mode="json")
         ):
             raise ValueError("Source relation requires its exact qualified review proof.")
-        qualifiers = record_json.get("qualifiers")
-        proposed_qualifiers = _proposal_record_json(proposed_change).get("qualifiers")
-        if isinstance(qualifiers, dict):
-            original_event_id = (
-                proposed_qualifiers.get("event_id")
-                if isinstance(proposed_qualifiers, dict)
-                else None
-            )
-            if qualifiers.get("event_id") != original_event_id:
-                if (
-                    connection is None
-                    or connection.event_id is None
-                    or qualifiers.get("event_id") != connection.event_id
-                ):
-                    raise ValueError("Event attachment requires its exact qualified review proof.")
-                qualifiers = dict(qualifiers)
-                qualifiers.pop("event_id", None)
-                record_json["qualifiers"] = qualifiers
     accepted_record = _accepted_record_from_json(
         record_type=record_type,
         record_json=record_json,
@@ -881,7 +863,26 @@ def prepare_proposed_change_edit(
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
     )
+    # Preserve existing manual role review invariants before checking the
+    # separate proof required for a newly qualified Event attachment.
+    if isinstance(accepted_record, Assertion):
+        _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
+        proposed_qualifiers = _proposal_record_json(proposed_change).get("qualifiers")
+        original_event_id = (
+            proposed_qualifiers.get("event_id") if isinstance(proposed_qualifiers, dict) else None
+        )
+        edited_event_id = accepted_record.qualifiers.get("event_id")
+        if edited_event_id != original_event_id:
+            connection = review_input.qualified_connection
+            if (
+                connection is None
+                or connection.event_id is None
+                or edited_event_id != connection.event_id
+            ):
+                raise ValueError("Event attachment requires its exact qualified review proof.")
     accepted_record = _carry_qualified_source_connection(accepted_record, review_input)
+    if isinstance(accepted_record, Event):
+        _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     accepted_record_id = _record_id(accepted_record)
     evidence_links = _prepared_assertion_evidence_links(
         proposed_change,
@@ -907,7 +908,6 @@ def prepare_proposed_change_edit(
             proposed_change.original_proposed_json or proposed_change.proposed_json
         ),
     )
-    _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     _validate_accepted_record_references(
         accepted_record=accepted_record,
         pending_provenance_activity=provenance_activity,

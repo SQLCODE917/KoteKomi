@@ -128,7 +128,7 @@ def complete_ingestion_run_as_captured(
         | {
             "normalized_source_url": input.normalized_source_url,
             "status": IngestionRunStatus.CAPTURED,
-            "completed_at": clock.now(),
+            "completed_at": _terminal_completion_time(current, clock),
             "source_id": input.source_id,
             "document_id": input.document_id,
             "representation_id": input.representation_id,
@@ -154,7 +154,7 @@ def complete_ingestion_run_as_error(
         | {
             "normalized_source_url": input.normalized_source_url,
             "status": IngestionRunStatus.ERROR,
-            "completed_at": clock.now(),
+            "completed_at": _terminal_completion_time(current, clock),
             "source_id": input.source_id,
             "document_id": input.document_id,
             "representation_id": input.representation_id,
@@ -165,6 +165,23 @@ def complete_ingestion_run_as_error(
         }
     )
     return _complete_terminal_run(current, desired, repository)
+
+
+def _terminal_completion_time(current: IngestionRun, clock: IngestionRunClock) -> datetime:
+    observed = clock.now()
+    if observed < current.started_at:
+        # A reaping supervisor and the worker can have distinct clock
+        # instances. The durable start is the only observed lower bound;
+        # a regressed wall sample cannot establish elapsed time.
+        LOGGER.warning(
+            "IngestionRun completion wall clock precedes durable start: "
+            "observed=%s started_at=%s rollback_seconds=%.6f",
+            observed.isoformat(),
+            current.started_at.isoformat(),
+            (current.started_at - observed).total_seconds(),
+        )
+        return current.started_at
+    return observed
 
 
 def list_ingestion_runs(repository: IngestionRunRepository) -> tuple[IngestionRun, ...]:
