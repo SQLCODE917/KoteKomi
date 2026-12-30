@@ -24,7 +24,7 @@ Do not run two orchestration listeners against the same agent conversation.
 
 Start with the operator action and follow its actual callers through the visible result and finalization.
 Identify the typed inputs and results, who decides, and what the Ledger or Archive retains.
-Follow consumers that reopen the saved state and callers that finalize the operation.
+Follow consumers that reopen the saved state or rescue previously held or excluded candidates, and callers that finalize the operation.
 Check affected interfaces and a failure that could invalidate the change, such as cancellation.
 For an atomic write, inject a late failure and verify that all its effects roll back.
 Stop when the affected owners, contracts, and next safe step are clear.
