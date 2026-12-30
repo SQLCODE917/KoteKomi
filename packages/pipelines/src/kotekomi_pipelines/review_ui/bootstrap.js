@@ -77,7 +77,7 @@ function controls() {
     const refresh = control.id === "refresh";
     control.disabled = state.busy || (Boolean(state.pending) && !inRetry && !(refresh && state.conflict));
   }
-  $("prepare").disabled ||= !$("predicate").value.trim() || (Boolean(held()?.supported) && !heldDecision());
+  $("prepare").disabled ||= Boolean(held()?.supported) && (!$("predicate").value.trim() || !heldDecision());
   $("reject").disabled ||= !$("reject-reason").value.trim() || state.editing;
   $("approve").disabled ||= state.editing;
   $("preview-edit").disabled ||= !$("edit-reason").value.trim();
@@ -253,7 +253,8 @@ function graphRelation(parent, body, names) {
   graphNode(relation, "Subject", nameFor(names, body.subject_entity_id, body.subject_value), !body.subject_entity_id);
   const edge = add(relation, "div", "", "graph-predicate");
   add(edge, "small", "Predicate");
-  add(edge, "span", body.predicate ?? body.relation_label ?? "Unspecified");
+  add(edge, "span", body.relation_label ?? body.predicate ?? "Unspecified");
+  if (body.relation_label && body.predicate) add(edge, "small", "Classification: " + body.predicate);
   graphNode(relation, "Object", nameFor(names, body.object_entity_id, body.object_value), !body.object_entity_id);
   const quals = add(parent, "div", "", "qualifiers");
   const fields = { epistemic_scope: body.epistemic_scope, attribution_basis: body.attribution_basis,
@@ -273,12 +274,12 @@ function operationRow(parent, m, op, names) {
   const head = add(box, "div", "", "operation-title");
   badge(head, action);
   const body = op?.accepted_record || currentRecord(m);
-  add(head, "strong", m.record_type + " · " + (body.name || body.predicate || body.relation_label || m.record_id));
+  add(head, "strong", m.record_type + " · " + (body.name || body.relation_label || body.predicate || m.record_id));
   if (body.name && body.name !== record(m).name) {
     add(box, "p", "Original label: " + record(m).name + " → " + body.name, "meta");
   }
-  if (body.predicate && body.predicate !== record(m).relation_label) {
-    add(box, "p", "Source relation: " + record(m).relation_label + " → " + body.predicate, "meta");
+  if (body.relation_label && body.predicate) {
+    add(box, "p", "Canonical classification: " + body.predicate, "meta");
   }
   for (const field of ["participant_actor_ids", "participant_organization_ids"]) {
     if (Array.isArray(body[field])) {
@@ -469,14 +470,15 @@ function resetDraft() {
 function selectProof(id) {
   state.proofId = id;
   resetDraft();
-  $("predicate").value = choice()?.canonical_predicate_suggestion || "";
+  $("predicate").value = "";
+  $("predicate").placeholder = choice()?.canonical_predicate_suggestion || "Optional classification";
   renderProofChoice();
   renderSource();
   renderGraph();
   controls();
   if (held()?.supported) status("Choose the exact source-bound human construction before preparing.");
   else if (!id) status("Select an exact retained proof before preparing a decision.");
-  else if (readyToPrepare()) status("Review the source and proposed graph. Confirm the canonical mapping by preparing.");
+  else if (readyToPrepare()) status("Review the source and proposed graph. Classification is optional.");
   else status("This proof is held or historical. No patch decision is available.");
 }
 async function loadWorkspace(patchId = null) {
@@ -502,8 +504,8 @@ async function loadWorkspace(patchId = null) {
 }
 async function prepare() {
   if (state.busy || state.completed || !readyToPrepare() || (state.plan && !(held()?.supported && state.editing))) return;
-  const canonical = $("predicate").value.trim();
-  if (!canonical) return;
+  const canonical = $("predicate").value.trim() || null;
+  if (held()?.supported && !canonical) return;
   const view = selection();
   const input = { ingestion_run_id: view.ingestion_run_id, patch_id: view.patch.id,
     proof_proposal_id: state.proofId, expected_revision_sha256: view.revision_sha256,
@@ -537,11 +539,11 @@ function openEdit() {
   const allowed = choice().edit_choices;
   const existing = state.plan.request.edit;
   if (allowed.canonical_predicate_mapping) {
-    const field = add(fields, "label", "Canonical predicate");
+    const field = add(fields, "label", "Canonical classification (optional)");
     const input = add(field, "input");
     input.id = "edit-predicate";
     input.type = "text";
-    input.value = existing?.canonical_predicate ?? state.original.request.canonical_predicate;
+    input.value = existing?.clear_canonical_predicate ? "" : (existing?.canonical_predicate ?? state.original.request.canonical_predicate ?? "");
   }
   const labels = new Map();
   for (const entry of allowed.labels) {
@@ -578,10 +580,11 @@ async function previewEdit() {
   const allowed = choice().edit_choices;
   const predicate = $("edit-predicate")?.value.trim();
   const reason = $("edit-reason").value.trim();
-  if (!reason || (allowed.canonical_predicate_mapping && !predicate)) return;
+  if (!reason) return;
   const edit = {
     base_plan_revision_sha256: state.original.revision_sha256, reason,
     canonical_predicate: predicate && predicate !== state.original.request.canonical_predicate ? predicate : null,
+    clear_canonical_predicate: allowed.canonical_predicate_mapping && !predicate && Boolean(state.original.request.canonical_predicate),
     labels: Array.from(document.querySelectorAll("select[data-label-proposal]"))
       .filter(select => select.value).map(select => ({proposal_id: select.dataset.labelProposal, name: select.value})),
     subject_connection: $("edit-connection")?.checked ? allowed.subject_connection : null,

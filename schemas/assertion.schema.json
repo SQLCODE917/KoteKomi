@@ -223,9 +223,17 @@
       "default": null
     },
     "predicate": {
-      "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
-      "title": "Predicate",
-      "type": "string"
+      "anyOf": [
+        {
+          "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Predicate"
     },
     "provenance_activity_ids": {
       "items": {
@@ -241,6 +249,19 @@
       },
       "title": "Qualifiers",
       "type": "object"
+    },
+    "relation_label": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Relation Label"
     },
     "source_authority": {
       "$ref": "#/$defs/SourceAuthority"
@@ -348,7 +369,6 @@
     "id",
     "assertion_type",
     "epistemic_scope",
-    "predicate",
     "status",
     "source_authority",
     "attribution_basis"

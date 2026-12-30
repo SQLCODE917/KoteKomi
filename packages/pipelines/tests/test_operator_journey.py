@@ -1158,7 +1158,7 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
                 "--reviewed-at",
                 request.reviewed_at.isoformat(),
                 "--canonical-predicate",
-                request.canonical_predicate,
+                request.held_choice.decision.predicate,
                 "--held-choice",
                 str(choice_file),
             ]

@@ -60,7 +60,14 @@ async function assertEvidence(page, selection) {
 
 async function prepare(page) {
   const before = await page.locator("#source-pane").evaluate(el => el.scrollTop);
+  const classification = (await page.locator("#predicate").inputValue()).trim() || null;
   const plan = await responseFor(page, "/api/plan", () => clickVisible(page, "#prepare"));
+  assert.equal(plan.request.canonical_predicate ?? null, classification);
+  if (!classification) {
+    const assertion = plan.operations.find(op => op.record_type === "Assertion").accepted_record;
+    assert(assertion.relation_label, "Open review must retain its source relation label");
+    assert.equal(assertion.predicate, undefined);
+  }
   await page.waitForFunction(rev => document.querySelector("#plan-revision")?.dataset.revision === rev,
     plan.revision_sha256);
   assert.equal(await page.locator("#source-pane").evaluate(el => el.scrollTop), before);

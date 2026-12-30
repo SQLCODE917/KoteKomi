@@ -1572,7 +1572,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--revision", required=True)
     plan_parser.add_argument("--reviewer", required=True)
     plan_parser.add_argument("--reviewed-at", required=True)
-    plan_parser.add_argument("--canonical-predicate", required=True)
+    plan_parser.add_argument(
+        "--canonical-predicate", default=None, help="Optional classification for a source relation."
+    )
     plan_parser.add_argument(
         "--held-choice",
         type=Path,

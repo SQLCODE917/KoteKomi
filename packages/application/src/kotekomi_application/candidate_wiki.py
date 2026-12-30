@@ -1615,7 +1615,7 @@ def _event_presentation(
 
 
 def _assertion_relation(assertion: Assertion | ProposedAssertion) -> str:
-    return assertion.predicate if isinstance(assertion, Assertion) else assertion.relation_label
+    return assertion.relation_text if isinstance(assertion, Assertion) else assertion.relation_label
 
 
 def _assertion_object(

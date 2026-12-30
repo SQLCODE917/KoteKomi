@@ -2854,7 +2854,10 @@ class Assertion(DomainModel):
     epistemic_scope: EpistemicScope
     subject_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     subject_value: JsonValue = None
-    predicate: CanonicalPredicate
+    predicate: CanonicalPredicate | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    relation_label: NonEmptyStr | None = Field(default=None, exclude_if=lambda value: value is None)
     object_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     object_value: JsonValue = None
     status: AssertionStatus
@@ -2877,8 +2880,23 @@ class Assertion(DomainModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def relation_text(self) -> str:
+        """Source relation when retained; historical canonical display otherwise."""
+        if self.relation_label is not None:
+            return self.relation_label
+        if self.predicate is None:
+            raise ValueError("Assertion has no relation.")
+        return self.predicate
+
     @model_validator(mode="after")
     def validate_assertion_rules(self) -> Self:
+        if self.relation_label is None and self.predicate is None:
+            raise ValueError("Assertion requires a source relation label or canonical predicate.")
+        if self.relation_label is not None and (
+            (self.relation_label == "role assignment") != ("role_title" in self.qualifiers)
+        ):
+            raise ValueError("A role assignment must retain its typed role title.")
         has_subject_entity = self.subject_entity_id is not None
         has_subject_value = self.subject_value is not None
         if has_subject_entity == has_subject_value:
@@ -3046,7 +3064,7 @@ class Assertion(DomainModel):
 
 
 class ProposedAssertion(DomainModel):
-    """A model-proposed Assertion before a reviewer assigns canonical ontology meaning."""
+    """A source-backed proposed Assertion, independent of optional canonical classification."""
 
     id: AssertionId
     assertion_type: AssertionType
@@ -3076,17 +3094,14 @@ class ProposedAssertion(DomainModel):
     def validate_proposed_assertion_rules(self) -> Self:
         """Apply Assertion's intrinsic rules without inventing accepted-state metadata."""
 
-        if (self.relation_label == "role assignment") != ("role_title" in self.qualifiers):
-            raise ValueError("A role assignment must retain its typed role title.")
         Assertion(
             id=self.id,
             assertion_type=self.assertion_type,
             epistemic_scope=self.epistemic_scope,
             subject_entity_id=self.subject_entity_id,
             subject_value=self.subject_value,
-            predicate=self.relation_label
-            if "predicate_review_id" in self.qualifiers
-            else "proposed_relation",
+            relation_label=self.relation_label,
+            predicate=self.relation_label if "predicate_review_id" in self.qualifiers else None,
             object_entity_id=self.object_entity_id,
             object_value=self.object_value,
             status=AssertionStatus.PROPOSED,

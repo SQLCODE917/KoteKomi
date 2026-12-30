@@ -718,7 +718,18 @@ def _projection_text(
         )
         qualifiers = json.dumps(record.qualifiers, sort_keys=True)
         return " ".join(
-            (subject_text, record.predicate, object_text, qualifiers, record.current_assessment)
+            (
+                subject_text,
+                record.relation_text,
+                object_text,
+                qualifiers,
+                record.current_assessment,
+                *(
+                    (record.predicate,)
+                    if record.predicate and record.predicate != record.relation_text
+                    else ()
+                ),
+            )
         )
     if isinstance(record, Relationship):
         return " ".join((labels[0], record.predicate, labels[1]))

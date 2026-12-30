@@ -765,7 +765,6 @@ def _assert_atomic_quote_patch_review(
         expected_revision_sha256=board.revision_sha256,
         reviewer="fixture-patch",
         reviewed_at=NOW,
-        canonical_predicate="wrote",
     )
     with sqlite_ledger_transaction(copy_db, create=False) as copied:
         preview = plan_review_patch(
@@ -788,6 +787,8 @@ def _assert_atomic_quote_patch_review(
         )
         assert alternative_preview.revision_sha256 != preview.revision_sha256
         assert service.plan(request) == preview
+        assert preview.operations[-1].accepted_record["relation_label"] == "write"
+        assert "predicate" not in preview.operations[-1].accepted_record
         with pytest.raises(ReviewPatchCommandError) as stale:
             service.plan(request.model_copy(update={"expected_revision_sha256": "f" * 64}))
         assert stale.value.failure.code == "review_conflict"
@@ -815,6 +816,25 @@ def _assert_atomic_quote_patch_review(
         assert connection is not None
         validator = validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied)
         revised = preview_review_patch_edit(preview, edit, copied, archive, validator)
+        mapped = plan_review_patch(
+            request.model_copy(update={"canonical_predicate": "wrote"}),
+            copied,
+            archive,
+            validator,
+        )
+        clear = preview_review_patch_edit(
+            mapped,
+            ReviewPatchEditInput(
+                base_plan_revision_sha256=mapped.revision_sha256,
+                reason="Keep the original relation without classification",
+                clear_canonical_predicate=True,
+            ),
+            copied,
+            archive,
+            validator,
+        )
+        assert "predicate" not in clear.operations[-1].accepted_record
+        assert clear.operations[-1].accepted_record["relation_label"] == "write"
         assert (
             service.edit(ReviewPatchEditCommandInput(original_plan=preview, edit=edit)) == revised
         )
@@ -825,6 +845,7 @@ def _assert_atomic_quote_patch_review(
         ]
         assert revised.operations[-1].action == "edit"
         assert revised.operations[-1].accepted_record["predicate"] == "reported"
+        assert revised.operations[-1].accepted_record["relation_label"] == "write"
         assert revised.operations[0].proposal_id == actor_op.proposal_id
         assert revised.revision_sha256 != preview.revision_sha256
         assert not copied.list_actors() and not copied.list_assertions()
@@ -915,6 +936,35 @@ def _assert_atomic_quote_patch_review(
         decision="approve",
         reason="source reviewed",
     )
+
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "plan",
+                "--run",
+                request.ingestion_run_id,
+                "--patch",
+                request.patch_id,
+                "--proof",
+                request.proof_proposal_id,
+                "--revision",
+                request.expected_revision_sha256,
+                "--reviewer",
+                request.reviewer,
+                "--reviewed-at",
+                request.reviewed_at.isoformat(),
+                "--ledger-path",
+                str(copy_db),
+                "--archive-path",
+                str(tmp_path / "state/archive"),
+            ]
+        )
+        == 0
+    )
+    assert ReviewPatchPlan.model_validate_json(capsys.readouterr().out) == preview
 
     _assert_review_ui_transport(
         config,
@@ -1204,6 +1254,7 @@ def _assert_atomic_quote_patch_review(
         (saved_assertion,) = copied.list_assertions()
         assert saved_event.participant_actor_ids == (actor_op.record_id,)
         assert saved_assertion.predicate == "reported"
+        assert saved_assertion.relation_label == "write"
         evidence_ids = revised.operations[-1].accepted_record["evidence_target_ids"]
         assert isinstance(evidence_ids, list)
         assert saved_assertion.evidence_target_ids == tuple(evidence_ids)
@@ -1227,6 +1278,9 @@ def _assert_atomic_quote_patch_review(
             == 1
         )
         assert len(copied.list_assertion_evidence_links()) - len(prior_links) == 2
+        (saved_assertion,) = copied.list_assertions()
+        assert saved_assertion.relation_label == "write"
+        assert saved_assertion.predicate is None
         assert copied.list_review_patch_decision_receipts() == (receipt,)
     reject = decision.model_copy(update={"decision": "reject", "reason": "not accepted"})
     rejected = cli_decision(rejected_db, reject)

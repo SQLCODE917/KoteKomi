@@ -242,7 +242,7 @@ def profile_annotations(profile: ParagraphAnnotationProfile) -> tuple[Annotation
                 ", ".join(proposal.review_status.value for proposal in composition.proposals)
                 or "no proposal recorded"
             )
-            statement = f"{inspection.subject} → {assertion.predicate}"
+            statement = f"{inspection.subject} → {assertion.relation_text}"
             if inspection.object_value is not None:
                 statement += f" → {inspection.object_value}"
             label = f"Assertion · {assertion.status.value} · {statement}"

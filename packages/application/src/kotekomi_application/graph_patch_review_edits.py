@@ -7,7 +7,7 @@ from typing import Self
 
 from kotekomi_domain import ReviewStatus
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import (
     QualifiedAuthoredQuoteNeighborhood,
@@ -36,6 +36,7 @@ class ReviewPatchEditInput(BaseModel):
     base_plan_revision_sha256: str
     reason: str
     canonical_predicate: str | None = None
+    clear_canonical_predicate: bool = Field(default=False, exclude_if=lambda value: not value)
     labels: tuple[ReviewLabelEdit, ...] = ()
     subject_connection: ReviewSubjectConnectionEdit | None = None
     remove_proposal_ids: tuple[str, ...] = ()
@@ -46,6 +47,8 @@ class ReviewPatchEditInput(BaseModel):
             raise ValueError("Human patch edit requires a reason.")
         if len({label.proposal_id for label in self.labels}) != len(self.labels):
             raise ValueError("One exact label edit per selected member.")
+        if self.clear_canonical_predicate and self.canonical_predicate is not None:
+            raise ValueError("Cannot set and clear a canonical predicate together.")
         if self.canonical_predicate is not None and not self.canonical_predicate.strip():
             raise ValueError("Human canonical predicate cannot be blank.")
         return self
@@ -55,7 +58,7 @@ class ReviewPatchEditInput(BaseModel):
 class ResolvedReviewPatchEdits:
     revised_bodies: dict[str, dict[str, JsonValue]]
     additional_order_dependencies: dict[str, str]
-    canonical_predicate: str
+    canonical_predicate: str | None
 
 
 def _record(member: ReviewPatchMember) -> dict[str, JsonValue]:
@@ -188,7 +191,7 @@ def resolve_review_patch_edits(
     proof: ReviewPatchProof,
     root: ReviewPatchMember,
     dependencies: tuple[ReviewPatchMember, ...],
-    original_predicate: str,
+    original_predicate: str | None,
     original_accepted_bodies: dict[str, dict[str, JsonValue]],
 ) -> ResolvedReviewPatchEdits:
     """Permit only typed changes supported by the exact retained source and closure.
@@ -212,13 +215,20 @@ def resolve_review_patch_edits(
         original = original_accepted_bodies[member.proposal_id]
         if label.name != original.get("name"):
             bodies[member.proposal_id] = {**original, "name": label.name}
-    predicate = edit.canonical_predicate or original_predicate
+    predicate = (
+        None if edit.clear_canonical_predicate else edit.canonical_predicate or original_predicate
+    )
     if predicate != original_predicate:
         # Original prepared approval is preview-only, never accepted provenance.
         # Keep its exact proposition and evidence, but let edit acceptance record
         # the human mapping under its own actual review provenance.
         body = original_accepted_bodies[root.proposal_id]
-        bodies[root.proposal_id] = {**body, "predicate": predicate, "provenance_activity_ids": []}
+        revised = {**body, "provenance_activity_ids": []}
+        if predicate is None:
+            revised.pop("predicate", None)
+        else:
+            revised["predicate"] = predicate
+        bodies[root.proposal_id] = revised
     if edit.subject_connection is not None:
         connection = edit.subject_connection
         bound = _bound_subject_connection(proof, root, dependencies)

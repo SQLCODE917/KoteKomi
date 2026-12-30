@@ -70,7 +70,7 @@ class ReviewPatchPlanInput(BaseModel):
     expected_revision_sha256: str
     reviewer: str
     reviewed_at: datetime
-    canonical_predicate: str
+    canonical_predicate: str | None = Field(default=None, exclude_if=lambda value: value is None)
     edit: ReviewPatchEditInput | None = Field(default=None, exclude_if=lambda value: value is None)
     held_choice: HeldEventChoice | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -516,8 +516,10 @@ def _prepare_review_patch_for_board(
     rederive_edit_base: bool = False,
 ) -> PreparedReviewPatch:
     board = source.board
-    if not request.reviewer.strip() or not request.canonical_predicate.strip():
-        raise ValueError("Review plan requires reviewer and canonical predicate.")
+    if not request.reviewer.strip():
+        raise ValueError("Review plan requires reviewer.")
+    if request.canonical_predicate is not None and not request.canonical_predicate.strip():
+        raise ValueError("Canonical predicate cannot be blank.")
     require_review_plan_timestamp(request)
     if board.revision_sha256 != request.expected_revision_sha256:
         raise ValueError("Review patch board revision is stale.")

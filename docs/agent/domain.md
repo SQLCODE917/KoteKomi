@@ -82,7 +82,10 @@ The Ontology Profile maps to these external patterns:
 
 An Assertion has either one subject entity or one subject value.
 
-An Assertion has one predicate.
+An Assertion retains its proposed relation label and exact evidence.
+A canonical predicate is optional human classification, not an approval prerequisite.
+Historical predicate-only Assertions retain their original meaning and bytes.
+A proposed label may be a gloss; exact wording remains in its source evidence.
 
 An Assertion has either one object entity or one object value, except that a reviewed complete multiword action has neither. This exception requires the exact predicate phrase, a matching canonical predicate, the construction review and statement evidence.
 

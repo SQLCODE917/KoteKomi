@@ -828,9 +828,17 @@ def prepare_proposed_change_edit(
         activity_type=EDITED_ACTIVITY_TYPE,
         reviewer=review_input.reviewer,
     )
+    record_json = dict(review_input.accepted_record_json)
+    if record_type == "Assertion":
+        source_relation = ProposedAssertion.model_validate_json(
+            json.dumps(_proposal_record_json(proposed_change))
+        ).relation_label
+        if record_json.get("relation_label", source_relation) != source_relation:
+            raise ValueError("Assertion edit cannot replace its original source relation label.")
+        record_json["relation_label"] = source_relation
     accepted_record = _accepted_record_from_json(
         record_type=record_type,
-        record_json=review_input.accepted_record_json,
+        record_json=record_json,
         provenance_activity_id=provenance_activity_id,
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
@@ -997,9 +1005,8 @@ def _accepted_record_from_json(
     if record_type == "EvidenceTarget":
         return EvidenceTarget.model_validate_json(json.dumps(record_json))
     if record_type == "Assertion":
-        required_predicate = _required_canonical_predicate(canonical_predicate)
         record_predicate = record_json.get("predicate")
-        if record_predicate != required_predicate:
+        if record_predicate != canonical_predicate:
             raise ValueError(
                 "Assertion edit canonical_predicate must match accepted record predicate."
             )
@@ -1023,8 +1030,7 @@ def _accepted_assertion_from_proposal(
     reviewed_at: datetime,
 ) -> Assertion:
     assertion_json = proposed_assertion.model_dump(mode="json")
-    assertion_json.pop("relation_label")
-    assertion_json["predicate"] = _required_canonical_predicate(canonical_predicate)
+    assertion_json["predicate"] = canonical_predicate
     assertion_json["status"] = (
         AssertionStatus.CORROBORATED.value
         if proposed_assertion.assertion_type is AssertionType.ANALYTIC_INFERENCE
@@ -1034,12 +1040,6 @@ def _accepted_assertion_from_proposal(
     assertion_json["created_at"] = reviewed_at.isoformat()
     assertion_json["updated_at"] = reviewed_at.isoformat()
     return Assertion.model_validate_json(json.dumps(assertion_json))
-
-
-def _required_canonical_predicate(canonical_predicate: str | None) -> str:
-    if canonical_predicate is None or not canonical_predicate.strip():
-        raise ValueError("Assertion review requires canonical_predicate.")
-    return canonical_predicate
 
 
 def _accepted_assertion(

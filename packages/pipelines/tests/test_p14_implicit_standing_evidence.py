@@ -846,6 +846,7 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     queue = json.loads(capsys.readouterr().out)
     assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
     ledger_digest = sha256((state / "kotekomi.db").read_bytes()).hexdigest()
+    assert request.canonical_predicate is not None
     assert (
         cli.main(
             [

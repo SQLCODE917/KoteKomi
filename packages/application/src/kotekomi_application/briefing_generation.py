@@ -1232,7 +1232,7 @@ def _sharp_source_basis(
 ) -> tuple[BriefingNarrativeSentence, ...]:
     sentences: list[BriefingNarrativeSentence] = []
     pause_assertions = tuple(
-        assertion for assertion in source_assertions if "pause" in assertion.predicate
+        assertion for assertion in source_assertions if "pause" in (assertion.predicate or "")
     )
     for assertion in pause_assertions[:1]:
         text = _article_statement_text(assertion, name_lookup)
@@ -1281,7 +1281,7 @@ def _sharp_observed_effects(
     effect_assertions = tuple(
         assertion
         for assertion in source_assertions
-        if any(term in assertion.predicate for term in ("postponed", "suspended"))
+        if any(term in (assertion.predicate or "") for term in ("postponed", "suspended"))
     )
     return tuple(
         BriefingNarrativeSentence(
@@ -1334,7 +1334,7 @@ def _sharp_assessment_text(
         constraining_organization = _record_name(analytic_assertion.object_entity_id, name_lookup)
         pause_phrase = (
             f"{_governance_actor_label(constraining_organization)}'s pause request"
-            if any("pause" in assertion.predicate for assertion in source_assertions)
+            if any("pause" in (assertion.predicate or "") for assertion in source_assertions)
             else f"{_governance_actor_label(constraining_organization)} review"
         )
         return (
@@ -1395,7 +1395,7 @@ def _authority_basis_text(assertion: Assertion) -> str:
     reported_by = assertion.qualifiers.get("reported_by")
     account = (
         "broader delay account"
-        if "postponed" in assertion.predicate or "delay" in assertion.predicate
+        if "postponed" in (assertion.predicate or "") or "delay" in (assertion.predicate or "")
         else "account"
     )
     if isinstance(reported_by, str) and reported_by.strip():
@@ -2023,7 +2023,7 @@ def _assertion_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
         if assertion.subject_entity_id is not None
         else str(assertion.subject_value)
     )
-    predicate = _phrase_predicate(assertion.predicate)
+    predicate = assertion.relation_label or _phrase_predicate(assertion.predicate or "")
     if assertion.object_entity_id is not None:
         return f"{subject} {predicate} {_record_name(assertion.object_entity_id, name_lookup)}."
     if assertion.object_value is not None:

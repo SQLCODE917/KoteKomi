@@ -391,7 +391,13 @@ def _nodes(
             )
         )
     for item in knowledge_records:
-        label = item.predicate if isinstance(item, (Assertion, Relationship)) else item.description
+        label = (
+            item.relation_text
+            if isinstance(item, Assertion)
+            else item.predicate
+            if isinstance(item, Relationship)
+            else item.description
+        )
         result.append(
             KnowledgeGraphNode(
                 node_id=item.id,
