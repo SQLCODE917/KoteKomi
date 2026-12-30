@@ -58,6 +58,7 @@ from kotekomi_application.direct_source_event import (
     native_auxiliary_presentation_policy,
 )
 from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticToken,
     event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.evidence_targets import (
@@ -311,10 +312,24 @@ class VerifiedAuthoredQuoteCarrier:
 
 
 @dataclass(frozen=True)
+class VerifiedNativeDirectSource:
+    """Exact typed Source evidence carried from one supported HP6 replay."""
+
+    complete_proposition_id: str
+    source_grounded_event_id: str
+    receipt_trace_id: str
+    linguistic_trace_id: str
+    receipt: PredicateArgumentReceipt
+    tokens: tuple[EventEntityLinguisticToken, ...]
+
+
+@dataclass(frozen=True)
 class ReplayedHybridEventSemantics:
     preview: HybridEventSemanticsPreview
     trigger: HybridEventTriggerPreview
     quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
+    native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
+    native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -677,7 +692,10 @@ def run_hybrid_event_semantics_preview(
                         missing_object = specialist is not None
                     if specialist is None:
                         continue
-                    direct, receipt_trace, reference_ids, auxiliary_policy = specialist
+                    direct = specialist.direct
+                    receipt_trace = specialist.trace
+                    reference_ids = specialist.reference_ids
+                    auxiliary_policy = specialist.auxiliary_policy
                 bound, candidate_id, linguistic_trace_id = direct
                 if bound.predicate_auxiliaries and auxiliary_policy is None:
                     # Preserve unqualified auxiliary geometry; do not infer actuality
@@ -1800,7 +1818,9 @@ def load_hybrid_event_semantics_with_trigger(
             parent.traces,
         )
     source_events_by_id = {item.id: item for item in preview.source_grounded_events}
+    native_direct_sources: list[VerifiedNativeDirectSource] = []
     for assessment in preview.direct_assessments:
+        native_source: VerifiedNativeDirectSource | None = None
         source_event = source_events_by_id[assessment.source_grounded_event_id]
         trigger = trigger_by_id[source_event.trigger_id]
         text = evidence_by_id[assessment.proposition.evidence_target_id].exact_text
@@ -1820,7 +1840,10 @@ def load_hybrid_event_semantics_with_trigger(
             )
             if specialist is None:
                 raise ValueError("Specialist direct assessment has no retained source candidate.")
-            direct, receipt_trace, reference_ids, auxiliary_policy = specialist
+            direct = specialist.direct
+            receipt_trace = specialist.trace
+            reference_ids = specialist.reference_ids
+            auxiliary_policy = specialist.auxiliary_policy
             if (
                 direct
                 != (
@@ -1858,6 +1881,14 @@ def load_hybrid_event_semantics_with_trigger(
                 archive,
             )
             replayed = (direct[0], direct[2])
+            native_source = VerifiedNativeDirectSource(
+                complete_proposition_id=assessment.proposition.id,
+                source_grounded_event_id=assessment.source_grounded_event_id,
+                receipt_trace_id=receipt_trace.id,
+                linguistic_trace_id=direct[2],
+                receipt=specialist.receipt,
+                tokens=specialist.tokens,
+            )
         else:
             replayed = _replay_direct_arguments(source_event, trigger, text, parent.traces)
         if replayed != (assessment.bound, assessment.linguistic_trace_id):
@@ -1874,7 +1905,14 @@ def load_hybrid_event_semantics_with_trigger(
         ):
             raise ValueError("Direct Event requires its exact HP-6 evidence validation attempt.")
         _verify_direct_support_execution(assessment, text, preview, ledger, archive)
-    return ReplayedHybridEventSemantics(preview, parent, quote_carrier)
+        if (
+            native_source is not None
+            and assessment.decision.disposition is PropositionDisposition.SUPPORTED
+        ):
+            native_direct_sources.append(native_source)
+    return ReplayedHybridEventSemantics(
+        preview, parent, quote_carrier, tuple(verified_candidates), tuple(native_direct_sources)
+    )
 
 
 def _verify_direct_support_execution(
@@ -3634,12 +3672,14 @@ def _literal_presentation_supported(
         return False
 
 
-type _SpecialistLiteralBinding = tuple[
-    tuple[DirectSourceEvent, str, str],
-    ExtractionStageTrace,
-    tuple[str, ...],
-    NativeAuxiliaryPresentationPolicy | None,
-]
+@dataclass(frozen=True)
+class _SpecialistLiteralBinding:
+    direct: tuple[DirectSourceEvent, str, str]
+    trace: ExtractionStageTrace
+    reference_ids: tuple[str, ...]
+    auxiliary_policy: NativeAuxiliaryPresentationPolicy | None
+    receipt: PredicateArgumentReceipt
+    tokens: tuple[EventEntityLinguisticToken, ...]
 
 
 def _specialist_literal_candidate(
@@ -3732,7 +3772,11 @@ def _specialist_literal_candidate(
             if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID and not missing_object_candidate
             else None
         )
-        matches.append((direct, trace, tuple(sorted(set(references))), auxiliary_policy))
+        matches.append(
+            _SpecialistLiteralBinding(
+                direct, trace, tuple(sorted(set(references))), auxiliary_policy, receipt, tokens
+            )
+        )
     return matches[0] if len(matches) == 1 else None
 
 

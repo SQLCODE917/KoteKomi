@@ -76,6 +76,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HybridEventSemanticsPreview,
     HybridEventSemanticsStatus,
 )
+from kotekomi_application.hybrid_event_semantics_preview import VerifiedNativeDirectSource
 from kotekomi_application.hybrid_event_triggers import (
     HYBRID_EVENT_TRIGGER_POLICY_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
@@ -775,6 +776,7 @@ class ValidatedHybridParagraphReceipt:
     node: DocumentNode
     source_text: str
     stage_outputs: Mapping[HybridStageId, object]
+    native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
 
 
 def authored_quote_context_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
@@ -1738,7 +1740,14 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
-    return ValidatedHybridParagraphReceipt(receipt, bundle, node, source_text, outputs)
+    return ValidatedHybridParagraphReceipt(
+        receipt,
+        bundle,
+        node,
+        source_text,
+        outputs,
+        replayed_parent.native_direct_sources if replayed_parent else (),
+    )
 
 
 def build_hybrid_document_coverage_report(

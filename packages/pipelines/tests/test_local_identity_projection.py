@@ -21,6 +21,7 @@ from kotekomi_application import (
 from kotekomi_application.accepted_graph_base import PinnedIdentityReadLedger
 from kotekomi_application.committed_graph_delta import (
     CommittedGraphDelta,
+    CommittedGraphDeltaVersion,
     CommittedGraphFold,
     CommittedGraphLedger,
     CommittedGraphPrefix,
@@ -204,9 +205,16 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             *,
             source_id: str,
             ledger: CommittedGraphLedger,
+            schema_version: CommittedGraphDeltaVersion = "committed_graph_delta_v2",
         ) -> CommittedGraphDelta:
             counts[0] += 1
-            return prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+            return prepare(
+                checkpoint,
+                validated,
+                source_id=source_id,
+                ledger=ledger,
+                schema_version=schema_version,
+            )
 
         def counted_apply(delta: CommittedGraphDelta, digest: str) -> None:
             counts[1] += 1

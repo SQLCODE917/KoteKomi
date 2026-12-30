@@ -2777,13 +2777,18 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
 def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped_roles: bool
 ) -> None:
+    from unittest.mock import patch
+
     from kotekomi_application.committed_graph_delta import (
         CommittedGraphPrefix,
+        canonical_committed_graph_delta_bytes,
+        committed_graph_delta_from_bytes,
         read_committed_graph_prefix,
     )
     from kotekomi_application.graph_patch_review import build_review_patch_board
     from kotekomi_application.ingestion_inspection import HybridParagraphProgress
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.source_ranges import SourceRange
 
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         install_predicate_argument_fixture,
@@ -2898,16 +2903,23 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     assert result.ingestion_run_id is not None and fixture.batches == 1
     (live,) = visible
     (neighborhood,) = live.qualified_event_neighborhoods
+    (committed_delta,) = live.deltas
+    assert committed_delta.schema_version == "committed_graph_delta_v2"
+    assert committed_delta.qualified_addressed_reports == (
+        () if swapped_roles else (neighborhood.addressed_report,)
+    )
     assert neighborhood.literal_object.text == "Harbor that it might open a clinic in May"
     assert neighborhood.time is None and neighborhood.modality == "actual"
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         original = tuple(ledger.list_proposed_changes())
+        original_tasks = tuple(item.id for item in ledger.list_extraction_tasks())
+        original_models = tuple(item.id for item in ledger.list_model_runs())
         cold = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
         assert cold == live
         board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
-        (patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
-        assert patch.proofs[0].neighborhood == neighborhood
-        assert len(patch.dependency_proposal_ids) == 2
+        (review_patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
+        assert review_patch.proofs[0].neighborhood == neighborhood
+        assert len(review_patch.dependency_proposal_ids) == 2
         assert not ledger.list_assertions() and not ledger.list_events()
         assert tuple(ledger.list_proposed_changes()) == original
     report = neighborhood.addressed_report
@@ -2923,3 +2935,98 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     assert report.content.time_expression is not None
     assert report.content.time_expression.text == "in May"
     assert report.content.status == "reported_not_independently_asserted"
+
+    # A second real ordinary capture carries the same source result without
+    # starting another specialist/model Work item merely for graph encoding.
+    reused_progress: list[HybridParagraphProgress] = []
+    repeated = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/addressed-report",
+        paragraph_progress=reused_progress.append,
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert repeated.ingestion_code == 0, err.getvalue()
+    assert repeated.ingestion_run_id is not None and fixture.batches == 1
+    (reused,) = reused_progress
+    assert reused.receipt_reused
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert tuple(item.id for item in ledger.list_extraction_tasks()) == original_tasks
+        assert tuple(item.id for item in ledger.list_model_runs()) == original_models
+        replayed = read_committed_graph_prefix(repeated.ingestion_run_id, ledger, archive)
+        (new_delta,) = replayed.deltas
+        assert new_delta.qualified_addressed_reports is not None
+        (new_report,) = new_delta.qualified_addressed_reports
+        assert new_report.recipient.id == report.recipient.id
+        assert new_report.recipient.span == report.recipient.span
+        assert new_report.content == report.content
+        assert new_report.predicate_argument_trace_id == report.predicate_argument_trace_id
+        assert replayed.identities.receipt_ids == live.identities.receipt_ids
+        assert replayed.delta_sha256s != live.delta_sha256s
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+
+    # The actual Ledger rejects rebinding its immutable checkpoint. Supply
+    # adversarial checkpoint read results at that same existing trust boundary.
+    source_bytes = canonical_committed_graph_delta_bytes(committed_delta)
+    body = json.loads(source_bytes)
+    body.pop("qualified_addressed_reports")
+    with pytest.raises(ValueError, match="requires its addressed report"):
+        committed_graph_delta_from_bytes(json.dumps(body).encode())
+    bad_recipient = report.recipient.model_copy(
+        update={
+            "span": SourceRange(
+                start=report.recipient.span.start,
+                end=report.recipient.span.start + 3,
+                text="Har",
+            )
+        }
+    )
+    forged_report = report.model_copy(update={"recipient": bad_recipient})
+    for changed in (
+        committed_delta.model_copy(update={"qualified_addressed_reports": ()}),
+        committed_delta.model_copy(update={"qualified_addressed_reports": (forged_report,)}),
+        # Genuine valid v2 shape from another Run, with exactly the same receipt.
+        new_delta,
+    ):
+        payload = canonical_committed_graph_delta_bytes(changed)
+        digest = sha256(payload).hexdigest()
+        archive.put_committed_graph_delta(changed, payload, digest)
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(result.ingestion_run_id)
+            with (
+                patch.object(
+                    ledger,
+                    "list_ingestion_paragraph_checkpoints",
+                    return_value=(replace(checkpoint, graph_delta_sha256=digest),),
+                ),
+                pytest.raises(ValueError, match="exact validated paragraph proof"),
+            ):
+                read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+
+    # Independently verified historic v1 encoding has no report field. The
+    # same Source proof still exposes the role, without changing the old bytes.
+    legacy = committed_delta.model_copy(
+        update={
+            "schema_version": "committed_graph_delta_v1",
+            "qualified_addressed_reports": None,
+        }
+    )
+    payload = canonical_committed_graph_delta_bytes(legacy)
+    digest = sha256(payload).hexdigest()
+    assert b"qualified_addressed_reports" not in payload
+    archive.put_committed_graph_delta(legacy, payload, digest)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(result.ingestion_run_id)
+        with patch.object(
+            ledger,
+            "list_ingestion_paragraph_checkpoints",
+            return_value=(replace(checkpoint, graph_delta_sha256=digest),),
+        ):
+            historical = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        assert historical.deltas == (legacy,)
+        assert historical.qualified_event_neighborhoods == live.qualified_event_neighborhoods
+        assert archive.read_committed_graph_delta(digest) == payload
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+        assert not ledger.list_assertions() and not ledger.list_events()

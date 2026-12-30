@@ -62,6 +62,7 @@ from kotekomi_application.hybrid_event_semantics_preview import (
     DirectSupportReplayLedger,
     HybridEventSemanticsArchive,
     VerifiedAuthoredQuoteCarrier,
+    VerifiedNativeDirectSource,
     hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
 )
@@ -82,9 +83,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
 from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.predicate_argument_receipt import (
     PREDICATE_ARGUMENT_OBSERVATION_STAGE,
-    PREDICATE_ARGUMENT_STAGE,
     PredicateArgumentCandidate,
-    PredicateArgumentReceipt,
 )
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
 from kotekomi_application.semantic_proposition import PropositionDisposition
@@ -298,6 +297,7 @@ class ReplayedHybridProposalPlan:
     source_grounded_events: tuple[SourceGroundedEventDraft, ...]
     evidence_by_id: Mapping[str, EvidenceTarget]
     native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
+    native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
     quote_subject_dependency: AuthoredQuoteSubjectDependency | None = None
     authored_quote_scope: bool = False
 
@@ -314,6 +314,8 @@ class _Lineage:
     evidence_by_id: dict[str, EvidenceTarget]
     attempts_by_id: dict[str, EvidenceValidationAttempt]
     specialist_proof_by_event: dict[str, str]
+    native_role_candidates: tuple[PredicateArgumentCandidate, ...]
+    native_direct_sources: tuple[VerifiedNativeDirectSource, ...]
     quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
 
 
@@ -946,18 +948,10 @@ def replay_hybrid_proposal_plan(
         evidence_by_id=lineage.evidence_by_id,
         quote_subject_dependency=_authored_quote_subject_dependency(lineage, plan),
         authored_quote_scope=lineage.preview.authored_quote_attribution_policy is not None,
-        native_role_candidates=tuple(
-            (
-                trace,
-                PredicateArgumentReceipt.model_validate_json(
-                    _canonical_json(trace.output["receipt"])
-                ),
-            )
-            for trace in lineage.preview.traces
-            if trace.stage_id == PREDICATE_ARGUMENT_STAGE
-        )
+        native_role_candidates=lineage.native_role_candidates
         if any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in lineage.triggers.traces)
         else (),
+        native_direct_sources=lineage.native_direct_sources,
     )
 
 
@@ -1018,6 +1012,9 @@ def _load_lineage(
         attempts_by_id[attempt.id] = attempt
     if not {item.evidence_target_id for item in attempts_by_id.values()}.issuperset(evidence_by_id):
         raise ValueError("HP-7 evidence validation coverage is incomplete.")
+    native_by_event = {
+        proof.source_grounded_event_id: proof for proof in replayed.native_direct_sources
+    }
     return _Lineage(
         preview=preview,
         triggers=hp4,
@@ -1029,9 +1026,11 @@ def _load_lineage(
         evidence_by_id=evidence_by_id,
         attempts_by_id=attempts_by_id,
         quote_carrier=replayed.quote_carrier,
+        native_role_candidates=replayed.native_role_candidates,
+        native_direct_sources=replayed.native_direct_sources,
         specialist_proof_by_event={
             assessment.source_grounded_event_id: specialist_semantic_proof_sha256(
-                assessment, preview, ledger
+                assessment, preview, ledger, native_by_event[assessment.source_grounded_event_id]
             )
             for assessment in preview.direct_assessments
             if assessment.predicate_argument_trace_id is not None
@@ -1044,6 +1043,7 @@ def specialist_semantic_proof_sha256(
     assessment: DirectEventAssessment,
     preview: HybridEventSemanticsPreview,
     ledger: HybridProposalLedger,
+    source: VerifiedNativeDirectSource,
 ) -> str:
     """Digest semantic evidence from the already cold-verified specialist assessment.
 
@@ -1058,9 +1058,14 @@ def specialist_semantic_proof_sha256(
     presentation = traces.get(assessment.presentation_trace_id or "")
     if receipt_trace is None or presentation is None or len(presentation.execution_record_ids) != 2:
         raise ValueError("Specialist proof requires its role and presentation traces.")
-    receipt = PredicateArgumentReceipt.model_validate_json(
-        _canonical_json(receipt_trace.output["receipt"])
-    )
+    if (
+        source.complete_proposition_id != assessment.proposition.id
+        or source.source_grounded_event_id != assessment.source_grounded_event_id
+        or source.receipt_trace_id != receipt_trace.id
+        or source.linguistic_trace_id != assessment.linguistic_trace_id
+    ):
+        raise ValueError("Specialist proof requires its exact verified native Source.")
+    receipt = source.receipt
 
     def execution(task_id: str, run_id: str) -> dict[str, JsonValue]:
         task, run = ledger.get_extraction_task(task_id), ledger.get_model_run(run_id)

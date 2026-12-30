@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
-from typing import Annotated, Literal, Protocol, cast
+from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
     AttributionBasis,
@@ -19,7 +19,7 @@ from kotekomi_domain import (
     canonical_evidence_target_digest,
 )
 from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.accepted_graph_base import (
     AcceptedGraphBase,
@@ -32,9 +32,6 @@ from kotekomi_application.document_entity_reconciliation import (
     DirectEventSubjectBinding,
     ProposalEvidenceSelector,
     bind_direct_event_subject,
-)
-from kotekomi_application.event_entity_connections import (
-    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphStageRecord,
@@ -59,7 +56,10 @@ from kotekomi_application.hybrid_event_semantics import (
     DirectEventAssessment,
     HybridEventSemanticsPreview,
 )
-from kotekomi_application.hybrid_event_semantics_preview import hybrid_event_evidence_attempt_id
+from kotekomi_application.hybrid_event_semantics_preview import (
+    VerifiedNativeDirectSource,
+    hybrid_event_evidence_attempt_id,
+)
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.hybrid_proposed_changes import (
@@ -86,7 +86,6 @@ from kotekomi_application.local_identity_projection import (
 )
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
-from kotekomi_application.predicate_argument_receipt import predicate_argument_receipt_from_trace
 from kotekomi_application.record_serialization import canonical_record_json
 from kotekomi_application.source_ranges import SourceRange
 
@@ -168,6 +167,7 @@ class QualifiedReportedContent(BaseModel):
 
 class QualifiedAddressedReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    subject_edge_id: str
     recipient: QualifiedReportRecipient
     content: QualifiedReportedContent
     predicate_argument_trace_id: str
@@ -274,9 +274,12 @@ class QualifiedStandingFactNeighborhood(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
+type CommittedGraphDeltaVersion = Literal["committed_graph_delta_v1", "committed_graph_delta_v2"]
+
+
 class CommittedGraphDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    schema_version: Literal["committed_graph_delta_v1"] = "committed_graph_delta_v1"
+    schema_version: CommittedGraphDeltaVersion = "committed_graph_delta_v2"
     ingestion_run_id: str
     base_sha256: Annotated[str, Field(pattern=_SHA256)]
     previous_delta_sha256: Annotated[str, Field(pattern=_SHA256)] | None
@@ -291,6 +294,27 @@ class CommittedGraphDelta(BaseModel):
     planned_records: tuple[GraphDraftRecordReference, ...]
     event_drafts: tuple[ProvisionalEventDraft, ...]
     qualified_subject_edges: tuple[ProvisionalQualifiedSubjectEdge, ...]
+    qualified_addressed_reports: tuple[QualifiedAddressedReport, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_report_version(self) -> Self:
+        reports = self.qualified_addressed_reports
+        if self.schema_version == "committed_graph_delta_v1":
+            if reports is not None:
+                raise ValueError("Legacy graph delta cannot declare addressed report connections.")
+            return self
+        if reports is None:
+            raise ValueError("Current graph delta requires its addressed report connections.")
+        subject_ids = {edge.id for edge in self.qualified_subject_edges}
+        if (
+            len({report.subject_edge_id for report in reports}) != len(reports)
+            or len({report.recipient.id for report in reports}) != len(reports)
+            or any(report.subject_edge_id not in subject_ids for report in reports)
+        ):
+            raise ValueError("Graph delta report connection differs from its exact subject edge.")
+        return self
 
 
 class CommittedGraphPrefix(BaseModel):
@@ -408,6 +432,7 @@ class CommittedGraphFold:
         *,
         source_id: str,
         ledger: CommittedGraphLedger,
+        schema_version: CommittedGraphDeltaVersion = "committed_graph_delta_v2",
     ) -> CommittedGraphDelta:
         receipt = validated.receipt
         if (
@@ -436,7 +461,7 @@ class CommittedGraphFold:
             identity = self._identities.prepare(
                 validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
             )
-            if prior.identity != identity:
+            if prior.identity != identity or prior.schema_version != schema_version:
                 raise ValueError("Repeated committed graph delta differs from its exact receipt.")
             return prior
         if checkpoint.ordinal != len(self._deltas):
@@ -499,8 +524,9 @@ class CommittedGraphFold:
             plan_stage = HybridStageId.HP7_PROPOSAL_PLAN
         planned, events = _draft_record_references(plan)
         semantics = validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
-        triggers = validated.stage_outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
-        edges, neighborhoods = _qualified_subject_edges(plan, identity, ledger, semantics, triggers)
+        edges, neighborhoods = _qualified_subject_edges(
+            plan, identity, ledger, semantics, validated.native_direct_sources
+        )
         quote_neighborhoods = _project_qualified_authored_quote_neighborhoods(
             plan, semantics, self._deltas[-1] if self._deltas else None, receipt.id, ledger
         )
@@ -508,6 +534,7 @@ class CommittedGraphFold:
             qualified_facts, identity, ledger
         )
         delta = CommittedGraphDelta(
+            schema_version=schema_version,
             ingestion_run_id=self._run_id,
             base_sha256=self._base_sha256,
             previous_delta_sha256=self._digests[-1] if self._digests else None,
@@ -526,6 +553,15 @@ class CommittedGraphFold:
             planned_records=planned,
             event_drafts=events,
             qualified_subject_edges=edges,
+            qualified_addressed_reports=(
+                tuple(
+                    row.addressed_report
+                    for row in neighborhoods
+                    if row.addressed_report is not None
+                )
+                if schema_version == "committed_graph_delta_v2"
+                else None
+            ),
         )
         self._prepared_neighborhoods = (
             delta,
@@ -661,7 +697,7 @@ def _qualified_subject_edges(
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
     semantics: object,
-    triggers: object,
+    native_sources: tuple[VerifiedNativeDirectSource, ...],
 ) -> tuple[tuple[ProvisionalQualifiedSubjectEdge, ...], tuple[QualifiedEventNeighborhood, ...]]:
     if not isinstance(plan, StandingFactPlan):
         return (), ()
@@ -676,6 +712,9 @@ def _qualified_subject_edges(
         if isinstance(semantics, HybridEventSemanticsPreview)
         else {}
     )
+    native_by_proposition = {source.complete_proposition_id: source for source in native_sources}
+    if len(native_by_proposition) != len(native_sources):
+        raise ValueError("Qualified Event graph repeats an exact verified native source.")
     for parent in plan.proposed_changes:
         lineage = parent.proposed_json.get("hybrid_lineage")
         if (
@@ -713,7 +752,13 @@ def _qualified_subject_edges(
             raise ValueError("Qualified Event neighborhood lacks its verified HP-6 assessment.")
         neighborhoods.append(
             _project_qualified_event_neighborhood(
-                edge, binding, assessment, semantics, triggers, identity, ledger
+                edge,
+                binding,
+                assessment,
+                semantics,
+                native_by_proposition.get(binding.complete_proposition_id),
+                identity,
+                ledger,
             )
         )
         edges.append(edge)
@@ -725,7 +770,7 @@ def _project_qualified_event_neighborhood(
     binding: DirectEventSubjectBinding,
     assessment: DirectEventAssessment,
     semantics: HybridEventSemanticsPreview,
-    triggers: object,
+    native_source: VerifiedNativeDirectSource | None,
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
 ) -> QualifiedEventNeighborhood:
@@ -764,7 +809,7 @@ def _project_qualified_event_neighborhood(
         time=_absolute_source_range(support, bound.time) if bound.time else None,
         manner=_absolute_source_range(support, bound.manner) if bound.manner else None,
         addressed_report=_project_qualified_addressed_report(
-            edge, binding, assessment, semantics, triggers, identity, ledger
+            edge, binding, assessment, semantics, native_source, identity, ledger
         ),
         epistemic_scope=claim.epistemic_scope,
         attribution_basis=claim.attribution_basis,
@@ -776,46 +821,36 @@ def _project_qualified_addressed_report(
     binding: DirectEventSubjectBinding,
     assessment: DirectEventAssessment,
     semantics: HybridEventSemanticsPreview,
-    triggers: object,
+    native_source: VerifiedNativeDirectSource | None,
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
 ) -> QualifiedAddressedReport | None:
-    """Project the exact subroles already retained by the verified HP4/HP6 receipt.
+    """Project roles once from the typed source that HP6 already verified.
 
-    The committed delta pins those stages. Keep its historical encoding unchanged;
-    the read projection supplies the connection without a new acceptance action.
+    Legacy graph deltas derive this same connection; new deltas carry it on
+    their existing checkpoint digest without a new qualification or acceptance.
     """
     if assessment.predicate_argument_trace_id is None:
+        if native_source is not None:
+            raise ValueError("Qualified report has foreign verified native source.")
         return None
-    if (
-        not isinstance(triggers, HybridEventTriggerPreview)
-        or triggers.id != semantics.parent_preview_id
+    if native_source is None or (
+        native_source.complete_proposition_id != assessment.proposition.id
+        or native_source.source_grounded_event_id != assessment.source_grounded_event_id
+        or native_source.receipt_trace_id != assessment.predicate_argument_trace_id
+        or native_source.linguistic_trace_id != assessment.linguistic_trace_id
+        or native_source.receipt.parent_preview_id != semantics.parent_preview_id
+        or native_source.receipt.parent_preview_sha256 != semantics.parent_preview_sha256
+        or native_source.receipt.linguistic_trace_id != native_source.linguistic_trace_id
+        or native_source.receipt.source_text_sha256 != assessment.source_text_sha256
     ):
-        raise ValueError("Qualified report lacks its exact HP4 predicate parent.")
-    (role_trace,) = tuple(
-        trace for trace in semantics.traces if trace.id == assessment.predicate_argument_trace_id
-    )
-    (linguistic_trace,) = tuple(
-        trace for trace in triggers.traces if trace.id == assessment.linguistic_trace_id
-    )
-    receipt = predicate_argument_receipt_from_trace(role_trace)
-    if (
-        receipt.parent_preview_id != triggers.id
-        or receipt.parent_preview_sha256 != semantics.parent_preview_sha256
-        or receipt.linguistic_trace_id != linguistic_trace.id
-        or receipt.source_segment_id != linguistic_trace.source_segment_id
-        or receipt.source_text_sha256 != assessment.source_text_sha256
-    ):
-        raise ValueError("Qualified report differs from its exact native role and source proof.")
+        raise ValueError("Qualified report differs from its exact verified native source.")
     support = binding.support
-    linguistic = event_entity_linguistic_evidence_from_trace(
-        linguistic_trace, source_text=support.exact_text
-    )
     bound = native_addressed_report_arguments(
         bound=assessment.bound,
-        receipt=receipt,
+        receipt=native_source.receipt,
         source_text=support.exact_text,
-        tokens=linguistic.tokens,
+        tokens=native_source.tokens,
     )
     if bound is None:
         return None
@@ -856,6 +891,7 @@ def _project_qualified_addressed_report(
         ):
             candidate_ids.append(candidate.id)
     return QualifiedAddressedReport(
+        subject_edge_id=edge.id,
         recipient=QualifiedReportRecipient(
             id=_qualified_edge_id(
                 edge.event_mention_id,
@@ -890,8 +926,8 @@ def _project_qualified_addressed_report(
             if len(candidate_ids) == 1
             else None,
         ),
-        predicate_argument_trace_id=role_trace.id,
-        linguistic_trace_id=linguistic_trace.id,
+        predicate_argument_trace_id=native_source.receipt_trace_id,
+        linguistic_trace_id=native_source.linguistic_trace_id,
     )
 
 
@@ -1234,6 +1270,15 @@ def open_committed_graph_fold(
     )
 
 
+def _read_checkpoint_graph_delta(
+    digest: str, archive: CommittedGraphArchive
+) -> CommittedGraphDelta:
+    payload = archive.read_committed_graph_delta(digest)
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("Committed graph delta digest differs from its checkpoint.")
+    return committed_graph_delta_from_bytes(payload)
+
+
 def bind_committed_graph_delta(
     *,
     fold: CommittedGraphFold,
@@ -1244,7 +1289,14 @@ def bind_committed_graph_delta(
     archive: CommittedGraphArchive,
 ) -> tuple[IngestionParagraphCheckpoint, CommittedGraphDelta]:
     """Stage exact delta then bind it in the caller's checkpoint transaction."""
-    delta = fold.prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+    schema_version = (
+        _read_checkpoint_graph_delta(checkpoint.graph_delta_sha256, archive).schema_version
+        if checkpoint.graph_delta_sha256 is not None
+        else "committed_graph_delta_v2"
+    )
+    delta = fold.prepare(
+        checkpoint, validated, source_id=source_id, ledger=ledger, schema_version=schema_version
+    )
     payload = canonical_committed_graph_delta_bytes(delta)
     digest = hashlib.sha256(payload).hexdigest()
     if checkpoint.graph_delta_sha256 is not None and checkpoint.graph_delta_sha256 != digest:
@@ -1301,11 +1353,16 @@ def _replay_committed_graph_bindings(
             source_id = document.source_id
         if document_id != validated.bundle.representation.document_id or source_id is None:
             raise ValueError("Committed graph delta has foreign source scope.")
-        expected = fold.prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
-        payload = archive.read_committed_graph_delta(digest)
-        if hashlib.sha256(payload).hexdigest() != digest:
-            raise ValueError("Committed graph delta digest differs from its checkpoint.")
-        delta = committed_graph_delta_from_bytes(payload)
+        # The checkpoint owns the exact graph encoding, independently of the
+        # upstream Work fingerprint. Both versions revalidate the same Source.
+        delta = _read_checkpoint_graph_delta(digest, archive)
+        expected = fold.prepare(
+            checkpoint,
+            validated,
+            source_id=source_id,
+            ledger=ledger,
+            schema_version=delta.schema_version,
+        )
         if delta != expected:
             raise ValueError(
                 "Committed graph delta differs from its exact validated paragraph proof."
