@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Annotated, Literal, Protocol, Self, cast
 
@@ -29,8 +30,13 @@ from kotekomi_application.accepted_graph_base import (
 )
 from kotekomi_application.direct_source_event import native_addressed_report_arguments
 from kotekomi_application.document_entity_reconciliation import (
+    GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
     DirectEventSubjectBinding,
+    GraphIdentityComponent,
+    GraphIdentityMember,
+    GraphIdentityReconciliationProof,
     ProposalEvidenceSelector,
+    VerifiedGraphIdentityAuthority,
     bind_direct_event_subject,
 )
 from kotekomi_application.hybrid_document_orchestration import (
@@ -87,6 +93,7 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityAppend,
     LocalIdentityAuthority,
     LocalIdentityFold,
+    LocalIdentityMention,
     LocalIdentityProjection,
     apply_late_named_identity,
 )
@@ -1525,6 +1532,130 @@ def bind_committed_graph_delta(
         bound, representation_id=validated.receipt.representation_id
     )
     return bound, delta
+
+
+def read_graph_identity_reconciliation_authority(
+    ingestion_run_id: str,
+    ledger: CommittedGraphLedger,
+    archive: CommittedGraphArchive,
+    *,
+    bindings: tuple[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt], ...]
+    | None = None,
+    prefix: CommittedGraphPrefix | None = None,
+) -> VerifiedGraphIdentityAuthority | None:
+    """Carry only source-verified current graph identity membership into HP9."""
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None or run.id != ingestion_run_id:
+        raise ValueError("HP9 graph identity authority lacks its exact Run.")
+    if run.document_reconciliation_policy_id is None:
+        return None
+    if run.document_reconciliation_policy_id != GRAPH_IDENTITY_RECONCILIATION_POLICY_ID:
+        raise ValueError("HP9 graph identity authority has a foreign reconciliation policy.")
+    if bindings is None:
+        bindings = load_committed_paragraph_receipt_bindings(ingestion_run_id, ledger, archive)
+    if prefix is None:
+        prefix = _replay_committed_graph_bindings(ingestion_run_id, ledger, archive, bindings)
+    if (
+        prefix.ingestion_run_id != ingestion_run_id
+        or prefix.base_sha256 != run.accepted_graph_base_sha256
+        or tuple(cp.graph_delta_sha256 for cp, _ in bindings) != prefix.delta_sha256s
+        or tuple(cp.receipt_id for cp, _ in bindings) != prefix.identities.receipt_ids
+    ):
+        raise ValueError("HP9 graph identity authority differs from exact committed prefix.")
+    rows = {
+        m.mention_id: m for m in prefix.identities.mentions if m.occurrence.record_type == "Actor"
+    }
+    protected = {
+        m.occurrence.proposed_change_id
+        for m in rows.values()
+        if m.authority is LocalIdentityAuthority.HELD
+    }
+    for (_, v), delta in zip(bindings, prefix.deltas, strict=True):
+        hp2 = v.stage_outputs.get(HybridStageId.HP2_REFERENCES)
+        if isinstance(hp2, HybridReferencePreview) and hp2.named_source_context is not None:
+            supported = {
+                d.target_mention_id
+                for d in hp2.named_source_decisions
+                if d.verdict is not None and d.verdict.value == "supported"
+            }
+            prior_decided = {d.candidate_id for d in hp2.reference_decisions}
+            protected.update(
+                rows[t.mention_id].occurrence.proposed_change_id
+                for t in hp2.named_source_context.targets
+                if t.mention_id in rows
+                and t.mention_id not in supported
+                and t.mention_id not in prior_decided
+            )
+        for evidence in delta.late_named_identity or ():
+            supported = {
+                d.target_mention_id
+                for d in evidence.decisions
+                if d.verdict is not None and d.verdict.value == "supported"
+            }
+            protected.update(
+                rows[t.mention_id].occurrence.proposed_change_id
+                for t in evidence.packet.targets
+                if t.mention_id in rows and t.mention_id not in supported
+            )
+    by_entity: dict[str, list[LocalIdentityMention]] = defaultdict(list)
+    for row in rows.values():
+        by_entity[row.current_entity_id].append(row)
+    redirects = {r.from_entity_id: r for r in prefix.identities.redirects}
+    components: list[GraphIdentityComponent] = []
+    supported_bases = {"contextual_named_reference", "qualified_role_source_alias"}
+    for entity, members in sorted(by_entity.items()):
+        if len(members) < 2 or any(
+            m.authority
+            not in {
+                LocalIdentityAuthority.PROVISIONAL,
+                LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
+                LocalIdentityAuthority.QUALIFIED_ROLE_SOURCE_ALIAS,
+            }
+            for m in members
+        ):
+            continue
+        anchors = tuple(m for m in members if m.provisional_entity_id == entity)
+        if len(anchors) != 1:
+            continue
+        proof = tuple(
+            redirects.get(m.provisional_entity_id)
+            for m in members
+            if m.provisional_entity_id != entity
+        )
+        if any(r is None or r.basis not in supported_bases for r in proof):
+            continue
+        components.append(
+            GraphIdentityComponent(
+                canonical_proposed_change_id=anchors[0].occurrence.proposed_change_id,
+                members=tuple(
+                    GraphIdentityMember(
+                        mention_id=m.mention_id,
+                        proposed_change_id=m.occurrence.proposed_change_id,
+                        occurrence_sha256=hashlib.sha256(
+                            canonical_record_json(m.occurrence).encode()
+                        ).hexdigest(),
+                    )
+                    for m in sorted(members, key=lambda m: m.occurrence.proposed_change_id)
+                ),
+                redirect_sha256s=tuple(
+                    sorted(
+                        hashlib.sha256(canonical_record_json(r).encode()).hexdigest()
+                        for r in proof
+                        if r is not None
+                    )
+                ),
+            )
+        )
+    return VerifiedGraphIdentityAuthority(
+        GraphIdentityReconciliationProof(
+            ingestion_run_id=ingestion_run_id,
+            accepted_base_sha256=prefix.base_sha256,
+            delta_sha256s=prefix.delta_sha256s,
+            components=tuple(components),
+            protected_proposed_change_ids=tuple(sorted(protected)),
+        ),
+        frozenset(r.id for r in prefix.base.records),
+    )
 
 
 def read_committed_graph_prefix(

@@ -958,7 +958,7 @@ def verify_authored_quote_prefix(
         raise ValueError("Authored quote source differs from its actual committed predecessor.")
 
 
-type ReplayedParagraphStages = tuple[HybridParagraphReceipt, Mapping[HybridStageId, object]]
+type ReplayedParagraphStages = ValidatedHybridParagraphReceipt
 
 
 def read_validated_hybrid_paragraph_receipt(
@@ -1934,7 +1934,7 @@ def _reconcile_hybrid_document_coverage_report(
         previous = loaded
         receipt = validated.receipt
         if replayed_stages is not None:
-            replayed_stages.append((receipt, validated.stage_outputs))
+            replayed_stages.append(validated)
         records.append(
             HybridDocumentCoverageRecord(
                 ordinal=work.ordinal,
@@ -2000,9 +2000,9 @@ def close_hybrid_document_ingestion(
         for item in report.records
     ):
         raise ValueError("HP-8 closure coverage differs from its Run's committed receipts.")
-    receipts = tuple(receipt for receipt, _ in replayed_stages)
+    receipts = tuple(v.receipt for v in replayed_stages)
     model_runs_by_paragraph = tuple(
-        hybrid_stage_model_runs(outputs) for _, outputs in replayed_stages
+        hybrid_stage_model_runs(v.stage_outputs) for v in replayed_stages
     )
     closure = _build_hybrid_document_closure_plan(
         input=input,
@@ -2025,24 +2025,34 @@ def close_hybrid_document_ingestion(
         model_runs_by_paragraph=model_runs_by_paragraph,
         ledger=ledger,
     )
-    parent_plans: list[StandingFactPlan] = []
-    for receipt in receipts:
-        stage = receipt.stages[-1]
-        if stage.disposition is HybridStageDisposition.NOT_RUN:
-            continue
-        assert stage.output_id is not None
-        plan = load_standing_fact_plan(stage.output_id, ledger, archive)
-        parent_plans.append(plan)
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphArchive,
+        CommittedGraphLedger,
+        read_graph_identity_reconciliation_authority,
+    )
+
+    parents = tuple(
+        plan
+        for v in replayed_stages
+        if isinstance(
+            plan := v.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS), StandingFactPlan
+        )
+    )
+    graph_authority = read_graph_identity_reconciliation_authority(
+        input.ingestion_run_id,
+        cast(CommittedGraphLedger, ledger),
+        cast(CommittedGraphArchive, archive),
+        bindings=tuple(zip(checkpoints, replayed_stages, strict=True)),
+    )
     reconciliation_preview = build_document_entity_reconciliation_preview(
-        tuple(parent_plans),
+        parents,
         ledger,
         representation_id=input.representation_id,
+        graph_authority=graph_authority,
     )
     publish_document_entity_reconciliation_preview(reconciliation_preview, archive)
     document_proposal_plan = build_reconciled_document_proposal_plan(
-        reconciliation_preview,
-        tuple(parent_plans),
-        ledger,
+        reconciliation_preview, parents, ledger, graph_authority=graph_authority
     )
     publish_reconciled_document_proposal_plan(document_proposal_plan, archive)
     submit_reconciled_document_proposal_plan(

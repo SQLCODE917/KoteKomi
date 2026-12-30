@@ -552,8 +552,16 @@ def read_verified_review_source(
             plan := validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS), StandingFactPlan
         )
     )
+    from kotekomi_application.committed_graph_delta import (
+        read_graph_identity_reconciliation_authority,
+    )
+
+    graph_authority = read_graph_identity_reconciliation_authority(
+        run.id, ledger, archive, bindings=bindings, prefix=prefix
+    )
     retained = read_document_plan_from_parents(
         parents,
+        graph_authority=graph_authority,
         representation_id=change_set.representation_id,
         proposed_change_ids=change_set.proposed_change_ids,
         ledger=ledger,

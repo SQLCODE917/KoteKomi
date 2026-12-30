@@ -29,6 +29,8 @@ from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragrap
 from kotekomi_application.document_entity_reconciliation import (
     EntityIdentityDecision,
     EntityMentionEvidence,
+    VerifiedGraphIdentityAuthority,
+    build_document_entity_reconciliation_preview,
     document_entity_reconciliation_preview_from_bytes,
     document_proposed_change_id,
     entity_mention_evidence,
@@ -294,26 +296,42 @@ def _project_local_identity_authority(
         )
         is not None
     )
-    if named:
-        if authority_view != "pinned_accepted_base":
-            raise ValueError("The latest-state named source identity view is not yet supported.")
-        # Same already validated receipt chain; no second cold semantic replay.
+    if named and authority_view != "pinned_accepted_base":
+        raise ValueError("The latest-state named source identity view is not yet supported.")
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None:
+        raise ValueError("Local identity projection lacks its exact IngestionRun.")
+    graph_authority = None
+    prefix = None
+    if named or run.document_reconciliation_policy_id is not None:
+        # Same already validated receipts, pinned graph and existing HP9 authority.
         from kotekomi_application.committed_graph_delta import (
             CommittedGraphArchive,
             CommittedGraphLedger,
             _replay_committed_graph_bindings,  # pyright: ignore[reportPrivateUsage]
+            read_graph_identity_reconciliation_authority,
         )
 
-        projection = _replay_committed_graph_bindings(
-            ingestion_run_id,
-            cast(CommittedGraphLedger, ledger),
-            cast(CommittedGraphArchive, archive),
-            bindings,
-        ).identities
-    else:
-        projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+        graph_ledger = cast(CommittedGraphLedger, ledger)
+        graph_archive = cast(CommittedGraphArchive, archive)
+        prefix = _replay_committed_graph_bindings(
+            ingestion_run_id, graph_ledger, graph_archive, bindings
+        )
+        graph_authority = read_graph_identity_reconciliation_authority(
+            ingestion_run_id, graph_ledger, graph_archive, bindings=bindings, prefix=prefix
+        )
+    projection = (
+        prefix.identities
+        if prefix is not None and authority_view == "pinned_accepted_base"
+        else _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+    )
     preview_id, legacy = _read_legacy_candidate_mappings(
-        ingestion_run_id, receipts, projection, ledger, archive
+        ingestion_run_id,
+        receipts,
+        projection,
+        ledger,
+        archive,
+        graph_authority=graph_authority,
     )
     return projection.model_copy(
         update={
@@ -330,6 +348,8 @@ def _read_legacy_candidate_mappings(
     projection: LocalIdentityProjection,
     ledger: LocalIdentityLedger,
     archive: IngestionObservabilityArchive,
+    *,
+    graph_authority: VerifiedGraphIdentityAuthority | None = None,
 ) -> tuple[str | None, tuple[LegacyLocalCandidateMapping, ...]]:
     """Read completed batch compatibility evidence, without recomputing a prefix cluster."""
     run = ledger.get_ingestion_run(ingestion_run_id)
@@ -368,6 +388,24 @@ def _read_legacy_candidate_mappings(
         or {(p.plan_id, p.sha256, p.paragraph_node_id) for p in preview.parent_plans} != parent_refs
     ):
         raise ValueError("Legacy identity candidates do not match the committed receipt parents.")
+    if run.document_reconciliation_policy_id is not None:
+        if graph_authority is None or preview != build_document_entity_reconciliation_preview(
+            tuple(
+                plan
+                for r in receipts
+                if isinstance(
+                    plan := r.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS), StandingFactPlan
+                )
+            ),
+            ledger,
+            representation_id=change_set.representation_id,
+            graph_authority=graph_authority,
+        ):
+            raise ValueError(
+                "HP9 identity mapping differs from its exact committed graph authority."
+            )
+    elif preview.graph_identity_proof is not None:
+        raise ValueError("Historical Run cannot carry current HP9 graph identity proof.")
     mentions_by_proposal = {row.occurrence.proposed_change_id: row for row in projection.mentions}
     members = {item.proposed_change_id: item for j in preview.justifications for item in j.evidence}
     if members != {key: row.occurrence for key, row in mentions_by_proposal.items()}:

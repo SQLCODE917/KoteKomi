@@ -485,7 +485,8 @@ def _load_hybrid_evidence(
     traces: list[ExtractionStageTrace] = []
     model_run_ids: set[str] = set()
     proposal_plans: list[StandingFactPlan] = []
-    for record, (receipt, stage_outputs) in zip(report.records, replayed_stages, strict=True):
+    for record, validated in zip(report.records, replayed_stages, strict=True):
+        receipt, stage_outputs = validated.receipt, validated.stage_outputs
         evidence.append(
             IngestionEvidenceEntry(
                 "derived",
@@ -524,8 +525,27 @@ def _load_hybrid_evidence(
         )
     # Coverage replay and the receipt digests bind these Plans to the selected run.
     plans = tuple(proposal_plans)
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphArchive,
+        CommittedGraphLedger,
+        read_graph_identity_reconciliation_authority,
+    )
+
+    graph_authority = None
+    run = hybrid_ledger.get_ingestion_run(change_set.ingestion_run_id)
+    if run is not None and run.document_reconciliation_policy_id is not None:
+        checkpoints = hybrid_ledger.list_ingestion_paragraph_checkpoints(
+            change_set.ingestion_run_id
+        )
+        graph_authority = read_graph_identity_reconciliation_authority(
+            change_set.ingestion_run_id,
+            cast(CommittedGraphLedger, ledger),
+            cast(CommittedGraphArchive, archive),
+            bindings=tuple(zip(checkpoints, replayed_stages, strict=True)),
+        )
     retained = read_document_plan_from_parents(
         plans,
+        graph_authority=graph_authority,
         representation_id=report.representation_id,
         proposed_change_ids=change_set.proposed_change_ids,
         ledger=hybrid_ledger,

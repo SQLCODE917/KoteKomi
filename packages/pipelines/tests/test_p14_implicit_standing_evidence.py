@@ -34,7 +34,7 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import ProposedAssertion, ProposedChange, ReviewStatus
+from kotekomi_domain import Actor, ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import (
@@ -1552,6 +1552,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         "late_future",
         "late_budget",
         "late_future_competitor",
+        "late_unclear_plain",
+        "late_reviewed_replay",
     ),
 )
 def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
@@ -1612,6 +1614,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     )
     scheduled = verdict == "scheduled"
     budget = verdict == "late_budget"
+    reviewed_replay = verdict == "late_reviewed_replay"
     late = verdict.startswith("late_")
     paragraphs = (
         (first, " ".join((alternate_prior, *later_clauses[1:5], "Holt announced a plan.")))
@@ -1622,6 +1625,8 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         if verdict == "late_future"
         else (" ".join((first, later, competing)),)
         if verdict == "late_future_competitor"
+        else (" ".join((first, later, "Beacon announced a plan.")),)
+        if reviewed_replay
         else (" ".join((first, later)),)
         if late
         else (first, alternate_prior, " ".join(later_clauses), competing, later)
@@ -1637,7 +1642,10 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     if budget:
         later_clauses += ("Holt announced a plan.",)
         names_by_segment["Holt announced a plan."] = ("Holt",)
-    if late:
+    if reviewed_replay:
+        later_clauses += ("Beacon announced a plan.",)
+        names_by_segment["Beacon announced a plan."] = ("Beacon",)
+    if late and verdict != "late_unclear_plain":
         names_by_segment[first] = (*names_by_segment[first], "Northstar director Mira Linden")
     names = tuple(dict.fromkeys(name for values in names_by_segment.values() for name in values))
 
@@ -1707,7 +1715,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
             for name in names:
                 if f"candidate_text: {name}\n".encode() in task.rendered_input:
-                    kind = "organization" if name == "Northstar" else "person"
+                    kind = "organization" if name in ("Northstar", "Beacon") else "person"
                     return replace(
                         reply,
                         raw_output=(
@@ -1729,7 +1737,11 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
             named_calls.append(task)
             named_verdict = (
                 "supported"
-                if scheduled or budget or verdict == "late_future_competitor"
+                if scheduled
+                or budget
+                or verdict in ("late_future_competitor", "late_reviewed_replay")
+                else "unclear"
+                if verdict == "late_unclear_plain"
                 else verdict.removeprefix("late_")
             )
             return replace(
@@ -1763,30 +1775,111 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
+
+    from kotekomi_application.document_proposal_replay import exact_document_proposal_key
+    from kotekomi_application.ingestion_runs import (
+        IngestionRunClock,
+        IngestionRunIdFactory,
+        IngestionRunRepository,
+        StartIngestionRunInput,
+        start_ingestion_run,
+    )
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        approve_proposed_change,
+        edit_proposed_change,
+        reject_proposed_change,
+    )
+    from kotekomi_domain import IngestionRun
+
+    prior_changes: tuple[ProposedChange, ...] = ()
     runs: list[list[HybridParagraphProgress]] = []
-    for _ in range(1 if late else 2):
+    for attempt in range(2 if reviewed_replay or not late else 1):
         progress: list[HybridParagraphProgress] = []
         err = StringIO()
-        assert (
-            ingest_user_file(
-                config_path=config,
-                source_file_path=PDF_FIXTURE,
-                source_url="https://example.test/named-source-context",
-                named_source_context_requested=True,
-                paragraph_progress=progress.append,
-                stdout=StringIO(),
-                stderr=err,
+
+        # Old HP9 admission with identical Work/graph stages, then current closure policy.
+        def old_start(
+            input: StartIngestionRunInput,
+            repository: IngestionRunRepository,
+            id_factory: IngestionRunIdFactory,
+            clock: IngestionRunClock,
+        ) -> IngestionRun:
+            return start_ingestion_run(
+                replace(input, document_reconciliation_policy_id=None),
+                repository,
+                id_factory,
+                clock,
             )
-            == 0
-        ), err.getvalue()
-        assert len(progress) == len(paragraphs)
-        runs.append(progress)
+
+        with monkeypatch.context() as policy_patch:
+            if reviewed_replay and attempt == 0:
+                policy_patch.setattr(ingestion_workflow, "start_ingestion_run", old_start)
+            assert (
+                ingest_user_file(
+                    config_path=config,
+                    source_file_path=PDF_FIXTURE,
+                    source_url="https://example.test/named-source-context",
+                    named_source_context_requested=True,
+                    paragraph_progress=progress.append,
+                    stdout=StringIO(),
+                    stderr=err,
+                )
+                == 0
+            ), err.getvalue()
+            assert len(progress) == len(paragraphs)
+            runs.append(progress)
+        if reviewed_replay and attempt == 0:
+            with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+                changes = ledger.list_proposed_changes()
+                orgs = [p for p in changes if p.proposed_json.get("record_type") == "Organization"]
+                assert len(orgs) == 2
+                approve_proposed_change(
+                    ReviewProposedChangeInput(orgs[0].id, "fixture-review", datetime.now(UTC)),
+                    ledger,
+                )
+                record = orgs[1].proposed_json["record"]
+                assert isinstance(record, dict)
+                edit_proposed_change(
+                    ReviewProposedChangeInput(
+                        orgs[1].id,
+                        "fixture-review",
+                        datetime.now(UTC),
+                        accepted_record_json={**record, "name": "Reviewed fixture organization"},
+                    ),
+                    ledger,
+                )
+                events = [p for p in changes if p.proposed_json.get("record_type") == "Event"]
+                assert len(events) >= 2
+                reject_proposed_change(
+                    ReviewProposedChangeInput(events[0].id, "fixture-review", datetime.now(UTC)),
+                    ledger,
+                )
+                prior_changes = ledger.list_proposed_changes()
+
     if late:
-        (progress,) = runs
+        progress = runs[-1]
+        if reviewed_replay:
+            before, current_run = runs
+            assert [p.receipt.id for p in before] == [p.receipt.id for p in current_run]
+            assert [p.checkpoint.receipt_sha256 for p in before] == [
+                p.checkpoint.receipt_sha256 for p in current_run
+            ]
+            assert all(p.receipt_reused for p in current_run)
         expected = (
             4
             if budget
-            else int(verdict in ("late_supported", "late_unclear", "late_future_competitor"))
+            else 2
+            if reviewed_replay
+            else int(
+                verdict
+                in (
+                    "late_supported",
+                    "late_unclear",
+                    "late_future_competitor",
+                    "late_unclear_plain",
+                )
+            )
         )
         assert len(named_calls) == expected, (
             "Only a new exact earlier qualified role may dispatch the late named judgment."
@@ -1807,6 +1900,20 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                 (target,) = evidence.packet.targets
                 assert target.span.text == "Holt"
                 assert evidence.overflow_mention_ids == (target.mention_id,)
+                run = ledger.get_ingestion_run(run_id)
+                assert run is not None and run.ingestion_change_set_id is not None
+                change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+                assert change_set is not None
+                actors = [
+                    Actor.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in ledger.list_proposed_changes()
+                    if p.id in change_set.proposed_change_ids
+                    and p.proposed_json.get("record_type") == "Actor"
+                ]
+                assert {actor.name for actor in actors if "Holt" in actor.name} == {
+                    "Nadia Holt",
+                    "Holt",
+                }
                 assert not ledger.list_assertions()
                 return
             hp2 = completed[0].stage_outputs[HybridStageId.HP2_REFERENCES]
@@ -1820,10 +1927,18 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                 (evidence,) = delta.late_named_identity
                 assert evidence.packet.late_scope is not None
                 assert evidence.packet.late_scope.remaining_judgments == 4
-                if verdict in ("late_supported", "late_unclear", "late_future_competitor"):
+                if verdict in (
+                    "late_supported",
+                    "late_unclear",
+                    "late_future_competitor",
+                    "late_unclear_plain",
+                    "late_reviewed_replay",
+                ):
                     (judgment,) = evidence.decisions
                     assert len(evidence.traces) == 1
-                    marked = json.loads(named_calls[0].rendered_input.rsplit(b"\n\n[task]\n", 1)[1])
+                    marked = json.loads(
+                        named_calls[-1].rendered_input.rsplit(b"\n\n[task]\n", 1)[1]
+                    )
                     assert marked["target_reference"] == "Linden"
                     assert marked["source_context_before_target"] == ""
                     assert marked["source_context_after_target"].strip() == "announced a plan."
@@ -1901,9 +2016,228 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                 m for m in graph.identities.mentions if m.occurrence.observed_name == "Mira Linden"
             )
             assert (target.current_entity_id == earlier.current_entity_id) == (
-                verdict in ("late_supported", "late_future_competitor")
+                verdict in ("late_supported", "late_future_competitor", "late_reviewed_replay")
             )
             assert target.mention_id != earlier.mention_id
+            if verdict in (
+                "late_supported",
+                "late_unclear",
+                "late_future_competitor",
+                "late_unclear_plain",
+                "late_reviewed_replay",
+            ):
+                run = ledger.get_ingestion_run(run_id)
+                assert run is not None and run.ingestion_change_set_id is not None
+                change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+                assert change_set is not None
+                current = [
+                    p
+                    for p in ledger.list_proposed_changes()
+                    if p.id in change_set.proposed_change_ids
+                ]
+                actors = [
+                    Actor.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Actor"
+                ]
+                matching = [
+                    actor
+                    for actor in actors
+                    if "Linden" in actor.name and "Leona" not in actor.name
+                ]
+                expect_supported = verdict not in ("late_unclear", "late_unclear_plain")
+                assert len(matching) == (1 if expect_supported else 2), (
+                    "HP9 must carry exact current graph identity."
+                )
+                canonical = next(actor for actor in matching if actor.name == "Mira Linden")
+                claims = [
+                    ProposedAssertion.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Assertion"
+                ]
+                assert any(claim.subject_entity_id == canonical.id for claim in claims)
+                from kotekomi_application.committed_graph_delta import (
+                    read_graph_identity_reconciliation_authority,
+                )
+                from kotekomi_application.document_entity_reconciliation import (
+                    build_document_entity_reconciliation_preview,
+                    canonical_document_entity_reconciliation_preview_bytes,
+                    load_document_entity_reconciliation_preview,
+                    load_reconciled_document_proposal_plan,
+                    read_document_plan_from_parents,
+                )
+                from kotekomi_application.ingestion_inspection_reader import (
+                    load_committed_paragraph_receipt_bindings,
+                )
+
+                bindings = load_committed_paragraph_receipt_bindings(run_id, ledger, archive)
+                authority = read_graph_identity_reconciliation_authority(
+                    run_id, ledger, archive, bindings=bindings, prefix=graph
+                )
+                assert authority is not None and run.representation_id is not None
+                parents = tuple(
+                    plan
+                    for v in completed
+                    if isinstance(
+                        plan := v.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS),
+                        StandingFactPlan,
+                    )
+                )
+                retained = read_document_plan_from_parents(
+                    parents,
+                    representation_id=run.representation_id,
+                    proposed_change_ids=change_set.proposed_change_ids,
+                    ledger=ledger,
+                    archive=archive,
+                    graph_authority=authority,
+                )
+                assert retained is not None
+                preview = retained.preview
+                assert preview.schema_version == "document_entity_reconciliation_preview_v3"
+                assert preview.graph_identity_proof == authority.proof
+                assert (
+                    load_document_entity_reconciliation_preview(
+                        preview.id, ledger=ledger, archive=archive
+                    )
+                    == preview
+                )
+                assert (
+                    load_reconciled_document_proposal_plan(
+                        retained.plan.id, ledger=ledger, archive=archive
+                    )
+                    == retained.plan
+                )
+                source_claims = tuple(
+                    p
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Assertion"
+                    and p.review_status is ReviewStatus.PENDING
+                )
+                assert source_claims
+                validate_assertion_publications(source_claims, ledger, archive)
+                if verdict == "late_supported":
+                    from kotekomi_application.graph_patch_review import read_verified_review_source
+                    from kotekomi_application.ingestion_observability import (
+                        InspectIngestionInput,
+                        inspect_ingestion,
+                    )
+
+                    verified = read_verified_review_source(run_id, ledger, archive)
+                    assert verified.retained.plan == retained.plan
+                    verified.verify_retained_pins()
+                    inspection = inspect_ingestion(InspectIngestionInput(run_id), ledger, archive)
+                    assert inspection is not None
+                    old_preview = build_document_entity_reconciliation_preview(
+                        parents, ledger, representation_id=run.representation_id
+                    )
+                    old_anchor = next(
+                        c
+                        for c in old_preview.clusters
+                        if c.preferred_name == "Northstar director Mira Linden"
+                    )
+                    # Exact current accepted-record collision guard; no real accepted writes here.
+                    blocked = replace(
+                        authority, accepted_record_ids=frozenset({old_anchor.record_id})
+                    )
+                    assert (
+                        build_document_entity_reconciliation_preview(
+                            parents,
+                            ledger,
+                            representation_id=run.representation_id,
+                            graph_authority=blocked,
+                        )
+                        == old_preview
+                    )
+                working = project_working_graph(run_id, ledger, archive)
+                if expect_supported:
+                    relevant = {
+                        m.mention_id
+                        for m in graph.identities.mentions
+                        if m.occurrence.observed_name
+                        in ("Northstar director Mira Linden", "Mira Linden", "Linden")
+                    }
+                    assert {
+                        m.decision.reconciled_record_id
+                        for m in working.identities.legacy_candidate_mappings
+                        if m.mention_id in relevant
+                    } == {canonical.id}
+                # Rehash the preview itself; retain real parent proofs and alter only graph custody.
+                proof_changes: list[dict[str, JsonValue]] = [
+                    {"delta_sha256s": ["a" * 64, *graph.delta_sha256s[1:]]}
+                ]
+                if reviewed_replay:
+                    proof_changes.append(
+                        {"ingestion_run_id": runs[0][0].checkpoint.ingestion_run_id}
+                    )
+                for foreign in proof_changes:
+                    payload = json.loads(
+                        canonical_document_entity_reconciliation_preview_bytes(preview)
+                    )
+                    payload["graph_identity_proof"].update(foreign)
+                    payload.pop("id")
+                    forged_id = (
+                        "erp_"
+                        + hashlib.sha256(
+                            json.dumps(
+                                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                            ).encode()
+                        ).hexdigest()[:24]
+                    )
+                    payload["id"] = forged_id
+                    forged_bytes = (
+                        json.dumps(
+                            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        )
+                        + "\n"
+                    ).encode()
+
+                    def read_forged(_id: str, body: bytes = forged_bytes) -> bytes:
+                        return body
+
+                    with monkeypatch.context() as custody:
+                        custody.setattr(
+                            archive, "read_document_entity_reconciliation_preview", read_forged
+                        )
+                        with pytest.raises(
+                            ValueError,
+                            match="graph identity proof differs from exact committed source prefix",
+                        ):
+                            load_document_entity_reconciliation_preview(
+                                forged_id, ledger=ledger, archive=archive
+                            )
+                if reviewed_replay:
+                    with pytest.raises(
+                        ValueError,
+                        match=(
+                            "IngestionChangeSet does not match|reconciliation evidence is missing"
+                        ),
+                    ):
+                        read_document_plan_from_parents(
+                            parents,
+                            representation_id=run.representation_id,
+                            proposed_change_ids=change_set.proposed_change_ids,
+                            ledger=ledger,
+                            archive=archive,
+                        )
+
+                    by_key = {exact_document_proposal_key(p): p for p in current}
+                    for old in prior_changes:
+                        if old.proposed_json.get("record_type") not in ("Event", "Organization"):
+                            continue
+                        current_equivalent = by_key.get(exact_document_proposal_key(old))
+                        assert current_equivalent is not None
+                        stored = ledger.get_proposed_change(old.id)
+                        if old.review_status is ReviewStatus.PENDING:
+                            assert (
+                                stored is not None
+                                and stored.review_status is ReviewStatus.SUPERSEDED
+                            )
+                            assert current_equivalent.review_status is ReviewStatus.PENDING
+                        else:
+                            assert (
+                                stored == old
+                                and current_equivalent.review_status is ReviewStatus.SUPERSEDED
+                            )
             assert not ledger.list_assertions()
         return
     before, retry = runs

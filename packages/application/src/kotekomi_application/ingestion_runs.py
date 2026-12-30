@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Protocol
+from typing import Literal, Protocol
 
 from kotekomi_domain import (
     IngestionFailureCode,
@@ -65,6 +65,9 @@ class StartIngestionRunInput:
     display_filename: str
     requested_source_url: str
     accepted_graph_base_sha256: str
+    document_reconciliation_policy_id: (
+        Literal["committed_graph_identity_reconciliation_v1"] | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,7 @@ def start_ingestion_run(
         display_filename=input.display_filename,
         requested_source_url=input.requested_source_url,
         accepted_graph_base_sha256=input.accepted_graph_base_sha256,
+        document_reconciliation_policy_id=input.document_reconciliation_policy_id,
         status=IngestionRunStatus.RUNNING,
         started_at=clock.now(),
     )

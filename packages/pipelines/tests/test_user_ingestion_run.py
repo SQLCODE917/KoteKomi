@@ -120,13 +120,33 @@ class SavedPdfCheckpoint:
     stderr: str
 
 
-@pytest.fixture(scope="module")
-def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
-    root = tmp_path_factory.mktemp("saved-pdf-checkpoint")
+def _capture_saved_pdf_checkpoint(root: Path, *, legacy: bool = False) -> SavedPdfCheckpoint:
     config_path = write_fixture_ingestion_config(root)
     stdout = StringIO()
     stderr = StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
+    from kotekomi_application.ingestion_runs import (
+        IngestionRunClock,
+        IngestionRunIdFactory,
+        IngestionRunRepository,
+        StartIngestionRunInput,
+        start_ingestion_run,
+    )
+    from kotekomi_domain import IngestionRun
+    from kotekomi_pipelines import ingestion_workflow
+
+    def old_start(
+        input: StartIngestionRunInput,
+        repository: IngestionRunRepository,
+        id_factory: IngestionRunIdFactory,
+        clock: IngestionRunClock,
+    ) -> IngestionRun:
+        return start_ingestion_run(
+            replace(input, document_reconciliation_policy_id=None), repository, id_factory, clock
+        )
+
+    with pytest.MonkeyPatch.context() as patch, redirect_stdout(stdout), redirect_stderr(stderr):
+        if legacy:
+            patch.setattr(ingestion_workflow, "start_ingestion_run", old_start)
         result = main(
             [
                 "--config",
@@ -145,6 +165,18 @@ def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCh
         ]
         pytest.fail("\n".join(diagnostics) or "Public PDF capture failed.", pytrace=False)
     return SavedPdfCheckpoint(root, result, stdout.getvalue(), stderr.getvalue())
+
+
+@pytest.fixture(scope="module")
+def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
+    return _capture_saved_pdf_checkpoint(tmp_path_factory.mktemp("saved-pdf-checkpoint"))
+
+
+@pytest.fixture(scope="module")
+def legacy_saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
+    return _capture_saved_pdf_checkpoint(
+        tmp_path_factory.mktemp("legacy-saved-pdf-checkpoint"), legacy=True
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1279,15 +1311,21 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
 
 @pytest.mark.parametrize(
     "fault",
-    ("missing-preview", "malformed-preview", "missing-parent"),
+    ("legacy-missing-preview", "missing-preview", "malformed-preview", "missing-parent"),
 )
 def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     fault: str,
+    request: pytest.FixtureRequest,
 ) -> None:
-    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    saved = (
+        cast(SavedPdfCheckpoint, request.getfixturevalue("legacy_saved_pdf_checkpoint"))
+        if fault == "legacy-missing-preview"
+        else saved_pdf_checkpoint
+    )
+    config = _copy_saved_pdf_checkpoint(saved, tmp_path)
     state = tmp_path / "state"
     extraction = state / "archive" / "extraction"
     (preview,) = (extraction / "entity-reconciliation-previews").glob("*.json")
@@ -1295,12 +1333,19 @@ def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
     report = hybrid_document_coverage_report_from_bytes(report_path.read_bytes())
     with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
         (run,) = repository.list_ingestion_runs()
+        assert (run.document_reconciliation_policy_id is None) == (
+            fault == "legacy-missing-preview"
+        )
         assert run.ingestion_change_set_id is not None
         change_set = repository.get_ingestion_change_set(run.ingestion_change_set_id)
     assert change_set is not None
     assert change_set.proposed_change_ids == report.proposed_change_ids
 
-    expected_error = None
+    expected_error = (
+        "Ingestion HP-9 reconciliation evidence is missing.\n"
+        if fault == "missing-preview"
+        else None
+    )
     if fault == "malformed-preview":
         preview.write_bytes(b"invalid Preview")
         expected_error = "HP-9 Preview is not valid JSON.\n"

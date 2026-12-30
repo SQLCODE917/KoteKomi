@@ -73,6 +73,7 @@ from kotekomi_application.ports import ArchivePutOutcome
 from kotekomi_application.proposed_change_review import APPROVED_ACTIVITY_TYPE
 
 DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID = "document_entity_reconciliation_v2"
+GRAPH_IDENTITY_RECONCILIATION_POLICY_ID = "committed_graph_identity_reconciliation_v1"
 DOCUMENT_PROPOSAL_PLAN_POLICY_ID = "reconciled_document_proposal_plan_v2"
 DOCUMENT_PROPOSAL_ACTIVITY_TYPE = "reconciled_document_proposal_batch_submitted"
 _SHA256 = r"^[a-f0-9]{64}$"
@@ -90,6 +91,7 @@ class IdentityMatchMethod(StrEnum):
     EXACT_NORMALIZED_NAME = "exact_normalized_name"
     UNIQUE_DOCUMENT_SUFFIX_ALIAS = "unique_document_suffix_alias"
     SINGLETON = "singleton"
+    COMMITTED_GRAPH_IDENTITY = "committed_graph_identity"
 
 
 class ProposalEvidenceLocation(BaseModel):
@@ -152,13 +154,47 @@ class EntityMentionEvidence(BaseModel):
         return self
 
 
+class GraphIdentityMember(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    mention_id: str
+    proposed_change_id: str
+    occurrence_sha256: Annotated[str, Field(pattern=_SHA256)]
+
+
+class GraphIdentityComponent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    canonical_proposed_change_id: str
+    members: tuple[GraphIdentityMember, ...]
+    redirect_sha256s: tuple[Annotated[str, Field(pattern=_SHA256)], ...]
+
+
+class GraphIdentityReconciliationProof(BaseModel):
+    """Exact committed prefix and source-owned identity hypotheses, not accepted graph writes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    policy_id: Literal["committed_graph_identity_reconciliation_v1"] = (
+        GRAPH_IDENTITY_RECONCILIATION_POLICY_ID
+    )
+    ingestion_run_id: str
+    accepted_base_sha256: Annotated[str, Field(pattern=_SHA256)]
+    delta_sha256s: tuple[Annotated[str, Field(pattern=_SHA256)], ...]
+    components: tuple[GraphIdentityComponent, ...]
+    protected_proposed_change_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class VerifiedGraphIdentityAuthority:
+    proof: GraphIdentityReconciliationProof
+    accepted_record_ids: frozenset[str]
+
+
 class IdentityMatchJustification(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     id: Annotated[str, Field(pattern=r"^imj_[a-f0-9]{24}$")]
-    policy_id: Literal["document_entity_reconciliation_v2"] = (
-        DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID
-    )
+    policy_id: Literal[
+        "document_entity_reconciliation_v2", "committed_graph_identity_reconciliation_v1"
+    ] = DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID
     method: IdentityMatchMethod
     name_key: Annotated[str, Field(min_length=1)]
     proposed_change_ids: tuple[Annotated[str, Field(pattern=r"^pcg_[a-f0-9]{24}$")], ...]
@@ -172,7 +208,12 @@ class IdentityMatchJustification(BaseModel):
         if self.proposed_change_ids != tuple(item.proposed_change_id for item in self.evidence):
             raise ValueError("Identity justification inputs do not match its evidence.")
         member_name_keys = {item.name_key for item in self.evidence}
-        if self.method is IdentityMatchMethod.UNIQUE_DOCUMENT_SUFFIX_ALIAS:
+        if self.method is IdentityMatchMethod.COMMITTED_GRAPH_IDENTITY:
+            if self.name_key not in member_name_keys or len(self.evidence) < 2:
+                raise ValueError(
+                    "Graph identity justification lacks its exact observed canonical member."
+                )
+        elif self.method is IdentityMatchMethod.UNIQUE_DOCUMENT_SUFFIX_ALIAS:
             if self.name_key not in member_name_keys or len(member_name_keys) < 2:
                 raise ValueError("Suffix-alias justification requires a canonical observed name.")
             if any(
@@ -183,8 +224,10 @@ class IdentityMatchJustification(BaseModel):
             raise ValueError("Identity justification evidence has conflicting name keys.")
         if len({item.record_type for item in self.evidence}) != 1:
             raise ValueError("Identity justification evidence mixes record types.")
-        expected_method = _match_method(self.evidence, self.name_key)
-        if self.method is not expected_method:
+        graph_method = self.method is IdentityMatchMethod.COMMITTED_GRAPH_IDENTITY
+        if graph_method != (self.policy_id == GRAPH_IDENTITY_RECONCILIATION_POLICY_ID):
+            raise ValueError("Identity justification method differs from its pinned policy.")
+        if not graph_method and self.method is not _match_method(self.evidence, self.name_key):
             raise ValueError("Identity justification method does not match its evidence.")
         expected = _id(
             "imj",
@@ -283,9 +326,9 @@ class EntityIdentityDecision(BaseModel):
 class DocumentEntityReconciliationPreview(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["document_entity_reconciliation_preview_v2"] = (
-        "document_entity_reconciliation_preview_v2"
-    )
+    schema_version: Literal[
+        "document_entity_reconciliation_preview_v2", "document_entity_reconciliation_preview_v3"
+    ] = "document_entity_reconciliation_preview_v2"
     id: Annotated[str, Field(pattern=r"^erp_[a-f0-9]{24}$")]
     representation_id: Annotated[str, Field(min_length=1)]
     policy_id: Literal["document_entity_reconciliation_v2"] = (
@@ -297,9 +340,20 @@ class DocumentEntityReconciliationPreview(BaseModel):
     justifications: tuple[IdentityMatchJustification, ...]
     traces: tuple[ExtractionStageTrace, ...]
     diagnostics: tuple[Annotated[str, Field(min_length=1)], ...] = ()
+    graph_identity_proof: GraphIdentityReconciliationProof | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
+        if (self.schema_version == "document_entity_reconciliation_preview_v3") != (
+            self.graph_identity_proof is not None
+        ):
+            raise ValueError("HP9 graph identity proof requires its exact Preview version.")
+        if self.graph_identity_proof is None and any(
+            j.method is IdentityMatchMethod.COMMITTED_GRAPH_IDENTITY for j in self.justifications
+        ):
+            raise ValueError("HP9 graph identity justification requires retained graph proof.")
         _ordered_distinct("parent Plan IDs", tuple(item.plan_id for item in self.parent_plans))
         _ordered_distinct("cluster IDs", tuple(item.id for item in self.clusters))
         _ordered_distinct("decision IDs", tuple(item.id for item in self.decisions))
@@ -494,11 +548,68 @@ def normalize_entity_name(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", value).casefold().split())
 
 
+def _graph_identity_name_keys(
+    occurrences: tuple[EntityMentionEvidence, ...],
+    keys: dict[str, str],
+    authority: VerifiedGraphIdentityAuthority,
+    representation_id: str,
+) -> tuple[dict[str, str], frozenset[str]]:
+    resolved = dict(keys)
+    by_id = {o.proposed_change_id: o for o in occurrences}
+    protected = set(authority.proof.protected_proposed_change_ids)
+    for pid in protected:
+        occurrence = by_id.get(pid)
+        if occurrence is None or occurrence.record_type != "Actor":
+            raise ValueError("HP9 protected identity does not match its exact parent occurrence.")
+        resolved[pid] = occurrence.name_key
+    graph_keys: set[str] = set()
+    for component in authority.proof.components:
+        ids = {m.proposed_change_id for m in component.members}
+        if component.canonical_proposed_change_id not in ids or len(ids) != len(component.members):
+            raise ValueError("HP9 committed identity component has invalid membership.")
+        for member in component.members:
+            occurrence = by_id.get(member.proposed_change_id)
+            if (
+                occurrence is None
+                or occurrence.record_type != "Actor"
+                or hashlib.sha256(
+                    _canonical_json(occurrence.model_dump(mode="json")).encode()
+                ).hexdigest()
+                != member.occurrence_sha256
+            ):
+                raise ValueError(
+                    "HP9 committed identity component differs from exact parent occurrence."
+                )
+        key = by_id[component.canonical_proposed_change_id].name_key
+        old_keys = {resolved[pid] for pid in ids}
+        # Never silently pull an unrelated legacy cluster member into the reviewed component.
+        affected = {
+            o.proposed_change_id
+            for o in occurrences
+            if o.record_type == "Actor" and resolved[o.proposed_change_id] in old_keys | {key}
+        }
+        if (
+            protected & ids
+            or affected != ids
+            or any(
+                _id("act", representation_id, "Actor", DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID, k)
+                in authority.accepted_record_ids
+                for k in old_keys | {key}
+            )
+        ):
+            continue
+        if any(resolved[pid] != key for pid in ids):
+            resolved.update((pid, key) for pid in ids)
+            graph_keys.add(key)
+    return resolved, frozenset(graph_keys)
+
+
 def build_document_entity_reconciliation_preview(
     plans: tuple[ParagraphProposalPlan, ...],
     ledger: HybridProposalLedger,
     *,
     representation_id: str | None = None,
+    graph_authority: VerifiedGraphIdentityAuthority | None = None,
 ) -> DocumentEntityReconciliationPreview:
     """Reconcile document-local Actor and Organization proposals without Ledger writes."""
     parent_plans = _parent_plan_references(plans)
@@ -513,6 +624,15 @@ def build_document_entity_reconciliation_preview(
         raise ValueError("HP-9 parent Plans contain proposals from multiple Sources.")
     occurrences = entity_mention_evidence(raw_changes.values(), bundle)
     canonical_keys = _document_local_name_keys(occurrences)
+    graph_keys: frozenset[str] = frozenset()
+    graph_proof = None
+    if graph_authority is not None:
+        changed, graph_keys = _graph_identity_name_keys(
+            occurrences, canonical_keys, graph_authority, representation_id
+        )
+        if changed != canonical_keys:
+            canonical_keys = changed
+            graph_proof = graph_authority.proof
     grouped: dict[tuple[ReconciledRecordType, str], list[EntityMentionEvidence]] = defaultdict(list)
     for occurrence in occurrences:
         grouped[(occurrence.record_type, canonical_keys[occurrence.proposed_change_id])].append(
@@ -524,16 +644,26 @@ def build_document_entity_reconciliation_preview(
     traces: list[ExtractionStageTrace] = []
     for (record_type, name_key), members_list in sorted(grouped.items()):
         members = tuple(sorted(members_list, key=lambda item: item.proposed_change_id))
-        method = _match_method(members, name_key)
+        method = (
+            IdentityMatchMethod.COMMITTED_GRAPH_IDENTITY
+            if record_type == "Actor" and name_key in graph_keys
+            else _match_method(members, name_key)
+        )
         proposed_change_ids = tuple(item.proposed_change_id for item in members)
+        justification_policy = (
+            GRAPH_IDENTITY_RECONCILIATION_POLICY_ID
+            if method is IdentityMatchMethod.COMMITTED_GRAPH_IDENTITY
+            else DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID
+        )
         justification = IdentityMatchJustification(
             id=_id(
                 "imj",
-                DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID,
+                justification_policy,
                 method.value,
                 name_key,
                 *proposed_change_ids,
             ),
+            policy_id=justification_policy,
             method=method,
             name_key=name_key,
             proposed_change_ids=proposed_change_ids,
@@ -604,7 +734,9 @@ def build_document_entity_reconciliation_preview(
     }
     diagnostics = _entity_type_conflict_diagnostics(occurrences)
     payload: dict[str, JsonValue] = {
-        "schema_version": "document_entity_reconciliation_preview_v2",
+        "schema_version": "document_entity_reconciliation_preview_v3"
+        if graph_proof is not None
+        else "document_entity_reconciliation_preview_v2",
         "representation_id": representation_id,
         "policy_id": DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID,
         **{
@@ -613,12 +745,15 @@ def build_document_entity_reconciliation_preview(
         },
         "diagnostics": list(diagnostics),
     }
+    if graph_proof is not None:
+        payload["graph_identity_proof"] = cast(JsonValue, graph_proof.model_dump(mode="json"))
     return DocumentEntityReconciliationPreview.model_validate(
         {
             **payload,
             "id": _content_id("erp", payload),
             **ordered_records,
             "diagnostics": diagnostics,
+            "graph_identity_proof": graph_proof,
         }
     )
 
@@ -627,12 +762,14 @@ def build_reconciled_document_proposal_plan(
     preview: DocumentEntityReconciliationPreview,
     plans: tuple[ParagraphProposalPlan, ...],
     ledger: HybridProposalLedger,
+    *,
+    graph_authority: VerifiedGraphIdentityAuthority | None = None,
 ) -> ReconciledDocumentProposalPlan:
     """Rewrite paragraph Plans into one globally referentially valid review batch."""
     if preview != build_document_entity_reconciliation_preview(
-        plans, ledger, representation_id=preview.representation_id
+        plans, ledger, representation_id=preview.representation_id, graph_authority=graph_authority
     ):
-        raise ValueError("HP-9 Preview does not match its parent Plans.")
+        raise ValueError("HP-9 Preview does not match its parent Plans and graph authority.")
     raw_changes = _unique_raw_changes(plans)
     _validate_authored_quote_parent_membership(plans)
     justification_by_id = {item.id: item for item in preview.justifications}
@@ -948,6 +1085,33 @@ def _validate_reconciled_assertion_parent(
     return parents[0]
 
 
+def _replay_graph_identity_authority(
+    preview: DocumentEntityReconciliationPreview,
+    ledger: HybridProposalLedger,
+    archive: StandingFactPublicationArchive | DocumentEntityReconciliationArchive,
+) -> VerifiedGraphIdentityAuthority | None:
+    if preview.graph_identity_proof is None:
+        return None
+    # Exact graph replay is needed here only for a direct retained v3 preview read;
+    # ordinary graph review already carries the verified same-operation prefix.
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphArchive,
+        CommittedGraphLedger,
+        read_graph_identity_reconciliation_authority,
+    )
+
+    authority = read_graph_identity_reconciliation_authority(
+        preview.graph_identity_proof.ingestion_run_id,
+        cast(CommittedGraphLedger, ledger),
+        cast(CommittedGraphArchive, archive),
+    )
+    if authority is None or authority.proof != preview.graph_identity_proof:
+        raise ValueError(
+            "Stored HP9 graph identity proof differs from exact committed source prefix."
+        )
+    return authority
+
+
 def load_document_entity_reconciliation_preview(
     preview_id: str,
     *,
@@ -956,9 +1120,12 @@ def load_document_entity_reconciliation_preview(
 ) -> DocumentEntityReconciliationPreview:
     payload = archive.read_document_entity_reconciliation_preview(preview_id)
     preview = document_entity_reconciliation_preview_from_bytes(payload)
+    if preview.id != preview_id:
+        raise ValueError("Stored HP-9 Preview identity does not match its path.")
     plans = tuple(_load_parent_plan(item.plan_id, ledger, archive) for item in preview.parent_plans)
+    authority = _replay_graph_identity_authority(preview, ledger, archive)
     if preview != build_document_entity_reconciliation_preview(
-        plans, ledger, representation_id=preview.representation_id
+        plans, ledger, representation_id=preview.representation_id, graph_authority=authority
     ):
         raise ValueError("Stored HP-9 Preview no longer matches its parent evidence.")
     return preview
@@ -980,20 +1147,27 @@ def read_document_plan_from_parents(
     ledger: HybridProposalLedger,
     archive: DocumentEntityReconciliationArchive,
     legacy_unreconciled_ids: tuple[str, ...] | None = None,
+    graph_authority: VerifiedGraphIdentityAuthority | None = None,
 ) -> RetainedDocumentPlan | None:
     """Verify the archived HP9 bytes and exact closure membership, with one legacy read path."""
     preview = build_document_entity_reconciliation_preview(
-        plans, ledger, representation_id=representation_id
+        plans, ledger, representation_id=representation_id, graph_authority=graph_authority
     )
     try:
         preview_bytes = archive.read_document_entity_reconciliation_preview(preview.id)
     except FileNotFoundError:
-        if legacy_unreconciled_ids is not None and proposed_change_ids == legacy_unreconciled_ids:
+        if (
+            graph_authority is None
+            and legacy_unreconciled_ids is not None
+            and proposed_change_ids == legacy_unreconciled_ids
+        ):
             return None
         raise ValueError("Ingestion HP-9 reconciliation evidence is missing.") from None
     if preview_bytes != canonical_document_entity_reconciliation_preview_bytes(preview):
         raise ValueError("Stored HP-9 Preview no longer matches its parent evidence.")
-    plan = build_reconciled_document_proposal_plan(preview, plans, ledger)
+    plan = build_reconciled_document_proposal_plan(
+        preview, plans, ledger, graph_authority=graph_authority
+    )
     payload = archive.read_reconciled_document_proposal_plan(plan.id)
     if payload != canonical_reconciled_document_proposal_plan_bytes(plan):
         raise ValueError("Stored HP-9 Document Plan no longer matches its parent evidence.")
@@ -1031,7 +1205,14 @@ def _replay_document_preview(
         _load_parent_plan(item.plan_id, ledger, archive) for item in preview.parent_plans
     )
     return _ReplayedDocumentPlan(
-        preview, parents, build_reconciled_document_proposal_plan(preview, parents, ledger)
+        preview,
+        parents,
+        build_reconciled_document_proposal_plan(
+            preview,
+            parents,
+            ledger,
+            graph_authority=_replay_graph_identity_authority(preview, ledger, archive),
+        ),
     )
 
 
@@ -1663,7 +1844,7 @@ def _decision_trace(
         trace_run_id=f"hp9:{cluster.representation_id}",
         ordinal=0,
         stage_id="document_entity_reconciliation",
-        stage_version=DOCUMENT_ENTITY_RECONCILIATION_POLICY_ID,
+        stage_version=justification.policy_id,
         producer_id=HYBRID_PROPOSAL_AGENT,
         source_segment_id=member.evidence.location.node_ids[0],
         source_text_sha256=hashlib.sha256(member.evidence.exact_text.encode()).hexdigest(),
@@ -2009,7 +2190,11 @@ def _document_record_payload(
         if omit_id and field_name == "id":
             continue
         value: object = getattr(record, field_name)
-        if isinstance(value, tuple):
+        if field_name == "graph_identity_proof" and value is None:
+            continue  # historical v2 canonical payload did not have this field
+        if isinstance(value, BaseModel):
+            payload[field_name] = cast(JsonValue, value.model_dump(mode="json"))
+        elif isinstance(value, tuple):
             payload[field_name] = [
                 cast(JsonValue, item.model_dump(mode="json"))
                 if isinstance(item, BaseModel)

@@ -102,6 +102,19 @@
       "default": null,
       "title": "Document Id"
     },
+    "document_reconciliation_policy_id": {
+      "anyOf": [
+        {
+          "const": "committed_graph_identity_reconciliation_v1",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Document Reconciliation Policy Id"
+    },
     "failure_code": {
       "anyOf": [
         {

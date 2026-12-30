@@ -47,6 +47,9 @@ from kotekomi_application import (
     start_ingestion_run,
 )
 from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
+from kotekomi_application.document_entity_reconciliation import (
+    GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
+)
 from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphContextPacket,
     HybridParagraphWork,
@@ -340,6 +343,7 @@ def run_user_ingestion(
                     display_filename=display_filename,
                     requested_source_url=source_url,
                     accepted_graph_base_sha256=accepted_base_sha256,
+                    document_reconciliation_policy_id=GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
                 ),
                 repository=repository,
                 id_factory=(

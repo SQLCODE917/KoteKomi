@@ -973,6 +973,14 @@ class SQLiteLedgerRepository:
             and current.accepted_graph_base_sha256 != record.accepted_graph_base_sha256
         ):
             raise ValueError("An IngestionRun cannot change its accepted graph base pin.")
+        if (
+            current is not None
+            and current.document_reconciliation_policy_id
+            != record.document_reconciliation_policy_id
+        ):
+            raise ValueError(
+                "An IngestionRun cannot change its document reconciliation policy pin."
+            )
         self._validate_ingestion_run_references(record)
         payload = canonical_record_json(record)
         cursor = self._connection.execute(

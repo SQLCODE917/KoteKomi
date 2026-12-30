@@ -41,12 +41,19 @@ def test_sqlite_ingestion_runs_round_trip_and_order(tmp_path: Path) -> None:
 
     assert tuple(run.id for run in runs) == ("igr_c", "igr_b", "igr_a")
     assert accepted_records == ()
+    assert all(
+        run.document_reconciliation_policy_id is None
+        and "document_reconciliation_policy_id" not in run.model_dump(mode="json")
+        for run in runs
+    )
 
 
 def test_sqlite_ingestion_run_terminal_transition_is_guarded(tmp_path: Path) -> None:
     ledger_path = tmp_path / "ledger" / "kotekomi.db"
     SQLiteLedgerInitializer(ledger_path).initialize()
-    running = _run("igr_fixture")
+    running = _run("igr_fixture").model_copy(
+        update={"document_reconciliation_policy_id": "committed_graph_identity_reconciliation_v1"}
+    )
     errored = running.model_copy(
         update={
             "status": IngestionRunStatus.ERROR,
@@ -59,6 +66,13 @@ def test_sqlite_ingestion_run_terminal_transition_is_guarded(tmp_path: Path) -> 
 
     with sqlite_ledger_transaction(ledger_path) as repository:
         repository.create_ingestion_run(running)
+        with pytest.raises(
+            ValueError, match="cannot change its document reconciliation policy pin"
+        ):
+            repository.complete_ingestion_run_if_running(
+                errored.model_copy(update={"document_reconciliation_policy_id": None})
+            )
+        assert repository.get_ingestion_run(running.id) == running
         assert repository.complete_ingestion_run_if_running(errored) is True
         assert repository.complete_ingestion_run_if_running(errored) is False
         assert repository.get_ingestion_run(running.id) == errored

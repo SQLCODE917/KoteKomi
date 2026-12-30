@@ -102,6 +102,32 @@ def test_same_source_changed_policy_keeps_one_active_pending_per_exact_record_an
         assert not ledger.list_assertions()
         first_creation = ledger.get_provenance_activity(initial[0].provenance_activity_id or "")
         assert first_creation is not None
+        from kotekomi_adapters import LocalArchiveStore
+        from kotekomi_application.committed_graph_delta import (
+            read_graph_identity_reconciliation_authority,
+        )
+        from kotekomi_application.document_entity_reconciliation import (
+            load_document_entity_reconciliation_preview,
+        )
+
+        archive = LocalArchiveStore(state / "archive")
+        preview = load_document_entity_reconciliation_preview(
+            first_creation.input_ids[0], ledger=ledger, archive=archive
+        )
+        assert preview.schema_version == "document_entity_reconciliation_preview_v2"
+        assert first_run.document_reconciliation_policy_id is not None
+        assert (
+            read_graph_identity_reconciliation_authority(first_run.id, ledger, archive) is not None
+        )
+        checkpoints = ledger.list_ingestion_paragraph_checkpoints(first_run.id)
+
+        def missing_graph(_run: str):
+            return (replace(checkpoints[0], graph_delta_sha256=None), *checkpoints[1:])
+
+        with monkeypatch.context() as custody:
+            custody.setattr(ledger, "list_ingestion_paragraph_checkpoints", missing_graph)
+            with pytest.raises(ValueError, match="graph delta is unavailable"):
+                read_graph_identity_reconciliation_authority(first_run.id, ledger, archive)
         reviewed_name_id: str | None = None
         if reviewed_organization != "none":
             (org,) = [p for p in initial if p.proposed_json.get("record_type") == "Organization"]

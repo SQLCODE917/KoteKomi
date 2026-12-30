@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated, Self, cast
+from typing import Annotated, Literal, Self, cast
 from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -2645,6 +2645,9 @@ class IngestionRun(DomainModel):
     analysis_run_id: AnalysisRunId | None = None
     ingestion_change_set_id: IngestionChangeSetId | None = None
     accepted_graph_base_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+    document_reconciliation_policy_id: (
+        Literal["committed_graph_identity_reconciliation_v1"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     failure_stage: IngestionFailureStage | None = None
     failure_code: IngestionFailureCode | None = None
     safe_failure_message: NonEmptyStr | None = None
