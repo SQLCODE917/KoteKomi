@@ -1396,6 +1396,32 @@ def test_edit_proposed_assertion_requires_matching_canonical_predicate() -> None
             ),
             ledger,
         )
+    forged_cases: tuple[tuple[dict[str, JsonValue], str], ...] = (
+        (
+            {
+                "source_relation": {
+                    "evidence_target_id": "etg_delay",
+                    "start_char": 0,
+                    "end_char": 8,
+                    "exact_text": "invented",
+                }
+            },
+            "exact qualified review proof",
+        ),
+        ({"qualifiers": {"event_id": "evt_foreign"}}, "Event attachment requires"),
+    )
+    for forged, message in forged_cases:
+        with pytest.raises(ValueError, match=message):
+            edit_proposed_change(
+                ReviewProposedChangeInput(
+                    record_id,
+                    "analyst",
+                    NOW,
+                    canonical_predicate="reported_delay",
+                    accepted_record_json={**accepted_record, **forged},
+                ),
+                ledger,
+            )
     assert "ast_pending" not in ledger.assertions
     assert set(ledger.provenance_activities) == {"prv_model_run"}
     assert ledger.proposed_changes[record_id].review_status is ReviewStatus.PENDING

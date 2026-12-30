@@ -31,6 +31,7 @@ from kotekomi_domain import (
 )
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from kotekomi_application.assertion_participants import require_qualified_event_attachment
 from kotekomi_application.evidence_targets import (
     EvidenceTargetReferenceLedger,
     deterministic_assertion_evidence_link_id,
@@ -120,6 +121,12 @@ class AcceptedGraphBase(BaseModel):
         for edge_id in edges:
             if edge_id not in records:
                 raise ValueError("Accepted graph base has a dangling graph reference.")
+        for record in self.records:
+            if isinstance(record, Assertion) and record.qualified_event_id is not None:
+                event = records[record.qualified_event_id]
+                require_qualified_event_attachment(
+                    record, event if isinstance(event, Event) else None
+                )
         targets = _ordered_records(self.evidence_targets)
         activities = _ordered_records(self.provenance_activities)
         validations = _ordered_records(self.validation_attempts)
@@ -221,6 +228,7 @@ def _graph_references(
                         row.subject_entity_id,
                         row.object_entity_id,
                         row.attributed_to_id,
+                        row.qualified_event_id,
                         row.supersedes_assertion_id,
                         *row.supporting_assertion_ids,
                     )

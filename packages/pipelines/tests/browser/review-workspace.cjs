@@ -94,10 +94,13 @@ async function assertEditPreservation(page, quote) {
   await clickVisible(page, "#edit-toggle");
   assert.equal(await page.locator("#edit-predicate").inputValue(), "reported",
     "Reopening a revised plan must preserve the human canonical mapping");
-  await page.locator("#edit-connection").check();
+  assert.equal(await page.locator("#edit-connection").count(), 0);
+  await page.locator("#edit-reason").fill("Mechanical mapping test, revised reason");
   const composed = await previewEdit(page);
   assert.equal(composed.request.edit.canonical_predicate, "reported");
-  assert.equal(composed.request.edit.subject_connection.present, true);
+  const linked = composed.operations.find(op => op.record_type === "Assertion").accepted_record;
+  assert.equal(linked.source_relation.exact_text, "wrote");
+  assert.equal(linked.qualifiers.event_id, composed.operations.find(op => op.record_type === "Event").record_id);
   assert.equal(composed.request.edit.base_plan_revision_sha256, original.revision_sha256);
   assert.deepEqual(await page.locator("#graph-diff .operation[data-proposal-id]").evaluateAll(
     nodes => nodes.map(node => node.dataset.proposalId)), composed.operations.map(op => op.proposal_id));
@@ -495,11 +498,15 @@ async function main() {
       assert.equal(await source.count(), 2, "Exact quote and carrier remain separate");
       const original = await prepare(page);
       await clickVisible(page, "#edit-toggle");
-      await page.locator("#edit-connection").check();
-      await page.locator("#edit-reason").fill("Mechanical source-bound connection test");
+      assert.equal(await page.locator("#edit-connection").count(), 0);
+      const initial = original.operations.find(op => op.record_type === "Assertion").accepted_record;
+      assert.equal(initial.source_relation.exact_text, "wrote");
+      assert.equal(initial.qualifiers.event_id, original.operations.find(op => op.record_type === "Event").record_id);
+      await page.locator("#edit-predicate").fill("reported");
+      await page.locator("#edit-reason").fill("Mechanical optional classification test");
       const revised = await previewEdit(page);
       assert.notEqual(revised.revision_sha256, original.revision_sha256);
-      assert.equal(revised.request.edit.subject_connection.present, true);
+      assert.equal(revised.request.edit.canonical_predicate, "reported");
       assert.equal(await source.count(), 2);
       receipts.push(await commit(page, revised, "approve"));
       await page.locator("#prepare").waitFor({state:"visible"});

@@ -198,12 +198,13 @@ def _assert_durable(
             assert receipt.commit_input.decision == "approve"
             assert receipt.review_request.edit is not None
             assert receipt.review_request.edit.canonical_predicate == "reported"
-            assert receipt.review_request.edit.subject_connection is not None
-            assert receipt.review_request.edit.subject_connection.present
+            assert receipt.review_request.edit.subject_connection is None
             (actor,) = ledger.list_actors()
             (event,) = ledger.list_events()
             assert event.participant_actor_ids == (actor.id,)
             assert assertion.predicate == "reported"
+            assert assertion.relation_text == "wrote"
+            assert assertion.qualified_event_id == event.id
             assert any(result.disposition == "edited" for result in receipt.results)
         else:
             approved, rejected = receipts

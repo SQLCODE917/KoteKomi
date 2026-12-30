@@ -44,6 +44,7 @@ from kotekomi_application.context_planning import (
 )
 from kotekomi_application.document_retrieval import normalize_exact_text
 from kotekomi_application.ports import AcceptedCanonicalRecord
+from kotekomi_application.proposed_change_review import require_assertion_evidence_target
 
 LEDGER_UNIT_POLICY_ID = "ledger_accepted_record_unit_v1"
 LEDGER_PROJECTION_POLICY_ID = "ledger_exact_lexical_projection_v1"
@@ -706,6 +707,21 @@ def _projection_text(
 ) -> str:
     labels = _record_labels(record, ledger_repository)
     if isinstance(record, Assertion):
+        if record.source_relation is not None:
+            target = ledger_repository.get_evidence_target(
+                record.source_relation.evidence_target_id
+            )
+            if target is None:
+                raise LedgerRetrievalError(
+                    LedgerRetrievalFailureCode.INDEX_CORRUPT,
+                    "Qualified source relation EvidenceTarget is missing.",
+                )
+            try:
+                require_assertion_evidence_target(record, target)
+            except ValueError as error:
+                raise LedgerRetrievalError(
+                    LedgerRetrievalFailureCode.INDEX_CORRUPT, str(error)
+                ) from error
         subject_text = (
             labels[0] if record.subject_entity_id is not None else str(record.subject_value)
         )
@@ -724,10 +740,10 @@ def _projection_text(
                 object_text,
                 qualifiers,
                 record.current_assessment,
-                *(
-                    (record.predicate,)
-                    if record.predicate and record.predicate != record.relation_text
-                    else ()
+                *dict.fromkeys(
+                    value
+                    for value in (record.relation_label, record.predicate)
+                    if value and value != record.relation_text
                 ),
             )
         )

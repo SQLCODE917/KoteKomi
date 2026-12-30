@@ -14,6 +14,10 @@ from kotekomi_application.committed_graph_delta import (
     QualifiedEventNeighborhood,
 )
 from kotekomi_application.graph_patch_review import ReviewPatchMember, ReviewPatchProof
+from kotekomi_application.source_grounded_events import (
+    participant_field_for_type,
+    reviewed_event_subject_body,
+)
 
 
 class ReviewLabelEdit(BaseModel):
@@ -127,29 +131,7 @@ def _bound_subject_connection(
 
 
 def _participant_field(subject: ReviewPatchMember) -> str:
-    return _participant_field_for_type(subject.record_type)
-
-
-def _participant_field_for_type(record_type: str) -> str:
-    if record_type not in {"Actor", "Organization"}:
-        raise ValueError("Event participant must be a typed Actor or Organization.")
-    return "participant_actor_ids" if record_type == "Actor" else "participant_organization_ids"
-
-
-def reviewed_event_subject_body(
-    original: dict[str, JsonValue], subject_record_type: str, subject_id: str, *, present: bool
-) -> dict[str, JsonValue]:
-    """Change only the explicit typed subject participant after its source owner validates it."""
-    field = _participant_field_for_type(subject_record_type)
-    participants = original.get(field)
-    if not isinstance(participants, list):
-        raise ValueError("Selected Event has no typed participant field.")
-    if not present and subject_id in participants:
-        raise ValueError("Cannot remove a retained source subject connection; recompose it.")
-    revised = list(participants)
-    if present and subject_id not in participants:
-        revised.append(subject_id)
-    return {**original, field: revised}
+    return participant_field_for_type(subject.record_type)
 
 
 class ReviewPatchEditChoices(BaseModel):
@@ -172,7 +154,7 @@ def review_patch_edit_choices(
     )
     connection = None
     bound = _bound_subject_connection(proof, root, dependencies)
-    if bound is not None:
+    if bound is not None and proof.event_attachment_proposal_id is None:
         event, subject = bound
         participants = _record(event).get(_participant_field(subject))
         if isinstance(participants, list) and subject.record_id not in participants:

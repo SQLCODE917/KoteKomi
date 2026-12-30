@@ -36,9 +36,10 @@ from kotekomi_domain import (
     Source,
     SourceLineageRelation,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import AssertionRelationSource, JsonValue
 from pydantic import ConfigDict
 
+from kotekomi_application.assertion_participants import require_qualified_event_attachment
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     deterministic_assertion_evidence_link_id,
@@ -60,6 +61,7 @@ from kotekomi_application.review_queue_packet import (
 )
 from kotekomi_application.source_grounded_events import (
     load_event_mention_evidence,
+    reviewed_event_subject_body,
     validate_source_grounded_event,
 )
 
@@ -151,6 +153,15 @@ type ProposalAcceptanceValidator = Callable[[ProposedChange], None]
 
 
 @dataclass(frozen=True)
+class QualifiedSourceConnection:
+    """Exact selected graph proof, prepared only by the graph-patch owner."""
+
+    relation: AssertionRelationSource
+    subject_id: str | None
+    event_id: str | None
+
+
+@dataclass(frozen=True)
 class ReviewProposedChangeInput:
     proposed_change_id: str
     reviewer: str
@@ -159,6 +170,8 @@ class ReviewProposedChangeInput:
     canonical_predicate: str | None = None
     accepted_record_json: dict[str, JsonValue] | None = None
     validate_acceptance: ProposalAcceptanceValidator | None = None
+    # Internal prepared graph proof, not a CLI edit field.
+    qualified_connection: QualifiedSourceConnection | None = None
 
 
 @dataclass(frozen=True)
@@ -617,6 +630,7 @@ def prepare_proposed_change_approval(
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
     )
+    accepted_record = _carry_qualified_source_connection(accepted_record, review_input)
     accepted_record_id = _record_id(accepted_record)
     evidence_links = _prepared_assertion_evidence_links(
         proposed_change,
@@ -836,6 +850,30 @@ def prepare_proposed_change_edit(
         if record_json.get("relation_label", source_relation) != source_relation:
             raise ValueError("Assertion edit cannot replace its original source relation label.")
         record_json["relation_label"] = source_relation
+        given_relation = record_json.pop("source_relation", None)
+        connection = review_input.qualified_connection
+        if given_relation is not None and (
+            connection is None or given_relation != connection.relation.model_dump(mode="json")
+        ):
+            raise ValueError("Source relation requires its exact qualified review proof.")
+        qualifiers = record_json.get("qualifiers")
+        proposed_qualifiers = _proposal_record_json(proposed_change).get("qualifiers")
+        if isinstance(qualifiers, dict):
+            original_event_id = (
+                proposed_qualifiers.get("event_id")
+                if isinstance(proposed_qualifiers, dict)
+                else None
+            )
+            if qualifiers.get("event_id") != original_event_id:
+                if (
+                    connection is None
+                    or connection.event_id is None
+                    or qualifiers.get("event_id") != connection.event_id
+                ):
+                    raise ValueError("Event attachment requires its exact qualified review proof.")
+                qualifiers = dict(qualifiers)
+                qualifiers.pop("event_id", None)
+                record_json["qualifiers"] = qualifiers
     accepted_record = _accepted_record_from_json(
         record_type=record_type,
         record_json=record_json,
@@ -843,6 +881,7 @@ def prepare_proposed_change_edit(
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
     )
+    accepted_record = _carry_qualified_source_connection(accepted_record, review_input)
     accepted_record_id = _record_id(accepted_record)
     evidence_links = _prepared_assertion_evidence_links(
         proposed_change,
@@ -953,6 +992,40 @@ def _proposal_record_json(proposed_change: ProposedChange) -> dict[str, JsonValu
     if not isinstance(record, dict):
         raise ValueError(f"ProposedChange missing record object: {proposed_change.id}")
     return cast(dict[str, JsonValue], record)
+
+
+def _carry_qualified_source_connection(
+    record: AcceptedReviewRecord, input: ReviewProposedChangeInput
+) -> AcceptedReviewRecord:
+    connection = input.qualified_connection
+    if connection is None:
+        return record
+    relation = connection.relation
+    subject = connection.subject_id
+    event_id = connection.event_id
+    if isinstance(record, Assertion):
+        if subject != record.subject_entity_id:
+            raise ValueError("Qualified relation differs from its retained subject.")
+        body = record.model_dump(mode="json")
+        body["source_relation"] = relation.model_dump(mode="json")
+        if event_id is not None:
+            existing = record.qualifiers.get("event_id")
+            if existing is not None and existing != event_id:
+                raise ValueError("Qualified relation differs from its retained Event.")
+            body["qualifiers"] = {**record.qualifiers, "event_id": event_id}
+        return Assertion.model_validate_json(json.dumps(body))
+    if isinstance(record, Event) and record.id == event_id and subject is not None:
+        return Event.model_validate_json(
+            json.dumps(
+                reviewed_event_subject_body(
+                    record.model_dump(mode="json"),
+                    "Actor" if subject.startswith("act_") else "Organization",
+                    subject,
+                    present=True,
+                )
+            )
+        )
+    raise ValueError("Qualified source connection has a mismatched record.")
 
 
 def _accepted_record_from_proposed_change(
@@ -1083,6 +1156,13 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         or target.id not in assertion.evidence_target_ids
     ):
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
+    relation = assertion.source_relation
+    if (
+        relation is not None
+        and relation.evidence_target_id == target.id
+        and not relation.matches(target)
+    ):
+        raise ValueError("Assertion source relation differs from its exact EvidenceTarget.")
 
 
 def require_reviewed_assertion_link_activity(
@@ -1293,6 +1373,11 @@ def _validate_accepted_record_references(
         _require_source(ledger_repository, accepted_record.source_id, accepted_record.id)
         _require_document(ledger_repository, accepted_record.document_id, accepted_record.id)
     elif isinstance(accepted_record, Assertion):
+        event_id = accepted_record.qualified_event_id
+        if event_id is not None:
+            require_qualified_event_attachment(
+                accepted_record, ledger_repository.get_event(event_id)
+            )
         _validate_predicate_review(accepted_record, ledger_repository)
         _validate_recipient_review(accepted_record, ledger_repository)
         _validate_quoted_value_review(accepted_record, ledger_repository)

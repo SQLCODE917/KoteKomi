@@ -2023,7 +2023,11 @@ def _assertion_text(assertion: Assertion, name_lookup: _NameLookup) -> str:
         if assertion.subject_entity_id is not None
         else str(assertion.subject_value)
     )
-    predicate = assertion.relation_label or _phrase_predicate(assertion.predicate or "")
+    predicate = (
+        assertion.relation_text
+        if assertion.relation_label is not None
+        else _phrase_predicate(assertion.predicate or "")
+    )
     if assertion.object_entity_id is not None:
         return f"{subject} {predicate} {_record_name(assertion.object_entity_id, name_lookup)}."
     if assertion.object_value is not None:

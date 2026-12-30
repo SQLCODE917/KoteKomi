@@ -85,7 +85,10 @@ An Assertion has either one subject entity or one subject value.
 An Assertion retains its proposed relation label and exact evidence.
 A canonical predicate is optional human classification, not an approval prerequisite.
 Historical predicate-only Assertions retain their original meaning and bytes.
-A proposed label may be a gloss; exact wording remains in its source evidence.
+A proposed label may be a gloss; a source-qualified relation retains its exact subspan within existing EvidenceTarget evidence.
+The graph displays that source wording without replacing the original label or optional classification.
+A verified Event and subject participant may be attached in the same approval.
+A rejected, changed or incompatible Event draft does not block an independently qualified Assertion.
 
 An Assertion has either one object entity or one object value, except that a reviewed complete multiword action has neither. This exception requires the exact predicate phrase, a matching canonical predicate, the construction review and statement evidence.
 

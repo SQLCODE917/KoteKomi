@@ -1,5 +1,39 @@
 {
   "$defs": {
+    "AssertionRelationSource": {
+      "additionalProperties": false,
+      "description": "Exact absolute subspan of an Assertion's existing EvidenceTarget.",
+      "properties": {
+        "end_char": {
+          "exclusiveMinimum": 0,
+          "title": "End Char",
+          "type": "integer"
+        },
+        "evidence_target_id": {
+          "pattern": "^etg_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Evidence Target Id",
+          "type": "string"
+        },
+        "exact_text": {
+          "minLength": 1,
+          "title": "Exact Text",
+          "type": "string"
+        },
+        "start_char": {
+          "minimum": 0,
+          "title": "Start Char",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "evidence_target_id",
+        "start_char",
+        "end_char",
+        "exact_text"
+      ],
+      "title": "AssertionRelationSource",
+      "type": "object"
+    },
     "AssertionStatus": {
       "enum": [
         "proposed",
@@ -273,6 +307,17 @@
       },
       "title": "Source Ids",
       "type": "array"
+    },
+    "source_relation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AssertionRelationSource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "source_report_confidence": {
       "anyOf": [

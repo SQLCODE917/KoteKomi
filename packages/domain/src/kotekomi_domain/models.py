@@ -2848,6 +2848,31 @@ def canonical_evidence_target_digest(evidence_target: EvidenceTarget) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+class AssertionRelationSource(DomainModel):
+    """Exact absolute subspan of an Assertion's existing EvidenceTarget."""
+
+    evidence_target_id: EvidenceTargetId
+    start_char: Annotated[int, Field(ge=0)]
+    end_char: Annotated[int, Field(gt=0)]
+    exact_text: Annotated[str, Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_span(self) -> Self:
+        if self.end_char - self.start_char != len(self.exact_text):
+            raise ValueError("Assertion source relation range does not match its text.")
+        return self
+
+    def matches(self, target: EvidenceTarget) -> bool:
+        return (
+            self.evidence_target_id == target.id
+            and target.start_char <= self.start_char < self.end_char <= target.end_char
+            and target.exact_text[
+                self.start_char - target.start_char : self.end_char - target.start_char
+            ]
+            == self.exact_text
+        )
+
+
 class Assertion(DomainModel):
     id: AssertionId
     assertion_type: AssertionType
@@ -2858,6 +2883,9 @@ class Assertion(DomainModel):
         default=None, exclude_if=lambda value: value is None
     )
     relation_label: NonEmptyStr | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_relation: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     object_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     object_value: JsonValue = None
     status: AssertionStatus
@@ -2882,15 +2910,41 @@ class Assertion(DomainModel):
 
     @property
     def relation_text(self) -> str:
-        """Source relation when retained; historical canonical display otherwise."""
+        """Exact source expression, retained label, then historical classification."""
+        if self.source_relation is not None:
+            return self.source_relation.exact_text
         if self.relation_label is not None:
             return self.relation_label
         if self.predicate is None:
             raise ValueError("Assertion has no relation.")
         return self.predicate
 
+    @property
+    def qualified_event_id(self) -> str | None:
+        """Existing Event qualifier, when certified by this source-qualified relation."""
+        if self.source_relation is None:
+            return None
+        value = self.qualifiers.get("event_id")
+        return value if isinstance(value, str) else None
+
     @model_validator(mode="after")
     def validate_assertion_rules(self) -> Self:
+        if self.source_relation is not None and (
+            self.relation_label is None
+            or self.source_relation.evidence_target_id not in self.evidence_target_ids
+            or (
+                "event_id" in self.qualifiers
+                and (
+                    self.qualified_event_id is None
+                    or not re.fullmatch(r"evt_[A-Za-z0-9][A-Za-z0-9_-]*", self.qualified_event_id)
+                    or self.subject_entity_id is None
+                    or not self.subject_entity_id.startswith(("act_", "org_"))
+                )
+            )
+        ):
+            raise ValueError(
+                "Qualified source relation requires its exact evidence and typed optional Event."
+            )
         if self.relation_label is None and self.predicate is None:
             raise ValueError("Assertion requires a source relation label or canonical predicate.")
         if self.relation_label is not None and (

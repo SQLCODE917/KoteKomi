@@ -36,7 +36,10 @@ from kotekomi_domain import (
     RetrievalChannelObservation,
 )
 
-from kotekomi_application.assertion_participants import assertion_participants
+from kotekomi_application.assertion_participants import (
+    assertion_participants,
+    require_qualified_event_attachment,
+)
 from kotekomi_application.context_planning import (
     ContextManifestInput,
     ContextModelProfile,
@@ -48,6 +51,7 @@ from kotekomi_application.context_planning import (
 )
 from kotekomi_application.document_retrieval import normalize_exact_text
 from kotekomi_application.ports import AcceptedCanonicalRecord
+from kotekomi_application.proposed_change_review import require_assertion_evidence_target
 
 KNOWLEDGE_GRAPH_UNIT_POLICY_ID = "knowledge_graph_current_unit_v1"
 KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v2"
@@ -338,6 +342,21 @@ def build_knowledge_graph_retrieval_state(
         )
     )
     current_assertions = _current_assertions(records)
+    targets = {record.id: record for record in records if isinstance(record, EvidenceTarget)}
+    for assertion in current_assertions:
+        if assertion.source_relation is not None:
+            target = targets.get(assertion.source_relation.evidence_target_id)
+            if target is None:
+                raise KnowledgeGraphRetrievalError(
+                    KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
+                    "Qualified source relation EvidenceTarget is missing.",
+                )
+            try:
+                require_assertion_evidence_target(assertion, target)
+            except ValueError as error:
+                raise KnowledgeGraphRetrievalError(
+                    KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
+                ) from error
     current_assertion_ids = {item.id for item in current_assertions}
     knowledge_records = (
         tuple(
@@ -458,6 +477,16 @@ def _edges(
                 destinations.append((roles.recipient_id, "assertion_recipient"))
             if record.object_entity_id is not None:
                 destinations.append((record.object_entity_id, "assertion_object"))
+            if record.qualified_event_id is not None:
+                try:
+                    require_qualified_event_attachment(
+                        record, events.get(record.qualified_event_id)
+                    )
+                except ValueError as error:
+                    raise KnowledgeGraphRetrievalError(
+                        KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
+                    ) from error
+                destinations.append((record.qualified_event_id, "assertion_event"))
         elif isinstance(record, Relationship):
             destinations.extend(
                 (

@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.evidence_targets import verify_evidence_target
 from kotekomi_application.ingestion_change_sets import validate_ingestion_change_set_digest
+from kotekomi_application.proposed_change_review import require_assertion_evidence_target
 from kotekomi_application.record_serialization import canonical_record_json
 
 CANDIDATE_WIKI_VIEW_POLICY_ID = "candidate_wiki_view_v5"
@@ -1347,6 +1348,8 @@ def _accepted_assertion_evidence(
         attempt = ledger.get_evidence_validation_attempt(link.validation_attempt_id)
         if target is None or attempt is None:
             raise ValueError("Accepted Assertion references missing evidence validation state.")
+        if assertion.source_relation is not None:
+            require_assertion_evidence_target(assertion, target)
         replay = verify_evidence_target(target, attempt, ledger)
         if not replay.valid:
             raise ValueError(f"Candidate Wiki evidence replay failed: {replay.error_message}")
@@ -1374,6 +1377,7 @@ def _record_reference_ids(record: WikiIntelligenceRecord) -> tuple[str, ...]:
                 record.subject_entity_id,
                 record.object_entity_id,
                 record.attributed_to_id,
+                record.qualified_event_id if isinstance(record, Assertion) else None,
                 *record.supporting_assertion_ids,
             )
             if item is not None
@@ -1481,7 +1485,12 @@ def _plan_presentations(
         subject = by_id[assertion.subject_entity_id]
         if (
             subject.record_type != "Event"
-            or _assertion_relation(assertion) not in structural_values
+            or (
+                assertion.predicate
+                if isinstance(assertion, Assertion)
+                else assertion.relation_label
+            )
+            not in structural_values
         ):
             continue
         event_assertions.setdefault(assertion.subject_entity_id, []).append(item)

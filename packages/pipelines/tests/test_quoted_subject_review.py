@@ -50,6 +50,7 @@ from kotekomi_application.proposed_change_review import (
 from kotekomi_application.quoted_subject_review import QuotedSubjectDecision
 from kotekomi_domain import (
     Actor,
+    Assertion,
     AttributionBasis,
     Briefing,
     EventConstructionReview,
@@ -632,6 +633,7 @@ def _assert_atomic_quote_patch_review(
     stale_db = tmp_path / "patch-stale.db"
     edited_db = tmp_path / "patch-edited.db"
     ui_db = tmp_path / "patch-http.db"
+    event_rejected_db = tmp_path / "event-rejected-assertion-ready.db"
     unrelated_db = tmp_path / "patch-unrelated.db"
     unrelated_edit_db = tmp_path / "patch-unrelated-edit.db"
     same_head_db = tmp_path / "patch-same-head.db"
@@ -643,6 +645,7 @@ def _assert_atomic_quote_patch_review(
     copyfile(original_db, unrelated_edit_db)
     copyfile(original_db, same_head_db)
     copyfile(original_db, ui_db)
+    copyfile(original_db, event_rejected_db)
     service = create_review_patch_command_service(
         load_config(
             config_path=config,
@@ -665,7 +668,7 @@ def _assert_atomic_quote_patch_review(
     }
     proof_choice = view.proof_choices[0]
     choices = proof_choice.edit_choices
-    assert choices is not None and choices.subject_connection is not None
+    assert choices is not None and choices.subject_connection is None
     root = next(m for m in view.members if m.proposal_id == proof_choice.proof_proposal_id)
     from kotekomi_application.graph_patch_review_commands import _source_label_spelling
 
@@ -789,6 +792,16 @@ def _assert_atomic_quote_patch_review(
         assert service.plan(request) == preview
         assert preview.operations[-1].accepted_record["relation_label"] == "write"
         assert "predicate" not in preview.operations[-1].accepted_record
+        qualified_claim = Assertion.model_validate_json(
+            json.dumps(preview.operations[-1].accepted_record)
+        )
+        assert qualified_claim.relation_text == "wrote"
+        qualified_event = next(op for op in preview.operations if op.record_type == "Event")
+        qualified_subject = next(op for op in preview.operations if op.record_type == "Actor")
+        assert qualified_event.accepted_record["participant_actor_ids"] == [
+            qualified_subject.record_id
+        ]
+        assert qualified_claim.qualified_event_id == qualified_event.record_id
         with pytest.raises(ReviewPatchCommandError) as stale:
             service.plan(request.model_copy(update={"expected_revision_sha256": "f" * 64}))
         assert stale.value.failure.code == "review_conflict"
@@ -806,14 +819,12 @@ def _assert_atomic_quote_patch_review(
             base_plan_revision_sha256=preview.revision_sha256,
             reason="human review",
             canonical_predicate="reported",
-            subject_connection=ReviewSubjectConnectionEdit(
-                event_proposal_id=event_op.proposal_id,
-                subject_proposal_id=actor_op.proposal_id,
-                present=True,
-            ),
         )
-        connection = edit.subject_connection
-        assert connection is not None
+        connection = ReviewSubjectConnectionEdit(
+            event_proposal_id=event_op.proposal_id,
+            subject_proposal_id=actor_op.proposal_id,
+            present=True,
+        )
         validator = validate_event_proposal_acceptance(copy_db, tmp_path / "state/archive", copied)
         revised = preview_review_patch_edit(preview, edit, copied, archive, validator)
         mapped = plan_review_patch(
@@ -839,7 +850,7 @@ def _assert_atomic_quote_patch_review(
             service.edit(ReviewPatchEditCommandInput(original_plan=preview, edit=edit)) == revised
         )
         edited_ops = {op.proposal_id: op for op in revised.operations}
-        assert edited_ops[event_op.proposal_id].action == "edit"
+        assert edited_ops[event_op.proposal_id].action == "approve"
         assert edited_ops[event_op.proposal_id].accepted_record["participant_actor_ids"] == [
             actor_op.record_id
         ]
@@ -849,21 +860,16 @@ def _assert_atomic_quote_patch_review(
         assert revised.operations[0].proposal_id == actor_op.proposal_id
         assert revised.revision_sha256 != preview.revision_sha256
         assert not copied.list_actors() and not copied.list_assertions()
-        removed = preview_review_patch_edit(
-            preview,
-            edit.model_copy(
-                update={"subject_connection": connection.model_copy(update={"present": False})}
-            ),
-            copied,
-            archive,
-            validator,
-        )
-        assert (
-            next(op for op in removed.operations if op.record_type == "Event").accepted_record[
-                "participant_actor_ids"
-            ]
-            == []
-        )
+        with pytest.raises(ValueError, match="retained source subject connection"):
+            preview_review_patch_edit(
+                preview,
+                edit.model_copy(
+                    update={"subject_connection": connection.model_copy(update={"present": False})}
+                ),
+                copied,
+                archive,
+                validator,
+            )
         with pytest.raises(ValueError, match="required prerequisite"):
             preview_review_patch_edit(
                 preview,
@@ -1281,7 +1287,93 @@ def _assert_atomic_quote_patch_review(
         (saved_assertion,) = copied.list_assertions()
         assert saved_assertion.relation_label == "write"
         assert saved_assertion.predicate is None
+        assert saved_assertion.relation_text == "wrote"
+        assert saved_assertion.qualified_event_id == event_op.record_id
+        from kotekomi_application.knowledge_graph_retrieval import (
+            build_knowledge_graph_retrieval_state,
+        )
+
+        _, nodes, edges, _ = build_knowledge_graph_retrieval_state(copied)
+        assert next(n for n in nodes if n.node_id == saved_assertion.id).label == "wrote"
+        assert any(
+            e.edge_type == "assertion_event"
+            and e.source_node_id == saved_assertion.id
+            and e.target_node_id == event_op.record_id
+            for e in edges
+        )
         assert copied.list_review_patch_decision_receipts() == (receipt,)
+        accepted_base = copied.read_current_accepted_graph_base()
+        corrupt_base = accepted_base.model_copy(
+            update={
+                "records": tuple(
+                    row for row in accepted_base.records if row.id != event_op.record_id
+                ),
+            }
+        )
+        with pytest.raises(ValueError, match="dangling graph reference"):
+            type(accepted_base).model_validate_json(corrupt_base.model_dump_json())
+        assert saved_assertion.source_relation is not None
+        wrong = saved_assertion.model_copy(
+            update={
+                "source_relation": saved_assertion.source_relation.model_copy(
+                    update={"exact_text": "other"}
+                ),
+            }
+        )
+        wrong_base = accepted_base.model_copy(
+            update={
+                "records": tuple(
+                    wrong if row.id == saved_assertion.id else row for row in accepted_base.records
+                ),
+            }
+        )
+        with pytest.raises(ValueError, match="source relation differs"):
+            type(accepted_base).model_validate_json(wrong_base.model_dump_json())
+    # Reject only the draft Event. The exact source claim is independently reviewable.
+    with sqlite_ledger_transaction(event_rejected_db, create=False, immediate=True) as copied:
+        reject_proposed_change(
+            ReviewProposedChangeInput(
+                event_op.proposal_id, "reviewer", NOW, reason="Event draft not needed"
+            ),
+            copied,
+        )
+        from kotekomi_application.graph_patch_review import build_review_patch_board
+
+        detached_board = build_review_patch_board(request.ingestion_run_id, copied, archive)
+        detached_patch = next(p for p in detached_board.patches if p.id == request.patch_id)
+        detached_proof = detached_patch.proofs[0]
+        assert (
+            detached_patch.status == "ready" and detached_proof.event_attachment_proposal_id is None
+        )
+        detached_request = request.model_copy(
+            update={"expected_revision_sha256": detached_board.revision_sha256}
+        )
+        detached = plan_review_patch(
+            detached_request,
+            copied,
+            archive,
+            validate_event_proposal_acceptance(
+                event_rejected_db, tmp_path / "state/archive", copied
+            ),
+        )
+        assert {op.record_type for op in detached.operations} == {"Actor", "Assertion"}
+    detached_decision = decision.model_copy(
+        update={
+            "expected_board_revision_sha256": detached_request.expected_revision_sha256,
+            "expected_plan_revision_sha256": detached.revision_sha256,
+        }
+    )
+    detached_receipt = execute(event_rejected_db, detached_decision, detached)
+    assert execute(event_rejected_db, detached_decision, detached) == detached_receipt
+    with sqlite_ledger_transaction(event_rejected_db, create=False) as copied:
+        (standalone,) = copied.list_assertions()
+        assert standalone.relation_text == "wrote" and standalone.qualified_event_id is None
+        assert not copied.list_events()
+        rejected_event = copied.get_proposed_change(event_op.proposal_id)
+        assert rejected_event is not None and rejected_event.review_status is ReviewStatus.REJECTED
+        _, nodes, edges, _ = build_knowledge_graph_retrieval_state(copied)
+        assert next(n for n in nodes if n.node_id == standalone.id).label == "wrote"
+        assert not any(e.edge_type == "assertion_event" for e in edges)
     reject = decision.model_copy(update={"decision": "reject", "reason": "not accepted"})
     rejected = cli_decision(rejected_db, reject)
     assert execute(rejected_db, reject) == rejected
@@ -1890,10 +1982,10 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 planned, {**actual, event_member.proposal_id: updated}, prefix
             )
             held = next(p for p in changed if p.id == report_patch.id)
-            assert held.status == "held"
-            assert (
-                f"current_proposal_body_changed:{event_member.proposal_id}" in held.blocked_reasons
-            )
+            assert held.status == "ready"
+            assert not held.blocked_reasons
+            assert held.proofs[0].event_attachment_omission == "event_proposal_changed"
+            assert event_member.proposal_id not in held.proofs[0].dependency_proposal_ids
             assert held.proofs[0].neighborhood == report_patch.proofs[0].neighborhood
             root_id = report_patch.root_proposal_ids[0]
             root_change = actual[root_id]
@@ -2012,9 +2104,13 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                     by_id[root_change.id].dependency_proposal_ids
                     == report_patch.dependency_proposal_ids
                 )
-                assert by_id[alt_root.id].status == "held"
-                assert alt_event.id in by_id[alt_root.id].dependency_proposal_ids
-                assert f"dependency_rejected:{alt_event.id}" in by_id[alt_root.id].blocked_reasons
+                assert by_id[alt_root.id].status == "ready"
+                assert alt_event.id not in by_id[alt_root.id].dependency_proposal_ids
+                assert (
+                    by_id[alt_root.id].event_attachment_omission
+                    == "event_unavailable_for_attachment"
+                )
+                assert not by_id[alt_root.id].blocked_reasons
                 alternative_actual[alt_event.id] = alternative_actual[alt_event.id].model_copy(
                     update={
                         "review_status": ReviewStatus.PENDING,
@@ -2029,12 +2125,9 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
                 )
                 grouped = next(p for p in alternatives if p.id == report_patch.id)
                 assert grouped.status == "ready"
-                assert (
-                    f"current_proposal_body_changed:{alt_event.id}"
-                    in next(
-                        p for p in grouped.proofs if p.proposal_id == alt_root.id
-                    ).blocked_reasons
-                )
+                changed_proof = next(p for p in grouped.proofs if p.proposal_id == alt_root.id)
+                assert changed_proof.status == "ready"
+                assert changed_proof.event_attachment_omission == "event_proposal_changed"
                 alternative_actual[alt_root.id] = alternative_actual[alt_root.id].model_copy(
                     update={
                         "review_status": ReviewStatus.REJECTED,

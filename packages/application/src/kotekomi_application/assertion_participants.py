@@ -38,6 +38,18 @@ def _joint_subjects(assertion: Assertion) -> tuple[str, ...]:
     return tuple(members)
 
 
+def require_qualified_event_attachment(assertion: Assertion, event: Event | None) -> None:
+    """One accepted graph attachment rule; never infer roles from an Event name."""
+    event_id = assertion.qualified_event_id
+    if event_id is not None and (
+        event is None
+        or event.id != event_id
+        or assertion.subject_entity_id
+        not in (*event.participant_actor_ids, *event.participant_organization_ids)
+    ):
+        raise ValueError("Qualified Assertion attachment lacks its accepted Event subject.")
+
+
 def assertion_participants(
     assertion: Assertion, events: Mapping[str, Event]
 ) -> AssertionParticipants:

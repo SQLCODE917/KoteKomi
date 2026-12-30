@@ -19,7 +19,6 @@ from kotekomi_application.graph_patch_review import (
     _sha,  # pyright: ignore[reportPrivateUsage]
     read_verified_review_source,
 )
-from kotekomi_application.graph_patch_review_edits import reviewed_event_subject_body
 from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlanInput,
     ReviewPatchPlanLedger,
@@ -40,6 +39,7 @@ from kotekomi_application.proposed_change_review import (
     require_pending_record_absence,
     require_prepared_effect_absence,
 )
+from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 
 
 def held_event_id(member: ReviewPatchMember) -> str:

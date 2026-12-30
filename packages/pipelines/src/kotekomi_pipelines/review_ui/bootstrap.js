@@ -253,7 +253,7 @@ function graphRelation(parent, body, names) {
   graphNode(relation, "Subject", nameFor(names, body.subject_entity_id, body.subject_value), !body.subject_entity_id);
   const edge = add(relation, "div", "", "graph-predicate");
   add(edge, "small", "Predicate");
-  add(edge, "span", body.relation_label ?? body.predicate ?? "Unspecified");
+  add(edge, "span", body.source_relation?.exact_text ?? body.relation_label ?? body.predicate ?? "Unspecified");
   if (body.relation_label && body.predicate) add(edge, "small", "Classification: " + body.predicate);
   graphNode(relation, "Object", nameFor(names, body.object_entity_id, body.object_value), !body.object_entity_id);
   const quals = add(parent, "div", "", "qualifiers");
@@ -274,9 +274,12 @@ function operationRow(parent, m, op, names) {
   const head = add(box, "div", "", "operation-title");
   badge(head, action);
   const body = op?.accepted_record || currentRecord(m);
-  add(head, "strong", m.record_type + " · " + (body.name || body.relation_label || body.predicate || m.record_id));
+  add(head, "strong", m.record_type + " · " + (body.name || body.source_relation?.exact_text || body.relation_label || body.predicate || m.record_id));
   if (body.name && body.name !== record(m).name) {
     add(box, "p", "Original label: " + record(m).name + " → " + body.name, "meta");
+  }
+  if (body.source_relation && body.relation_label !== body.source_relation.exact_text) {
+    add(box, "p", "Original relation label: " + body.relation_label, "meta");
   }
   if (body.relation_label && body.predicate) {
     add(box, "p", "Canonical classification: " + body.predicate, "meta");
@@ -421,9 +424,11 @@ function renderGraph() {
   add(target, "h3", state.plan?.request.edit ? "Human-edited prepared assertion" :
     state.plan ? "Prepared assertion" : root.proposed_body_sha256 !== root.current_body_sha256 ?
       "Retained original assertion (current proposal changed)" : "Proposed assertion");
-  graphRelation(target, body, names);
-  if (p.neighborhood.subject_edge_id) {
-    add(target, "p", "Qualified Event subject evidence is retained. Participant changes are shown only in the typed operations below.", "meta");
+  graphRelation(target, {...body, source_relation: body.source_relation || p.source_relation}, names);
+  if (p.event_attachment_proposal_id) {
+    add(target, "p", "Optional source-qualified Event context: its exact subject is included in the reviewed operations.", "meta");
+  } else if (p.event_attachment_omission) {
+    add(target, "p", "Event attachment unavailable: " + label(p.event_attachment_omission) + ". The qualified statement can still be reviewed.", "meta");
   }
   if (p.neighborhood.addressed_report) {
     const report = p.neighborhood.addressed_report;
@@ -440,7 +445,7 @@ function renderGraph() {
     add(target, "p", "Human edit: " + state.plan.request.edit.reason +
       ". Original source proof remains unchanged; edited meaning is not a new model qualification.", "meta");
   }
-  add(target, "h3", "Required operations · " + (deps.length + 1));
+  add(target, "h3", "Reviewed operations · " + (deps.length + 1));
   const ordered = state.plan ? state.plan.operations.map(op => member(op.proposal_id)) : [...deps, root];
   for (const m of ordered) operationRow(target, m, operations.get(m.proposal_id), names);
   add(target, "h3", "Accepted context · " + accepted.length);

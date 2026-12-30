@@ -12,6 +12,7 @@ from kotekomi_domain import (
     EventConstructionReview,
     EvidenceTarget,
     IdentityOccurrence,
+    ProposedAssertion,
     ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
@@ -42,6 +43,7 @@ from kotekomi_application.proposed_change_review import (
     PreparedProposedChangeAcceptance,
     ProposalAcceptanceValidator,
     ProposedChangeReviewLedger,
+    QualifiedSourceConnection,
     ReviewProposedChangeInput,
     deterministic_review_provenance_activity_id,
     prepare_proposed_change_approval,
@@ -53,6 +55,7 @@ from kotekomi_application.review_queue_packet import (
     proposed_record_from_json,
     review_record_references,
 )
+from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 
 
 class ReviewPatchPlanLedger(ReviewPatchLedger, ProposedChangeReviewLedger, Protocol):
@@ -313,6 +316,7 @@ def _reuse_approved_dependency(
     current: ProposedChange,
     accepted: object,
     overlay: _ApprovalReadOverlay,
+    qualified_subject_id: str | None = None,
 ) -> ProvenanceActivity:
     original = member.proposed_body.get("record")
     if (
@@ -332,6 +336,13 @@ def _reuse_approved_dependency(
     for field in ("created_at", "updated_at"):
         if field not in retained and field in current.accepted_json:
             retained[field] = current.accepted_json[field]
+    if qualified_subject_id is not None:
+        retained = reviewed_event_subject_body(
+            retained,
+            "Actor" if qualified_subject_id.startswith("act_") else "Organization",
+            qualified_subject_id,
+            present=True,
+        )
     typed = proposed_record_from_json(record_type=member.record_type, record_json=retained)
     if (
         current.accepted_json != _record_body(typed)
@@ -630,9 +641,34 @@ def _prepare_selected_review_patch(
 
     operations: list[ReviewPlanOperation] = []
     acceptances: list[PreparedProposedChangeAcceptance] = []
-    for member in _ordered_members(
-        root, dependencies, edits.additional_order_dependencies if edits else None
-    ):
+    source_relation = proof.source_relation
+    event_attachment = next(
+        (m for m in dependencies if m.proposal_id == proof.event_attachment_proposal_id), None
+    )
+    if proof.event_attachment_proposal_id is not None and event_attachment is None:
+        raise ValueError("Optional Event attachment differs from the exact selected proof.")
+    subject_id: str | None = None
+    ordering = dict(edits.additional_order_dependencies) if edits else {}
+    if source_relation is not None:
+        body = root.proposed_body.get("record")
+        if not isinstance(body, dict):
+            raise ValueError("Qualified source relation lacks its exact proposed Assertion.")
+        claim = proposed_record_from_json(record_type=root.record_type, record_json=body)
+        if not isinstance(claim, ProposedAssertion):
+            raise ValueError("Qualified source relation lacks its exact proposed Assertion.")
+        subject_id = claim.subject_entity_id
+        if event_attachment is not None:
+            subject = next((m for m in dependencies if m.record_id == subject_id), None)
+            if subject is not None:
+                ordering[event_attachment.proposal_id] = subject.proposal_id
+    connection = (
+        QualifiedSourceConnection(
+            source_relation, subject_id, event_attachment.record_id if event_attachment else None
+        )
+        if source_relation is not None
+        else None
+    )
+    for member in _ordered_members(root, dependencies, ordering):
         current = cast(
             ProposedChange | None, overlay.read("get_proposed_change", member.proposal_id)
         )
@@ -656,7 +692,13 @@ def _prepare_selected_review_patch(
         if edits is None:
             validate_acceptance(current)
         if current.review_status == ReviewStatus.APPROVED and member != root:
-            provenance = _reuse_approved_dependency(member, current, before, overlay)
+            provenance = _reuse_approved_dependency(
+                member,
+                current,
+                before,
+                overlay,
+                subject_id if member == event_attachment else None,
+            )
             assert current.accepted_json is not None
             operation = ReviewPlanOperation(
                 proposal_id=member.proposal_id,
@@ -676,12 +718,14 @@ def _prepare_selected_review_patch(
             require_pending_record_absence(before)
             revised_body = edits.revised_bodies.get(member.proposal_id) if edits else None
             predicate = edits.canonical_predicate if edits else request.canonical_predicate
+            carry_source = member == root or member == event_attachment
             review_input = ReviewProposedChangeInput(
                 current.id,
                 request.reviewer,
                 request.reviewed_at,
                 canonical_predicate=predicate if member == root else None,
                 accepted_record_json=revised_body,
+                qualified_connection=connection if carry_source else None,
             )
             prepared = (
                 prepare_proposed_change_edit(

@@ -73,6 +73,46 @@ def test_open_relation_is_independent_of_canonical_classification_and_legacy_byt
     assert classified.evidence_target_ids == open_relation.evidence_target_ids
 
 
+def test_exact_source_relation_owns_wording_and_optional_event_without_reclassification() -> None:
+    from kotekomi_domain import EvidenceTarget
+    from kotekomi_domain.models import AssertionRelationSource
+
+    target = EvidenceTarget(
+        id="etg_article_a_release",
+        source_id="src_article_a",
+        document_id="doc_test",
+        representation_id="rep_test",
+        text_view_id="tvw_test",
+        text_view_digest="a" * 64,
+        start_char=40,
+        end_char=63,
+        exact_text="Mira had negotiated it.",
+        normalization_policy="test",
+        node_ids=("nod_test",),
+    )
+    source = AssertionRelationSource(
+        evidence_target_id=target.id,
+        start_char=45,
+        end_char=59,
+        exact_text="had negotiated",
+    )
+    assert source.matches(target)
+    assert not source.model_copy(update={"start_char": 46, "end_char": 60}).matches(target)
+    kwargs = valid_assertion_kwargs()
+    kwargs.pop("predicate")
+    kwargs["relation_label"] = "negotiate"
+    kwargs["source_relation"] = source
+    assertion = Assertion(**kwargs)
+    assert assertion.relation_text == "had negotiated" and assertion.qualified_event_id is None
+    attached = Assertion(**kwargs, qualifiers={"event_id": "evt_existing"})
+    assert attached.qualified_event_id == "evt_existing"
+    with pytest.raises(ValidationError, match="typed optional Event"):
+        Assertion(**kwargs, qualifiers={"event_id": "org_not_event"})
+    kwargs["evidence_target_ids"] = ("etg_foreign",)
+    with pytest.raises(ValidationError, match="requires its exact evidence"):
+        Assertion(**kwargs)
+
+
 def test_rejects_assertion_without_object_entity_or_object_value() -> None:
     kwargs = valid_assertion_kwargs()
     kwargs.pop("object_entity_id")

@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
+    Event,
     IngestionChangeSet,
     IngestionRun,
     IngestionRunStatus,
+    ProposedAssertion,
     ProposedChange,
     ReviewStatus,
 )
-from kotekomi_domain.models import JsonValue
-from pydantic import BaseModel, ConfigDict, model_validator
+from kotekomi_domain.models import AssertionRelationSource, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.accepted_graph_base import (
     AcceptedGraphHeadReader,
@@ -67,6 +70,7 @@ from kotekomi_application.review_queue_packet import (
     proposed_record_from_json,
     review_record_references,
 )
+from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 
 
 class ReviewPatchLedger(
@@ -113,6 +117,27 @@ class ReviewPatchProof(BaseModel):
     dependency_proposal_ids: tuple[str, ...]
     accepted_context_record_ids: tuple[str, ...]
     blocked_reasons: tuple[str, ...]
+    source_relation: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    event_attachment_proposal_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    event_attachment_omission: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_event_attachment(self) -> Self:
+        if self.event_attachment_proposal_id is not None and (
+            self.source_relation is None
+            or self.event_attachment_proposal_id not in self.dependency_proposal_ids
+            or self.event_attachment_omission is not None
+        ):
+            raise ValueError(
+                "Optional Event attachment requires its exact source relation and dependency."
+            )
+        return self
 
 
 class ReviewPatch(BaseModel):
@@ -205,6 +230,8 @@ class _RootProof:
     neighborhood: ReviewRootNeighborhood
     parent_dependency_ids: tuple[str, ...] = ()
     held_reason: str | None = None
+    source_relation: AssertionRelationSource | None = None
+    event_parent_id: str | None = None
 
 
 def _sha(value: object) -> str:
@@ -249,7 +276,14 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
                 "direct_event",
                 (neighborhood.source_context,),
                 neighborhood,
-                (edge.subject_proposal_id, edge.event_proposal_id),
+                (edge.subject_proposal_id,),
+                source_relation=AssertionRelationSource(
+                    evidence_target_id=edge.support_evidence_target_id,
+                    start_char=neighborhood.predicate_expression.start,
+                    end_char=neighborhood.predicate_expression.end,
+                    exact_text=neighborhood.predicate_expression.text,
+                ),
+                event_parent_id=edge.event_proposal_id,
             ),
         )
     for neighborhood in prefix.qualified_authored_quote_neighborhoods:
@@ -259,7 +293,14 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
                 "authored_quote",
                 (neighborhood.carrier.source_context, neighborhood.quote.source_context),
                 neighborhood,
-                (neighborhood.subject_proposal_id, neighborhood.event_proposal_id),
+                (neighborhood.subject_proposal_id,),
+                source_relation=AssertionRelationSource(
+                    evidence_target_id=neighborhood.carrier.evidence_target_id,
+                    start_char=neighborhood.predicate_expression.start,
+                    end_char=neighborhood.predicate_expression.end,
+                    exact_text=neighborhood.predicate_expression.text,
+                ),
+                event_parent_id=neighborhood.event_proposal_id,
             ),
         )
     for neighborhood in prefix.qualified_standing_fact_neighborhoods:
@@ -588,7 +629,7 @@ def read_verified_review_source(
         ):
             raise ValueError("Review board proposal differs from exact HP9 publication.")
         actual[change.id] = current
-    members, patches = _project_board(plan.proposed_changes, actual, prefix)
+    members, patches = _project_board(plan.proposed_changes, actual, prefix, ledger.get_event)
     context_ids = {
         record_id for patch in patches for record_id in patch.accepted_context_record_ids
     }
@@ -629,6 +670,7 @@ def _project_board(
     changes: tuple[PlannedProposedChange, ...],
     actual: dict[str, ProposedChange],
     prefix: CommittedGraphPrefix,
+    get_event: Callable[[str], Event | None] | None = None,
 ) -> tuple[tuple[ReviewPatchMember, ...], tuple[ReviewPatch, ...]]:
     parent_to_final: dict[str, str] = {}
     records: dict[str, ReviewPacketRecord] = {}
@@ -734,6 +776,69 @@ def _project_board(
                         )
                     else:
                         queue.append(choices[0])
+            attachment_id: str | None = None
+            attachment_omission: str | None = None
+            if proof is not None and proof.event_parent_id is not None:
+                final_id = parent_to_final.get(proof.event_parent_id)
+                event = records.get(final_id) if final_id is not None else None
+                claim = records[change.id]
+                if not isinstance(event, Event) or final_id is None:
+                    attachment_omission = "missing_exact_event"
+                elif final_id in changed_ids:
+                    attachment_omission = "event_proposal_changed"
+                elif (
+                    not isinstance(claim, ProposedAssertion)
+                    or not claim.subject_entity_id
+                    or not claim.subject_entity_id.startswith(("act_", "org_"))
+                ):
+                    attachment_omission = "event_subject_unavailable"
+                elif event.id in base_ids:
+                    attachment_omission = "pinned_event_requires_separate_review"
+                elif any(
+                    ref != claim.subject_entity_id and ref not in base_ids
+                    for _, ref in review_record_references(event)
+                ):
+                    attachment_omission = "event_has_other_unreviewed_dependencies"
+                else:
+                    existing = get_event(event.id) if get_event is not None else None
+                    state = actual[final_id]
+                    if state.review_status == ReviewStatus.PENDING and existing is None:
+                        attachment_id = final_id
+                    elif state.review_status == ReviewStatus.APPROVED and existing is not None:
+                        original = _object(state.proposed_json.get("record"), "Event record")
+                        for field in ("created_at", "updated_at"):
+                            if (
+                                field not in original
+                                and state.accepted_json is not None
+                                and field in state.accepted_json
+                            ):
+                                original = {**original, field: state.accepted_json[field]}
+                        expected = reviewed_event_subject_body(
+                            original,
+                            "Actor"
+                            if claim.subject_entity_id.startswith("act_")
+                            else "Organization",
+                            claim.subject_entity_id,
+                            present=True,
+                        )
+                        typed_expected = Event.model_validate_json(json.dumps(expected)).model_dump(
+                            mode="json"
+                        )
+                        if (
+                            typed_expected
+                            == state.accepted_json
+                            == existing.model_dump(mode="json")
+                        ):
+                            attachment_id = final_id
+                        else:
+                            attachment_omission = "event_accepted_body_differs"
+                    else:
+                        attachment_omission = "event_unavailable_for_attachment"
+                    if attachment_id is not None:
+                        variant_dependencies.add(attachment_id)
+                        variant_context.update(
+                            ref for _, ref in review_record_references(event) if ref in base_ids
+                        )
             variant_status: Literal["ready", "held", "history"] = "history"
             if pending:
                 variant_status = "held" if variant_blocked else "ready"
@@ -755,6 +860,9 @@ def _project_board(
                         dependency_proposal_ids=tuple(sorted(variant_dependencies)),
                         accepted_context_record_ids=tuple(sorted(variant_context)),
                         blocked_reasons=tuple(sorted(variant_blocked)),
+                        source_relation=proof.source_relation,
+                        event_attachment_proposal_id=attachment_id,
+                        event_attachment_omission=attachment_omission,
                     )
                 )
         status: Literal["ready", "held", "history"] = (
