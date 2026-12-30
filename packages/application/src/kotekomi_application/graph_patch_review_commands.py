@@ -21,7 +21,9 @@ from kotekomi_application.graph_patch_review import (
     ReviewPatchBoard,
     ReviewPatchMember,
     ReviewPatchProof,
+    VerifiedReviewSource,
     build_review_patch_board,
+    read_verified_review_source,
 )
 from kotekomi_application.graph_patch_review_commit import (
     ReviewPatchCommitInput,
@@ -38,7 +40,8 @@ from kotekomi_application.graph_patch_review_edits import (
 from kotekomi_application.graph_patch_review_held import (
     HeldConstructionStage,
     HeldReviewPatchPlan,
-    held_event_id,
+    VerifiedHeldEventSource,
+    has_exact_held_event_source,
     prepare_held_review_patch,
 )
 from kotekomi_application.graph_patch_review_plan import (
@@ -237,7 +240,8 @@ def _held_event_members(board: ReviewPatchBoard) -> tuple[ReviewPatchMember, ...
 def _held_event_view(
     board: ReviewPatchBoard,
     member: ReviewPatchMember,
-    choices: Callable[[str, str], HeldEventChoices] | None,
+    choices: Callable[[VerifiedHeldEventSource], HeldEventChoices] | None,
+    source: VerifiedReviewSource | None,
 ) -> ReviewPatchView:
     selector = TypeAdapter(ProposalEvidenceSelector).validate_json(
         json.dumps(member.proposed_body.get("evidence"))
@@ -257,12 +261,13 @@ def _held_event_view(
     held = None
     if (
         choices is not None
+        and source is not None
         and board.current_head_sha256 is not None
-        and member.current_body_sha256 == member.proposed_body_sha256
-        and len(member.parent_proposal_ids) == 1
-        and len(member.source_receipt_ids) == 1
+        and has_exact_held_event_source(member)
     ):
-        held = choices(board.ingestion_run_id, held_event_id(member))
+        if source.board is not board:
+            raise ValueError("Held selection differs from its exact verified board.")
+        held = choices(VerifiedHeldEventSource(source, member))
     return ReviewPatchView(
         ingestion_run_id=board.ingestion_run_id,
         revision_sha256=board.revision_sha256,
@@ -331,7 +336,8 @@ def _queue(board: ReviewPatchBoard) -> ReviewPatchQueue:
 def _selection(
     board: ReviewPatchBoard,
     patch_id: str | None,
-    held_choices: Callable[[str, str], HeldEventChoices] | None = None,
+    held_choices: Callable[[VerifiedHeldEventSource], HeldEventChoices] | None = None,
+    source: VerifiedReviewSource | None = None,
 ) -> ReviewPatchView | None:
     members = {member.proposal_id: member for member in board.members}
     if patch_id is not None:
@@ -339,7 +345,7 @@ def _selection(
         if selected is None:
             held = next((m for m in _held_event_members(board) if m.proposal_id == patch_id), None)
             if held is not None:
-                return _held_event_view(board, held, held_choices)
+                return _held_event_view(board, held, held_choices, source)
             raise ReviewPatchCommandError("not_found", "Review patch not found in this ingestion.")
     else:
         # A held variant with an approved dependency needs explicit preflight.
@@ -360,7 +366,7 @@ class ReviewPatchCommandSession:
     validate_acceptance: ReviewPatchAcceptanceValidator
     held_stage: HeldConstructionStage | None = None
     held_preview: Callable[[], AbstractContextManager[None]] | None = None
-    held_choices: Callable[[str, str], HeldEventChoices] | None = None
+    held_choices: Callable[[VerifiedHeldEventSource], HeldEventChoices] | None = None
 
 
 type ReviewPatchSessionFactory = Callable[[bool], AbstractContextManager[ReviewPatchCommandSession]]
@@ -397,10 +403,10 @@ class ReviewPatchCommandService:
 
     def show(self, request: ReviewPatchShowInput) -> ReviewPatchView:
         def select(session: ReviewPatchCommandSession) -> ReviewPatchView:
-            board = build_review_patch_board(
+            source = read_verified_review_source(
                 request.ingestion_run_id, session.ledger, self._archive
             )
-            selected = _selection(board, request.patch_id, session.held_choices)
+            selected = _selection(source.board, request.patch_id, session.held_choices, source)
             assert selected is not None
             return selected
 
@@ -416,12 +422,12 @@ class ReviewPatchCommandService:
 
     def workspace(self, request: ReviewPatchWorkspaceInput) -> ReviewPatchWorkspace:
         def workspace(session: ReviewPatchCommandSession) -> ReviewPatchWorkspace:
-            board = build_review_patch_board(
+            source = read_verified_review_source(
                 request.ingestion_run_id, session.ledger, self._archive
             )
             return ReviewPatchWorkspace(
-                queue=_queue(board),
-                selection=_selection(board, request.patch_id, session.held_choices),
+                queue=_queue(source.board),
+                selection=_selection(source.board, request.patch_id, session.held_choices, source),
             )
 
         return self._run(False, workspace)

@@ -86,6 +86,7 @@ from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     VerifiedAssertionPublication,
 )
+from kotekomi_application.graph_patch_review_held import VerifiedHeldEventSource
 from kotekomi_application.held_event_construction import (
     HeldAcceptedIdentity,
     HeldEventChoices,
@@ -161,7 +162,10 @@ from kotekomi_domain import (
 from pydantic import ValidationError
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_event
-from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
+from kotekomi_pipelines.ingestion_run_inputs import (
+    inspection_archive_root,
+    load_ingestion_run_inputs,
+)
 from kotekomi_pipelines.ingestion_token_artifact import (
     IngestionTokenArtifact,
     ingestion_token_artifact_digest,
@@ -327,12 +331,32 @@ def _load_event_review_evidence(
     ingestion_run_id: str,
     event_id: str,
     ledger: SQLiteLedgerRepository | None = None,
+    verified_source: VerifiedHeldEventSource | None = None,
 ) -> _EventReviewEvidence:
     """Resolve the Event and Source without deriving any review recommendations."""
     try:
-        paragraphs = load_ingestion_run_inputs(
-            ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
-        )
+        if verified_source is None:
+            paragraphs = load_ingestion_run_inputs(
+                ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
+            )
+        else:
+            archive = verified_source.source.archive
+            if (
+                ledger is None
+                or ledger is not verified_source.source.ledger
+                or ingestion_run_id != verified_source.source.run.id
+                or event_id != verified_source.event_id
+                or not isinstance(archive, LocalArchiveStore)
+                or archive.archive_root.resolve() != archive_path.resolve()
+            ):
+                raise ValueError("Verified held Event source belongs to another review command.")
+            paragraphs = (
+                verified_source.load_paragraph(
+                    ledger,
+                    state_root=str(ledger_path.parent),
+                    archive_root=inspection_archive_root(ledger_path, archive_path),
+                ),
+            )
     except (OSError, ValueError, sqlite3.Error) as error:
         raise EventConstructionReviewError(
             f"Ingestion run {ingestion_run_id} is not replayable: {error}"
@@ -1065,6 +1089,7 @@ def read_held_event_choices(
     ingestion_run_id: str,
     event_id: str,
     repository: SQLiteLedgerRepository,
+    verified_source: VerifiedHeldEventSource | None = None,
 ) -> HeldEventChoices:
     evidence = _load_event_review_evidence(
         ledger_path=ledger_path,
@@ -1072,6 +1097,7 @@ def read_held_event_choices(
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         ledger=repository,
+        verified_source=verified_source,
     )
     packet = _packet_from_evidence(
         ledger_path,
@@ -1151,6 +1177,7 @@ def stage_held_event_construction(
     expected_packet_sha256: str,
     repository: SQLiteLedgerRepository,
     now: datetime,
+    verified_source: VerifiedHeldEventSource | None = None,
 ) -> HeldEventConstruction:
     """Stage the existing effects in the caller-owned transaction.
 
@@ -1163,6 +1190,7 @@ def stage_held_event_construction(
         ingestion_run_id=ingestion_run_id,
         event_id=event_id,
         ledger=repository,
+        verified_source=verified_source,
     )
     context = _build_event_review_context(evidence)
     packet = _build_event_review_packet(
@@ -1255,7 +1283,7 @@ def stage_held_event_construction(
             now,
             canonical_predicate=decision.predicate,
             validate_acceptance=validate_event_proposal_acceptance(
-                ledger_path, archive_path, repository
+                ledger_path, archive_path, repository, verified_held_source=verified_source
             ),
         ),
         repository,
@@ -1805,10 +1833,16 @@ def validate_event_proposals_acceptance(
 
 
 def validate_event_proposal_acceptance(
-    ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    *,
+    verified_held_source: VerifiedHeldEventSource | None = None,
 ) -> ReviewPatchAcceptanceValidator:
     """Recheck the exact proposal, using a carried source only in its owned review command."""
-    validate_scope = _event_proposal_scope_validator(ledger_path, archive_path, repository)
+    validate_scope = _event_proposal_scope_validator(
+        ledger_path, archive_path, repository, verified_held_source=verified_held_source
+    )
 
     def validate(
         proposal: ProposedChange,
@@ -1834,7 +1868,11 @@ def validate_event_proposal_acceptance(
 
 
 def _event_proposal_scope_validator(
-    ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    *,
+    verified_held_source: VerifiedHeldEventSource | None = None,
 ) -> ProposalAcceptanceValidator:
     """Recheck lexical Event scope and exact historical Event review bindings."""
 
@@ -1881,6 +1919,7 @@ def _event_proposal_scope_validator(
             ingestion_run_id=review.ingestion_run_id,
             event_id=review.event_id,
             ledger=repository,
+            verified_source=verified_held_source,
         )
         artifact = evidence.artifact
         if evidence.event.scope_prerequisite is not None:

@@ -264,9 +264,9 @@ def _assert_review_ui_transport(
     )
     before = hashlib.sha256(db.read_bytes()).hexdigest()
     calls = 0
-    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review import read_verified_review_source
 
-    real_board = build_review_patch_board
+    real_board = read_verified_review_source
 
     def count_board(*args: Any, **kwargs: Any):
         nonlocal calls
@@ -387,7 +387,7 @@ def _assert_review_ui_transport(
                 return quality_reports(repository, record_id)
 
             with monkeypatch.context() as trace:
-                trace.setattr(commands, "build_review_patch_board", count_board)
+                trace.setattr(commands, "read_verified_review_source", count_board)
                 trace.setattr(
                     SQLiteLedgerRepository,
                     "list_parse_quality_reports_for_representation",

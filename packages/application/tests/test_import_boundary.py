@@ -432,24 +432,24 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         if isinstance(node, ast.Call)
         and (
             isinstance(node.func, ast.Name)
-            and node.func.id == "build_review_patch_board"
+            and node.func.id in {"build_review_patch_board", "read_verified_review_source"}
             or isinstance(node.func, ast.Attribute)
             and node.func.attr == "board"
         )
     ]
     assert len(workspace_board_calls) == 1, "One workspace refresh consumes one verified board."
     assert ast.unparse(workspace_board_calls[0]) == (
-        "build_review_patch_board(request.ingestion_run_id, session.ledger, self._archive)"
+        "read_verified_review_source(request.ingestion_run_id, session.ledger, self._archive)"
     )
     assert any(
         isinstance(node, ast.Assign)
-        and ast.unparse(node.targets[0]) == "board"
+        and ast.unparse(node.targets[0]) == "source"
         and node.value is workspace_board_calls[0]
         for node in owned_workspace.body
     )
     for exact_call in (
-        "_queue(board)",
-        "_selection(board, request.patch_id, session.held_choices)",
+        "_queue(source.board)",
+        "_selection(source.board, request.patch_id, session.held_choices, source)",
     ):
         assert any(
             isinstance(node, ast.Call) and ast.unparse(node) == exact_call
@@ -459,6 +459,31 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         isinstance(node, ast.Call) and ast.unparse(node) == "self._run(False, workspace)"
         for node in ast.walk(methods["workspace"])
     ), "Build and project the same board inside one shared read session."
+    calls("prepare_held_review_patch", "VerifiedHeldEventSource")
+    held_tree = ast.parse((roots[0] / "graph_patch_review_held.py").read_text())
+    (source_class,) = [
+        node
+        for node in held_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "VerifiedHeldEventSource"
+    ]
+    (load_paragraph,) = [
+        node
+        for node in source_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "load_paragraph"
+    ]
+    for callee in ("verify_retained_pins", "load_inspection_paragraph"):
+        assert any(
+            isinstance(node, ast.Call)
+            and (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            == callee
+            for node in ast.walk(load_paragraph)
+        ), f"Follow selected held Event source authority to {callee}."
     ui_branches = [
         node
         for node in ast.walk(cli)

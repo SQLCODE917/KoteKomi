@@ -9,7 +9,7 @@ import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
@@ -194,6 +194,7 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
     from dataclasses import replace
     from datetime import UTC, datetime
 
+    from kotekomi_adapters import LocalArchiveStore
     from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
     from kotekomi_application.event_construction_review import EventConstructionDecisionInput
     from kotekomi_application.graph_patch_review_commands import (
@@ -206,14 +207,20 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         ReviewPatchCommitInput,
         ReviewPatchDecisionReceipt,
     )
-    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan, held_event_id
+    from kotekomi_application.graph_patch_review_held import (
+        HeldReviewPatchPlan,
+        VerifiedHeldEventSource,
+        held_event_id,
+    )
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
     from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_application.hybrid_document_orchestration import HybridStageId
     from kotekomi_domain import (
         Assertion,
         AssertionType,
         AttributionBasis,
         IdentityOccurrenceKind,
+        IngestionRun,
         SourceAuthority,
     )
     from kotekomi_pipelines.config import load_config
@@ -232,9 +239,21 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         and member.disposition == "held"
         and held_event_id(member) == journey.event_id
     )
+    from kotekomi_application import ingestion_inspection_reader as reader
+
+    full_reads: list[str] = []
+    full_reader = reader._load_covered_run_paragraphs
+
+    def count_full_reader(run: IngestionRun, *args: Any, **kwargs: Any):
+        full_reads.append(run.id)
+        return full_reader(run, *args, **kwargs)
+
+    monkeypatch.setattr(reader, "_load_covered_run_paragraphs", count_full_reader)
     view = service.show(
         ReviewPatchShowInput(ingestion_run_id=journey.run_id, patch_id=held.proposal_id)
     )
+    if action == "approve":
+        assert full_reads == [], "The exact held view already verified this Run's committed source."
     choices = view.held_choices
     assert choices is not None and choices.supported
     title = choices.object_title_choice
@@ -292,7 +311,11 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
             )
         )
     assert journey.ledger.read_bytes() == before
+    full_reads.clear()
     plan = service.plan_held(request)
+    assert full_reads == [], (
+        "The held plan already verified the board; only its selected source needs revalidation."
+    )
     assert plan.construction.review.reviewed_object_title_id == title.choice_id
     prepared = plan.construction.prepared_assertion.accepted_record
     assert isinstance(prepared, Assertion) and prepared.predicate == "signed"
@@ -315,6 +338,76 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         ),
     )
     if action == "approve":
+        archive = LocalArchiveStore(journey.archive)
+        receipt_path = journey.archive / archive.ingestion_evidence_path(
+            "HybridParagraphReceipt", held.source_receipt_ids[0]
+        )
+        receipt_bytes = receipt_path.read_bytes()
+        stage = next(
+            row
+            for row in json.loads(receipt_bytes)["stages"]
+            if row["stage_id"] == HybridStageId.HP6_EVENT_SEMANTICS.value
+        )
+        stage_path = journey.archive / archive.ingestion_evidence_path(
+            stage["stage_id"], stage["output_id"]
+        )
+        load_selected = VerifiedHeldEventSource.load_paragraph
+        for target, missing, after_effects in (
+            (receipt_path, False, False),
+            (receipt_path, True, False),
+            (stage_path, False, True),
+        ):
+            original_bytes = target.read_bytes()
+            selected_reads = 0
+
+            def changed_source(
+                source: VerifiedHeldEventSource,
+                *args: Any,
+                target: Path = target,
+                missing: bool = missing,
+                after_effects: bool = after_effects,
+                original_bytes: bytes = original_bytes,
+                **kwargs: Any,
+            ):
+                nonlocal selected_reads
+                selected_reads += 1
+                if after_effects and selected_reads == 1:
+                    return load_selected(source, *args, **kwargs)
+                if after_effects:
+                    # The acceptance owner must recheck selected lower bytes even
+                    # after provisional identity/review effects have been written.
+                    repository = args[0]
+                    assert repository.list_identity_occurrences()
+                    assert repository.list_event_construction_reviews()
+                if missing:
+                    target.unlink()
+                else:
+                    target.write_bytes(original_bytes + b"\n")
+                try:
+                    return load_selected(source, *args, **kwargs)
+                finally:
+                    target.write_bytes(original_bytes)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(VerifiedHeldEventSource, "load_paragraph", changed_source)
+                with pytest.raises(ReviewPatchCommandError):
+                    service.plan_held(request)
+            assert selected_reads == (2 if after_effects else 1)
+            assert journey.ledger.read_bytes() == before
+            assert target.read_bytes() == original_bytes
+
+        def foreign_source(source: VerifiedHeldEventSource, *args: Any, **kwargs: Any):
+            foreign = replace(
+                source,
+                member=source.member.model_copy(update={"source_receipt_ids": ("hpr_foreign",)}),
+            )
+            return load_selected(foreign, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(VerifiedHeldEventSource, "load_paragraph", foreign_source)
+            with pytest.raises(ReviewPatchCommandError, match="selected receipt"):
+                service.plan_held(request)
+        assert journey.ledger.read_bytes() == before
         save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
 
         def fail_after_title(

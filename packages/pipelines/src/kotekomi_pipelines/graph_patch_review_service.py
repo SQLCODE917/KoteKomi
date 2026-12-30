@@ -10,6 +10,7 @@ from kotekomi_application.graph_patch_review_commands import (
     ReviewPatchCommandService,
     ReviewPatchCommandSession,
 )
+from kotekomi_application.graph_patch_review_held import VerifiedHeldEventSource
 from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
 from kotekomi_application.held_event_construction import HeldEventConstruction
 
@@ -35,7 +36,9 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
                 repository.reuse_verified_document_representation_bundles(),
             ):
 
-                def stage(request: ReviewPatchPlanInput, event_id: str) -> HeldEventConstruction:
+                def stage(
+                    request: ReviewPatchPlanInput, source: VerifiedHeldEventSource
+                ) -> HeldEventConstruction:
                     choice = request.held_choice
                     if choice is None:
                         raise ValueError("An explicit held source choice is required.")
@@ -43,11 +46,12 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
                         ledger_path=config.ledger_path,
                         archive_path=config.archive_path,
                         ingestion_run_id=request.ingestion_run_id,
-                        event_id=event_id,
+                        event_id=source.event_id,
                         decision=choice.decision,
                         expected_packet_sha256=choice.packet_sha256,
                         repository=repository,
                         now=request.reviewed_at,
+                        verified_source=source,
                     )
 
                 yield ReviewPatchCommandSession(
@@ -57,12 +61,13 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
                     ),
                     held_stage=stage,
                     held_preview=repository.preview_event_construction,
-                    held_choices=lambda run_id, event_id: read_held_event_choices(
+                    held_choices=lambda source: read_held_event_choices(
                         ledger_path=config.ledger_path,
                         archive_path=config.archive_path,
-                        ingestion_run_id=run_id,
-                        event_id=event_id,
+                        ingestion_run_id=source.source.run.id,
+                        event_id=source.event_id,
                         repository=repository,
+                        verified_source=source,
                     ),
                 )
         except sqlite3.Error as error:

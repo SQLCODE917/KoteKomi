@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Self
 
 from kotekomi_domain import Actor, Assertion, Event, ReviewStatus
@@ -12,7 +13,9 @@ from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     ReviewPatchBoard,
+    ReviewPatchLedger,
     ReviewPatchMember,
+    VerifiedReviewSource,
     _sha,  # pyright: ignore[reportPrivateUsage]
     read_verified_review_source,
 )
@@ -24,6 +27,11 @@ from kotekomi_application.graph_patch_review_plan import (
 )
 from kotekomi_application.held_event_construction import HeldEventConstruction
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
+from kotekomi_application.ingestion_inspection import ParagraphInput
+from kotekomi_application.ingestion_inspection_reader import (
+    InspectParagraphInput,
+    load_inspection_paragraph,
+)
 from kotekomi_application.proposed_change_review import (
     PreparedProposedChangeAcceptance,
     ReviewProposedChangeInput,
@@ -32,8 +40,6 @@ from kotekomi_application.proposed_change_review import (
     require_pending_record_absence,
     require_prepared_effect_absence,
 )
-
-type HeldConstructionStage = Callable[[ReviewPatchPlanInput, str], HeldEventConstruction]
 
 
 def held_event_id(member: ReviewPatchMember) -> str:
@@ -47,6 +53,82 @@ def held_event_id(member: ReviewPatchMember) -> str:
     return event_id
 
 
+def has_exact_held_event_source(member: ReviewPatchMember) -> bool:
+    """The ordinary held route is one unchanged Event and one exact receipt."""
+    return (
+        member.record_type == "Event"
+        and member.disposition == "held"
+        and member.review_status is ReviewStatus.PENDING
+        and member.current_body_sha256 == member.proposed_body_sha256
+        and len(member.parent_proposal_ids) == 1
+        and len(member.source_receipt_ids) == 1
+    )
+
+
+@dataclass(frozen=True)
+class VerifiedHeldEventSource:
+    """One exact held source in the board's already verified, owned command."""
+
+    source: VerifiedReviewSource
+    member: ReviewPatchMember
+
+    @property
+    def event_id(self) -> str:
+        return held_event_id(self.member)
+
+    def load_paragraph(
+        self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
+    ) -> ParagraphInput:
+        error = "Verified held Event source differs from its exact selected receipt."
+        if (
+            ledger is not self.source.ledger
+            or self.member not in self.source.board.members
+            or not has_exact_held_event_source(self.member)
+        ):
+            raise ValueError(error)
+        self.source.verify_retained_pins()
+        bindings = tuple(
+            (checkpoint, validated)
+            for checkpoint, validated in self.source.bindings
+            if checkpoint.receipt_id == self.member.source_receipt_ids[0]
+        )
+        if len(bindings) != 1:
+            raise ValueError(error)
+        ((checkpoint, validated),) = bindings
+        # Recheck the selected paragraph through the same cold source owner,
+        # including its lower source/model evidence. The preceding board read
+        # established the other paragraphs in this command, not across requests.
+        paragraph = load_inspection_paragraph(
+            InspectParagraphInput(
+                ingestion_run_id=self.source.run.id,
+                paragraph_node_id=checkpoint.paragraph_node_id,
+                state_root=state_root,
+                archive_root=archive_root,
+            ),
+            ledger,
+            self.source.archive,
+        )
+        if (
+            paragraph.context is None
+            or paragraph.context.ingestion_run_id != self.source.run.id
+            or paragraph.context.receipt_id != checkpoint.receipt_id
+            or paragraph.context.policy_manifest_id != self.source.manifest_id
+            or paragraph.context.coverage_report_id != self.source.coverage_id
+            or paragraph.ordinal != checkpoint.ordinal
+            or paragraph.paragraph_node_id != checkpoint.paragraph_node_id
+            or paragraph.node_start_char != validated.node.start_char
+            or paragraph.representation_id != validated.receipt.representation_id
+            or paragraph.text != validated.source_text
+        ):
+            raise ValueError(error)
+        return paragraph
+
+
+type HeldConstructionStage = Callable[
+    [ReviewPatchPlanInput, VerifiedHeldEventSource], HeldEventConstruction
+]
+
+
 def selected_held_event(
     board: ReviewPatchBoard, request: ReviewPatchPlanInput
 ) -> ReviewPatchMember:
@@ -58,12 +140,7 @@ def selected_held_event(
         or request.patch_id != request.proof_proposal_id
         or request.held_choice is None
         or member is None
-        or member.record_type != "Event"
-        or member.disposition != "held"
-        or member.review_status is not ReviewStatus.PENDING
-        or member.current_body_sha256 != member.proposed_body_sha256
-        or len(member.parent_proposal_ids) != 1
-        or len(member.source_receipt_ids) != 1
+        or not has_exact_held_event_source(member)
     ):
         raise ValueError("Held Event no longer matches the selected exact HP9 board revision.")
     held_event_id(member)
@@ -122,11 +199,12 @@ def prepare_held_review_patch(
     repeats the exact same preparation and verifies displayed bytes.
     """
     require_review_plan_timestamp(request)
-    board = read_verified_review_source(request.ingestion_run_id, ledger, archive).board
+    source = read_verified_review_source(request.ingestion_run_id, ledger, archive)
+    board = source.board
     member = selected_held_event(board, request)
     assert board.current_head_sha256 is not None
     require_pending_record_absence(ledger.get_event(member.record_id))
-    construction = stage(request, held_event_id(member))
+    construction = stage(request, VerifiedHeldEventSource(source, member))
     if (
         construction.review.source_id != construction.assertion_proposal.source_id
         or construction.review.document_id != construction.assertion_proposal.document_id
