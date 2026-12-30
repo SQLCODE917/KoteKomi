@@ -24,6 +24,7 @@ from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
 from packages.pipelines.tests.test_operator_journey import seed_held_event_fixture
+from packages.pipelines.tests.test_order_title_review import seed_signing_fixture
 from packages.pipelines.tests.test_p14_implicit_standing_evidence import (
     seed_organization_class_association_fixture,
 )
@@ -75,8 +76,8 @@ def _fixture(root: Path, *, quote: bool) -> BrowserFixture:
     return BrowserFixture(config, ledger_path, archive, run.id, patches)
 
 
-def _held_fixture(root: Path) -> BrowserFixture:
-    journey = seed_held_event_fixture(root)
+def _held_fixture(root: Path, *, title: bool = False) -> BrowserFixture:
+    journey = seed_signing_fixture(root) if title else seed_held_event_fixture(root)
     service = create_review_patch_command_service(
         load_config(
             config_path=journey.config,
@@ -214,19 +215,32 @@ def _assert_durable(
 
 
 def _assert_held_durable(
-    fixture: BrowserFixture, receipts: tuple[ReviewPatchDecisionReceipt, ...]
+    fixture: BrowserFixture,
+    receipts: tuple[ReviewPatchDecisionReceipt, ...],
+    *,
+    title: bool = False,
 ) -> None:
     (receipt,) = receipts
     assert receipt.review_request.held_choice is not None
-    assert receipt.review_request.held_choice.decision.predicate == "shared_plan"
+    decision = receipt.review_request.held_choice.decision
+    assert decision.predicate == ("sign" if title else "shared_plan")
     with sqlite_ledger_transaction(fixture.ledger, create=False) as ledger:
         assert ledger.list_review_patch_decision_receipts() == (receipt,)
         (assertion,) = ledger.list_assertions()
         (event,) = ledger.list_events()
-        (organization,) = ledger.list_organizations()
-        assert event.participant_organization_ids == (organization.id,)
-        assert assertion.subject_entity_id == organization.id
-        assert assertion.predicate == "shared_plan"
+        if title:
+            (actor,) = ledger.list_actors()
+            (review,) = ledger.list_event_construction_reviews()
+            assert event.participant_actor_ids == (actor.id,)
+            assert assertion.subject_entity_id == actor.id
+            assert decision.object_title_choice_id is not None
+            assert review.reviewed_object_title_id == decision.object_title_choice_id
+            assert assertion.object_value == 'a resolution "Improving Bus Access"'
+        else:
+            (organization,) = ledger.list_organizations()
+            assert event.participant_organization_ids == (organization.id,)
+            assert assertion.subject_entity_id == organization.id
+        assert assertion.predicate == decision.predicate
         assert len(ledger.list_identity_occurrences()) == 1
         assert [r.disposition for r in receipt.results] == ["approved", "approved", "edited"]
 
@@ -245,6 +259,10 @@ def main() -> None:
             _assert_durable(fixture, receipts, quote=quote)
         held_fixture = _held_fixture(Path(directory) / "held-ci")
         _assert_held_durable(held_fixture, _browser_result(held_fixture, "held-ci", node))
+        title_fixture = _held_fixture(Path(directory) / "held-title-ci", title=True)
+        _assert_held_durable(
+            title_fixture, _browser_result(title_fixture, "held-title-ci", node), title=True
+        )
 
 
 if __name__ == "__main__":

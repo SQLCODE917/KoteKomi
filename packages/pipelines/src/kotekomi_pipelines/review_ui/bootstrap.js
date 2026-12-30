@@ -204,6 +204,12 @@ function renderSource() {
         antecedent.end_char + "): " + antecedent.text + " · identity unverified","meta");
       details(pane,"Exact source reference proof",reference);
     }
+    if (h.object_title_choice) {
+      const offer = h.object_title_choice.evidence;
+      add(pane,"p","Exact offered title [" + offer.quoted_title.start + ", " + offer.quoted_title.end + "): " + offer.quoted_title.text,"meta");
+      add(pane,"p","Completed source object: " + offer.completed_range.text,"meta");
+      details(pane,"Exact offered title source proof",h.object_title_choice);
+    }
     add(pane,"p","Human construction is not a machine-qualified assertion.","meta");
   }
   if (n) {
@@ -300,7 +306,8 @@ function heldDecision() {
   const authority = $("held-authority")?.value;
   if (!candidate || !kind || !mode || !authority ||
       (mode === "new_identity" ? !name : !identity) ||
-      (h.subject_reference_choice && !$("held-reference")?.checked)) return null;
+      (h.subject_reference_choice && !$("held-reference")?.checked) ||
+      (h.object_title_choice && !$("held-title")?.checked)) return null;
   return {
     candidate_start:candidate.start, candidate_end:candidate.end, exact_text:candidate.exact_text,
     identity_kind:kind, identity_decision:mode, identity_name:mode === "new_identity" ? name : null,
@@ -308,6 +315,7 @@ function heldDecision() {
     predicate:$("predicate").value.trim(), assertion_type:h.assertion_type,
     source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
     subject_reference_choice_id:h.subject_reference_choice?.choice_id,
+    object_title_choice_id:h.object_title_choice?.choice_id,
   };
 }
 function heldForm(parent) {
@@ -337,6 +345,15 @@ function heldForm(parent) {
     control.addEventListener("change",controls);
     add(field,"span","Review “" + reference.controller.text + "” as referring to “" +
       reference.evidence.antecedent.text + "”. Identity must still be chosen explicitly.");
+  }
+  if (h.object_title_choice) {
+    const title = h.object_title_choice;
+    const field = add(fields,"label","Confirm exact object title");
+    const control = add(field,"input");
+    control.type="checkbox"; control.id="held-title";
+    control.checked=previous?.object_title_choice_id === title.choice_id;
+    control.addEventListener("change",controls);
+    add(field,"span","Review the full source object: " + title.evidence.completed_range.text);
   }
   selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
   selectField("held-mode","Identity decision",[["new_identity","Create new identity"],["existing_identity","Use accepted identity"]],previous?.identity_decision || "");

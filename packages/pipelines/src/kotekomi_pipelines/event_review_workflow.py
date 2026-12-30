@@ -62,6 +62,7 @@ from kotekomi_application.event_construction_review import (
     ReportingOriginEvidence,
     apply_reviewed_object_title,
     controller_reference_evidence,
+    object_title_choice_id,
     offer_source_subject_review,
     source_bound_reporting_origin,
     subject_reference_choice_id,
@@ -89,6 +90,7 @@ from kotekomi_application.held_event_construction import (
     HeldAcceptedIdentity,
     HeldEventChoices,
     HeldEventConstruction,
+    HeldObjectTitleChoice,
     HeldSubjectChoice,
     HeldSubjectReferenceChoice,
     held_event_packet_sha256,
@@ -1099,6 +1101,14 @@ def read_held_event_choices(
             ),
             evidence=packet.subject_reference,
         )
+    title_choice = None
+    if packet.object_title_option is not None:
+        choice_id = object_title_choice_id(packet)
+        if choice_id is None or packet.object_title_option.quoted_title is None:
+            raise EventConstructionReviewError("The offered title has no exact Source choice.")
+        title_choice = HeldObjectTitleChoice(
+            choice_id=choice_id, evidence=packet.object_title_option
+        )
     identities = tuple(
         HeldAcceptedIdentity(
             id=identity.id,
@@ -1127,6 +1137,7 @@ def read_held_event_choices(
         source_object=packet.object_text,
         source_time=packet.time_qualifier_text,
         subject_reference_choice=subject_reference,
+        object_title_choice=title_choice,
     )
 
 
@@ -1143,8 +1154,8 @@ def stage_held_event_construction(
 ) -> HeldEventConstruction:
     """Stage the existing effects in the caller-owned transaction.
 
-    Handle fresh direct single-subject literal statements, including the
-    explicitly reviewed exact controller reference. Other complex reviews remain held.
+    Handle fresh direct single-subject literal statements, including explicitly
+    reviewed exact controller references and offered titles. Other scopes remain held.
     """
     evidence = _load_event_review_evidence(
         ledger_path=ledger_path,
@@ -1176,9 +1187,10 @@ def stage_held_event_construction(
         or decision.additional_subjects
         or decision.recipient is not None
         or decision.source_subject_option_id is not None
-        or decision.object_title_choice_id is not None
     ):
         raise EventConstructionReviewError("Choose the exact direct single subject.")
+    if packet.object_title_option is not None and decision.object_title_choice_id is None:
+        raise EventConstructionReviewError("Confirm the exact offered object title explicitly.")
     if decision.identity_decision == "new_identity" and decision.identity_name is not None:
         identity_id = new_reviewed_identity_id(decision.identity_kind, decision.identity_name)
         existing = (

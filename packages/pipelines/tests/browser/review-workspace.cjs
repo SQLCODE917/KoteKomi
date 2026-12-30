@@ -362,7 +362,7 @@ async function longSource(page, quote) {
   return {initial,reading,after:await layout(page,"#approve",false),anchor};
 }
 
-async function heldReview(page, patchId) {
+async function heldReview(page, patchId, titleMode = false) {
   await page.locator("#show-held").check();
   const view = await selectPatch(page,patchId);
   assert(view.held_choices.supported);
@@ -371,23 +371,43 @@ async function heldReview(page, patchId) {
   const anchor=await block.getAttribute("data-selector");
   assert.deepEqual(JSON.parse(anchor),[selector.source_id,selector.document_id,location.representation_id,location.text_view_id,location.start_char,location.end_char]);
   assert.equal(await block.locator(".exact-source").textContent(),selector.exact_text);
+  const identityName = titleMode ? view.held_choices.subject_choices[0].exact_text : "HealthyJoCo";
+  const kind = titleMode ? "actor" : "organization";
+  const firstPredicate = titleMode ? "signed" : "shared";
+  const revisedPredicate = titleMode ? "sign" : "shared_plan";
+  const offeredTitle = view.held_choices.object_title_choice;
   await page.locator("#held-subject").selectOption("0");
-  await page.locator("#held-kind").selectOption("organization");
+  await page.locator("#held-kind").selectOption(kind);
   await page.locator("#held-mode").selectOption("new_identity");
-  await page.locator("#held-name").fill("HealthyJoCo");
+  await page.locator("#held-name").fill(identityName);
   await page.locator("#held-authority").selectOption("secondary");
-  await page.locator("#predicate").fill("shared");
+  await page.locator("#predicate").fill(firstPredicate);
+  if (titleMode) {
+    assert(offeredTitle && offeredTitle.evidence.quoted_title);
+    assert((await page.locator("#source-pane").textContent()).includes(offeredTitle.evidence.quoted_title.text));
+    assert(await page.locator("#prepare").isDisabled(), "Exact title must be expressly confirmed");
+    await page.locator("#held-title").check();
+  }
   const first=await prepare(page);
-  assert.equal(first.request.held_choice.decision.identity_name,"HealthyJoCo");
-  assert.equal(first.prepared_event.accepted_record.participant_organization_ids[0],first.construction.identity.id);
+  assert.equal(first.request.held_choice.decision.identity_name,identityName);
+  assert.equal(first.prepared_event.accepted_record[titleMode ? "participant_actor_ids" : "participant_organization_ids"][0],first.construction.identity.id);
+  if (titleMode) {
+    assert.equal(first.construction.review.reviewed_object_title_id,offeredTitle.choice_id);
+    assert.equal(first.construction.prepared_assertion.accepted_record.object_value,offeredTitle.evidence.completed_range.text);
+  }
   await clickVisible(page,"#edit-toggle");
-  assert.equal(await page.locator("#held-name").inputValue(),"HealthyJoCo");
-  assert.equal(await page.locator("#held-kind").inputValue(),"organization");
+  assert.equal(await page.locator("#held-name").inputValue(),identityName);
+  assert.equal(await page.locator("#held-kind").inputValue(),kind);
   assert.equal(await page.locator("#held-authority").inputValue(),"secondary");
-  await page.locator("#predicate").fill("shared_plan");
+  if (titleMode) assert(await page.locator("#held-title").isChecked(),"Reopening preserves the exact title decision");
+  await page.locator("#predicate").fill(revisedPredicate);
   const revised=await prepare(page);
   assert.notEqual(revised.revision_sha256,first.revision_sha256);
-  assert.equal(revised.construction.prepared_assertion.accepted_record.predicate,"shared_plan");
+  assert.equal(revised.construction.prepared_assertion.accepted_record.predicate,revisedPredicate);
+  if (titleMode) {
+    assert.equal(revised.request.held_choice.decision.object_title_choice_id,offeredTitle.choice_id);
+    assert.equal(revised.construction.prepared_assertion.accepted_record.object_value,offeredTitle.evidence.completed_range.text);
+  }
   assert.equal(await block.getAttribute("data-selector"),anchor);
   return await commit(page,revised,"approve");
 }
@@ -419,8 +439,8 @@ async function main() {
       page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace"), page.goto(url),
     ]);
     const initialWorkspace = await initial.json();
-    if (scenario === "held-ci") {
-      receipts.push(await heldReview(page,quote));
+    if (scenario === "held-ci" || scenario === "held-title-ci") {
+      receipts.push(await heldReview(page,quote,scenario === "held-title-ci"));
       assert.deepEqual(errors,[]);
       console.log(JSON.stringify({receipts,requests,runtime}));
       return;

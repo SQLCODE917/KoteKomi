@@ -21,6 +21,7 @@ from kotekomi_domain import (
 )
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from kotekomi_application.decontextualization_composition import ObjectContentCompletion
 from kotekomi_application.event_construction_review import (
     ControllerReferenceEvidence,
     EventConstructionDecisionInput,
@@ -91,6 +92,14 @@ class HeldSubjectReferenceChoice(BaseModel):
     evidence: ControllerReferenceEvidence
 
 
+class HeldObjectTitleChoice(BaseModel):
+    """Exact existing offered title, not an inferred object attachment."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    choice_id: str
+    evidence: ObjectContentCompletion
+
+
 class HeldEventChoices(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     event_id: str
@@ -110,6 +119,9 @@ class HeldEventChoices(BaseModel):
     subject_reference_choice: HeldSubjectReferenceChoice | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    object_title_choice: HeldObjectTitleChoice | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
@@ -122,7 +134,6 @@ def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
         or packet.subject_members
         or packet.unsupported_coordination
         or packet.source_subject_option is not None
-        or packet.object_title_option is not None
     ):
         return "This Event requires a different manual construction path."
     if packet.subject_text is None or packet.object_text is None:

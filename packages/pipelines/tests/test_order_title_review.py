@@ -9,6 +9,7 @@ import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
@@ -56,19 +57,22 @@ class _SigningAnalyzer(ChosenAnalyzer):
 
 
 @dataclass(frozen=True)
-class _SigningReview:
+class _SigningCapture:
     journey: Journey
     decision: tuple[str, ...]
     title_choice: str
     complete_object: str
+
+
+@dataclass(frozen=True)
+class _SigningReview(_SigningCapture):
     initial_review_id: str
     narrow_stdout: str
 
 
-@pytest.fixture(scope="module")
-def reviewed_signing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SigningReview]:
-    """Capture and review once, then give each renewal scenario its own persisted copy."""
-    root = tmp_path_factory.mktemp("reviewed-signing")
+def seed_signing_fixture(root: Path) -> Journey:
+    """Capture one source-disjoint signing Event through ordinary ingestion."""
+    root.mkdir(parents=True, exist_ok=True)
     source = root / "signing.pdf"
     source.write_bytes(
         _serialize_pdf(
@@ -116,7 +120,13 @@ def reviewed_signing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Sign
         ):
             signing_events.append(outcome.event_id)
     (journey.event_id,) = signing_events
+    return journey
 
+
+@pytest.fixture(scope="module")
+def captured_signing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SigningCapture]:
+    """Capture one exact source; every human review uses its own disposable copy."""
+    journey = seed_signing_fixture(tmp_path_factory.mktemp("captured-signing"))
     packet_result = _fresh_review_cli(journey, "event-packet")
     assert packet_result.returncode == 0, packet_result.stderr
     packet = json.loads(packet_result.stdout)
@@ -146,20 +156,214 @@ def reviewed_signing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Sign
         "--reviewer",
         "operator",
     )
-    initial = _fresh_review_cli(journey, "decide", *decision)
+    pristine_ledger = journey.ledger.read_bytes()
+    yield _SigningCapture(journey, decision, choice, offer["completed_range"]["text"])
+    assert journey.ledger.read_bytes() == pristine_ledger
+
+
+@pytest.fixture(scope="module")
+def reviewed_signing(
+    tmp_path_factory: pytest.TempPathFactory, captured_signing: _SigningCapture
+) -> Iterator[_SigningReview]:
+    """Retain the existing legacy narrow review for renewal scenarios."""
+    captured = captured_signing
+    journey = captured.journey.copy_to(tmp_path_factory.mktemp("reviewed-signing"))
+    initial = _fresh_review_cli(journey, "decide", *captured.decision)
     assert initial.returncode == 0, initial.stderr
     narrow = _fresh_review_cli(journey, "recompose")
     assert narrow.returncode == 0, narrow.stderr
     pristine_ledger = journey.ledger.read_bytes()
     yield _SigningReview(
         journey=journey,
-        decision=decision,
-        title_choice=choice,
-        complete_object=offer["completed_range"]["text"],
+        decision=captured.decision,
+        title_choice=captured.title_choice,
+        complete_object=captured.complete_object,
         initial_review_id=json.loads(initial.stdout)["review_id"],
         narrow_stdout=narrow.stdout,
     )
     assert journey.ledger.read_bytes() == pristine_ledger
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_fresh_held_title_patch_requires_exact_human_choice(
+    tmp_path: Path,
+    captured_signing: _SigningCapture,
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["approve", "reject"],
+) -> None:
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan, held_event_id
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_domain import (
+        Assertion,
+        AssertionType,
+        AttributionBasis,
+        IdentityOccurrenceKind,
+        SourceAuthority,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    journey = captured_signing.journey.copy_to(tmp_path)
+    config = load_config(
+        config_path=journey.config, ledger_path_override=None, archive_path_override=None
+    )
+    service = create_review_patch_command_service(config)
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=journey.run_id))
+    (held,) = tuple(
+        member
+        for member in board.members
+        if member.record_type == "Event"
+        and member.disposition == "held"
+        and held_event_id(member) == journey.event_id
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=journey.run_id, patch_id=held.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None and choices.supported
+    title = choices.object_title_choice
+    assert title is not None and title.choice_id == captured_signing.title_choice
+    assert title.evidence.selected_object_range.text == "a resolution"
+    assert (
+        title.evidence.quoted_title is not None
+        and title.evidence.quoted_title.text == '"Improving Bus Access"'
+    )
+    assert title.evidence.completed_range.text == captured_signing.complete_object
+    (subject,) = choices.subject_choices
+    decision = EventConstructionDecisionInput(
+        candidate_start=subject.start,
+        candidate_end=subject.end,
+        exact_text=subject.exact_text,
+        identity_kind=IdentityOccurrenceKind.ACTOR,
+        identity_decision="new_identity",
+        identity_name="Mira",
+        existing_identity_id=None,
+        predicate="signed",
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        object_title_choice_id=title.choice_id,
+    )
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=journey.run_id,
+        patch_id=held.proposal_id,
+        proof_proposal_id=held.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer=decision.reviewer,
+        reviewed_at=datetime(2026, 12, 30, 4, 0, tzinfo=UTC),
+        canonical_predicate=decision.predicate,
+        held_choice=HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision),
+    )
+    before = journey.ledger.read_bytes()
+    for invalid in (None, "0" * 64):
+        changed = replace(decision, object_title_choice_id=invalid)
+        with pytest.raises(ReviewPatchCommandError):
+            service.plan_held(
+                request.model_copy(
+                    update={
+                        "held_choice": HeldEventChoice(
+                            packet_sha256=choices.packet_sha256, decision=changed
+                        )
+                    }
+                )
+            )
+        assert journey.ledger.read_bytes() == before
+    with pytest.raises(ReviewPatchCommandError):
+        service.plan_held(
+            request.model_copy(
+                update={"held_choice": HeldEventChoice(packet_sha256="0" * 64, decision=decision)}
+            )
+        )
+    assert journey.ledger.read_bytes() == before
+    plan = service.plan_held(request)
+    assert plan.construction.review.reviewed_object_title_id == title.choice_id
+    prepared = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(prepared, Assertion) and prepared.predicate == "signed"
+    assert prepared.object_value == captured_signing.complete_object
+    assert captured_signing.complete_object in plan.construction.statement_evidence.exact_text
+    assert journey.ledger.read_bytes() == before
+    forged = plan.model_dump(mode="json", exclude={"revision_sha256"})
+    forged["construction"]["review"]["reviewed_object_title_id"] = "0" * 64
+    with pytest.raises(ValueError, match="exact displayed human construction"):
+        HeldReviewPatchPlan.model_validate_json(json.dumps(forged))
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=held.proposal_id,
+            proof_proposal_id=held.proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision=action,
+            reason="not the selected title" if action == "reject" else None,
+        ),
+    )
+    if action == "approve":
+        save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+        def fail_after_title(
+            repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+        ) -> None:
+            save_receipt(repository, receipt)
+            (review,) = repository.list_event_construction_reviews()
+            assert review.reviewed_object_title_id == title.choice_id
+            assert (
+                repository.list_assertions()
+                and repository.list_events()
+                and repository.list_identity_occurrences()
+            )
+            raise RuntimeError("late title patch failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(
+                SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_after_title
+            )
+            with pytest.raises(RuntimeError, match="late title patch failure"):
+                service.commit(command)
+        assert journey.ledger.read_bytes() == before
+    receipt = service.commit(command)
+    assert service.commit(command) == receipt
+    with sqlite_ledger_transaction(journey.ledger, create=False) as ledger:
+        proposal = ledger.get_proposed_change(held.proposal_id)
+        assert proposal is not None
+        if action == "reject":
+            assert proposal.review_status is ReviewStatus.REJECTED
+            assert (
+                not ledger.list_assertions()
+                and not ledger.list_actors()
+                and not ledger.list_events()
+            )
+            assert (
+                not ledger.list_event_construction_reviews()
+                and not ledger.list_identity_occurrences()
+            )
+            assert len(receipt.results) == 1
+        else:
+            (assertion,) = ledger.list_assertions()
+            (event,) = ledger.list_events()
+            (actor,) = ledger.list_actors()
+            (review,) = ledger.list_event_construction_reviews()
+            assert assertion.subject_entity_id == actor.id and assertion.predicate == "signed"
+            assert assertion.object_value == captured_signing.complete_object
+            assert event.participant_actor_ids == (actor.id,)
+            assert review.reviewed_object_title_id == title.choice_id
+            assert proposal.review_status is ReviewStatus.EDITED and len(receipt.results) == 3
 
 
 @pytest.mark.parametrize("retained_proposal_id", [False, True], ids=["current", "retained-id"])
