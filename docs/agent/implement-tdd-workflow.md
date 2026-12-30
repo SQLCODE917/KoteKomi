@@ -100,8 +100,9 @@ Use the GitHub integration if the local CLI lacks access.
 Inspect failed jobs and logs, fix defects on the same branch and verify the new head.
 Retry only failed jobs for a confirmed transient failure within budget.
 Treat missing, cancelled, stale or unfinished required checks as unverified.
-Before recommending merge, recheck the PR head and require successful current CI, including `verify`.
-Retain the run link in the review summary.
+Before recommending merge, recheck the PR head, target base and current protection rules; require successful current CI, including `verify`, for the intended combination.
+Record the local head, tested checkout/merge tree and base beside the run link. If only the base moves, even same-head green CI or a rerun of the old event leaves the intended combination unverified until it is tested.
+Record the actual adopted commit separately.
 
 ## UAT and completion
 
