@@ -308,7 +308,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
                         else UniversalPartOfSpeech.ADVERB
-                        if item.text == "publicly"
+                        if item.text in ("publicly", "already")
                         else UniversalPartOfSpeech.AUXILIARY
                         if item.text in ("has", "would")
                         else UniversalPartOfSpeech.ADPOSITION
@@ -323,7 +323,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         else "obj"
                         if item.text == "regulation"
                         else "advmod"
-                        if item.text == "publicly"
+                        if item.text in ("publicly", "already")
                         else "aux"
                         if item.text in ("has", "would")
                         else "case"
@@ -3345,6 +3345,7 @@ def test_literal_selector_correspondence_preserves_complete_native_scope(
         (False, True, None, None, "conflicting", ""),
         (False, True, None, None, "malformed", ""),
         (False, True, None, "has", "owned", ""),
+        (False, True, None, "has", "predicate_context", ""),
         (False, True, "o4", None, None, "."),
         (False, True, "o1", None, None, "."),
         (False, True, "absent", None, None, "."),
@@ -3385,6 +3386,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
     if time_mode is not None:
         source = "In April 2026 " + source
+    if time_mode == "predicate_context":
+        source = source.replace("publicly", "already")
     source += native_suffix
     mentions = () if missing_arguments else (("Ramos", "person"),)
     runtime = _Runtime(
@@ -3460,7 +3463,9 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                     *(
                         (
                             PredicateRoleInterval(
-                                label="ARGM-MNR",
+                                label="ARGM-TMP"
+                                if time_mode == "predicate_context"
+                                else "ARGM-MNR",
                                 start=prefix + 1 + int(auxiliary is not None),
                                 end=prefix + 2 + int(auxiliary is not None),
                             ),
@@ -3471,7 +3476,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
-    metadata = auxiliary == "has" and time_mode is None
+    metadata = auxiliary == "has" and time_mode in (None, "predicate_context")
     provider = Provider()
     ledger, archive, hp4 = _run_to_triggers(
         "Events\n" + source,
@@ -3528,6 +3533,47 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             reason.startswith("direct_auxiliary_actuality_held:")
             for reason in result.preview.diagnostics
         )
+    if time_mode == "predicate_context":
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.bound.time is not None
+        assert assessment.bound.time.text == "In April 2026"
+        assert assessment.bound.predicate_expression.text == "has already announced"
+        (predicate_context,) = assessment.bound.predicate_context_roles
+        assert predicate_context.source_range.text == "already"
+        assert assessment.proposition.text == source
+        assert (
+            load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+            == result.preview
+        )
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import (
+            SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+        )
+
+        # Real prior policy holds this noncontiguous pair. Its exact held trace,
+        # if any, cannot be claimed under a different current route.
+        with monkeypatch.context() as old:
+            old.setattr(
+                hp6_owner,
+                "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+                SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+            )
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
+            legacy = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="predicate-context-legacy"
+            ).preview
+        assert not legacy.direct_assessments
+        assert load_hybrid_event_semantics_preview(legacy.id, ledger, archive) == legacy
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "route_policy_id": SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="literal presentation route policy differs"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if time_mode is not None and auxiliary is None:
         (request,) = [
             r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
@@ -3626,7 +3672,11 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         assert isinstance(record, dict) and record["relation_label"] == "announce"
         qualifiers = record["qualifiers"]
         assert isinstance(qualifiers, dict)
-        assert qualifiers["predicate_expression"] == "has publicly announced"
+        assert qualifiers["predicate_expression"] == (
+            "has already announced"
+            if time_mode == "predicate_context"
+            else "has publicly announced"
+        )
         assert qualifiers["modality"] == "actual" and qualifiers["polarity"] == "affirmed"
         (assessment,) = result.preview.direct_assessments
         (aux,) = assessment.bound.predicate_auxiliaries
@@ -3665,7 +3715,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             ValueError, match="Specialist direct assessment differs from retained source roles"
         ):
             load_hybrid_event_semantics_preview(forged.id, ledger, archive)
-    if manner and expected:
+    if manner and expected and time_mode != "predicate_context":
         (assessment,) = result.preview.direct_assessments
         assert assessment.bound.manner is not None
         assert assessment.bound.manner.text == "publicly"
@@ -3693,6 +3743,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 "HYBRID_EVENT_SEMANTICS_POLICY_ID",
                 NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
             )
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
             historical = _run_source_grounding(
                 ledger, archive, hp4, runtime, direct=True, run_id_prefix="time-v20-route"
             ).preview
@@ -3723,6 +3774,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         common = hp6_owner._preview_common  # pyright: ignore[reportPrivateUsage]
         with monkeypatch.context() as old:
             old.setattr(hp6_owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v7")
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
 
             def old_fields(*args: object, **kwargs: object) -> dict[str, object]:
                 fields = common(*args, **kwargs)  # type: ignore[arg-type]

@@ -293,6 +293,7 @@ def _assemble_literal_event(
     *,
     manner: SourceRange | None = None,
     predicate_auxiliaries: tuple[SourceRange, ...] = (),
+    predicate_context_roles: tuple[PredicateArgumentRole, ...] = (),
     time_attachment_token_id: str | None = None,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
     single_line: bool = False,
@@ -305,6 +306,7 @@ def _assemble_literal_event(
                 subject,
                 predicate,
                 *predicate_auxiliaries,
+                *(role.source_range for role in predicate_context_roles),
                 object_range,
                 *((time,) if time else ()),
                 *((manner,) if manner else ()),
@@ -337,6 +339,7 @@ def _assemble_literal_event(
         time=time,
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
+        predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=accounted_citations,
         statement=statement,
@@ -399,6 +402,33 @@ def _exact_time_attachment(
         if source_exact_range(source_text, subtree, tokens) == time:
             matches.append(dependent.token_id)
     return matches[0] if len(matches) == 1 else None
+
+
+def _predicate_local_context_roles(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    auxiliaries: tuple[SourceRange, ...],
+    roles: tuple[PredicateArgumentRole, ...],
+) -> tuple[PredicateArgumentRole, ...]:
+    """Retain native temporal modifiers in the same exact verbal interval."""
+    if not auxiliaries:
+        return ()
+    adverbial_heads = {
+        token.token_id
+        for token in direct_dependents(head, tokens)
+        if token.part_of_speech == "ADV" and token.dependency_relation == "advmod"
+    }
+    return tuple(
+        role
+        for role in roles
+        if role.label == "ARGM-TMP"
+        and auxiliaries[0].end <= role.source_range.start < role.source_range.end <= head.start
+        and _exact_time_attachment(
+            source_text, tokens, head, role.source_range, allow_ud_subtypes=True
+        )
+        in adverbial_heads
+    )
 
 
 @dataclass(frozen=True)
@@ -517,6 +547,7 @@ def bind_complete_predicate_arguments(
     missing_object_candidate: bool = False,
     carry_source_context: bool = False,
     carry_source_bound_time: bool = False,
+    carry_predicate_context: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
@@ -592,7 +623,29 @@ def bind_complete_predicate_arguments(
     objects = tuple(
         role.source_range for role in roles if role.label in core and role is not subject_role
     )
-    time_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-TMP")
+    # Preserve parser-supplied auxiliaries literally, never interpret their
+    # tense/modality as semantic fact here. The presentation gate still decides.
+    predicate_auxiliaries = (
+        tuple(
+            SourceRange(start=t.start, end=t.end, text=t.text)
+            for t in direct_dependents(head, sentence)
+            if t.part_of_speech == "AUX"
+            and t.dependency_relation == "aux"
+            and subject.end <= t.start < t.end <= head.start
+        )
+        if current and carry_source_context
+        else ()
+    )
+    predicate_context_roles = (
+        _predicate_local_context_roles(source_text, sentence, head, predicate_auxiliaries, roles)
+        if current and carry_source_context and carry_predicate_context
+        else ()
+    )
+    time_ranges = tuple(
+        role.source_range
+        for role in roles
+        if role.label == "ARGM-TMP" and role not in predicate_context_roles
+    )
     manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
     time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
     manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
@@ -611,19 +664,6 @@ def bind_complete_predicate_arguments(
         and (not carry_source_bound_time or len(time_ranges) == 1)
         else None
     )
-    # Preserve parser-supplied auxiliaries literally, never interpret their
-    # tense/modality as semantic fact here. The presentation gate still decides.
-    predicate_auxiliaries = (
-        tuple(
-            SourceRange(start=t.start, end=t.end, text=t.text)
-            for t in direct_dependents(head, sentence)
-            if t.part_of_speech == "AUX"
-            and t.dependency_relation == "aux"
-            and subject.end <= t.start < t.end <= head.start
-        )
-        if current and carry_source_context
-        else ()
-    )
     if missing_object_candidate:
         if not current or objects:
             return None
@@ -631,6 +671,7 @@ def bind_complete_predicate_arguments(
             subject,
             predicate,
             *predicate_auxiliaries,
+            *(role.source_range for role in predicate_context_roles),
             *((time,) if time else ()),
             *((manner,) if manner else ()),
         )
@@ -659,6 +700,7 @@ def bind_complete_predicate_arguments(
         time,
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
+        predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=citation_markers,
         single_line=True,

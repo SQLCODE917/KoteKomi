@@ -77,6 +77,7 @@ from kotekomi_application.hybrid_entity_grounding import hybrid_entity_grounding
 from kotekomi_application.hybrid_event_semantics import (
     AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
     AUTHORED_QUOTE_CARRIER_POLICY_ID,
+    SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     AuthoredQuoteContextPacket,
     HybridEventSemanticsPreview,
     HybridEventSemanticsStatus,
@@ -120,6 +121,7 @@ from kotekomi_application.predicate_argument_receipt import (
 )
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+    NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
 )
@@ -1806,6 +1808,13 @@ def validate_hybrid_paragraph_receipt(
             or discovery is None
         ):
             raise ValueError("Paragraph Receipt native literal role policy is invalid.")
+        if binding is not None and (
+            (binding.identity == NATIVE_LITERAL_ROLE_POLICY_ID)
+            != (hp6.route_policy_id == SOURCE_PREDICATE_CONTEXT_POLICY_ID)
+        ):
+            raise ValueError(
+                "Paragraph Receipt native context binding and Event route policy disagree."
+            )
         auxiliary_pin = next(
             (
                 pin
@@ -1819,7 +1828,7 @@ def validate_hybrid_paragraph_receipt(
             or auxiliary_pin.sha256
             != hashlib.sha256(NATIVE_AUXILIARY_PRESENTATION_POLICY_ID.encode()).hexdigest()
             or binding is None
-            or binding.identity != NATIVE_LITERAL_ROLE_POLICY_ID
+            or binding.identity not in NATIVE_AUXILIARY_ROLE_POLICIES
         ):
             raise ValueError("Paragraph Receipt auxiliary presentation policy is invalid.")
         if any(

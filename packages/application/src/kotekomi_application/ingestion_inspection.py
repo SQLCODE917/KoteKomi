@@ -49,7 +49,7 @@ from kotekomi_application.hybrid_document_orchestration import (
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import (
-    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+    SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
     HybridEventSemanticsPreview,
 )
 from kotekomi_application.hybrid_event_triggers import (
@@ -973,10 +973,13 @@ def _native_role_records(
                     a
                     for a in assessments
                     if semantics is not None
-                    and semantics.route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID
+                    and semantics.route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES
                     and role.label == "ARGM-TMP"
                     and a.bound.time == role.source_range
                     and a.bound.time_attachment_token_id is not None
+                )
+                carried_context = tuple(
+                    a for a in assessments if role in a.bound.predicate_context_roles
                 )
                 data: dict[str, JsonValue] = {
                     "authority": "source_candidate_only",
@@ -1051,6 +1054,19 @@ def _native_role_records(
                             ],
                         }
                         if carried_time
+                        else {}
+                    ),
+                    **(
+                        {
+                            "predicate_context_role": [
+                                {
+                                    "proposition_id": a.proposition.id,
+                                    "presentation_trace_id": a.presentation_trace_id,
+                                }
+                                for a in carried_context
+                            ]
+                        }
+                        if carried_context
                         else {}
                     ),
                     **({"source_observation_trace_id": observation.id} if observation else {}),

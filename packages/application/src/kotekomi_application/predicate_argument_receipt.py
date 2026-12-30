@@ -29,7 +29,7 @@ from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerStatus,
     hybrid_event_trigger_preview_sha256,
 )
-from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.source_ranges import PredicateArgumentRole as PredicateArgumentRole
 from kotekomi_application.source_token_windows import SourceTokenWindow, source_token_windows
 
 _SHA256 = r"^[a-f0-9]{64}$"
@@ -70,15 +70,6 @@ class PredicateArgumentProposer(Protocol):
     def propose(
         self, windows: tuple[tuple[str, ...], ...]
     ) -> tuple[PredicateArgumentOutput, ...]: ...
-
-
-class PredicateArgumentRole(BaseModel):
-    """One role candidate bound to the original, unrenumbered parser tokens."""
-
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-    label: str
-    source_range: SourceRange
-    token_ids: tuple[str, ...]
 
 
 class PredicateArgumentFrame(BaseModel):

@@ -316,6 +316,55 @@ def test_native_literal_binding_uses_exact_named_occurrence_and_preserves_roles(
         assert result.statement.text == source
 
 
+@pytest.mark.parametrize("case", ("separate", "wrong_attachment", "wrong_interval", "legacy"))
+def test_native_predicate_local_context_keeps_distinct_outer_time(case: str) -> None:
+    source, tokens = _sentence(
+        (
+            ("By", "by", "ADP", "case", 2),
+            ("March", "March", "PROPN", "obl", 8),
+            ("2024", "2024", "NUM", "nmod:unmarked", 2),
+            (",", ",", "PUNCT", "punct", 2),
+            ("Mira", "Mira", "PROPN", "nsubj", 8),
+            ("had", "have", "AUX", "aux", 8),
+            ("already", "already", "ADV", "advmod", 10 if case == "wrong_attachment" else 8),
+            ("published", "publish", "VERB", "root", None),
+            ("the", "the", "DET", "det", 10),
+            ("note", "note", "NOUN", "obj", 8),
+            (".", ".", "PUNCT", "punct", 8),
+        )
+    )
+    roles = (
+        ("ARGM-TMP", 0, 3),
+        ("ARG0", 4, 5),
+        ("ARGM-TMP", 5 if case == "wrong_interval" else 6, 6 if case == "wrong_interval" else 7),
+        ("PRED", 7, 8),
+        ("ARG1", 8, 10),
+    )
+    receipt = _native_receipt(source, tokens, roles)
+    subject = tokens[4]
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[7].start, tokens[7].end),
+        named_subjects=(SourceRange(start=subject.start, end=subject.end, text=subject.text),),
+        carry_source_context=True,
+        carry_source_bound_time=True,
+        carry_predicate_context=case != "legacy",
+    )
+    if case != "separate":
+        assert bound is None
+        return
+    assert bound is not None and bound.time is not None
+    assert bound.time.text == "By March 2024"
+    assert bound.predicate_expression.text == "had already published"
+    assert [(r.label, r.source_range.text) for r in bound.predicate_context_roles] == [
+        ("ARGM-TMP", "already")
+    ]
+    assert bound.object.text == "the note"
+    assert bound.statement.text == source[:-1]
+
+
 @pytest.mark.parametrize("case", ("actual", "modal", "negated", "passive", "foreign", "legacy"))
 def test_native_auxiliary_context_is_exact_evidence_not_a_realization_decision(case: str) -> None:
     extra = int(case == "negated")

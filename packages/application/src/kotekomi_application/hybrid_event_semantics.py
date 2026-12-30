@@ -27,6 +27,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kotekomi_application.evidence_targets import source_span_evidence_target
 from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_ROLE_POLICIES,
+    NATIVE_LITERAL_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
     NativeAuxiliaryPresentationPolicy,
@@ -39,10 +41,15 @@ from kotekomi_application.source_ranges import SourceRange
 
 NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID = "hybrid_event_semantics_v20"
 SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID = "hybrid_event_semantics_v21"
-HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID
+SOURCE_PREDICATE_CONTEXT_POLICY_ID = "hybrid_event_semantics_v22"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_PREDICATE_CONTEXT_POLICY_ID
+SOURCE_BOUND_TIME_PRESENTATION_POLICIES = (
+    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+    SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+)
 EXPLICIT_EVENT_SEMANTICS_ROUTE_POLICIES = (
     NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
-    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+    *SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
 )
 HYBRID_EVENT_NLI_ENTAILMENT_THRESHOLD = 0.5
 SOURCE_GROUNDED_EVENT_POLICY_ID = "source_grounded_event_v1"
@@ -548,7 +555,12 @@ class DirectEventAssessment(BaseModel):
         Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")] | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
     specialist_binding_policy: (
-        Literal["native_literal_roles_v2", "native_literal_roles_v3", "native_literal_roles_v4"]
+        Literal[
+            "native_literal_roles_v2",
+            "native_literal_roles_v3",
+            "native_literal_roles_v4",
+            "native_literal_roles_v5",
+        ]
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
 
@@ -567,8 +579,13 @@ class DirectEventAssessment(BaseModel):
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
         if (
+            self.bound.predicate_context_roles
+            and self.specialist_binding_policy != NATIVE_LITERAL_ROLE_POLICY_ID
+        ):
+            raise ValueError("Predicate-local context requires its current native binding policy.")
+        if (
             self.bound.citation_markers
-            and self.specialist_binding_policy != "native_literal_roles_v4"
+            and self.specialist_binding_policy not in NATIVE_AUXILIARY_ROLE_POLICIES
         ):
             raise ValueError(
                 "Citation marker evidence requires the current specialist binding policy."
@@ -578,7 +595,7 @@ class DirectEventAssessment(BaseModel):
         ) or (
             self.auxiliary_presentation_policy is not None
             and (
-                self.specialist_binding_policy != "native_literal_roles_v4"
+                self.specialist_binding_policy not in NATIVE_AUXILIARY_ROLE_POLICIES
                 or self.predicate_argument_trace_id is None
                 or self.presentation_trace_id is None
                 or self.literal_object_selection_trace_id is not None
@@ -789,9 +806,12 @@ class HybridEventSemanticsPreview(BaseModel):
     parent_preview_sha256: Annotated[str, Field(pattern=_SHA256)]
     representation_id: Annotated[str, Field(min_length=1)]
     paragraph_node_id: Annotated[str, Field(min_length=1)]
-    route_policy_id: Literal["hybrid_event_semantics_v20", "hybrid_event_semantics_v21"] | None = (
-        Field(default=None, exclude_if=lambda value: value is None)
-    )
+    route_policy_id: (
+        Literal[
+            "hybrid_event_semantics_v20", "hybrid_event_semantics_v21", "hybrid_event_semantics_v22"
+        ]
+        | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     ontology_profile_id: Literal["hybrid_event_semantics_v4"]
     ontology_profile_sha256: Annotated[str, Field(pattern=_SHA256)]
     frame_selection_prompt_sha256: Annotated[str, Field(pattern=_SHA256)]

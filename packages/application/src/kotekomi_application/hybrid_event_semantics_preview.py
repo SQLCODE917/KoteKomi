@@ -95,7 +95,8 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
-    SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+    SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+    SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     AuthoredQuoteAttributionAssessment,
     AuthoredQuoteContextPacket,
     DirectEventAssessment,
@@ -191,6 +192,7 @@ from kotekomi_application.predicate_argument_receipt import (
 )
 from kotekomi_application.quoted_reporting import has_quotation_delimiter
 from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
     CompleteProposition,
@@ -1726,6 +1728,13 @@ def load_hybrid_event_semantics_with_trigger(
         ):
             route = "literal object" if literal_object else "literal presentation"
             raise ValueError(f"Specialist {route} route policy differs from retained trace.")
+    if any(
+        item.specialist_binding_policy is not None
+        and (item.specialist_binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID)
+        != (preview.route_policy_id == SOURCE_PREDICATE_CONTEXT_POLICY_ID)
+        for item in preview.direct_assessments
+    ):
+        raise ValueError("Native predicate-context binding and Event route policy disagree.")
     parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
     if (
         hashlib.sha256(canonical_hybrid_event_trigger_preview_bytes(parent)).hexdigest()
@@ -3617,7 +3626,7 @@ def _literal_object_selected(
 
 def _source_bound_time_is_fixed(bound: DirectSourceEvent, route_policy_id: str | None) -> bool:
     return (
-        route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID
+        route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES
         and bound.time is not None
         and bound.time_attachment_token_id is not None
     )
@@ -3721,10 +3730,12 @@ def _specialist_literal_candidate(
             named_subjects=named_subjects,
             missing_object_candidate=missing_object_candidate,
             carry_source_context=binding_policy
-            in ("native_literal_roles_v3", NATIVE_LITERAL_ROLE_POLICY_ID),
-            carry_source_bound_time=route_policy_id == SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+            in ("native_literal_roles_v3", *NATIVE_AUXILIARY_ROLE_POLICIES),
+            carry_source_bound_time=route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+            carry_predicate_context=binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
+            and route_policy_id == SOURCE_PREDICATE_CONTEXT_POLICY_ID,
             citation_markers=segment.source_citations
-            if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
+            if binding_policy in NATIVE_AUXILIARY_ROLE_POLICIES
             else (),
         )
         if bound is None:
@@ -3747,6 +3758,9 @@ def _specialist_literal_candidate(
                 roles += (("time", bound.time),)
             if bound.manner is not None:
                 roles += (("manner", bound.manner),)
+            roles += tuple(
+                ("predicate_context", role.source_range) for role in bound.predicate_context_roles
+            )
             for label, span in roles:
                 role = ProjectedSourceRole(
                     label=label,
@@ -3769,7 +3783,7 @@ def _specialist_literal_candidate(
             continue
         auxiliary_policy = (
             native_auxiliary_presentation_policy(bound, linguistic)
-            if binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID and not missing_object_candidate
+            if binding_policy in NATIVE_AUXILIARY_ROLE_POLICIES and not missing_object_candidate
             else None
         )
         matches.append(

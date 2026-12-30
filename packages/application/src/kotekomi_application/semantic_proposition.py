@@ -11,7 +11,11 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
+from kotekomi_application.source_ranges import (
+    PredicateArgumentRole,
+    SourceCitationMarker,
+    SourceRange,
+)
 
 
 class PropositionKind(StrEnum):
@@ -86,7 +90,8 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v4"
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v5"
+NATIVE_AUXILIARY_ROLE_POLICIES = ("native_literal_roles_v4", NATIVE_LITERAL_ROLE_POLICY_ID)
 NativeAuxiliaryPresentationPolicy = Literal["native_finite_perfect_presentation_v1"]
 NATIVE_AUXILIARY_PRESENTATION_POLICY_ID: NativeAuxiliaryPresentationPolicy = (
     "native_finite_perfect_presentation_v1"
@@ -94,7 +99,7 @@ NATIVE_AUXILIARY_PRESENTATION_POLICY_ID: NativeAuxiliaryPresentationPolicy = (
 NATIVE_LITERAL_ROLE_POLICIES = (
     "native_literal_roles_v2",
     "native_literal_roles_v3",
-    NATIVE_LITERAL_ROLE_POLICY_ID,
+    *NATIVE_AUXILIARY_ROLE_POLICIES,
 )
 
 
@@ -111,6 +116,9 @@ class DirectSourceEvent(BaseModel):
     time: SourceRange | None = None
     manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
+    predicate_context_roles: tuple[PredicateArgumentRole, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
     time_attachment_token_id: Annotated[str, Field(pattern=r"^t[1-9][0-9]*$")] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -147,6 +155,7 @@ class DirectSourceEvent(BaseModel):
                 self.subject,
                 self.predicate,
                 *self.predicate_auxiliaries,
+                *(role.source_range for role in self.predicate_context_roles),
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
@@ -175,6 +184,18 @@ class DirectSourceEvent(BaseModel):
             or any(
                 not self.subject.end <= r.start < r.end <= self.predicate.start
                 for r in self.predicate_auxiliaries
+            )
+            or self.predicate_context_roles
+            != tuple(sorted(self.predicate_context_roles, key=lambda r: r.source_range.start))
+            or any(
+                role.label != "ARGM-TMP"
+                or not role.token_ids
+                or not self.predicate_auxiliaries
+                or not self.predicate_auxiliaries[0].end
+                <= role.source_range.start
+                < role.source_range.end
+                <= self.predicate.start
+                for role in self.predicate_context_roles
             )
             or not all(contains(self.statement, part) for part in parts)
             or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
