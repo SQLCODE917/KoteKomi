@@ -365,6 +365,96 @@ def test_aggregate_gate_fails_closed() -> None:
         )
 
 
+def test_revision_guard_checks_exact_clean_git_checkpoint(tmp_path: Path) -> None:
+    # Exercise actual Git metadata in a disposable repository. Stub uv to
+    # prove this preflight never runs tests, installs, or other verification.
+    root = tmp_path / "checkpoint"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "verify.sh"
+    script.write_bytes(VERIFY_SCRIPT.read_bytes())
+    (root / ".gitignore").write_text("private/\n", encoding="utf-8")
+    state = root / "state.txt"
+    state.write_text("first\n", encoding="utf-8")
+
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "-m",
+        "first",
+    )
+    first = git("rev-parse", "HEAD")
+    first_tree = git("rev-parse", "HEAD^{tree}")
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    _stub_executable(stub, "uv")
+    log = tmp_path / "dispatch.log"
+    log.write_text("", encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": f"{stub}{os.pathsep}{os.environ.get('PATH', '')}",
+        "KOTEKOMI_STUB_LOG": str(log),
+    }
+
+    def verify_revision(pin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(script), "revision", pin],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def exact_revision(pin: str, tree: str) -> None:
+        result = verify_revision(pin)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f"revision: commit={pin} tree={tree}\n"
+
+    exact_revision(first, first_tree)
+    (root / "private").mkdir()
+    (root / "private" / "asset").write_text("ignored private asset", encoding="utf-8")
+    exact_revision(first, first_tree)
+    state.write_text("second\n", encoding="utf-8")
+    dirty = verify_revision(first)
+    assert dirty.returncode == 1 and "clean checkout" in dirty.stderr
+    git("add", "state.txt")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "-m",
+        "second",
+    )
+    second = git("rev-parse", "HEAD")
+    stale = verify_revision(first)
+    assert stale.returncode == 1 and "does not match" in stale.stderr
+    exact_revision(second, git("rev-parse", "HEAD^{tree}"))
+    (root / "untracked.txt").write_text("untracked", encoding="utf-8")
+    assert verify_revision(second).returncode == 1
+    assert verify_revision(second[:8]).returncode == 2
+    assert not log.read_text(encoding="utf-8")
+
+
 def test_no_argument_invocation_runs_the_full_gate(tmp_path: Path) -> None:
     calls = _dispatch_calls(tmp_path)
 

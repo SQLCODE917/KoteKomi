@@ -33,6 +33,8 @@
 #     ./scripts/verify.sh shard-needs-pdf-tools <name>
 #         Prints `true` or `false` for one shard.
 #
+#     ./scripts/verify.sh revision <full SHA>
+#         Bind final local evidence to an exact clean Git checkpoint.
 #     ./scripts/verify.sh aggregate <job>=<result> [...]
 #         Fails unless every named CI job reports `success`. The CI `verify`
 #         job passes the `needs` results here; an empty result means the job is
@@ -256,6 +258,26 @@ print_shard_plan() {
   printf ']}\n'
 }
 
+verify_revision() {
+  if [ "$#" -ne 1 ] || [[ ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'revision mode requires one full commit SHA\n' >&2
+    exit 2
+  fi
+  local expected="$1" actual tree changes
+  actual="$(git rev-parse --verify HEAD)"
+  if [ "$actual" != "$expected" ]; then
+    printf 'revision: HEAD %s does not match %s\n' "$actual" "$expected" >&2
+    exit 1
+  fi
+  changes="$(git status --porcelain --untracked-files=normal)"
+  if [ -n "$changes" ]; then
+    printf 'revision: requires a clean checkout\n' >&2
+    exit 1
+  fi
+  tree="$(git rev-parse HEAD^{tree})"
+  printf 'revision: commit=%s tree=%s\n' "$actual" "$tree"
+}
+
 run_aggregate() {
   if [ "$#" -ne 3 ]; then
     printf 'aggregate mode requires fast, shard and browser results\n' >&2
@@ -321,6 +343,9 @@ case "$mode" in
     ;;
   shard-needs-pdf-tools)
     shard_needs_pdf_tools "$@"
+    ;;
+  revision)
+    verify_revision "$@"
     ;;
   aggregate)
     run_aggregate "$@"

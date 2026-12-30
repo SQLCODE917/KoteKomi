@@ -34,7 +34,9 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
 ## Choose and Deliver Work
 
 1. Name the operator action, current failure, and required visible result.
-   For semantic work, identify a source statement and its complete expected meaning before judging output.
+   Start from the actual command and retained Source or saved state before choosing the implementation.
+   For semantic work, identify a source statement and its complete expected meaning, one adverse case,
+   and the ordinary review/readback that would prove the outcome.
    For maintenance, name the failure or cost and the product path it affects.
 2. Locate the first blocking stage using existing typed observability and retained records.
    Record a suspected cause as a hypothesis until a focused check establishes it.
@@ -48,6 +50,8 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
    Use the retained production entry points and existing review requirements.
 5. Verify the implementation and assess the complete result separately.
    Trace source content through evidence, the proposed record, persistence, and presentation where those boundaries apply.
+   For a promised graph connection, check the same statement and its evidence from each independently
+   evidenced participant. A readable literal object is not an independently traversable entity.
    Keep failures visible by source statement or Event.
    Apply the [retention decision](#completion-and-retention) at the owning boundary before choosing the next correction.
 6. Reassess priorities after each production cycle.

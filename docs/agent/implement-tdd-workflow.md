@@ -76,6 +76,7 @@ When a Domain Core record changes, regenerate and stage its generated schema wit
 Use the additional checks in [Check Plan](../CHECK_PLAN.md) that exercise the changed behavior.
 For local Python checks, give the checkout its own editable environment and synchronize it with `uv sync --frozen`.
 Record the tested commit or working-tree diff, the `uv.lock` digest, and the actual tool versions in the check evidence.
+For a final exact multi-shard candidate, check `./scripts/verify.sh revision <full SHA>` before and after the gate.
 Confirm and record that affected imports resolve inside that checkout using the modules' `__file__` paths.
 When a binding differs, correct the environment and rerun the affected check before using the result.
 Keep the tested checkout frozen during a running binding-sensitive check; continue edits in another checkout.

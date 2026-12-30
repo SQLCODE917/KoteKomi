@@ -42,6 +42,9 @@ Keep separate responsibilities in complementary tests; use an assembled test whe
 Substitute external responses at existing Ports or tool boundaries without replacing the connection being claimed.
 Assert observable meaning, state, and effects rather than private decomposition or incidental ordering.
 An unchanged function can still be affected by changed imports, initialization, shared state, or cleanup ownership.
+Before the full gate, follow changed shared preparation and transition owners into their real consumers,
+including existing refusal and teardown paths, and run the corresponding focused checks.
+Use the [Check Plan](../CHECK_PLAN.md#affected-consumers-before-the-full-gate); do not add a duplicate suite.
 
 For changes to ingestion coverage or its validation, pair two checks in the first focused run.
 Replay a valid policy-ordered subset of retained paragraphs through the real reader.

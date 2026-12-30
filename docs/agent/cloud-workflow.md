@@ -18,8 +18,9 @@ Keep a short plan with the work:
   Pin applicable Source identities, permitted model and runtime versions, and destinations.
   Declare cumulative spend, call and time limits, per-run protective caps and stop conditions.
   Record the operator's approval at assignment. Preserve tool, system and explicit human approval gates.
-- Last evidence — exact SHA, worker status, run identifiers, commands, outcomes, checks and CI links.
-- Next action — outcome-dependent eligibility, checks, owner and restart command.
+- Last evidence — exact SHA/tree, recoverable Git ref, worker status, run identifiers, commands,
+  outcomes, local verification scope/status and current hosted check links kept distinct.
+- Next action — outcome-dependent eligibility, checks, owner and restart command from the operator entry point.
   Name the independent assessor when required, who dispatches it, and the next observation time.
 
 The envelope authorizes only its stated work; silence grants no permission.
@@ -48,6 +49,8 @@ Work outside the envelope or a materially different outcome requires a scope dec
    At each terminal checkpoint, the worker records the verified results and remaining limits.
    Dispatch the declared independent assessment at completion through the assigned owner, without a new operator instruction.
    Verify that the named assessor actually starts against the sealed revision; an idle recipient is not a running assessment.
+   Give a fresh worker the exact commit and the operator command to trace independently before relying on a previous summary;
+   reuse existing evidence and probe only a concrete unresolved boundary.
    Resume that assessment if delivery is stale, rather than repeating the completed operation.
    Apply the recorded eligibility and stop criteria before starting dependent work.
    Continue independent authorized work while a required assessment or decision is pending.
@@ -56,6 +59,7 @@ Work outside the envelope or a materially different outcome requires a scope dec
    Correct a proven reversible check or zero-send preflight failure under [Long-Running Operations](long-running-operations.md#start-wait-and-recover).
    Keep competing writes blocked.
 4. Before launching multi-shard local verification, choose the coherent batch's final revision and check selection.
+   Guard the exact checkpoint using the [local verification workflow](implement-tdd-workflow.md#implement-and-verify).
    Make one atomic local commit per independently verified slice and run its focused checks.
    Use fast and applicable production-boundary proof for intermediate candidates.
    Run full local shards only when the task's independent or offline verification requires them.
@@ -67,6 +71,8 @@ Work outside the envelope or a materially different outcome requires a scope dec
    Use normal pushes to the assigned branch only.
    Before releasing custody, confirm the remote checkpoint SHA and record its checks and next action.
    Identify intermediate SHAs that did not run hosted CI.
+   Continue the same assigned branch rather than accumulating parallel candidates.
+   Retire obsolete branches only after verified adoption, recoverable Git history and the operator's authorization.
 
 At a handoff, Ferro tells the operator who acts next and what will trigger the next update.
 Say explicitly when the operator need not act.
@@ -95,7 +101,9 @@ Exercise the gate locally with `./scripts/verify.sh aggregate fast=success shard
 Expect exit 1 and keep merge blocked.
 This simulation leaves shared checks untouched.
 Use [current PR evidence](implement-tdd-workflow.md#long-checks-and-ci) before recommending merge.
-Missing or stale CI leaves verification open.
+Missing, stale, failed or interrupted CI leaves verification open.
+If the operator accepts equivalent local evidence, record which exact revision, required checks and pinned
+environment passed. It does not create a hosted result or authorize bypassing protected checks.
 Give the operator a reproducible user acceptance test (UAT).
 For disputed extraction, show the original passage and observed result.
 The operator decides meaning, UAT acceptance and merge.

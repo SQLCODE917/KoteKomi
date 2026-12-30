@@ -44,7 +44,8 @@ Gate the credentialed step on the successful no-key preflight.
    Compare collected pytest node IDs so the groups cover the original selection exactly once.
 2. Start once. Retain the exact tested SHA, environment profile, actual runner arguments,
    configuration, resolved tool paths and outcome.
-   Preserve and correct a proven zero-send/no-start preflight failure; that is not an inference retry.
+   Preserve and correct a proven zero-send/no-start preflight failure; that is not an inference retry or a behavioral RED.
+   Report the actual resolved tool and configuration identity rather than an intended environment.
    Treat an uncertain launch under step 5.
    Charge actual sends and elapsed time against the agreed limits, including failed sends.
    Report failures and skips separately with their reasons.
@@ -96,6 +97,8 @@ For each proposed action, name the owner, give Fibonacci points and the main com
 Record adopted changes in Git and link each action to its disposition in Git or the existing tracker.
 Link Pipeline follow-up in the [active backlog](https://github.com/SQLCODE917/KoteKomi/issues/67).
 Use the [velocity ledger](https://github.com/SQLCODE917/KoteKomi/issues/82) for accepted points and timing.
+Distinguish scoped local delivery from adopted points, revised estimates from rework, and development from gate elapsed time.
+Do not infer improved velocity from an unmeasured comparison.
 
 Fix the underlying tool, code, or fixture when it addresses the cause.
 For a likely recurrence or serious failure, change the smallest instruction that would alter the next decision.

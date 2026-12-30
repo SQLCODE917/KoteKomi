@@ -26,7 +26,11 @@ No browser runtime dependency, private source, live inference or external networ
 `./scripts/verify.sh shard <name>` runs one full-suite shard.
 `./scripts/verify.sh shard-plan` prints the shard plan and smoke selection as JSON.
 `./scripts/verify.sh shard-needs-pdf-tools <name>` prints the plan's PDF tooling requirement.
+`./scripts/verify.sh revision <full SHA>` checks an exact clean Git checkpoint and prints its commit and tree.
+Use it before and after final multi-shard local verification; keep ordinary editing checks bound to their tested diff.
+Ignored private assets and logs are not part of the tracked tree.
 `./scripts/verify.sh aggregate <job>=<result> [...]` fails unless every required CI job reports `success`.
+The aggregate is not revision evidence; use only job results independently bound to the same final checkpoint.
 
 The shard plan partitions the complete pytest collection: every node ID that
 pytest collects from `testpaths` runs in exactly one shard. The `pipelines`
@@ -60,6 +64,27 @@ any model revision change and verify both the Johnson County release and the NIS
 The fast smoke selection and local CLI continue to use their existing setup.
 APT update and installation use the same source options, bounded retries, and connection timeouts.
 An index download failure stops the job before installation or verification.
+
+## Affected consumers before the full gate
+
+Select the actual callers and read/write boundaries of the changed owner; do not run a new fixed suite.
+For Assertion approval/edit preparation, include the existing manual recipient review and attempted
+unproved Event attachment, not only the new graph patch path:
+
+```sh
+uv run pytest packages/application/tests/test_review_proposed_change.py packages/pipelines/tests/test_recipient_review.py
+```
+
+For IngestionRun completion, exercise the application transition and the real child-supervisor error,
+missing-terminal, and wall-clock rollback cases:
+
+```sh
+uv run pytest packages/application/tests/test_ingestion_runs.py packages/application/tests/test_operation_clock.py
+uv run pytest packages/pipelines/tests/test_replay_cancellation.py -k unexpected_worker_failure
+```
+
+These are examples of consumer selection for those owners, not required checks for unrelated changes.
+The full gate remains unchanged.
 
 ## Reviewed quotations in Briefings
 
