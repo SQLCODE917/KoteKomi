@@ -193,14 +193,21 @@ Ambiguous, incompatible, overflowing or unsupported candidates remain held
 without another model call; a reviewed prior occurrence can be carried as
 evidence but is not by itself approval of the new occurrence. Earlier exact
 occurrence authority and explicit source references retain precedence.
-A supported judgment can redirect the new provisional handle, never change
-its MentionID, accepted graph or the old batch HP-9 identity decision.
-Unrelated prior evidence does not enter the packet; relevant evidence does.
-The original pinned prefix and immutable HP-2 execution are checked on cold
-read. Source-only receipts with no relevant packet use v1 within the opted
-policy. The pinned working graph reuses the normative committed prefix and preserves
-its named redirects. The current/latest identity API explicitly refuses named-
-enabled runs until a reviewed merge policy exists; legacy source-only runs
+After the exact HP-10 receipt, the same scheduler can spend only the unused
+paragraph allowance on a freshly qualified earlier Actor role in a distinct
+exact current SourceSegment. All matching earlier evidence is checked for
+competing identity authority; ambiguity holds, a same-segment role alone
+cannot dispatch, and previously decided targets and future evidence are excluded. The committed v4
+graph delta pins the pre-judgment append, exact receipt, preceding prefix and
+all actual outcomes, including holds.
+A supported judgment redirects only the new provisional handle, never its
+MentionID, accepted graph or a historical closed HP-9 identity decision.
+The original pinned prefix and exact retained judgment executions are checked
+on cold read. Source-only paragraph receipts with no relevant early packet
+use v1 within the opted policy. The pinned working graph reuses the normative
+committed prefix and preserves its named redirects. The current/latest identity
+API explicitly refuses named-enabled runs until a reviewed merge policy exists;
+legacy source-only runs
 retain their existing current-authority view.
 
 The Application read owner `project_local_identities` folds ordered committed
@@ -211,13 +218,25 @@ approval; unresolved, ambiguous or wrong-kind references stay separate and
 explicitly held. Verified accepted IdentityOccurrence evidence may redirect
 an existing handle without changing its original occurrence. The read uses
 current Ledger authority (including later review), not a historical claim
-about what the early receipt knew. It retains committed HP-9 candidate mapping
-as legacy batch evidence, not identity proof, and exact qualified role-reference
-context separately from identity binding. No record or history is written.
+about what the early receipt knew. It retains the exact HP-9 candidate mapping,
+graph-backed in current closure or legacy batch evidence for older Runs;
+neither is accepted identity proof. Qualified role-reference context remains
+separate from identity binding. No record or history is written.
 At ordinary ingestion admission, `pin_accepted_graph_base` seals the exact
 accepted graph records and direct identity/Assertion proof membership in the
 existing Archive, addressed by SHA-256. The Run carries one immutable base
 digest; successful admission requires verified archive availability.
+Current admission also pins the document reconciliation policy on the Run,
+independently of Paragraph Work fingerprints. HP-9 carries verified HP-10
+parents and the exact committed graph prefix. It confines a supported Actor
+redirect component to its exact source members and observed canonical name;
+held short-name candidates do not regain a suffix merge, and accepted,
+conflicting or unrelated members are not imported. Uninvolved legacy grouping
+is unchanged. An effective reconciliation change uses Preview v3 with the
+Run/base/delta proof; no effective change retains exact v2 bytes after graph
+verification. Historical Runs retain their old v2 replay. HP-9 makes no new
+model judgment or accepted graph write; existing exact source-semantic review
+replay preserves prior decisions.
 Unrelated captures or unreferenced EvidenceTargets are not graph members.
 An old unpinned Run has no historical base view; unavailable or corrupted
 pin evidence does not fall back to current state. `project_working_graph`
