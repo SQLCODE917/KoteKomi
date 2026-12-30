@@ -916,6 +916,116 @@ class _StandingFactSchemaRegistry:
         raise ValueError(f"Unsupported Standing Fact schema: {schema_id}")
 
 
+def _qualify_standing_fact_draft(
+    *,
+    draft: StandingFactDraft,
+    context: _SourceContext,
+    evidence_target: EvidenceTarget,
+    candidate_kinds: Mapping[str, Literal["Actor", "Organization"]],
+    qualification_manifest: ContextManifest,
+    qualification_schema: PinnedTaskSchema,
+    generation_parameters: tuple[ExecutionSetting, ...],
+    ledger: HybridStandingFactLedger,
+    archive: HybridStandingFactArchive,
+    model_runtime: ModelTaskRuntime,
+    model_run_id_factory: ModelRunIdFactory,
+    tokenizer: ContextTokenizer,
+    registry: TaskSchemaRegistry,
+    nli_runtime: NaturalLanguageInferencePort,
+) -> _QualificationObservation:
+    """Qualify one eligible, source-bound draft through the ordinary model and NLI owners."""
+    segment = _segment_by_id(context, draft.source_segment_id)
+    proposition = build_standing_fact_proposition(
+        draft,
+        segment.exact_text,
+        evidence_target.id,
+    )
+    candidate = build_standing_fact_candidate_proposition(
+        draft, segment.exact_text, candidate_kinds
+    )
+    candidate_sha256 = candidate.sha256
+    task_input = _qualification_task_input(segment.exact_text, proposition)
+    outcome = run_bounded_extraction(
+        _qualification_input(
+            context,
+            qualification_manifest,
+            _execution_spec(
+                qualification_manifest,
+                model_runtime,
+                generation_parameters,
+                qualification_schema,
+                task_input,
+            ),
+            task_input,
+            candidate.draft_id,
+            candidate_sha256,
+        ),
+        ledger,
+        archive,
+        model_runtime,
+        model_run_id_factory,
+        tokenizer,
+        registry,
+    )
+    parsed = outcome.standing_fact_qualification
+    qualification = (
+        _qualification_record(
+            draft,
+            proposition,
+            parsed,
+            outcome.extraction_task.id,
+            outcome.model_run.id,
+        )
+        if parsed is not None and outcome.model_run.status is ModelRunStatus.SUCCEEDED
+        else None
+    )
+    nli_observation: NliObservation | None = None
+    proposition_decision: PropositionDecision | None = None
+    nli_error: str | None = None
+    if qualification is not None:
+        try:
+            execution = nli_runtime.classify(
+                NaturalLanguageInferenceInput(
+                    premise=segment.exact_text,
+                    hypothesis=proposition.text,
+                )
+            )
+            nli_observation = build_nli_observation(
+                proposition_id=proposition.id,
+                premise=segment.exact_text,
+                hypothesis=proposition.text,
+                execution=execution,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            nli_observation = None
+            nli_error = f"{type(error).__name__}: {error}"
+        proposition_decision = build_proposition_decision(
+            proposition_id=proposition.id,
+            qwen_judgment_id=_qualification_judgment_id(qualification),
+            nli_observation=nli_observation,
+            qwen_directly_supported=(
+                qualification.outcome is StandingFactQualificationOutcome.SUPPORTED_STANDING_FACT
+            ),
+            entailment_threshold=HYBRID_STANDING_FACT_NLI_ENTAILMENT_THRESHOLD,
+        )
+    return _QualificationObservation(
+        draft,
+        proposition,
+        segment.exact_text,
+        candidate,
+        candidate_sha256,
+        task_input,
+        outcome.extraction_task.id,
+        outcome.model_run.id,
+        outcome.model_run.status,
+        outcome.model_run.output_digest,
+        qualification,
+        nli_observation,
+        proposition_decision,
+        nli_error,
+    )
+
+
 def run_hybrid_standing_fact_plan(
     *,
     command: HybridStandingFactCommand,
@@ -1094,98 +1204,23 @@ def run_hybrid_standing_fact_plan(
                 ledger,
             )
             evidence_by_segment[draft.source_segment_id] = evidence
-        segment = _segment_by_id(context, draft.source_segment_id)
-        proposition = build_standing_fact_proposition(
-            draft,
-            segment.exact_text,
-            evidence[0].id,
-        )
-        candidate = build_standing_fact_candidate_proposition(
-            draft, segment.exact_text, candidate_kinds
-        )
-        candidate_sha256 = candidate.sha256
         assert qualification_manifest is not None
-        task_input = _qualification_task_input(segment.exact_text, proposition)
-        outcome = run_bounded_extraction(
-            _qualification_input(
-                context,
-                qualification_manifest,
-                _execution_spec(
-                    qualification_manifest,
-                    model_runtime,
-                    command.generation_parameters,
-                    qualification_schema,
-                    task_input,
-                ),
-                task_input,
-                candidate.draft_id,
-                candidate_sha256,
-            ),
-            ledger,
-            archive,
-            model_runtime,
-            model_run_id_factory,
-            tokenizer,
-            registry,
-        )
-        parsed = outcome.standing_fact_qualification
-        qualification = (
-            _qualification_record(
-                draft,
-                proposition,
-                parsed,
-                outcome.extraction_task.id,
-                outcome.model_run.id,
-            )
-            if parsed is not None and outcome.model_run.status is ModelRunStatus.SUCCEEDED
-            else None
-        )
-        nli_observation: NliObservation | None = None
-        proposition_decision: PropositionDecision | None = None
-        nli_error: str | None = None
-        if qualification is not None:
-            try:
-                execution = nli_runtime.classify(
-                    NaturalLanguageInferenceInput(
-                        premise=segment.exact_text,
-                        hypothesis=proposition.text,
-                    )
-                )
-                nli_observation = build_nli_observation(
-                    proposition_id=proposition.id,
-                    premise=segment.exact_text,
-                    hypothesis=proposition.text,
-                    execution=execution,
-                )
-            except (OSError, RuntimeError, ValueError) as error:
-                nli_observation = None
-                nli_error = f"{type(error).__name__}: {error}"
-            proposition_decision = build_proposition_decision(
-                proposition_id=proposition.id,
-                qwen_judgment_id=_qualification_judgment_id(qualification),
-                nli_observation=nli_observation,
-                qwen_directly_supported=(
-                    qualification.outcome
-                    is StandingFactQualificationOutcome.SUPPORTED_STANDING_FACT
-                ),
-                entailment_threshold=HYBRID_STANDING_FACT_NLI_ENTAILMENT_THRESHOLD,
-            )
         qualification_observations.append(
-            _QualificationObservation(
-                draft,
-                proposition,
-                segment.exact_text,
-                candidate,
-                candidate_sha256,
-                task_input,
-                outcome.extraction_task.id,
-                outcome.model_run.id,
-                outcome.model_run.status,
-                outcome.model_run.output_digest,
-                qualification,
-                nli_observation,
-                proposition_decision,
-                nli_error,
+            _qualify_standing_fact_draft(
+                draft=draft,
+                context=context,
+                evidence_target=evidence[0],
+                candidate_kinds=candidate_kinds,
+                qualification_manifest=qualification_manifest,
+                qualification_schema=qualification_schema,
+                generation_parameters=command.generation_parameters,
+                ledger=ledger,
+                archive=archive,
+                model_runtime=model_runtime,
+                model_run_id_factory=model_run_id_factory,
+                tokenizer=tokenizer,
+                registry=registry,
+                nli_runtime=nli_runtime,
             )
         )
     qualification_by_draft = {item.draft.id: item for item in qualification_observations}

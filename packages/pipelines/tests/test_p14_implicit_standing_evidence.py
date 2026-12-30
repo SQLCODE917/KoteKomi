@@ -2248,6 +2248,30 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
 
     monkeypatch.setattr(_FixtureNli, "classify", nli)
 
+    from typing import Any
+
+    from kotekomi_application import hybrid_standing_facts as standing_owner
+
+    qualify = standing_owner._qualify_standing_fact_draft  # pyright: ignore[reportPrivateUsage]
+    qualified_observations: list[tuple[str, str, str, str, str | None, str | None, str | None]] = []
+
+    def observe_qualification(**kwargs: Any):
+        observation = qualify(**kwargs)
+        qualified_observations.append(
+            (
+                observation.draft.id,
+                observation.proposition.id,
+                observation.proposition.text,
+                observation.model_run_id,
+                observation.qualification.id if observation.qualification else None,
+                observation.nli_observation.id if observation.nli_observation else None,
+                observation.proposition_decision.id if observation.proposition_decision else None,
+            )
+        )
+        return observation
+
+    monkeypatch.setattr(standing_owner, "_qualify_standing_fact_draft", observe_qualification)
+
     def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
         if verb not in window:
             return ()
@@ -2283,6 +2307,22 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         stage = receipt.stages[-1]
         assert stage.output_id is not None
         plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        assert len(qualified_observations) == len(plan.propositions)
+        assert {item[0] for item in qualified_observations} == {
+            p.subject_record_id for p in plan.propositions
+        }
+        assert {item[1] for item in qualified_observations} == {p.id for p in plan.propositions}
+        assert [item[2] for item in qualified_observations] == hypotheses
+        assert {item[3] for item in qualified_observations} <= set(plan.model_run_ids)
+        assert {item[4] for item in qualified_observations if item[4] is not None} == {
+            q.id for q in plan.qualifications
+        }
+        assert {item[5] for item in qualified_observations if item[5] is not None} == {
+            n.id for n in plan.nli_observations
+        }
+        assert {item[6] for item in qualified_observations if item[6] is not None} == {
+            d.id for d in plan.proposition_decisions
+        }
         drafts = [
             draft for draft in plan.drafts if getattr(draft, "role_assignment", None) is not None
         ]
