@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections import ChainMap
+from collections import ChainMap, defaultdict
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
@@ -25,6 +25,7 @@ from kotekomi_application.accepted_graph_base import (
     load_accepted_graph_base,
     read_accepted_graph_head_revision,
 )
+from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
 from kotekomi_application.document_entity_reconciliation import (
     EntityIdentityDecision,
     EntityMentionEvidence,
@@ -42,12 +43,18 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
+    QualifiedNamedRoleWitness,
     ReferenceDecision,
     ReferenceKind,
     ReferenceSpan,
     ReferenceStatus,
 )
-from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
+from kotekomi_application.hybrid_standing_facts import (
+    QualifiedStandingFactMember,
+    StandingFactPlan,
+    qualified_standing_fact_members,
+)
 from kotekomi_application.identity_occurrence_acceptance import (
     IDENTITY_OCCURRENCE_NORMALIZATION_POLICY,
     IdentityOccurrenceHold,
@@ -64,6 +71,7 @@ from kotekomi_application.ingestion_observability import (
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 
 class LocalIdentityLedger(RunningInspectionLedger, IdentityOccurrenceReadLedger, Protocol):
@@ -85,6 +93,7 @@ class LocalIdentityAuthority(StrEnum):
     ACCEPTED_OCCURRENCE = "accepted_occurrence"
     EXPLICIT_SOURCE_ALIAS = "explicit_source_alias"
     CONTEXTUAL_NAMED_REFERENCE = "contextual_named_reference"
+    QUALIFIED_ROLE_SOURCE_ALIAS = "qualified_role_source_alias"
     HELD = "held"
 
 
@@ -102,12 +111,28 @@ class LocalIdentityMention(BaseModel):
     hold_reason: str | None = None
 
 
+class LocalQualifiedRoleAliasWitness(BaseModel):
+    """Exact two source-local Actor mentions of one already qualified titled role."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    witness: QualifiedNamedRoleWitness
+    role_mention_id: str
+    subject_mention_id: str
+    source_role: SourceRange
+    subject: SourceRange
+
+
 class LocalIdentityRedirect(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     from_entity_id: str
     to_entity_id: str
-    basis: Literal["accepted_occurrence", "explicit_source_alias", "contextual_named_reference"]
+    basis: Literal[
+        "accepted_occurrence",
+        "explicit_source_alias",
+        "contextual_named_reference",
+        "qualified_role_source_alias",
+    ]
     evidence_target_id: str | None = None
     accepted_occurrence_id: str | None = None
     authority_activity_id: str | None = None
@@ -118,6 +143,36 @@ class LocalIdentityRedirect(BaseModel):
     contextual_named_trace_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    qualified_role_alias: LocalQualifiedRoleAliasWitness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_qualified_role_alias(self) -> Self:
+        if (self.basis == "qualified_role_source_alias") != (self.qualified_role_alias is not None):
+            raise ValueError("Qualified role identity redirect requires its exact role witness.")
+        if self.qualified_role_alias is not None and (
+            self.from_entity_id == self.to_entity_id
+            or self.available_by_paragraph_ordinal is None
+            or self.qualified_role_alias.role_mention_id
+            == self.qualified_role_alias.subject_mention_id
+            or any(
+                value is not None
+                for value in (
+                    self.evidence_target_id,
+                    self.accepted_occurrence_id,
+                    self.authority_activity_id,
+                    self.authority_occurred_at,
+                    self.reference_decision_id,
+                    self.alias_declaration_id,
+                    self.contextual_named_trace_id,
+                )
+            )
+        ):
+            raise ValueError(
+                "Qualified role identity redirect conflicts with another identity authority."
+            )
+        return self
 
 
 class LocalRoleReferenceWitness(BaseModel):
@@ -441,6 +496,7 @@ class LocalIdentityFold:
         *,
         ordinal: int | None = None,
         named_context_verified: bool = False,
+        qualified_facts: tuple[QualifiedStandingFactMember, ...] | None = None,
     ) -> LocalIdentityAppend:
         receipt = validated.receipt
         prior = self._seen.get(receipt.id)
@@ -684,6 +740,29 @@ class LocalIdentityFold:
                         )
                     )
 
+        if validated.qualified_role_identity_enabled:
+            members = (
+                qualified_facts
+                if qualified_facts is not None
+                else qualified_standing_fact_members(plan)
+            )
+            for row, target, witness in qualified_role_source_aliases(
+                validated, mentions, members, redirects
+            ):
+                redirects[row.provisional_entity_id] = LocalIdentityRedirect(
+                    from_entity_id=row.provisional_entity_id,
+                    to_entity_id=target.provisional_entity_id,
+                    basis="qualified_role_source_alias",
+                    available_by_paragraph_ordinal=ordinal,
+                    qualified_role_alias=witness,
+                )
+                mentions[row.mention_id] = row.model_copy(
+                    update={
+                        "authority": LocalIdentityAuthority.QUALIFIED_ROLE_SOURCE_ALIAS,
+                        "current_entity_id": target.current_entity_id,
+                        "display_name": target.display_name,
+                    }
+                )
         return header.model_copy(
             update={
                 "mentions": tuple(mentions.values()),
@@ -727,9 +806,133 @@ class LocalIdentityFold:
             mentions=tuple(self._mentions.values()),
             redirects=tuple(r for r in redirects if r.basis == "accepted_occurrence")
             + tuple(r for r in redirects if r.basis == "explicit_source_alias")
-            + tuple(r for r in redirects if r.basis == "contextual_named_reference"),
+            + tuple(r for r in redirects if r.basis == "contextual_named_reference")
+            + tuple(r for r in redirects if r.basis == "qualified_role_source_alias"),
             role_reference_witnesses=tuple(self._witnesses),
         )
+
+
+def _role_actor_occurrence_matches(
+    row: LocalIdentityMention,
+    validated: ValidatedHybridParagraphReceipt,
+    offset: int,
+    span: SourceRange,
+) -> bool:
+    node = validated.node
+    loc = row.occurrence.evidence.location
+    return (
+        row.occurrence.record_type == "Actor"
+        and loc.representation_id == validated.bundle.representation.id
+        and loc.node_ids == (node.id,)
+        and loc.text_view_id == node.text_view_id
+        and (loc.start_char, loc.end_char, row.occurrence.evidence.exact_text)
+        == (offset + span.start, offset + span.end, span.text)
+    )
+
+
+def qualified_role_source_aliases(
+    validated: ValidatedHybridParagraphReceipt,
+    mentions: Mapping[str, LocalIdentityMention],
+    members: tuple[QualifiedStandingFactMember, ...],
+    existing_redirects: Mapping[str, LocalIdentityRedirect],
+) -> tuple[tuple[LocalIdentityMention, LocalIdentityMention, LocalQualifiedRoleAliasWitness], ...]:
+    """Use exact native qualified role geometry, not a terminal-name matching rule."""
+    plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+    if not isinstance(plan, StandingFactPlan) or not members:
+        return ()
+    node = validated.node
+    segments = {
+        hybrid_source_segment_id(validated.bundle.representation.id, node.id, segment): segment
+        for segment in paragraph_source_segments(validated.source_text, PARAGRAPH_SEGMENT_V2)
+    }
+    proposed: dict[
+        str, list[tuple[LocalIdentityMention, LocalIdentityMention, LocalQualifiedRoleAliasWitness]]
+    ] = defaultdict(list)
+    for member in members:
+        draft = member.draft
+        role = draft.role_assignment
+        witness = member.named_role_witness()
+        if role is None or witness is None or draft.subject_candidate_id is None:
+            continue
+        if (
+            member.plan_id != plan.id
+            or draft not in plan.drafts
+            or member.assertion not in plan.proposed_changes
+            or member.qualification not in plan.qualifications
+            or member.proposition not in plan.propositions
+            or member.proposition_decision not in plan.proposition_decisions
+        ):
+            raise ValueError("Qualified role identity member differs from its exact HP10 plan.")
+        segment = segments.get(draft.source_segment_id)
+        if draft.subject_start is None or draft.subject_end is None or draft.subject_text is None:
+            raise ValueError("Qualified role identity member lacks its exact named subject.")
+        subject = SourceRange(
+            start=draft.subject_start, end=draft.subject_end, text=draft.subject_text
+        )
+        if (
+            segment is None
+            or hashlib.sha256(segment.exact_text.encode()).hexdigest() != role.source_text_sha256
+        ):
+            raise ValueError("Qualified role identity member differs from its exact source.")
+        if any(
+            segment.exact_text[span.start : span.end] != span.text
+            for span in (role.source_role, role.description, subject)
+        ):
+            raise ValueError("Qualified role identity span differs from its exact source.")
+        # Only the exact native role span consisting of a preposed title description
+        # and its independently qualified named subject is considered.
+        if (
+            role.source_role.start != role.description.start
+            or role.source_role.end != subject.end
+            or role.description.end >= subject.start
+            or not segment.exact_text[role.description.end : subject.start].isspace()
+        ):
+            continue
+        offset = node.start_char + segment.start_char
+
+        plain = mentions.get(draft.subject_candidate_id)
+        full_rows = tuple(
+            row
+            for row in mentions.values()
+            if _role_actor_occurrence_matches(row, validated, offset, role.source_role)
+        )
+        if (
+            plain is None
+            or not _role_actor_occurrence_matches(plain, validated, offset, subject)
+            or len(full_rows) != 1
+        ):
+            continue
+        (full,) = full_rows
+        if (
+            full.mention_id == plain.mention_id
+            or full.authority is not LocalIdentityAuthority.PROVISIONAL
+            or plain.authority is not LocalIdentityAuthority.PROVISIONAL
+            or full.current_entity_id != full.provisional_entity_id
+            or plain.current_entity_id != plain.provisional_entity_id
+            or any(
+                redir.to_entity_id == full.provisional_entity_id
+                for redir in existing_redirects.values()
+            )
+        ):
+            continue
+        proposed[full.mention_id].append(
+            (
+                full,
+                plain,
+                LocalQualifiedRoleAliasWitness(
+                    witness=witness,
+                    role_mention_id=full.mention_id,
+                    subject_mention_id=plain.mention_id,
+                    source_role=role.source_role,
+                    subject=subject,
+                ),
+            )
+        )
+    return tuple(
+        rows[0]
+        for rows in proposed.values()
+        if len(rows) == 1 and rows[0][1].mention_id not in proposed
+    )
 
 
 def _source_occurrence_target(

@@ -61,6 +61,7 @@ from kotekomi_application.committed_graph_delta import (
 from kotekomi_application.context_planning import ContextModelProfile
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
+    QUALIFIED_ROLE_IDENTITY_POLICY_ID,
     HybridDocumentClosureInput,
     HybridDocumentClosureResult,
     HybridDocumentPlan,
@@ -1531,6 +1532,7 @@ def _policy_input(
         HYBRID_EVENT_SEMANTICS_POLICY_ID,
         HYBRID_PROPOSAL_POLICY_ID,
         HYBRID_STANDING_FACT_POLICY_ID,
+        QUALIFIED_ROLE_IDENTITY_POLICY_ID,
     ):
         pins.append(
             HybridPolicyPin(

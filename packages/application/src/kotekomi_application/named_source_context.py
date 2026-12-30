@@ -62,25 +62,10 @@ class NamedSourceContextIndex:
         additions: list[NamedSourceContextCandidate] = []
         roles: dict[str, list[QualifiedNamedRoleWitness]] = defaultdict(list)
         for member in qualified_facts:
-            draft = member.draft
-            if draft.role_assignment is None or draft.subject_candidate_id is None:
-                continue
-            roles[draft.subject_candidate_id].append(
-                QualifiedNamedRoleWitness(
-                    plan_id=member.plan_id,
-                    draft_id=draft.id,
-                    qualification_id=member.qualification.id,
-                    proposition_decision_id=member.proposition_decision.id,
-                    assertion_proposal_id=member.assertion.id,
-                    source_segment_id=draft.source_segment_id,
-                    source_text_sha256=draft.role_assignment.source_text_sha256,
-                    title=draft.role_assignment.title,
-                    organization=draft.role_assignment.organization,
-                    description=draft.role_assignment.description,
-                    linguistic_trace_id=draft.role_assignment.linguistic_trace_id,
-                    predicate_argument_trace_id=draft.role_assignment.predicate_argument_trace_id,
-                )
-            )
+            witness = member.named_role_witness()
+            subject = member.draft.subject_candidate_id
+            if witness is not None and subject is not None:
+                roles[subject].append(witness)
         views = {v.id: v for v in validated.bundle.text_views}
         redirects = {r.from_entity_id: r for r in append.redirects}
         for row in append.mentions:
@@ -111,6 +96,18 @@ class NamedSourceContextIndex:
                 if redirect is not None
                 else ()
             )
+            if redirect is not None and redirect.qualified_role_alias is not None:
+                role = redirect.qualified_role_alias.witness
+                proof_ids = tuple(
+                    sorted(
+                        (
+                            *proof_ids,
+                            role.qualification_id,
+                            role.proposition_decision_id,
+                            role.assertion_proposal_id,
+                        )
+                    )
+                )
             candidate = NamedSourceContextCandidate(
                 mention_id=row.mention_id,
                 provisional_entity_id=row.provisional_entity_id,

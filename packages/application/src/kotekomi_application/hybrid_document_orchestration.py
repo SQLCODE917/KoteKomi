@@ -778,6 +778,26 @@ class ValidatedHybridParagraphReceipt:
     source_text: str
     stage_outputs: Mapping[HybridStageId, object]
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
+    qualified_role_identity_enabled: bool = False
+
+
+QUALIFIED_ROLE_IDENTITY_POLICY_ID = "qualified_role_identity_alias_v1"
+
+
+def qualified_role_identity_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
+    pins = tuple(
+        pin for pin in manifest.pins if pin.identity.startswith("qualified_role_identity_alias_")
+    )
+    if not pins:
+        return False
+    if (
+        len(pins) != 1
+        or pins[0].identity != QUALIFIED_ROLE_IDENTITY_POLICY_ID
+        or pins[0].kind != "policy"
+        or pins[0].sha256 != hashlib.sha256(QUALIFIED_ROLE_IDENTITY_POLICY_ID.encode()).hexdigest()
+    ):
+        raise ValueError("Qualified role identity policy is invalid.")
+    return True
 
 
 def authored_quote_context_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
@@ -1751,6 +1771,7 @@ def validate_hybrid_paragraph_receipt(
         source_text,
         outputs,
         replayed_parent.native_direct_sources if replayed_parent else (),
+        qualified_role_identity_enabled(manifest),
     )
 
 

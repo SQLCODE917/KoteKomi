@@ -205,7 +205,7 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             *,
             source_id: str,
             ledger: CommittedGraphLedger,
-            schema_version: CommittedGraphDeltaVersion = "committed_graph_delta_v2",
+            schema_version: CommittedGraphDeltaVersion | None = None,
         ) -> CommittedGraphDelta:
             counts[0] += 1
             return prepare(

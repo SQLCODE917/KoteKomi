@@ -2090,6 +2090,8 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         "modifier",
         "det_foreign_head",
         "competing_org",
+        "prefix_overlap",
+        "prefix_overlap_neutral",
     ),
 )
 def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
@@ -2190,21 +2192,43 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             (".", "PUNCT", "punct", 4),
         ]
         names = ("Northstar", "Mira")
+        if case in ("prefix_overlap", "prefix_overlap_neutral"):
+            names = (*names, "Northstar director Mira")
         expected_title = "director"
-    organization_expected = case in ("prefix", "neutral", "determiner", "determiner_neutral")
+    organization_expected = case in (
+        "prefix",
+        "neutral",
+        "determiner",
+        "determiner_neutral",
+        "prefix_overlap",
+        "prefix_overlap_neutral",
+    )
     verb = "praised" if case == "nearby" else "announced"
     analyzer = AppositionAnalyzer(source, rows, "praise" if case == "nearby" else "announce")
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb=verb)
-    _install_apposition_source(monkeypatch, source, names, kinds={"Mira": "person"})
+    kinds = {"Mira": "person", "Northstar director Mira": "person"}
+    _install_apposition_source(monkeypatch, source, names, kinds=kinds)
     previous = FixtureModelTaskRuntime.run_model_task
     hypotheses: list[str] = []
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
+        if task.task_type == "hybrid_mention_boundary_adjudication" and case in (
+            "prefix_overlap",
+            "prefix_overlap_neutral",
+        ):
+            labels = [
+                line.split(" |")[0]
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("c") and line.endswith(" |")
+            ]
+            return replace(
+                reply, raw_output="\n".join(f"{label} | complete" for label in labels).encode()
+            )
         if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
             for name in names:
-                if f"candidate_text: {name}".encode() in task.rendered_input:
-                    kind = "person" if name == "Mira" else "organization"
+                if f"candidate_text: {name}" in task.rendered_input.decode().splitlines():
+                    kind = kinds.get(name, "organization")
                     return replace(
                         reply,
                         raw_output=(
@@ -2240,7 +2264,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     ) -> NaturalLanguageInferenceExecution:
         result = original_nli(runtime, request)
         if (
-            case in ("neutral", "determiner_neutral")
+            case in ("neutral", "determiner_neutral", "prefix_overlap_neutral")
             and "holding the position" in request.hypothesis
         ):
             return replace(result, entailment_score=0.01, neutral_score=0.98)
@@ -2337,6 +2361,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         proposed = expected_title is not None and case not in (
             "neutral",
             "determiner_neutral",
+            "prefix_overlap_neutral",
             "non_role",
         )
         assert len(pending) == int(proposed)
@@ -2351,6 +2376,121 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         )
 
         graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
+        if case in ("prefix_overlap", "prefix_overlap_neutral"):
+            actors = {
+                m.occurrence.observed_name: m
+                for m in graph.identities.mentions
+                if m.occurrence.record_type == "Actor"
+            }
+            assert set(actors) == {"Northstar director Mira", "Mira"}
+            full, plain = actors["Northstar director Mira"], actors["Mira"]
+            assert (
+                full.mention_id != plain.mention_id
+                and full.provisional_entity_id != plain.provisional_entity_id
+            )
+            assert (full.current_entity_id == plain.current_entity_id) == (case == "prefix_overlap")
+            assert graph.deltas[0].schema_version == "committed_graph_delta_v3"
+            if case == "prefix_overlap":
+                from kotekomi_application.hybrid_standing_facts import (
+                    qualified_standing_fact_members,
+                )
+                from kotekomi_application.local_identity_projection import (
+                    LocalIdentityAuthority,
+                    qualified_role_source_aliases,
+                )
+
+                (redirect,) = graph.identities.redirects
+                assert redirect.basis == "qualified_role_source_alias"
+                assert redirect.to_entity_id == plain.provisional_entity_id
+                assert full.display_name == plain.display_name == "Mira"
+                assert redirect.qualified_role_alias is not None
+                proof = redirect.qualified_role_alias
+                assert (
+                    proof.role_mention_id == full.mention_id
+                    and proof.subject_mention_id == plain.mention_id
+                )
+                assert (
+                    proof.source_role.text == "Northstar director Mira"
+                    and proof.subject.text == "Mira"
+                )
+                assert proof.witness.title.text == "director"
+                ((durable_checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                    ingestion.id, ledger, archive
+                )
+                assert validated.qualified_role_identity_enabled
+                from kotekomi_application.hybrid_document_orchestration import (
+                    QUALIFIED_ROLE_IDENTITY_POLICY_ID,
+                    load_hybrid_pipeline_policy_manifest,
+                    qualified_role_identity_enabled,
+                )
+
+                manifest = load_hybrid_pipeline_policy_manifest(
+                    validated.receipt.policy_manifest_id, archive
+                )
+                assert qualified_role_identity_enabled(manifest)
+                pin = next(
+                    p for p in manifest.pins if p.identity == QUALIFIED_ROLE_IDENTITY_POLICY_ID
+                )
+                for wrong in (
+                    pin.model_copy(update={"identity": "qualified_role_identity_alias_v9"}),
+                    pin.model_copy(update={"sha256": "0" * 64}),
+                ):
+                    altered = manifest.model_copy(
+                        update={"pins": tuple(wrong if p == pin else p for p in manifest.pins)}
+                    )
+                    with pytest.raises(ValueError, match="Qualified role identity policy"):
+                        qualified_role_identity_enabled(altered)
+                assert ingestion.source_id is not None
+                fold = open_committed_graph_fold(ingestion.id, ledger, archive)
+                with pytest.raises(ValueError, match="pinned qualified role identity policy"):
+                    fold.prepare(
+                        durable_checkpoint,
+                        validated,
+                        source_id=ingestion.source_id,
+                        ledger=ledger,
+                        schema_version="committed_graph_delta_v2",
+                    )
+                members = qualified_standing_fact_members(plan)
+                # Reuse exact ordinary source-bound rows before the role redirect;
+                # stronger or unresolved existing authority must never be overwritten.
+                prior_full = full.model_copy(
+                    update={
+                        "authority": LocalIdentityAuthority.PROVISIONAL,
+                        "current_entity_id": full.provisional_entity_id,
+                        "display_name": full.occurrence.observed_name,
+                    }
+                )
+                base = {prior_full.mention_id: prior_full, plain.mention_id: plain}
+                assert len(qualified_role_source_aliases(validated, base, members, {})) == 1
+                for row in (prior_full, plain):
+                    for authority in (
+                        LocalIdentityAuthority.ACCEPTED_OCCURRENCE,
+                        LocalIdentityAuthority.HELD,
+                    ):
+                        changed = base | {
+                            row.mention_id: row.model_copy(update={"authority": authority})
+                        }
+                        assert qualified_role_source_aliases(validated, changed, members, {}) == ()
+                assert qualified_role_source_aliases(validated, base, (), {}) == ()
+                assert (
+                    qualified_role_source_aliases(
+                        validated,
+                        base
+                        | {
+                            plain.mention_id: plain.model_copy(
+                                update={"current_entity_id": "lid_foreign"}
+                            )
+                        },
+                        members,
+                        {},
+                    )
+                    == ()
+                )
+                assert (
+                    qualified_role_source_aliases(validated, base, (*members, *members), {}) == ()
+                )
+            else:
+                assert not graph.identities.redirects
         role_neighborhoods = [
             item
             for item in graph.qualified_standing_fact_neighborhoods
@@ -2914,9 +3054,14 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
         validate_event_proposals_acceptance(state / "kotekomi.db", state / "archive", (claim.id,))
 
 
-@pytest.mark.parametrize("swapped_roles", (False, True))
+@pytest.mark.parametrize(
+    "swapped_roles,legacy_identity_policy", ((False, False), (True, False), (False, True))
+)
 def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped_roles: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    swapped_roles: bool,
+    legacy_identity_policy: bool,
 ) -> None:
     from unittest.mock import patch
 
@@ -3007,6 +3152,26 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
             for spec in specs
         )
 
+    if legacy_identity_policy:
+        from kotekomi_application.hybrid_document_orchestration import (
+            QUALIFIED_ROLE_IDENTITY_POLICY_ID,
+        )
+        from kotekomi_pipelines import hybrid_document_ingestion as ingestion_owner
+
+        policy_input = ingestion_owner._policy_input  # pyright: ignore[reportPrivateUsage]
+
+        def legacy_policy(*args: object, **kwargs: object):
+            original = policy_input(*args, **kwargs)  # pyright: ignore[reportArgumentType,reportCallIssue]
+            return replace(
+                original,
+                pins=tuple(
+                    pin
+                    for pin in original.pins
+                    if pin.identity != QUALIFIED_ROLE_IDENTITY_POLICY_ID
+                ),
+            )
+
+        monkeypatch.setattr(ingestion_owner, "_policy_input", legacy_policy)
     fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
     config = fixture.config_on()
     state = tmp_path / "state"
@@ -3034,7 +3199,9 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     (live,) = visible
     (neighborhood,) = live.qualified_event_neighborhoods
     (committed_delta,) = live.deltas
-    assert committed_delta.schema_version == "committed_graph_delta_v2"
+    assert committed_delta.schema_version == (
+        "committed_graph_delta_v2" if legacy_identity_policy else "committed_graph_delta_v3"
+    )
     assert committed_delta.qualified_addressed_reports == (
         () if swapped_roles else (neighborhood.addressed_report,)
     )
@@ -3117,7 +3284,7 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     for changed in (
         committed_delta.model_copy(update={"qualified_addressed_reports": ()}),
         committed_delta.model_copy(update={"qualified_addressed_reports": (forged_report,)}),
-        # Genuine valid v2 shape from another Run, with exactly the same receipt.
+        # Genuine pinned graph shape from another Run, with exactly the same receipt.
         new_delta,
     ):
         payload = canonical_committed_graph_delta_bytes(changed)
@@ -3154,9 +3321,15 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
             "list_ingestion_paragraph_checkpoints",
             return_value=(replace(checkpoint, graph_delta_sha256=digest),),
         ):
-            historical = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
-        assert historical.deltas == (legacy,)
-        assert historical.qualified_event_neighborhoods == live.qualified_event_neighborhoods
+            if legacy_identity_policy:
+                historical = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+                assert historical.deltas == (legacy,)
+                assert (
+                    historical.qualified_event_neighborhoods == live.qualified_event_neighborhoods
+                )
+            else:
+                with pytest.raises(ValueError, match="pinned qualified role identity policy"):
+                    read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
         assert archive.read_committed_graph_delta(digest) == payload
         assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
         assert not ledger.list_assertions() and not ledger.list_events()

@@ -274,7 +274,9 @@ class QualifiedStandingFactNeighborhood(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
-type CommittedGraphDeltaVersion = Literal["committed_graph_delta_v1", "committed_graph_delta_v2"]
+type CommittedGraphDeltaVersion = Literal[
+    "committed_graph_delta_v1", "committed_graph_delta_v2", "committed_graph_delta_v3"
+]
 
 
 class CommittedGraphDelta(BaseModel):
@@ -301,6 +303,10 @@ class CommittedGraphDelta(BaseModel):
     @model_validator(mode="after")
     def validate_report_version(self) -> Self:
         reports = self.qualified_addressed_reports
+        if self.schema_version != "committed_graph_delta_v3" and any(
+            r.qualified_role_alias is not None for r in self.identity.redirects
+        ):
+            raise ValueError("Legacy graph delta cannot declare qualified role identity redirects.")
         if self.schema_version == "committed_graph_delta_v1":
             if reports is not None:
                 raise ValueError("Legacy graph delta cannot declare addressed report connections.")
@@ -432,9 +438,21 @@ class CommittedGraphFold:
         *,
         source_id: str,
         ledger: CommittedGraphLedger,
-        schema_version: CommittedGraphDeltaVersion = "committed_graph_delta_v2",
+        schema_version: CommittedGraphDeltaVersion | None = None,
     ) -> CommittedGraphDelta:
         receipt = validated.receipt
+        if schema_version is None:
+            schema_version = (
+                "committed_graph_delta_v3"
+                if validated.qualified_role_identity_enabled
+                else "committed_graph_delta_v2"
+            )
+        if (
+            schema_version == "committed_graph_delta_v3"
+        ) != validated.qualified_role_identity_enabled:
+            raise ValueError(
+                "Graph delta version differs from its pinned qualified role identity policy."
+            )
         if (
             checkpoint.ingestion_run_id != self._run_id
             or checkpoint.receipt_id != receipt.id
@@ -496,15 +514,16 @@ class CommittedGraphFold:
                 )
         elif named is not None:
             raise ValueError("Named source context requires its pinned policy.")
+        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+        qualified_facts = (
+            qualified_standing_fact_members(plan) if isinstance(plan, StandingFactPlan) else ()
+        )
         identity = self._identities.prepare(
             validated,
             checkpoint.receipt_sha256,
             ordinal=checkpoint.ordinal,
             named_context_verified=self._named_context is not None,
-        )
-        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
-        qualified_facts = (
-            qualified_standing_fact_members(plan) if isinstance(plan, StandingFactPlan) else ()
+            qualified_facts=qualified_facts,
         )
         if self._named_context is not None:
             self._prepared_named = (
@@ -559,7 +578,7 @@ class CommittedGraphFold:
                     for row in neighborhoods
                     if row.addressed_report is not None
                 )
-                if schema_version == "committed_graph_delta_v2"
+                if schema_version != "committed_graph_delta_v1"
                 else None
             ),
         )
@@ -1292,7 +1311,7 @@ def bind_committed_graph_delta(
     schema_version = (
         _read_checkpoint_graph_delta(checkpoint.graph_delta_sha256, archive).schema_version
         if checkpoint.graph_delta_sha256 is not None
-        else "committed_graph_delta_v2"
+        else None
     )
     delta = fold.prepare(
         checkpoint, validated, source_id=source_id, ledger=ledger, schema_version=schema_version
@@ -1353,8 +1372,8 @@ def _replay_committed_graph_bindings(
             source_id = document.source_id
         if document_id != validated.bundle.representation.document_id or source_id is None:
             raise ValueError("Committed graph delta has foreign source scope.")
-        # The checkpoint owns the exact graph encoding, independently of the
-        # upstream Work fingerprint. Both versions revalidate the same Source.
+        # Legacy v1/v2 checkpoints retain their exact encoding. The current v3
+        # identity decision also requires its pinned Work policy; all replay Source.
         delta = _read_checkpoint_graph_delta(digest, archive)
         expected = fold.prepare(
             checkpoint,

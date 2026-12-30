@@ -618,6 +618,30 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_project_qualified_authored_quote_neighborhoods", "_absolute_source_range")
     calls("_project_qualified_standing_fact_neighborhoods", "build_standing_fact_assertion")
     calls("run_hybrid_standing_fact_plan", "_qualify_standing_fact_draft")
+    calls("validate_hybrid_paragraph_receipt", "qualified_role_identity_enabled")
+    local_identity = ast.parse((roots[0] / "local_identity_projection.py").read_text())
+    (local_fold,) = [
+        n
+        for n in local_identity.body
+        if isinstance(n, ast.ClassDef) and n.name == "LocalIdentityFold"
+    ]
+    (preparation,) = [
+        n for n in local_fold.body if isinstance(n, ast.FunctionDef) and n.name == "prepare"
+    ]
+    assert (
+        len(
+            [
+                n
+                for n in ast.walk(preparation)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "qualified_role_source_aliases"
+            ]
+        )
+        == 1
+    )
+    assert len(declarations["qualified_role_source_aliases"]) == 1
+
     calls("_qualify_standing_fact_draft", "run_bounded_extraction")
     calls("_qualify_standing_fact_draft", "classify")
     calls("_qualify_standing_fact_draft", "build_proposition_decision")

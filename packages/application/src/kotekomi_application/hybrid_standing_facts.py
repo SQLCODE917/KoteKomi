@@ -73,6 +73,7 @@ from kotekomi_application.extraction_stage_trace import (
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
+    QualifiedNamedRoleWitness,
     ReferenceStatus,
 )
 from kotekomi_application.hybrid_event_trigger_preview import source_occurrences
@@ -732,6 +733,26 @@ class QualifiedStandingFactMember:
     proposition: CompleteProposition
     proposition_decision: PropositionDecision
     assertion: PlannedProposedChange
+
+    def named_role_witness(self) -> QualifiedNamedRoleWitness | None:
+        """Carry the already qualified role, never rediscover its title or organization."""
+        role = self.draft.role_assignment
+        if role is None or self.draft.subject_candidate_id is None:
+            return None
+        return QualifiedNamedRoleWitness(
+            plan_id=self.plan_id,
+            draft_id=self.draft.id,
+            qualification_id=self.qualification.id,
+            proposition_decision_id=self.proposition_decision.id,
+            assertion_proposal_id=self.assertion.id,
+            source_segment_id=self.draft.source_segment_id,
+            source_text_sha256=role.source_text_sha256,
+            title=role.title,
+            organization=role.organization,
+            description=role.description,
+            linguistic_trace_id=role.linguistic_trace_id,
+            predicate_argument_trace_id=role.predicate_argument_trace_id,
+        )
 
 
 def qualified_standing_fact_members(
