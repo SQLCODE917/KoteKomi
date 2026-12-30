@@ -131,6 +131,10 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         and node.func.id == "build_linguistic_analyzer"
         for node in ast.walk(analyzer_properties[0])
     ), "Both source analysis consumers must use the same configured analyzer owner."
+    assert any(
+        isinstance(node, ast.Call) and ast.unparse(node.func) == "faulthandler.enable"
+        for node in ast.walk(owner("run_ingestion_worker"))
+    ), "Follow the owned ingestion worker to its native failure diagnostic."
     calls("run_ingestion_worker", "close_docling_workers")
     calls("run_ingestion_worker", "arm_post_terminal_diagnostic")
     process_transport = ast.parse(

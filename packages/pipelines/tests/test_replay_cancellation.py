@@ -245,11 +245,14 @@ def fatal_worker_before_admission(request: IngestionProcessRequest, connection: 
 
 
 def fatal_worker_after_terminal(request: IngestionProcessRequest, connection: Connection) -> None:
+    import faulthandler
     import resource
 
     from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Exercise the ordinary owned worker even when the caller did not enable diagnostics.
+    faulthandler.disable()
     run_ingestion_worker(request, connection)
     os.kill(os.getpid(), signal.SIGSEGV)
 
@@ -734,6 +737,7 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     admitted: bool,
     exit_code: int,
     signal_number: int,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     root = fresh_process_root
     monkeypatch.setattr(ingestion_workflow, "run_ingestion_worker", worker)
@@ -752,6 +756,11 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     assert ("after supervisor cleanup" in err.getvalue()) == (
         worker in (stuck_worker_after_terminal, native_gil_worker_after_terminal)
     )
+    if worker is fatal_worker_after_terminal:
+        child_stderr = capfd.readouterr().err
+        assert "Fatal Python error: Segmentation fault" in child_stderr
+        assert "fatal_worker_after_terminal" in child_stderr
+        assert "Fatal Python error" not in err.getvalue()
     if worker is stuck_worker_after_terminal:
         assert err.getvalue().count("Post-terminal worker diagnostic:") == 1
         assert "threading._shutdown" in err.getvalue()

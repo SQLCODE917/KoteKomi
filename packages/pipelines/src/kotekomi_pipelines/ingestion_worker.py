@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -28,6 +29,15 @@ from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 
 def run_ingestion_worker(request: IngestionProcessRequest, connection: Connection) -> None:
     """Spawn entry point; owns all expensive runtime resources in its process group."""
+    owned_worker = parent_process() is not None
+    if owned_worker and sys.__stderr__ is not None:
+        # A native failure cannot publish a progress frame. Keep the first
+        # stack on the inherited diagnostic stream, outside Ledger and Archive.
+        try:
+            faulthandler.enable(file=sys.__stderr__)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
     from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
     if os.name == "posix":
@@ -117,7 +127,7 @@ def run_ingestion_worker(request: IngestionProcessRequest, connection: Connectio
             code=code, composition_failure=composition_failure, admission_refused=admission_refused
         ),
     )
-    if parent_process() is None:
+    if not owned_worker:
         connection.close()
     else:
         # The daemon holds the owned pipe only until process teardown; it
