@@ -196,6 +196,14 @@ function renderSource() {
       ["Object",h.source_object],["Time",h.source_time]]) {
       if (value) add(pane,"p",key + ": " + value,"meta");
     }
+    if (h.subject_reference_choice) {
+      const reference = h.subject_reference_choice;
+      const antecedent = reference.evidence.antecedent;
+      add(pane,"p","Controller: " + reference.controller.text,"meta");
+      add(pane,"p","Exact earlier antecedent [" + antecedent.start_char + ", " +
+        antecedent.end_char + "): " + antecedent.text + " · identity unverified","meta");
+      details(pane,"Exact source reference proof",reference);
+    }
     add(pane,"p","Human construction is not a machine-qualified assertion.","meta");
   }
   if (n) {
@@ -291,13 +299,15 @@ function heldDecision() {
   const identity = $("held-existing")?.value;
   const authority = $("held-authority")?.value;
   if (!candidate || !kind || !mode || !authority ||
-      (mode === "new_identity" ? !name : !identity)) return null;
+      (mode === "new_identity" ? !name : !identity) ||
+      (h.subject_reference_choice && !$("held-reference")?.checked)) return null;
   return {
     candidate_start:candidate.start, candidate_end:candidate.end, exact_text:candidate.exact_text,
     identity_kind:kind, identity_decision:mode, identity_name:mode === "new_identity" ? name : null,
     existing_identity_id:mode === "existing_identity" ? identity : null,
     predicate:$("predicate").value.trim(), assertion_type:h.assertion_type,
     source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
+    subject_reference_choice_id:h.subject_reference_choice?.choice_id,
   };
 }
 function heldForm(parent) {
@@ -318,6 +328,16 @@ function heldForm(parent) {
   const chosen = previous ? h.subject_choices.findIndex(c => c.start === previous.candidate_start && c.end === previous.candidate_end && c.exact_text === previous.exact_text) : -1;
   selectField("held-subject","Exact subject occurrence",
     h.subject_choices.map((c,i)=>[String(i),c.exact_text+" ["+c.start+","+c.end+")"]),chosen >= 0 ? String(chosen) : "");
+  if (h.subject_reference_choice) {
+    const reference = h.subject_reference_choice;
+    const field = add(fields,"label","Confirm exact subject reference");
+    const control = add(field,"input");
+    control.type="checkbox"; control.id="held-reference";
+    control.checked=previous?.subject_reference_choice_id === reference.choice_id;
+    control.addEventListener("change",controls);
+    add(field,"span","Review “" + reference.controller.text + "” as referring to “" +
+      reference.evidence.antecedent.text + "”. Identity must still be chosen explicitly.");
+  }
   selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
   selectField("held-mode","Identity decision",[["new_identity","Create new identity"],["existing_identity","Use accepted identity"]],previous?.identity_decision || "");
   const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";

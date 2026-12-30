@@ -91,6 +91,8 @@ class HeldReviewPatchPlan(BaseModel):
             or self.request.proof_proposal_id != self.selected_member.proposal_id
             or self.construction.packet_sha256 != choice.packet_sha256
             or self.construction.decision != choice.decision
+            or self.construction.review.reviewed_subject_reference_id
+            != choice.decision.subject_reference_choice_id
             or self.construction.review.event_id != held_event_id(self.selected_member)
             or self.prepared_event.reviewed_change.id != self.selected_member.proposal_id
             or not isinstance(self.prepared_event.accepted_record, Event)

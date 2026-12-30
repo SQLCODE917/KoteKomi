@@ -19,14 +19,16 @@ from kotekomi_domain import (
     ProvenanceActivity,
     SourceAuthority,
 )
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from kotekomi_application.event_construction_review import (
+    ControllerReferenceEvidence,
     EventConstructionDecisionInput,
     EventReviewPacket,
 )
 from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
 from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
+from kotekomi_application.source_ranges import SourceRange
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,15 @@ class HeldAcceptedIdentity(BaseModel):
     identity_kind: IdentityOccurrenceKind
 
 
+class HeldSubjectReferenceChoice(BaseModel):
+    """An exact antecedent option, never an accepted identity choice."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    choice_id: str
+    controller: SourceRange
+    evidence: ControllerReferenceEvidence
+
+
 class HeldEventChoices(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     event_id: str
@@ -96,6 +107,9 @@ class HeldEventChoices(BaseModel):
     source_relation: str
     source_object: str | None
     source_time: str | None
+    subject_reference_choice: HeldSubjectReferenceChoice | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
@@ -108,7 +122,6 @@ def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
         or packet.subject_members
         or packet.unsupported_coordination
         or packet.source_subject_option is not None
-        or packet.subject_reference is not None
         or packet.object_title_option is not None
     ):
         return "This Event requires a different manual construction path."

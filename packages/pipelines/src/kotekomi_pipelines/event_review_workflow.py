@@ -90,6 +90,7 @@ from kotekomi_application.held_event_construction import (
     HeldEventChoices,
     HeldEventConstruction,
     HeldSubjectChoice,
+    HeldSubjectReferenceChoice,
     held_event_packet_sha256,
     held_event_scope_blocker,
 )
@@ -1079,6 +1080,25 @@ def read_held_event_choices(
         ledger=repository,
     )
     blocker = held_event_scope_blocker(packet)
+    reference_choice = subject_reference_choice_id(packet)
+    subject_reference = None
+    if reference_choice is not None:
+        if (
+            packet.subject_reference is None
+            or packet.subject_start is None
+            or packet.subject_end is None
+            or packet.subject_text is None
+        ):
+            raise EventConstructionReviewError(
+                "The exact controller reference has incomplete Source."
+            )
+        subject_reference = HeldSubjectReferenceChoice(
+            choice_id=reference_choice,
+            controller=SourceRange(
+                start=packet.subject_start, end=packet.subject_end, text=packet.subject_text
+            ),
+            evidence=packet.subject_reference,
+        )
     identities = tuple(
         HeldAcceptedIdentity(
             id=identity.id,
@@ -1106,6 +1126,7 @@ def read_held_event_choices(
         source_relation=packet.relation_label,
         source_object=packet.object_text,
         source_time=packet.time_qualifier_text,
+        subject_reference_choice=subject_reference,
     )
 
 
@@ -1122,8 +1143,8 @@ def stage_held_event_construction(
 ) -> HeldEventConstruction:
     """Stage the existing effects in the caller-owned transaction.
 
-    This initial path handles fresh direct single-subject literal statements.
-    More complex existing manual reviews remain explicit holds here.
+    Handle fresh direct single-subject literal statements, including the
+    explicitly reviewed exact controller reference. Other complex reviews remain held.
     """
     evidence = _load_event_review_evidence(
         ledger_path=ledger_path,
@@ -1155,7 +1176,6 @@ def stage_held_event_construction(
         or decision.additional_subjects
         or decision.recipient is not None
         or decision.source_subject_option_id is not None
-        or decision.subject_reference_choice_id is not None
         or decision.object_title_choice_id is not None
     ):
         raise EventConstructionReviewError("Choose the exact direct single subject.")

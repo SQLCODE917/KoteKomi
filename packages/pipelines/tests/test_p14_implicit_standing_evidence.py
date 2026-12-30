@@ -76,16 +76,35 @@ ROWS = [
 
 
 class AppositionAnalyzer(ChosenAnalyzer):
-    def __init__(self, source: str, rows: list[tuple[str, str, str, int]], lemma: str) -> None:
+    def __init__(
+        self,
+        source: str,
+        rows: list[tuple[str, str, str, int]],
+        lemma: str,
+        *,
+        verb_lemmas: dict[str, str] | None = None,
+    ) -> None:
         super().__init__()
         self.source = source
         self.rows = rows
         self.lemma = lemma
+        self.verb_lemmas = verb_lemmas or {}
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         if request.source_text != self.source:
             return super().analyze(request)
-        return dependency_analysis(request.source_text, self.rows, self.lemma)
+        value = dependency_analysis(request.source_text, self.rows, self.lemma)
+        if not self.verb_lemmas:
+            return value
+        return replace(
+            value,
+            tokens=tuple(
+                replace(token, lemma=self.verb_lemmas[token.text])
+                if token.text in self.verb_lemmas
+                else token
+                for token in value.tokens
+            ),
+        )
 
 
 def _install_apposition_source(
@@ -2810,18 +2829,7 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         (".", "PUNCT", "punct", 2),
     ]
 
-    class AddressedReportAnalyzer(AppositionAnalyzer):
-        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-            value = super().analyze(request)
-            return replace(
-                value,
-                tokens=tuple(
-                    replace(token, lemma="open") if token.text == "open" else token
-                    for token in value.tokens
-                ),
-            )
-
-    analyzer = AddressedReportAnalyzer(source, rows, "tell")
+    analyzer = AppositionAnalyzer(source, rows, "tell", verb_lemmas={"open": "open"})
     names = ("Northstar", "Harbor")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb=("told", "open"), subjects=names
@@ -3030,3 +3038,251 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         assert archive.read_committed_graph_delta(digest) == payload
         assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
         assert not ledger.list_assertions() and not ledger.list_events()
+
+
+@pytest.mark.parametrize("resolved", (True, False))
+def test_ordinary_held_reference_requires_an_explicit_source_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_application.semantic_references import (
+        CoreferenceExecution,
+        CoreferenceInput,
+        CoreferenceSpanProposal,
+    )
+    from kotekomi_domain import (
+        Assertion,
+        AssertionType,
+        AttributionBasis,
+        IdentityOccurrenceKind,
+        SourceAuthority,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureCoreference,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    source = "After Harbor refused the plan, the company threatened to close the center."
+    rows = [
+        ("After", "SCONJ", "mark", 3),
+        ("Harbor", "PROPN", "nsubj", 3),
+        ("refused", "VERB", "advcl", 9),
+        ("the", "DET", "det", 5),
+        ("plan", "NOUN", "obj", 3),
+        (",", "PUNCT", "punct", 3),
+        ("the", "DET", "det", 8),
+        ("company", "NOUN", "nsubj", 9),
+        ("threatened", "VERB", "root", 0),
+        ("to", "PART", "mark", 11),
+        ("close", "VERB", "xcomp", 9),
+        ("the", "DET", "det", 13),
+        ("center", "NOUN", "obj", 11),
+        (".", "PUNCT", "punct", 9),
+    ]
+
+    analyzer = AppositionAnalyzer(
+        source, rows, "threaten", verb_lemmas={"refused": "refuse", "close": "close"}
+    )
+    install_ingestion_fixtures(
+        monkeypatch,
+        analyzer=analyzer,
+        event_verb=("refused", "threatened", "close"),
+        subjects=("Harbor",),
+    )
+    _install_apposition_source(monkeypatch, source, ("Harbor", "the company"))
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def coreference(
+        runtime: _FixtureCoreference, request: CoreferenceInput
+    ) -> CoreferenceExecution:
+        del runtime
+        clusters: tuple[tuple[CoreferenceSpanProposal, ...], ...] = ()
+        if request.target_text == "the company" and "Harbor" in request.source_text:
+            start = request.source_text.index("Harbor")
+            clusters = (
+                (
+                    CoreferenceSpanProposal(start, start + len("Harbor")),
+                    CoreferenceSpanProposal(request.target_start, request.target_end),
+                ),
+            )
+        return CoreferenceExecution(
+            model_id="fixture-coreference",
+            model_revision="1",
+            resource_identity="fixture-coreference-resource",
+            clusters=clusters,
+            elapsed_milliseconds=0,
+            raw_output=json.dumps(
+                {"clusters": [[(s.start, s.end) for s in cluster] for cluster in clusters]}
+            ).encode(),
+        )
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if (
+            task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: the company" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: anaphoric\ncontextual_kind: organization\n"
+                    b"discourse_role: actor\nsupport: s1\n"
+                ),
+            )
+        if task.execution_spec.schema_id == "semantic_reference_candidate_validation_text_v1":
+            prefix = b"verdict: supported" if resolved else b"verdict: unclear"
+            return replace(reply, raw_output=prefix + b"\nreason: Fixture source reference.\n")
+        if task.execution_spec.schema_id == "semantic_reference_challenge_text_v2":
+            return replace(reply, raw_output=b"antecedent: a1\nreason: Fixture exact antecedent.\n")
+        return reply
+
+    monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/controller-reference",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (held,) = tuple(
+        m
+        for m in board.members
+        if m.record_type == "Event"
+        and m.disposition == "held"
+        and isinstance(record := m.proposed_body.get("record"), dict)
+        and record.get("name") == "threatened"
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None
+    assert choices.supported is resolved
+    assert (choices.subject_reference_choice is not None) is resolved
+    if not resolved:
+        return
+    reference = choices.subject_reference_choice
+    assert reference is not None and reference.evidence.identity_status == "unverified"
+    assert (
+        reference.evidence.antecedent.text == "Harbor"
+        and reference.controller.text == "the company"
+    )
+    (subject,) = choices.subject_choices
+    now = datetime(2026, 12, 30, 3, 0, tzinfo=UTC)
+    decision = EventConstructionDecisionInput(
+        candidate_start=subject.start,
+        candidate_end=subject.end,
+        exact_text=subject.exact_text,
+        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+        identity_decision="new_identity",
+        identity_name="Harbor",
+        existing_identity_id=None,
+        predicate="threaten",
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        subject_reference_choice_id=reference.choice_id,
+    )
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=held.proposal_id,
+        proof_proposal_id=held.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer=decision.reviewer,
+        reviewed_at=now,
+        canonical_predicate=decision.predicate,
+        held_choice=HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision),
+    )
+    ledger_path = tmp_path / "state/kotekomi.db"
+    before = ledger_path.read_bytes()
+    for invalid in (None, "0" * 64):
+        changed = replace(decision, subject_reference_choice_id=invalid)
+        with pytest.raises(ReviewPatchCommandError):
+            service.plan_held(
+                request.model_copy(
+                    update={
+                        "held_choice": HeldEventChoice(
+                            packet_sha256=choices.packet_sha256, decision=changed
+                        )
+                    }
+                )
+            )
+        assert ledger_path.read_bytes() == before
+    plan = service.plan_held(request)
+    assert plan.construction.review.reviewed_subject_reference_id == reference.choice_id
+    prepared_assertion = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(prepared_assertion, Assertion)
+    assert prepared_assertion.predicate == "threaten"
+    assert prepared_assertion.object_value == "to close the center"
+    assert ledger_path.read_bytes() == before
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=held.proposal_id,
+            proof_proposal_id=held.proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve",
+        ),
+    )
+    save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_after_reference_review(
+        repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+    ) -> None:
+        save_receipt(repository, receipt)
+        (review,) = repository.list_event_construction_reviews()
+        assert review.reviewed_subject_reference_id == reference.choice_id
+        assert repository.list_assertions() and repository.list_events()
+        assert repository.list_identity_occurrences()
+        raise RuntimeError("late reference review failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            SQLiteLedgerRepository,
+            "save_review_patch_decision_receipt",
+            fail_after_reference_review,
+        )
+        with pytest.raises(RuntimeError, match="late reference review failure"):
+            service.commit(command)
+    assert ledger_path.read_bytes() == before
+    receipt = service.commit(command)
+    assert service.commit(command) == receipt
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (assertion,) = ledger.list_assertions()
+        (event,) = ledger.list_events()
+        (identity,) = ledger.list_organizations()
+        assert assertion.subject_entity_id == identity.id and assertion.predicate == "threaten"
+        assert (
+            assertion.object_value == "to close the center"
+            and assertion.qualifiers["modality"] == "actual"
+        )
+        assert event.participant_organization_ids == (identity.id,)
+        assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == 3
