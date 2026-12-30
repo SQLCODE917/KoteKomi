@@ -89,6 +89,7 @@ A proposed label may be a gloss; a source-qualified relation retains its exact s
 The graph displays that source wording without replacing the original label or optional classification.
 A verified Event and subject participant may be attached in the same approval.
 A rejected, changed or incompatible Event draft does not block an independently qualified Assertion.
+Post-capture Event review inventory retains exact tokens and initial holds; it does not recompose a qualified Assertion or supply imagined reviewed inputs. Explicit human Event composition uses the selected Event and its reviewed source evidence.
 
 An Assertion has either one object entity or one object value, except that a reviewed complete multiword action has neither. This exception requires the exact predicate phrase, a matching canonical predicate, the construction review and statement evidence.
 

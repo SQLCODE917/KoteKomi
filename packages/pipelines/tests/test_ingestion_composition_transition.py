@@ -6,7 +6,6 @@ import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 
-import pytest
 from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
@@ -26,9 +25,6 @@ from kotekomi_application import (
     propose_identity_occurrence,
 )
 from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
-from kotekomi_application.parser_constituent_candidate_generation import (
-    build_constituent_candidate_inventory,
-)
 from kotekomi_domain import (
     AssertionType,
     AttributionBasis,
@@ -47,14 +43,13 @@ from kotekomi_domain import (
     TextViewKind,
     canonical_representation_digest,
 )
-from kotekomi_pipelines import ingestion_composition_stage
 from kotekomi_pipelines.ingestion_composition_command import (
     RecompositionRequest,
     run_recomposition,
 )
 from kotekomi_pipelines.ingestion_composition_stage import (
     compose_ingested_event,
-    compose_paragraph_events,
+    record_initial_paragraph_holds,
 )
 from kotekomi_pipelines.live_identity_reference_provider import LiveIdentityReferenceLedger
 
@@ -367,129 +362,47 @@ def test_recomposition_command_composes_after_approval(tmp_path: Path) -> None:
     assert record.assertion.subject_entity_id == alpha_id
 
 
-def test_compose_paragraph_events_persists_every_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    inventory_calls: list[str] = []
-
-    def counted_inventory(
-        *,
-        source_text: str,
-        event_id: str,
-        tokens: tuple[EventEntityLinguisticToken, ...],
-        event_expression_start: int,
-        event_expression_end: int,
-    ) -> ConstituentCandidateInventory:
-        inventory_calls.append(event_id)
-        return build_constituent_candidate_inventory(
-            source_text=source_text,
-            event_id=event_id,
-            tokens=tokens,
-            event_expression_start=event_expression_start,
-            event_expression_end=event_expression_end,
-        )
-
-    monkeypatch.setattr(
-        ingestion_composition_stage, "build_constituent_candidate_inventory", counted_inventory
-    )
-
-    db = tmp_path / "kotekomi.db"
-    _seed(db)
-    alpha_id = _alpha_identity_id()
-    candidate = GroundingCandidate(
-        candidate_kind="knowledge_base_entity",
-        eligible=True,
-        ambiguous=False,
-        identity_name="Alpha",
-    )
-    proposal = propose_identity_occurrence(
-        candidate, _proposal(), proposal_id="pcg_r20_paragraph", now=NOW
-    )
-    root = tmp_path / "composition-outcomes"
+def test_initial_paragraph_hold_inventory_persists_every_outcome(tmp_path: Path) -> None:
+    store = CompositionOutcomeStore(tmp_path / "composition-outcomes")
     events = ((EVENT_ID, 6, 14),)
 
-    with sqlite_ledger_transaction(db) as repository:
-        repository.save_proposed_change(proposal)
+    (held,) = record_initial_paragraph_holds(
+        source_text=TEXT, tokens=_tokens(), events=events, store=store
+    )
+    assert held.status is EventCompositionStatus.HELD
+    assert held.hold_reason == "assertion_inputs_unavailable"
+    assert held.assertion is None
+    assert store.load(EVENT_ID) == held
 
-        held = compose_paragraph_events(
-            repository=repository,
+    tokens = _tokens()
+    mismatched_tokens = (tokens[0].model_copy(update={"text": "Alter"}), *tokens[1:])
+    for unavailable_tokens in ((), mismatched_tokens):
+        (unavailable,) = record_initial_paragraph_holds(
+            source_text=TEXT, tokens=unavailable_tokens, events=events, store=store
+        )
+        assert unavailable.hold_reason == "inventory_unavailable"
+        assert store.load(EVENT_ID) == unavailable
+
+    for invalid_events in (
+        ((EVENT_ID, -1, 14),),
+        ((EVENT_ID, 5, 6),),
+        ((EVENT_ID, 6, 7),),
+    ):
+        (invalid,) = record_initial_paragraph_holds(
             source_text=TEXT,
-            tokens=_tokens(),
-            events=events,
-            assertion_inputs_by_event={},
-            representation_id=REP_ID,
-            text_view_id=TVW_ID,
-            store=CompositionOutcomeStore(root),
+            tokens=tokens,
+            events=invalid_events,
+            store=store,
         )
-        assert held[0].status is EventCompositionStatus.HELD
-        assert held[0].hold_reason == "assertion_inputs_unavailable"
-        assert (root / f"{EVENT_ID}.json").exists()
-        assert inventory_calls == []
+        assert invalid.hold_reason == "inventory_unavailable"
+        assert store.load(EVENT_ID) == invalid
 
-        tokens = _tokens()
-        mismatched_tokens = (tokens[0].model_copy(update={"text": "Alter"}), *tokens[1:])
-        for unavailable_tokens in ((), mismatched_tokens):
-            no_inventory = compose_paragraph_events(
-                repository=repository,
-                source_text=TEXT,
-                tokens=unavailable_tokens,
-                events=events,
-                assertion_inputs_by_event={},
-                representation_id=REP_ID,
-                text_view_id=TVW_ID,
-                store=CompositionOutcomeStore(root),
-            )
-            assert no_inventory[0].hold_reason == "inventory_unavailable"
-        for invalid_events in (
-            ((EVENT_ID, -1, 14),),
-            ((EVENT_ID, 5, 6),),
-            ((EVENT_ID, 6, 7),),
-        ):
-            (invalid,) = compose_paragraph_events(
-                repository=repository,
-                source_text=TEXT,
-                tokens=tokens,
-                events=invalid_events,
-                assertion_inputs_by_event={},
-                representation_id=REP_ID,
-                text_view_id=TVW_ID,
-                store=CompositionOutcomeStore(root),
-            )
-            assert invalid.hold_reason == "inventory_unavailable"
-        (unresolved,) = compose_paragraph_events(
-            repository=repository,
-            source_text=TEXT,
-            tokens=(),
-            events=events,
-            assertion_inputs_by_event={},
-            representation_id=REP_ID,
-            text_view_id=TVW_ID,
-            store=CompositionOutcomeStore(root),
-            unresolved_scope_events=frozenset({EVENT_ID}),
-        )
-        assert unresolved.hold_reason == EVENT_SCOPE_UNRESOLVED
-        assert inventory_calls == []
-
-        occurrence = accept_identity_occurrence(
-            proposal, repository, agent="kotekomi_agent", now=NOW
-        )
-        composed = compose_paragraph_events(
-            repository=repository,
-            source_text=TEXT,
-            tokens=_tokens(),
-            events=events,
-            assertion_inputs_by_event={
-                EVENT_ID: _assertion_inputs(occurrence.evidence_target_id, alpha_id)
-            },
-            representation_id=REP_ID,
-            text_view_id=TVW_ID,
-            store=CompositionOutcomeStore(root),
-        )
-        assert composed[0].status is EventCompositionStatus.COMPOSED
-        assert inventory_calls == [EVENT_ID]
-
-    reloaded = CompositionOutcomeStore(root).load(EVENT_ID)
-    assert reloaded.status is EventCompositionStatus.COMPOSED
-    assert reloaded.assertion is not None
-    assert reloaded.supporting_subject_span is not None
-    assert reloaded.supporting_subject_span.text == "Alpha"
+    (unresolved,) = record_initial_paragraph_holds(
+        source_text=TEXT,
+        tokens=(),
+        events=events,
+        store=store,
+        unresolved_scope_events=frozenset({EVENT_ID}),
+    )
+    assert unresolved.hold_reason == EVENT_SCOPE_UNRESOLVED
+    assert store.load(EVENT_ID) == unresolved

@@ -387,44 +387,21 @@ def test_captured_input_packet_to_replay(
                 == 1
             )
         if predicate == "agreement":
-            # Simulate a paragraph where the upstream model promotes both
-            # heads. Only the noun can own the complete statement.
-            from kotekomi_application import assertion_inputs_from_review
-            from kotekomi_pipelines.ingestion_composition_stage import compose_paragraph_events
+            # The normal review above owns the nominal proposition. Retained
+            # token geometry also proves the actual nominal ownership rule
+            # that the review context uses if both heads were retained.
+            from kotekomi_application.nominal_predicate import supporting_verb_spans
             from kotekomi_pipelines.ingestion_token_artifact import load_ingestion_token_artifact
 
             artifact = load_ingestion_token_artifact(
                 journey.state / "token-artifacts" / f"{packet.paragraph_node_id}.json",
                 paragraph_text=packet.source_text,
             )
-            verb, noun = ("AHE-901", 276, 283), (packet.event_id, 287, 296)
-            reviewed = {
-                event_id: assertion_inputs_from_review(
-                    review, relation_label=label, constructed_at=NOW
-                )
-                for event_id, label in ((verb[0], "reach"), (noun[0], "agreement"))
-            }
-            for events, inputs, expected_assertion, expected_hold in (
-                ((verb, noun), reviewed, assertion, None),
-                ((noun, verb), reviewed, assertion, None),
-                ((verb, noun), {verb[0]: reviewed[verb[0]]}, None, "assertion_inputs_unavailable"),
-            ):
-                records_by_head = compose_paragraph_events(
-                    repository=ledger,
-                    source_text=packet.source_text,
-                    tokens=artifact.tokens,
-                    events=events,
-                    assertion_inputs_by_event=inputs,
-                    representation_id=packet.representation_id,
-                    text_view_id=packet.text_view_id,
-                    node_start_char=packet.node_start_char,
-                    store=CompositionOutcomeStore(tmp_path / "both-heads"),
-                )
-                by_id = {record.event_id: record for record in records_by_head}
-                assert by_id[verb[0]].hold_reason == "covered_by_nominal_event"
-                assert by_id[verb[0]].assertion is None
-                assert by_id[noun[0]].assertion == expected_assertion
-                assert by_id[noun[0]].hold_reason == expected_hold
+            verb, noun = (276, 283), (287, 296)
+            assert supporting_verb_spans(
+                artifact.tokens, packet.source_text, frozenset((verb, noun))
+            ) == {verb}
+            assert not supporting_verb_spans(artifact.tokens, packet.source_text, frozenset({verb}))
         if predicate in {"agreement", "participated", "partnered", "announced"}:
             assert review.subject_identity_id is not None
             organization = ledger.get_organization(review.subject_identity_id)

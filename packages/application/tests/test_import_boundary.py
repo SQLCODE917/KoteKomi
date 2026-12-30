@@ -110,11 +110,29 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("run_supervised_ingestion", "IngestionProcess")
     calls("run_ingestion_worker", "run_ingestion_workflow")
     calls("run_ingestion_workflow", "compose_ingested_run")
-    calls("compose_ingested_run", "compose_paragraph_events")
-    calls("compose_paragraph_events", "_compose_one_paragraph_event")
-    calls("_compose_one_paragraph_event", "validate_constituent_inventory_inputs")
-    calls("_compose_one_paragraph_event", "build_constituent_candidate_inventory")
+    calls("compose_ingested_run", "record_initial_paragraph_holds")
+    calls("record_initial_paragraph_holds", "validate_constituent_inventory_inputs")
+    calls("_build_event_review_context", "build_constituent_candidate_inventory")
+    calls("_build_event_review_context", "supporting_verb_spans")
+    calls("_compose_review_packet", "compose_ingested_event")
+    calls("compose_ingested_event", "compose_event_from_resolution")
     calls("build_constituent_candidate_inventory", "validate_constituent_inventory_inputs")
+    assert not declarations.get("compose_paragraph_events"), (
+        "Retire the unreachable reviewed batch route."
+    )
+    initial = owner("record_initial_paragraph_holds")
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"compose_ingested_event", "build_constituent_candidate_inventory"}
+        for node in ast.walk(initial)
+    ), "Initial capture holds must not perform reviewed composition."
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "sqlite_ledger_transaction"
+        for node in ast.walk(owner("compose_ingested_run"))
+    ), "Initial hold persistence has no Ledger writes."
     calls("run_ingestion_workflow", "build_linguistic_analyzer")
     resources = ast.parse((roots[1] / "hybrid_document_ingestion.py").read_text())
     analyzer_properties = [
