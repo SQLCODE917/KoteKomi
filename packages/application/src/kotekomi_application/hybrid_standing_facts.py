@@ -162,7 +162,11 @@ from kotekomi_application.trigger_dependencies import selects_subject_possessor,
 
 STANDING_FACT_PROPOSAL_CONTEXT_VERSION = "hybrid_standing_fact_proposal_context_v5"
 NATIVE_LITERAL_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v9"
-HYBRID_STANDING_FACT_POLICY_ID = NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+DETERMINER_ROLE_STANDING_FACT_POLICY_ID = "hybrid_standing_fact_v10"
+NATIVE_LITERAL_STANDING_FACT_POLICIES = frozenset(
+    (NATIVE_LITERAL_STANDING_FACT_POLICY_ID, DETERMINER_ROLE_STANDING_FACT_POLICY_ID)
+)
+HYBRID_STANDING_FACT_POLICY_ID = DETERMINER_ROLE_STANDING_FACT_POLICY_ID
 HYBRID_STANDING_FACT_SCHEMA_ID = STANDING_FACT_SCHEMA_ID
 HYBRID_STANDING_FACT_PROMPT_ID = "hybrid_standing_fact_task_v3"
 _DOUBLE_QUOTATION = re.compile(r'“[^“”]*”|"[^"]*"')
@@ -611,6 +615,7 @@ class StandingFactPlan(BaseModel):
         "hybrid_standing_fact_v7",
         "hybrid_standing_fact_v8",
         "hybrid_standing_fact_v9",
+        "hybrid_standing_fact_v10",
     ] = HYBRID_STANDING_FACT_POLICY_ID
     provenance_activity_id: Annotated[str, Field(pattern=r"^prv_[a-f0-9]{24}$")]
     drafts: tuple[StandingFactDraft, ...] = ()
@@ -628,10 +633,18 @@ class StandingFactPlan(BaseModel):
 
     @model_validator(mode="after")
     def validate_contract(self) -> Self:
-        if self.policy_id != NATIVE_LITERAL_STANDING_FACT_POLICY_ID and any(
+        if self.policy_id not in NATIVE_LITERAL_STANDING_FACT_POLICIES and any(
             draft.native_literal_role_binding is not None for draft in self.drafts
         ):
             raise ValueError("Native literal role proof requires its current Standing Fact policy.")
+        if self.policy_id != DETERMINER_ROLE_STANDING_FACT_POLICY_ID and any(
+            draft.role_assignment is not None
+            and draft.role_assignment.leading_determiner is not None
+            for draft in self.drafts
+        ):
+            raise ValueError(
+                "Native role determiner proof requires its current Standing Fact policy."
+            )
         for label, values in (
             ("Standing Fact draft IDs", tuple(x.id for x in self.drafts)),
             ("Standing Fact proposition IDs", tuple(x.id for x in self.propositions)),
@@ -996,7 +1009,7 @@ def run_hybrid_standing_fact_plan(
         set(candidates_by_segment)
         | (
             set(_source_only_reference_mentions(context))
-            if HYBRID_STANDING_FACT_POLICY_ID == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+            if HYBRID_STANDING_FACT_POLICY_ID in NATIVE_LITERAL_STANDING_FACT_POLICIES
             else set[str]()
         )
         | {o.segment_id for o in observations if o.batch and o.batch.proposals},
@@ -1715,9 +1728,10 @@ def _source_only_drafts(
 ) -> tuple[StandingFactDraft, ...]:
     """Bind existing source-only evidence through one literal/identity draft owner."""
     drafts: list[StandingFactDraft] = []
+    effective_policy = policy_id or HYBRID_STANDING_FACT_POLICY_ID
     source_only = (
         _source_only_reference_mentions(context)
-        if (policy_id or HYBRID_STANDING_FACT_POLICY_ID) == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+        if effective_policy in NATIVE_LITERAL_STANDING_FACT_POLICIES
         else {}
     )
     for segment_id, evidence in syntax.items():
@@ -1768,7 +1782,13 @@ def _source_only_drafts(
                 proof: ImplicitOrganizationClassification | RoleAssignmentEvidence = classification
             elif named.record_type == "Actor" and receipts:
                 role_assignment = source_role_assignment_candidate(
-                    source, evidence, receipts, focus, tuple(organizations)
+                    source,
+                    evidence,
+                    receipts,
+                    focus,
+                    tuple(organizations),
+                    allow_leading_determiner=effective_policy
+                    == DETERMINER_ROLE_STANDING_FACT_POLICY_ID,
                 )
                 if role_assignment is None:
                     continue
@@ -2708,14 +2728,16 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
     drafts = tuple(
         d for d in plan.drafts if d.rebound_relation_selector is not None or d.source_derived
     )
-    current_native_policy = plan.policy_id == NATIVE_LITERAL_STANDING_FACT_POLICY_ID
+    current_native_policy = plan.policy_id in NATIVE_LITERAL_STANDING_FACT_POLICIES
+    determiner_role_policy = plan.policy_id == DETERMINER_ROLE_STANDING_FACT_POLICY_ID
     if not drafts and not current_native_policy:
         return
     eligible = _eligible_candidates(context)
     syntax = _source_linguistic_evidence(
         context,
         {draft.source_segment_id for draft in drafts}
-        | (set(_source_only_reference_mentions(context)) if current_native_policy else set[str]()),
+        | (set(_source_only_reference_mentions(context)) if current_native_policy else set[str]())
+        | (set(eligible) if determiner_role_policy else set[str]()),
     )
     implicit_facts = {
         draft.id: draft
@@ -2725,6 +2747,16 @@ def _validate_rebound_relations(plan: StandingFactPlan, context: _SourceContext)
         d.id for d in implicit_facts.values() if d.native_literal_role_binding is not None
     } != {d.id for d in plan.drafts if d.native_literal_role_binding is not None}:
         raise ValueError("Standing Fact plan lacks its exact native literal role proof.")
+    if determiner_role_policy and {
+        d.id
+        for d in implicit_facts.values()
+        if d.role_assignment is not None and d.role_assignment.leading_determiner is not None
+    } != {
+        d.id
+        for d in plan.drafts
+        if d.role_assignment is not None and d.role_assignment.leading_determiner is not None
+    }:
+        raise ValueError("Standing Fact plan lacks its exact native role determiner proof.")
     decisions = {d.draft_id: d for d in plan.decisions}
     propositions = {p.subject_record_id: p for p in plan.propositions}
     semantic_decisions = {d.id: d for d in plan.proposition_decisions}

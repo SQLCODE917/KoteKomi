@@ -12,7 +12,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentCandidate,
 )
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.subject_names import named_descriptor_range
+from kotekomi_application.subject_names import exact_named_occurrence, named_descriptor_range
 
 
 class RoleAssignmentEvidence(BaseModel):
@@ -34,6 +34,9 @@ class RoleAssignmentEvidence(BaseModel):
     description: SourceRange
     title: SourceRange
     organization: SourceRange | None = None
+    leading_determiner: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def target(self) -> SourceRange:
@@ -46,6 +49,7 @@ class RoleAssignmentEvidence(BaseModel):
             self.description,
             self.title,
             *((self.organization,) if self.organization else ()),
+            *((self.leading_determiner,) if self.leading_determiner else ()),
         )
 
     @model_validator(mode="after")
@@ -55,11 +59,10 @@ class RoleAssignmentEvidence(BaseModel):
         ):
             raise ValueError("Descriptor and title must lie in their exact specialist scope.")
         if self.organization is None:
-            if self.title != self.description:
+            if self.title != self.description or self.leading_determiner is not None:
                 raise ValueError("Unresolved organization cannot change the literal title.")
         elif (
             not _contains(self.description, self.organization)
-            or self.organization.start != self.description.start
             or self.title.end != self.description.end
             or self.organization.end >= self.title.start
             or self.description.text[
@@ -68,6 +71,21 @@ class RoleAssignmentEvidence(BaseModel):
             ].strip()
         ):
             raise ValueError("Organization and title must retain disjoint exact source ranges.")
+        elif self.leading_determiner is None:
+            if self.organization.start != self.description.start:
+                raise ValueError("Organization must begin at its exact descriptor boundary.")
+        elif (
+            not _contains(self.description, self.leading_determiner)
+            or self.leading_determiner.start != self.description.start
+            or self.leading_determiner.end >= self.organization.start
+            or self.description.text[
+                self.leading_determiner.end - self.description.start : self.organization.start
+                - self.description.start
+            ].strip()
+        ):
+            raise ValueError(
+                "Leading determiner and organization must retain disjoint exact source ranges."
+            )
         return self
 
 
@@ -78,12 +96,54 @@ def _contains(outer: SourceRange, inner: SourceRange) -> bool:
     )
 
 
+def _leading_role_determiner(
+    source: str,
+    syntax: EventEntityLinguisticEvidence,
+    description: SourceRange,
+    organization: SourceRange,
+    title: SourceRange,
+) -> SourceRange | None:
+    """Prove an exact native determiner of the same title modified by the organization."""
+    prefix = tuple(
+        token
+        for token in syntax.tokens
+        if description.start <= token.start < token.end <= organization.start
+    )
+    if len(prefix) != 1:
+        return None
+    (token,) = prefix
+    if (
+        token.start != description.start
+        or token.part_of_speech != "DET"
+        or token.dependency_relation != "det"
+        or token.head_token_id is None
+        or source[token.start : token.end] != token.text
+        or not source[token.end : organization.start].isspace()
+    ):
+        return None
+    head = next((t for t in syntax.tokens if t.token_id == token.head_token_id), None)
+    binding = exact_named_occurrence(source, organization, syntax.tokens)
+    if (
+        head is None
+        or head.sentence_id != token.sentence_id
+        or not title.start <= head.start < head.end <= title.end
+        or binding is None
+        or binding[0].sentence_id != token.sentence_id
+        or binding[0].head_token_id != head.token_id
+        or binding[0].dependency_relation != "compound"
+    ):
+        return None
+    return SourceRange(start=token.start, end=token.end, text=token.text)
+
+
 def source_role_assignment_candidate(
     source: str,
     syntax: EventEntityLinguisticEvidence,
     candidates: tuple[PredicateArgumentCandidate, ...],
     name: SourceRange,
     organizations: tuple[SourceRange, ...],
+    *,
+    allow_leading_determiner: bool = False,
 ) -> RoleAssignmentEvidence | None:
     """Use a native core-role window and a parser named descriptor as evidence only."""
     description = named_descriptor_range(source, name, syntax.tokens)
@@ -117,19 +177,26 @@ def source_role_assignment_candidate(
     )
     title = description
     organization = None
+    leading_determiner = None
     contained = tuple(org for org in organizations if _contains(description, org))
-    # Only an independently identified organization at the literal descriptor
-    # boundary can be separated here. Other forms retain the complete literal
-    # description, without fabricating an organizational association.
-    if len(contained) == 1 and contained[0].start == description.start:
-        proposed = contained[0]
+    # An independently identified organization at the exact descriptor boundary,
+    # or following its verified native title determiner, may be separated. Other
+    # forms retain the complete literal description without fabricated association.
+    if len(contained) == 1:
+        (proposed,) = contained
         suffix = source[proposed.end : description.end]
         remainder = suffix.lstrip()
         if remainder and len(suffix) > len(remainder):
-            organization = proposed
-            title = SourceRange(
+            candidate_title = SourceRange(
                 start=description.end - len(remainder), end=description.end, text=remainder
             )
+            if allow_leading_determiner and proposed.start > description.start:
+                leading_determiner = _leading_role_determiner(
+                    source, syntax, description, proposed, candidate_title
+                )
+            if proposed.start == description.start or leading_determiner is not None:
+                organization = proposed
+                title = candidate_title
     return RoleAssignmentEvidence(
         source_text_sha256=syntax.source_text_sha256,
         linguistic_trace_id=syntax.trace_id,
@@ -140,4 +207,5 @@ def source_role_assignment_candidate(
         description=description,
         title=title,
         organization=organization,
+        leading_determiner=leading_determiner,
     )

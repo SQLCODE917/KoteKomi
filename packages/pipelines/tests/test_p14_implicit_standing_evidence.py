@@ -2077,7 +2077,21 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         assert not ledger.list_assertions()
 
 
-@pytest.mark.parametrize("case", ("prefix", "postposed", "neutral", "nearby", "non_role"))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "prefix",
+        "postposed",
+        "neutral",
+        "nearby",
+        "non_role",
+        "determiner",
+        "determiner_neutral",
+        "modifier",
+        "det_foreign_head",
+        "competing_org",
+    ),
+)
 def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
@@ -2121,6 +2135,39 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                 ("cheerful", "ADJ", "amod", 5),
                 ("tourist", "NOUN", "appos", 1),
             ]
+    elif case in (
+        "determiner",
+        "determiner_neutral",
+        "modifier",
+        "det_foreign_head",
+        "competing_org",
+    ):
+        prefix = "former" if case == "modifier" else "the"
+        organizations = ("Northstar", "Harbor") if case == "competing_org" else ("Northstar",)
+        description = " ".join((prefix, *organizations, "director"))
+        source = f"Mira, {description}, announced a plan."
+        descriptor_index = 4 + len(organizations)
+        verb_index = descriptor_index + 2
+        prefix_head = 4 if case == "det_foreign_head" else descriptor_index
+        rows = [
+            ("Mira", "PROPN", "nsubj", verb_index),
+            (",", "PUNCT", "punct", descriptor_index),
+            (
+                prefix,
+                "ADJ" if case == "modifier" else "DET",
+                "amod" if case == "modifier" else "det",
+                prefix_head,
+            ),
+            *((name, "PROPN", "compound", descriptor_index) for name in organizations),
+            ("director", "NOUN", "appos", 1),
+            (",", "PUNCT", "punct", 1),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", verb_index + 2),
+            ("plan", "NOUN", "obj", verb_index),
+            (".", "PUNCT", "punct", verb_index),
+        ]
+        names = ("Mira", *organizations)
+        expected_title = "director" if case in ("determiner", "determiner_neutral") else description
     elif case == "nearby":
         source = "Northstar praised Mira."
         rows = [
@@ -2144,6 +2191,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         ]
         names = ("Northstar", "Mira")
         expected_title = "director"
+    organization_expected = case in ("prefix", "neutral", "determiner", "determiner_neutral")
     verb = "praised" if case == "nearby" else "announced"
     analyzer = AppositionAnalyzer(source, rows, "praise" if case == "nearby" else "announce")
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb=verb)
@@ -2191,7 +2239,10 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         runtime: _FixtureNli, request: NaturalLanguageInferenceInput
     ) -> NaturalLanguageInferenceExecution:
         result = original_nli(runtime, request)
-        if case == "neutral" and "holding the position" in request.hypothesis:
+        if (
+            case in ("neutral", "determiner_neutral")
+            and "holding the position" in request.hypothesis
+        ):
             return replace(result, entailment_score=0.01, neutral_score=0.98)
         return result
 
@@ -2243,7 +2294,11 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             and isinstance(record := change.proposed_json.get("record"), dict)
             and record.get("relation_label") == "role assignment"
         ]
-        proposed = expected_title is not None and case not in ("neutral", "non_role")
+        proposed = expected_title is not None and case not in (
+            "neutral",
+            "determiner_neutral",
+            "non_role",
+        )
         assert len(pending) == int(proposed)
         assert not ledger.list_assertions()
         from kotekomi_application.committed_graph_delta import (
@@ -2269,7 +2324,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             assert neighborhood.role_title is not None
             assert neighborhood.role_title.text == expected_title
             assert neighborhood.relation_expression is None
-            if case == "postposed":
+            if not organization_expected:
                 assert neighborhood.object.span.text == expected_title
                 assert neighborhood.object.provisional_entity_id is None
                 assert neighborhood.object.record_id is None
@@ -2328,17 +2383,38 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             assert proof is not None and proof.title.text == expected_title
             assert draft.subject_text == "Mira"
             assert source[proof.title.start : proof.title.end] == proof.title.text
-            assert (
-                proof.organization is None
-                if case in ("postposed", "non_role")
-                else proof.organization is not None
-            )
+            assert (proof.organization is not None) == organization_expected
+            if case in ("determiner", "determiner_neutral"):
+                assert (
+                    proof.leading_determiner is not None and proof.leading_determiner.text == "the"
+                )
+                assert proof.description.text == "the Northstar director"
+                from kotekomi_application import hybrid_standing_facts as standing_owner
+                from kotekomi_application.hybrid_proposed_changes import replay_hybrid_proposal_plan
+
+                old_policy = plan.model_copy(update={"policy_id": "hybrid_standing_fact_v9"})
+                with pytest.raises(ValueError, match="role determiner proof requires"):
+                    standing_owner.StandingFactPlan.model_validate_json(
+                        old_policy.model_dump_json()
+                    )
+                context = standing_owner._source_context(  # pyright: ignore[reportPrivateUsage]
+                    replay_hybrid_proposal_plan(plan.parent_plan_id, ledger, archive)
+                )
+                omitted = plan.model_copy(
+                    update={"drafts": tuple(d for d in plan.drafts if d.id != draft.id)}
+                )
+                with pytest.raises(
+                    ValueError, match="lacks its exact native role determiner proof"
+                ):
+                    standing_owner._validate_rebound_relations(omitted, context)  # pyright: ignore[reportPrivateUsage]
+            else:
+                assert proof.leading_determiner is None
             assert len(hypotheses) == 1
             assert draft.relation_start is draft.relation_end is None
             assert next(d for d in plan.decisions if d.draft_id == draft.id).disposition.value == (
                 "proposed" if proposed else "held"
             )
-            if case not in ("postposed", "non_role"):
+            if organization_expected:
                 assert proof.organization is not None and proof.organization.text == "Northstar"
             if proposed:
                 (claim,) = pending
@@ -2357,10 +2433,18 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     state / "kotekomi.db", state / "archive", ledger
                 )
                 validate(claim)
-                for field in ("title", "native_proof"):
+                for field in (
+                    "title",
+                    "native_proof",
+                    *(("determiner",) if proof.leading_determiner else ()),
+                ):
                     forged = json.loads(json.dumps(claim.proposed_json))
                     if field == "title":
                         forged["record"]["qualifiers"]["role_title"] = "invented title"
+                    elif field == "determiner":
+                        forged["hybrid_lineage"]["role_assignment"]["leading_determiner"][
+                            "text"
+                        ] = "not"
                     else:
                         forged["hybrid_lineage"]["role_assignment"]["native_raw_result_sha256"] = (
                             "0" * 64
@@ -2375,7 +2459,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     proof.linguistic_trace_id,
                     proof.predicate_argument_trace_id,
                 }
-            elif case == "neutral":
+            elif case in ("neutral", "determiner_neutral"):
                 assert any(
                     observation.neutral_score > observation.entailment_score
                     for observation in plan.nli_observations
@@ -2511,9 +2595,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     if role_records:
         (view,) = role_records
         assert view.data["span_roles"] == (
-            ["person", "title", "organization"]
-            if case not in ("postposed", "non_role")
-            else ["person", "title"]
+            ["person", "title", "organization"] if organization_expected else ["person", "title"]
         )
         assert view.spans[0].text == "Mira" and view.spans[1].text == expected_title
         assert all(paragraph.text[span.start : span.end] == span.text for span in view.spans)

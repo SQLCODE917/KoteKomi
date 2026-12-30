@@ -877,6 +877,7 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
     (
         "hybrid_standing_fact_v7",
         "hybrid_standing_fact_v8",
+        "hybrid_standing_fact_v9",
         "hybrid_event_semantics_v7",
         "hybrid_event_semantics_v20",
     ),
