@@ -310,6 +310,7 @@ class HybridDocumentIngestionInput:
 class HybridDocumentIngestionResult:
     closure: HybridDocumentClosureResult
     reused_paragraph_count: int
+    resource_cleanup_failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -579,15 +580,27 @@ class _RuntimeResources:
         return self._predicate_arguments
 
     def close(self) -> None:
-        if self._predicate_arguments is not None:
-            self._predicate_arguments.close()
-        if self._refined is not None:
-            self._refined.close()
-        if self._fcoref is not None:
-            self._fcoref.close()
+        callbacks = [
+            adapter.close
+            for adapter in (self._predicate_arguments, self._refined, self._fcoref)
+            if adapter is not None
+        ]
         close_runtime = getattr(self.runtime, "close", None)
         if close_runtime is not None:
-            close_runtime()
+            callbacks.append(close_runtime)
+        first_failure: Exception | None = None
+        for close in callbacks:
+            try:
+                close()
+            except Exception as error:
+                if first_failure is None:
+                    first_failure = error
+                else:
+                    first_failure.add_note(
+                        f"Additional resource cleanup failed ({type(error).__name__})."
+                    )
+        if first_failure is not None:
+            raise first_failure
 
     def _build_linker(self) -> EntityLinkingPort:
         identity = _entity_linker_identity(self._config)
@@ -642,6 +655,8 @@ def run_hybrid_document_ingestion(
     )
     generation = generation_parameters(config.model_execution)
     resources = _RuntimeResources(config, runtime)
+    primary_failure: BaseException | None = None
+    cleanup_failure: str | None = None
     try:
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
             graph_fold = open_committed_graph_fold(input.ingestion_run_id, ledger, archive)
@@ -880,6 +895,20 @@ def run_hybrid_document_ingestion(
                         receipt_reused=reused,
                     )
                 )
+    except BaseException as error:
+        primary_failure = error
+        raise
+    finally:
+        # No more model work after the last paragraph checkpoint. Release the
+        # owned generation resources before deterministic document reconciliation.
+        try:
+            resources.close()
+        except Exception as error:
+            cleanup_failure = f"Generation resource cleanup failed ({type(error).__name__})."
+            if primary_failure is not None:
+                primary_failure.add_note(cleanup_failure)
+    del resources, runtime
+    try:
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
             report = build_hybrid_document_coverage_report(
                 ingestion_run_id=input.ingestion_run_id,
@@ -906,9 +935,11 @@ def run_hybrid_document_ingestion(
                 ledger=ledger,
                 archive=archive,
             )
-    finally:
-        resources.close()
-    return HybridDocumentIngestionResult(closure, reused_count)
+    except BaseException as error:
+        if cleanup_failure is not None:
+            error.add_note(cleanup_failure)
+        raise
+    return HybridDocumentIngestionResult(closure, reused_count, cleanup_failure)
 
 
 def _emit_stage_progress(

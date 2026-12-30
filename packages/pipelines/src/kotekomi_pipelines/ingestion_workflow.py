@@ -603,6 +603,11 @@ def run_user_ingestion(
         f"proposal plan {extraction.closure.document_proposal_plan.id}",
         file=out,
     )
+    if extraction.resource_cleanup_failure is not None:
+        # The document is captured; a resource failure is an operational error,
+        # not grounds to rewrite its durable successful closure as extraction failure.
+        print(extraction.resource_cleanup_failure, file=err)
+        return UserIngestionResult(1, run=captured, config=config)
     return UserIngestionResult(0, run=captured, config=config)
 
 

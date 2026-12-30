@@ -346,6 +346,143 @@ def test_review_board_reads_exact_completed_ingestion_without_writes(
         cli.main([*argv[:4], "--run", "igr_missing", *argv[6:]])
 
 
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_ingestion_releases_generation_resources_before_deterministic_closure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup_failure: bool,
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        build_hybrid_document_coverage_report,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+
+    _install_fixtures(monkeypatch)
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    ordering: list[str] = []
+    closed_checkpoints: list[tuple[str, str | None]] = []
+    closed_status: list[IngestionRunStatus] = []
+    close = owner._RuntimeResources.close
+    coverage = build_hybrid_document_coverage_report
+
+    def observe_close(resources: owner._RuntimeResources) -> None:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            run_id = ledger.latest_ingestion_run_id()
+            assert run_id is not None
+            run = ledger.get_ingestion_run(run_id)
+            assert run is not None
+            closed_status.append(run.status)
+            closed_checkpoints.extend(
+                (checkpoint.receipt_sha256, checkpoint.graph_delta_sha256)
+                for checkpoint in ledger.list_ingestion_paragraph_checkpoints(run_id)
+            )
+        close(resources)
+        ordering.append("released")
+        if cleanup_failure:
+            raise RuntimeError("private fixture diagnosis")
+
+    def observe_coverage(**kwargs: Any):
+        ordering.append("coverage")
+        return coverage(**kwargs)
+
+    monkeypatch.setattr(owner._RuntimeResources, "close", observe_close)
+    monkeypatch.setattr(owner, "build_hybrid_document_coverage_report", observe_coverage)
+    assert _run_cli(tmp_path) == int(cleanup_failure)
+    output = capsys.readouterr()
+    assert ordering == ["released", "coverage"]
+    assert closed_status == [IngestionRunStatus.RUNNING]
+    assert closed_checkpoints and all(digest for _, digest in closed_checkpoints)
+    assert "[CAPTURED]" in output.out
+    if cleanup_failure:
+        assert "Generation resource cleanup failed (RuntimeError)" in output.err
+        assert "private fixture diagnosis" not in output.err
+    else:
+        assert "Generation resource cleanup failed" not in output.err
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+        run = ledger.get_ingestion_run(run_id)
+        assert run is not None and run.status is IngestionRunStatus.CAPTURED
+        assert run.ingestion_change_set_id is not None
+        assert closed_checkpoints == [
+            (checkpoint.receipt_sha256, checkpoint.graph_delta_sha256)
+            for checkpoint in ledger.list_ingestion_paragraph_checkpoints(run_id)
+        ]
+        assert not ledger.list_assertions()
+
+
+def test_generation_resource_owner_attempts_every_close_preserving_first_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.model_runtime import build_model_task_runtime
+
+    config = load_config(
+        config_path=write_fixture_ingestion_config(tmp_path),
+        ledger_path_override=None,
+        archive_path_override=None,
+    )
+    runtime = build_model_task_runtime(config.model_execution)
+    resources = owner._RuntimeResources(config, runtime)
+    calls: list[str] = []
+
+    class CloseProbe:
+        def __init__(self, name: str, failure: Exception | None = None) -> None:
+            self.name, self.failure = name, failure
+
+        def close(self) -> None:
+            calls.append(self.name)
+            if self.failure is not None:
+                raise self.failure
+
+    monkeypatch.setattr(
+        resources, "_predicate_arguments", CloseProbe("predicate", ValueError("first"))
+    )
+    monkeypatch.setattr(resources, "_refined", CloseProbe("identity", RuntimeError("second")))
+    monkeypatch.setattr(resources, "_fcoref", CloseProbe("coreference"))
+    monkeypatch.setattr(runtime, "close", CloseProbe("runtime").close)
+    with pytest.raises(ValueError, match="first") as failure:
+        resources.close()
+    assert calls == ["predicate", "identity", "coreference", "runtime"]
+    assert failure.value.__notes__ == ["Additional resource cleanup failed (RuntimeError)."]
+
+
+def test_ingestion_cleanup_does_not_replace_primary_paragraph_failure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+
+    _install_fixtures(monkeypatch)
+    close = owner._RuntimeResources.close
+    calls: list[str] = []
+
+    def paragraph_failure(**_kwargs: Any):
+        calls.append("paragraph")
+        raise ValueError("primary source failure")
+
+    def cleanup_failure(resources: owner._RuntimeResources) -> None:
+        close(resources)
+        calls.append("released")
+        raise RuntimeError("secondary cleanup failure")
+
+    monkeypatch.setattr(owner, "_run_paragraph", paragraph_failure)
+    monkeypatch.setattr(owner._RuntimeResources, "close", cleanup_failure)
+    assert _run_cli(tmp_path) == 1
+    assert calls == ["paragraph", "released"]
+    assert "Automatic extraction could not complete (ValueError)" in capsys.readouterr().err
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db", create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+        run = ledger.get_ingestion_run(run_id)
+        assert run is not None and run.status is IngestionRunStatus.ERROR
+        assert not ledger.list_ingestion_paragraph_checkpoints(run_id)
+        assert not ledger.list_assertions()
+
+
 def test_saved_review_list_reuses_one_verified_source_bundle_per_command(
     tmp_path: Path,
     fresh_worker_capture: tuple[Path, _RecordingConnection],
