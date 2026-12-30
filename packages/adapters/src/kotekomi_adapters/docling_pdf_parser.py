@@ -232,7 +232,7 @@ class DoclingPdfParser(PdfDocumentParser):
         config_digest = hashlib.sha256(
             json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        return PdfProcessorIdentity("docling", parser_version, config_digest, "9")
+        return PdfProcessorIdentity("docling", parser_version, config_digest, "10")
 
     def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
         if os.environ.get("KOTEKOMI_DOCLING_WORKER") != "1":
@@ -571,6 +571,7 @@ class DoclingPdfParser(PdfDocumentParser):
             table_fragments=table_fragments,
             reference_table_groups=reference_table_groups,
             tagged_scope_pages=tagged_scope_pages,
+            tagged_uri_pages=tagged_paragraph_glyph_pages,
             native_named_links=(
                 capture_pdf_named_links(
                     prepared.working_bytes,
@@ -3180,6 +3181,7 @@ def build_docling_representation_bundle(
         tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
     ] = (),
     native_named_links: NativeNamedLinkCapture | None = None,
+    tagged_uri_pages: dict[int, TaggedParagraphGlyphPage] | None = None,
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -3310,6 +3312,19 @@ def build_docling_representation_bundle(
         edges = (
             *edges,
             *tagged_header_edges(tagged_scope_pages, layout_items, nodes[1:], representation_id),
+        )
+    if tagged_uri_pages and native_named_links is not None:
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_literal_uri_display_edges
+
+        edges = (
+            *edges,
+            *tagged_literal_uri_display_edges(
+                tagged_uri_pages,
+                layout_items,
+                nodes[1:],
+                logical_text,
+                native_named_links,
+            ),
         )
     quality_report = _quality_report(
         quality_id=quality_id,

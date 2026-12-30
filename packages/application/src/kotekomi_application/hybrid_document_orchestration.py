@@ -87,6 +87,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     canonical_hybrid_extraction_preview_bytes,
     hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
+    validate_literal_uri_mention_decisions,
 )
 from kotekomi_application.hybrid_proposed_changes import (
     HybridProposalPlan,
@@ -1576,6 +1577,9 @@ def validate_hybrid_paragraph_receipt(
     if isinstance(hp6, HybridEventSemanticsPreview):
         validate_event_semantics_route_policy(manifest.pins, hp6)
     _validate_stage_lineage(receipt, outputs)
+    hp1 = outputs.get(HybridStageId.HP1_MENTIONS)
+    if isinstance(hp1, HybridExtractionPreview):
+        validate_literal_uri_mention_decisions(hp1, bundle)
     named_policy = named_source_policy(manifest)
     hp2 = outputs.get(HybridStageId.HP2_REFERENCES)
     hp4 = outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)

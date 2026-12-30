@@ -119,6 +119,10 @@ class BoundaryDecisionView(Protocol):
     """Minimum deterministic decision shape used by effective-candidate routing."""
 
     id: str
+
+    @property
+    def status(self) -> str: ...
+
     candidate_ids: tuple[str, ...]
     selected_candidate_ids: tuple[str, ...]
 
@@ -215,7 +219,7 @@ def unresolved_mention_candidate_ids(
     adjudication_by_decision = {item.boundary_decision_id: item for item in adjudications}
     unresolved: set[str] = set()
     for decision in boundary_decisions:
-        if decision.selected_candidate_ids:
+        if decision.selected_candidate_ids or decision.status == "source_excluded":
             continue
         adjudication = adjudication_by_decision.get(decision.id)
         if adjudication is None:

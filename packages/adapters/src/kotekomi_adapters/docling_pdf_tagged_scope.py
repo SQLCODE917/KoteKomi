@@ -15,7 +15,12 @@ from docling.backend.docling_parse_backend import (
     ThreadedDoclingParseDocumentBackend,
     ThreadedDoclingParsePageBackend,
 )
-from docling_parse.pdf_parser import PdfMarkedContentRef, PdfMarkedContentTag, PdfStructureElement
+from docling_parse.pdf_parser import (
+    PdfMarkedContentRef,
+    PdfMarkedContentTag,
+    PdfObjectRef,
+    PdfStructureElement,
+)
 from kotekomi_application.context_planning import PDF_TAGGED_ROW_HEADER_EDGE
 from kotekomi_domain import (
     DocumentEdge,
@@ -23,13 +28,18 @@ from kotekomi_domain import (
     DocumentNode,
     PdfExtractionPath,
 )
-from kotekomi_domain.models import pdf_tagged_blockquote_edge
+from kotekomi_domain.models import (
+    PdfLiteralUriDisplayEvidence,
+    pdf_literal_uri_display_edge,
+    pdf_tagged_blockquote_edge,
+)
 
 if TYPE_CHECKING:
     from docling_core.types.doc.page import TextCell
     from docling_parse.pdf_parser import PdfStructure
 
     from kotekomi_adapters.docling_pdf_parser import _LayoutItem
+    from kotekomi_adapters.pdf_named_references import NativeNamedLinkCapture
 
 
 @dataclass(frozen=True)
@@ -105,6 +115,34 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
 
 
 @dataclass(frozen=True)
+class TaggedUriLink:
+    object_id: str
+    mcids: tuple[int, ...]
+    annotation_objects: tuple[str, ...]
+
+
+def tagged_uri_links(structure: PdfStructure | None) -> dict[int, tuple[TaggedUriLink, ...]]:
+    """Resolve authored Link marked-content and its explicit native annotation references."""
+    result: dict[int, list[TaggedUriLink]] = defaultdict(list)
+    if structure is None or not structure.marked:
+        return {}
+    for element in structure.iter_elements():
+        if _standard_role(structure, element) != "Link" or not element.id:
+            continue
+        block = _block_mcids(element)
+        refs = tuple(x for x in element.kids if isinstance(x, PdfObjectRef))
+        if block is None or not refs:
+            continue
+        page, mcids = block
+        if any(ref.page_no != page or ref.subtype != "/Link" for ref in refs):
+            continue
+        objects = tuple(f"{ref.obj} R" for ref in refs)
+        if len(set(objects)) == len(objects):
+            result[page].append(TaggedUriLink(element.id, mcids, objects))
+    return {page: tuple(links) for page, links in result.items()}
+
+
+@dataclass(frozen=True)
 class TaggedParagraphGlyphPage:
     """Authored body MCID ownership and all observed marks on one page."""
 
@@ -113,6 +151,7 @@ class TaggedParagraphGlyphPage:
     table_mcids: frozenset[int] = frozenset[int]()
     quote_blocks: tuple[tuple[str, tuple[int, ...]], ...] = ()
     quote_excluded_mcids: frozenset[int] = frozenset[int]()
+    uri_links: tuple[TaggedUriLink, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -246,6 +285,127 @@ def bind_authored_blockquotes(
     )
 
 
+def tagged_literal_uri_display_edges(
+    pages: dict[int, TaggedParagraphGlyphPage],
+    items: tuple[_LayoutItem, ...],
+    nodes: tuple[DocumentNode, ...],
+    text: str,
+    capture: NativeNamedLinkCapture,
+) -> tuple[DocumentEdge, ...]:
+    """Prove literal visible URI fragments through explicit Link/OBJREF glyph custody."""
+    from urllib.parse import unquote
+
+    links = {link.annotation_object: link for link in capture.uri_links}
+    object_counts = Counter(link.annotation_object for link in capture.uri_links)
+    edges: list[DocumentEdge] = []
+    for page, evidence in pages.items():
+        page_items = {
+            str(index): item
+            for index, item in enumerate(items)
+            if any(region.page_number == page for region in item.regions)
+        }
+        use_counts = Counter(mcid for link in evidence.uri_links for mcid in link.mcids)
+        uri_counts = Counter(ref for link in evidence.uri_links for ref in link.annotation_objects)
+        glyphs = tuple(mark for mark in evidence.marks if mark.text.strip())
+        if len({mark.index for mark in glyphs}) != len(glyphs):
+            continue
+        for link in evidence.uri_links:
+            native = tuple(
+                links[ref]
+                for ref in link.annotation_objects
+                if ref in links and object_counts[ref] == uri_counts[ref] == 1
+            )
+            if len(native) != len(link.annotation_objects) or not native:
+                continue
+            uri = native[0].uri
+            if any(a.source_page_number != page or a.uri != uri for a in native):
+                continue
+            expected_display = {uri, unquote(uri)}
+            if sum(len(a.visible_text) for a in native) not in {len(t) for t in expected_display}:
+                continue
+            visible = tuple(mark for mark in glyphs if mark.mcid in link.mcids)
+            if not visible or any(
+                mark.artifact_type is not None or mark.rect is None or use_counts[mark.mcid] != 1
+                for mark in visible
+            ):
+                continue
+            visible_indices = {mark.index for mark in visible}
+            owners = {_mark_item_hits(mark, page_items, page=page) for mark in visible}
+            if len(owners) != 1 or len(owner := next(iter(owners))) != 1:
+                continue
+            index = int(owner[0])
+            item = items[index]
+            node = nodes[index]
+            if item.extraction_path is not PdfExtractionPath.EMBEDDED or len(item.regions) != 1:
+                continue
+            region = item.regions[0]
+            # QPDF annotation identity, PDFium visible text and Docling glyph ownership
+            # are separate authorities. Partition all Link glyphs by the exact authored
+            # rectangles, without expanding a canonical region or guessing nearby text.
+            groups: list[tuple[tuple[PdfMarkedContentTag, ...], str, str]] = []
+            for annotation in native:
+                left, bottom, right, top = annotation.rectangle
+                group: list[PdfMarkedContentTag] = []
+                for mark in glyphs:
+                    if mark.rect is None:
+                        continue
+                    box = mark.rect.to_bounding_box().to_bottom_left_origin(region.page_height)
+                    if (
+                        left <= (box.l + box.r) / 2 <= right
+                        and bottom <= (box.b + box.t) / 2 <= top
+                    ):
+                        group.append(mark)
+                if not group or any(mark.index not in visible_indices for mark in group):
+                    break
+                # A different decoding of one glyph may be present in Docling;
+                # exact source characters come from PDFium and its URI action.
+                if len("".join("".join(m.text for m in group).split())) != len(
+                    "".join(annotation.visible_text.split())
+                ):
+                    break
+                groups.append((tuple(group), annotation.visible_text, annotation.annotation_object))
+            if len(groups) != len(native) or Counter(
+                m.index for group, _, _ in groups for m in group
+            ) != Counter(m.index for m in visible):
+                continue
+            groups.sort(key=lambda group: min(m.index for m in group[0]))
+            if "".join(part for _, part, _ in groups) not in expected_display:
+                continue
+            fragments: list[tuple[int, int]] = []
+            node_text = text[node.start_char : node.end_char]
+            for _, part, _ in groups:
+                if not part or node_text.count(part) != 1:
+                    break
+                start = node.start_char + node_text.index(part)
+                fragments.append((start, start + len(part)))
+            if len(fragments) != len(groups):
+                continue
+            ordered = tuple(sorted(visible, key=lambda mark: mark.index))
+            digest = hashlib.sha256(
+                json.dumps(
+                    [m.model_dump(mode="json") for m in ordered],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            try:
+                proof = PdfLiteralUriDisplayEvidence(
+                    source_sha256=capture.source_sha256,
+                    page=page,
+                    object_id=link.object_id,
+                    mcids=link.mcids,
+                    annotation_objects=tuple(ref for _, _, ref in groups),
+                    fragments=tuple(fragments),
+                    uri=uri,
+                    visible_sha256=digest,
+                )
+                edges.append(pdf_literal_uri_display_edge(node, text, proof, capture.source_sha256))
+            except ValueError:
+                continue
+    return tuple(edges)
+
+
 def tagged_blockquote_edges(
     items: tuple[_LayoutItem, ...], nodes: tuple[DocumentNode, ...]
 ) -> tuple[DocumentEdge, ...]:
@@ -360,6 +520,7 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
         cells_by_page, paragraphs_by_page, table_mcids_by_page, quotes, quote_exclusions = (
             _tagged_block_ids(structure)
         )
+        uri_links_by_page = tagged_uri_links(structure)
         self.tagged_cell_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_pages: dict[int, tuple[TaggedBlockEvidence, ...]] = {}
         self.tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] = {}
@@ -372,7 +533,8 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
             cells = cells_by_page.get(number, [])
             paragraphs = paragraphs_by_page.get(number, [])
             quote_blocks = quotes.get(number, [])
-            if rows or cells or paragraphs or quote_blocks:
+            uri_links = uri_links_by_page.get(number, ())
+            if rows or cells or paragraphs or quote_blocks or uri_links:
                 marks = tuple(page._result.get_marked_content())
                 if rows:
                     wanted = {
@@ -384,7 +546,7 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                     self.tagged_cell_pages[number] = _unique_block_marks(cells, marks)
                 if paragraphs:
                     self.tagged_paragraph_pages[number] = _unique_block_marks(paragraphs, marks)
-                if paragraphs or quote_blocks:
+                if paragraphs or quote_blocks or uri_links:
                     # Keep all observed marks once for whole-item positive ownership.
                     # The strict block/partition reader still requires every MCID.
                     self.tagged_paragraph_glyph_pages[number] = TaggedParagraphGlyphPage(
@@ -393,6 +555,7 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                         frozenset(table_mcids_by_page.get(number, ())),
                         tuple(quote_blocks),
                         frozenset(quote_exclusions.get(number, ())),
+                        uri_links,
                     )
             yield page
 

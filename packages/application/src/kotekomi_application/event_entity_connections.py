@@ -9,6 +9,7 @@ from collections import defaultdict
 from enum import StrEnum
 from typing import Annotated, Literal, Self, cast
 
+from kotekomi_domain import DocumentRepresentationBundle
 from kotekomi_domain.models import JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -39,10 +40,13 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 from kotekomi_application.hybrid_mention_interpretation import (
     ContextualKind,
     HybridExtractionPreview,
+    LiteralUriSegmentScope,
+    MentionBoundaryStatus,
     MentionCandidate,
     MentionInterpretation,
     MentionObservation,
     Referentiality,
+    validate_literal_uri_mention_decisions,
 )
 from kotekomi_application.linguistic_analysis import (
     NATIVE_TOKEN_METADATA_POLICY_ID,
@@ -1281,6 +1285,7 @@ def select_event_entity_mentions(
     mention_preview: HybridExtractionPreview,
     reference_preview: HybridReferencePreview,
     grounding_preview: HybridEntityGroundingPreview,
+    source_bundle: DocumentRepresentationBundle | None = None,
 ) -> EventEntityCandidateSelection:
     """Map effective upstream mention evidence into Actor and Organization inputs."""
     source_digest = hashlib.sha256(source_text.encode()).hexdigest()
@@ -1293,6 +1298,25 @@ def select_event_entity_mentions(
         or grounding_preview.mention_preview_id != mention_preview.id
     ):
         raise ValueError("Event entity grounding evidence names another upstream Preview.")
+    uri_scope: LiteralUriSegmentScope | None = None
+    if source_bundle is not None:
+        if source_bundle.representation.id != mention_preview.representation_id:
+            raise ValueError(
+                "Event entity selection source bundle differs from its mention Preview."
+            )
+        scopes = validate_literal_uri_mention_decisions(mention_preview, source_bundle)
+        uri_scope = scopes.get(event.source_segment_id)
+        if scopes and uri_scope is None:
+            raise ValueError("Event entity selection source segment has no exact source scope.")
+        if uri_scope is not None and uri_scope.segment.exact_text != source_text:
+            raise ValueError(
+                "Event entity selection literal URI scope differs from its exact source."
+            )
+    elif any(
+        d.status is MentionBoundaryStatus.SOURCE_EXCLUDED
+        for d in mention_preview.boundary_decisions
+    ):
+        raise ValueError("Source-excluded Event entity selection requires its exact source bundle.")
     references = {item.candidate_id: item for item in reference_preview.reference_decisions}
     interpretations = {item.candidate_id: item for item in mention_preview.interpretations}
     observations = {item.id: item for item in mention_preview.observations}
@@ -1309,7 +1333,13 @@ def select_event_entity_mentions(
         )
     )
     monotonic_specialist_candidates = _monotonic_specialist_candidate_ids(
-        candidates=mention_preview.candidates,
+        candidates=tuple(
+            c
+            for c in mention_preview.candidates
+            if uri_scope is None
+            or c.source_segment_id != event.source_segment_id
+            or uri_scope.component_proof(c.start, c.end) is None
+        ),
         interpretations=interpretations,
         observations=observations,
         reference_candidate_ids=set(references),
@@ -1503,6 +1533,7 @@ def select_event_entity_mentions(
         grounding_preview=grounding_preview,
         excluded_candidate_ids={item.source_span.mention_candidate_id for item in mentions}
         | source_only_references,
+        uri_scope=uri_scope,
     )
     mentions.extend(rescued_mentions)
     denotation_decisions.extend(rescued_decisions)
@@ -1845,6 +1876,7 @@ def _coreference_name_rescues(
     reference_preview: HybridReferencePreview,
     grounding_preview: HybridEntityGroundingPreview,
     excluded_candidate_ids: set[str],
+    uri_scope: LiteralUriSegmentScope | None = None,
 ) -> tuple[list[EventEntityMentionInput], list[EventEntityDenotationDecision]]:
     known = _known_entity_denotations(mention_preview, grounding_preview)
     if not known:
@@ -1899,7 +1931,9 @@ def _coreference_name_rescues(
             str(end),
             text,
         )
-        if mention_candidate_id in excluded_candidate_ids:
+        if mention_candidate_id in excluded_candidate_ids or (
+            uri_scope is not None and uri_scope.component_proof(start, end) is not None
+        ):
             continue
         source_evidence_ids = tuple(
             sorted(

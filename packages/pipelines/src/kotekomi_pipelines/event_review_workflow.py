@@ -581,6 +581,7 @@ def _controller_reference(
         mention_preview=mentions,
         reference_preview=references,
         grounding_preview=grounding,
+        source_bundle=paragraph.bundle,
     )
     return controller_reference_evidence(
         selection, paragraph, context.view.id, support, controller, candidates

@@ -215,6 +215,7 @@ def _collect_inputs(
                 mention_preview=mention,
                 reference_preview=references,
                 grounding_preview=grounding,
+                source_bundle=bundle,
             )
             prepared = EventEntityExperimentInput(
                 phase=gold.phase,

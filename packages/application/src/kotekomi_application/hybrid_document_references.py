@@ -34,6 +34,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretation,
     Referentiality,
     hybrid_source_segment_id,
+    validate_literal_uri_mention_decisions,
 )
 from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateVerdict,
@@ -607,6 +608,7 @@ def build_hybrid_reference_preview(
         raise ValueError("HP-2 cannot consume a blocked HybridExtractionPreview.")
     if bundle.representation.id != parent_preview.representation_id:
         raise ValueError("HP-2 representation does not match its parent Preview.")
+    validate_literal_uri_mention_decisions(parent_preview, bundle)
     paragraph_node = _node(bundle, parent_preview.paragraph_node_id)
     if paragraph_node.node_type != "paragraph":
         raise ValueError("HP-2 parent Preview node is not a paragraph.")

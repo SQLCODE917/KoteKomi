@@ -384,3 +384,115 @@ def test_authored_blockquote_retains_exact_body_structure_without_attribution(co
     )
     with pytest.raises(ValueError, match="authored BlockQuote"):
         DocumentRepresentationBundle.model_validate(rehashed.model_dump())
+
+
+@pytest.mark.parametrize(
+    "control",
+    (
+        "valid",
+        "named_anchor",
+        "wrong_target",
+        "foreign_glyph",
+        "duplicate",
+        "missing_annotation",
+        "wrong_object_page",
+    ),
+)
+def test_native_literal_uri_display_retains_exact_source_span(control: str) -> None:
+    from kotekomi_adapters.docling_pdf_tagged_scope import tagged_uri_links
+    from kotekomi_adapters.pdf_named_references import NativeNamedLinkCapture, NativeUriLink
+    from kotekomi_domain.models import (
+        PDF_LITERAL_URI_DISPLAY_EDGE,
+        validate_literal_uri_display_edge,
+    )
+
+    first, second = "https://example.org/", "Northstar_Labs"
+    text = f"Read {first} {second} today."
+    uri = first + second
+    first_visible = first if control != "named_anchor" else "Read"
+    second_visible = second
+    target = uri if control != "wrong_target" else first + "Elsewhere"
+    annotations = (
+        NativeUriLink("11 0 R", 1, "2 0 R", 1, (15, 185, 25, 191), first_visible, target),
+        NativeUriLink("12 0 R", 2, "2 0 R", 1, (25, 175, 35, 181), second_visible, target),
+    )
+    if control == "missing_annotation":
+        annotations = annotations[:1]
+    glyphs = (_glyph(1, 1, first, 20, 10), _glyph(2, 2, second, 30, 20))
+    if control == "foreign_glyph":
+        glyphs = (*glyphs, _glyph(3, 3, "x", 31, 20))
+    region = _LayoutRegion(1, 200, 200, 10, 8, 50, 23, 0)
+    items = (_LayoutItem(text, "paragraph", (region,)),)
+    if control == "duplicate":
+        items = (*items, items[0])
+    structure = PdfStructure.model_validate(
+        {
+            "marked": True,
+            "elements": [
+                {
+                    "type": "/Link",
+                    "id": "10 0",
+                    "kids": [
+                        {"kind": "mcid", "page_no": 1, "mcid": 1},
+                        {"kind": "mcid", "page_no": 1, "mcid": 2},
+                        {"kind": "objref", "page_no": 1, "obj": "11 0", "subtype": "/Link"},
+                        {
+                            "kind": "objref",
+                            "page_no": 2 if control == "wrong_object_page" else 1,
+                            "obj": "12 0",
+                            "subtype": "/Link",
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    links = tagged_uri_links(structure).get(1, ())
+    bundle = build_docling_representation_bundle(
+        parse_input=PdfParseInput(
+            document=Document(id="doc_uri", source_id="src_uri", content_sha256=RAW_DIGEST),
+            raw_bytes=RAW_PDF,
+            policy_id="born_digital_layout_v1",
+            processing_task_fingerprint_id="ptf_uri",
+            parsed_at=NOW,
+        ),
+        page_geometry=(_PageGeometry(1, 200, 200, 0),),
+        layout_items=items,
+        parser_version="test",
+        config=DoclingPdfParserConfig(),
+        native_named_links=NativeNamedLinkCapture(RAW_DIGEST, uri_links=annotations),
+        tagged_uri_pages={1: TaggedParagraphGlyphPage((), glyphs, uri_links=links)},
+    )
+    edges = tuple(e for e in bundle.edges if e.edge_type == PDF_LITERAL_URI_DISPLAY_EDGE)
+    if control != "valid":
+        assert edges == ()
+        return
+    (edge,) = edges
+    node = next(n for n in bundle.nodes if n.id == edge.to_node_id)
+    view = next(v for v in bundle.text_views if v.id == node.text_view_id)
+    proof = validate_literal_uri_display_edge(edge, node, view.text, RAW_DIGEST)
+    assert view.text[proof.start_char : proof.end_char] == first + " " + second
+    assert proof.uri == uri
+    assert DocumentRepresentationBundle.model_validate_json(bundle.model_dump_json()) == bundle
+    changed = edge.model_copy(
+        update={"provenance_id": edge.provenance_id.replace(RAW_DIGEST, "0" * 64)}
+    )
+    changed_edges = tuple(changed if e == edge else e for e in bundle.edges)
+    digest = canonical_representation_digest(
+        bundle.representation,
+        text_views=bundle.text_views,
+        nodes=bundle.nodes,
+        edges=changed_edges,
+        source_regions=bundle.source_regions,
+        quality_report=bundle.quality_report,
+    )
+    raw = bundle.model_copy(
+        update={
+            "edges": changed_edges,
+            "representation": bundle.representation.model_copy(
+                update={"canonical_output_digest": digest}
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="literal URI display"):
+        DocumentRepresentationBundle.model_validate_json(raw.model_dump_json())

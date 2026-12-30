@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Self, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -1258,6 +1258,112 @@ def validate_authored_blockquote_edge(edge: DocumentEdge, node: DocumentNode) ->
     return int(page), object_id
 
 
+PDF_LITERAL_URI_DISPLAY_EDGE = "pdf_literal_uri_display"
+_LITERAL_URI_PROVENANCE = "docling_tagged_literal_uri_v1:"
+
+
+class PdfLiteralUriDisplayEvidence(DomainModel):
+    """One authored Link's exact rendered URI, not a descriptive hyperlink label."""
+
+    source_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    page: Annotated[int, Field(gt=0)]
+    object_id: Annotated[str, Field(pattern=r"^[1-9][0-9]* [0-9]+$")]
+    mcids: tuple[int, ...]
+    annotation_objects: tuple[str, ...]
+    fragments: tuple[tuple[int, int], ...]
+    uri: NonEmptyStr
+    visible_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+    @property
+    def start_char(self) -> int:
+        return self.fragments[0][0]
+
+    @property
+    def end_char(self) -> int:
+        return self.fragments[-1][1]
+
+    @model_validator(mode="after")
+    def validate_membership(self) -> Self:
+        if (
+            not self.mcids
+            or min(self.mcids) < 0
+            or len(set(self.mcids)) != len(self.mcids)
+            or not self.fragments
+            or len(self.fragments) != len(self.annotation_objects)
+            or len(set(self.annotation_objects)) != len(self.annotation_objects)
+            or any(
+                re.fullmatch(r"[1-9][0-9]* [0-9]+ R", ref) is None
+                for ref in self.annotation_objects
+            )
+            or any(start < 0 or start >= end for start, end in self.fragments)
+            or any(a[1] > b[0] for a, b in zip(self.fragments, self.fragments[1:], strict=False))
+            or not supported_pdf_uri(self.uri)
+        ):
+            raise ValueError("Invalid literal URI display source proof.")
+        return self
+
+
+def pdf_literal_uri_display_edge(
+    node: DocumentNode,
+    text: str,
+    proof: PdfLiteralUriDisplayEvidence,
+    source_sha256: str,
+) -> DocumentEdge:
+    """Bind exact literal URI display to the canonical node and original source."""
+    if (
+        node.node_type not in {"paragraph", "list_item", "caption", "heading"}
+        or node.parent_node_id is None
+        or node.extraction_path is not PdfExtractionPath.EMBEDDED
+        or node.source_page_numbers != (proof.page,)
+        or len(node.source_region_ids) != 1
+        or node.source_text_digest is None
+        or source_sha256 != proof.source_sha256
+        or not node.start_char <= proof.start_char < proof.end_char <= node.end_char
+        or any(
+            text[a[1] : b[0]].strip()
+            for a, b in zip(proof.fragments, proof.fragments[1:], strict=False)
+        )
+        or "".join(text[start:end] for start, end in proof.fragments)
+        not in {proof.uri, unquote(proof.uri)}
+    ):
+        raise ValueError("The literal URI display differs from its exact Source binding.")
+    provenance = _LITERAL_URI_PROVENANCE + proof.model_dump_json()
+    key = "\x1f".join(
+        (
+            node.id,
+            node.parent_node_id,
+            node.source_text_digest,
+            node.source_region_ids[0],
+            provenance,
+        )
+    )
+    return DocumentEdge(
+        id=f"deg_{hashlib.sha256(key.encode()).hexdigest()[:24]}",
+        representation_id=node.representation_id,
+        from_node_id=node.parent_node_id,
+        to_node_id=node.id,
+        edge_type=PDF_LITERAL_URI_DISPLAY_EDGE,
+        provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+        provenance_id=provenance,
+    )
+
+
+def validate_literal_uri_display_edge(
+    edge: DocumentEdge,
+    node: DocumentNode,
+    text: str,
+    source_sha256: str,
+) -> PdfLiteralUriDisplayEvidence:
+    if not edge.provenance_id.startswith(_LITERAL_URI_PROVENANCE):
+        raise ValueError("Invalid literal URI display provenance.")
+    proof = PdfLiteralUriDisplayEvidence.model_validate_json(
+        edge.provenance_id.removeprefix(_LITERAL_URI_PROVENANCE)
+    )
+    if edge != pdf_literal_uri_display_edge(node, text, proof, source_sha256):
+        raise ValueError("The literal URI display edge differs from its exact Source binding.")
+    return proof
+
+
 class DocumentTable(DomainModel):
     """One logical table, potentially assembled from multiple page fragments."""
 
@@ -1714,6 +1820,9 @@ class DocumentRepresentationBundle(DomainModel):
         _validate_document_node_tree(tuple(nodes.values()))
         quote_nodes: set[str] = set()
         quote_objects: set[tuple[int, str]] = set()
+        uri_objects: set[tuple[int, str]] = set()
+        uri_annotations: set[str] = set()
+        uri_ranges: dict[str, list[tuple[int, int]]] = {}
         for edge in self.edges:
             if edge.representation_id != representation_id:
                 raise ValueError("DocumentEdge must belong to the representation.")
@@ -1732,6 +1841,26 @@ class DocumentRepresentationBundle(DomainModel):
                     raise ValueError("Duplicate or foreign authored BlockQuote source proof.")
                 quote_nodes.add(quote_node.id)
                 quote_objects.add(object_key)
+            elif edge.edge_type == PDF_LITERAL_URI_DISPLAY_EDGE:
+                node = nodes[edge.to_node_id]
+                view = text_views[node.text_view_id]
+                proof = validate_literal_uri_display_edge(
+                    edge, node, view.text, self.representation.input_blob_digest
+                )
+                object_key = (proof.page, proof.object_id)
+                ranges = uri_ranges.setdefault(node.id, [])
+                if (
+                    view.kind is not TextViewKind.LOGICAL
+                    or object_key in uri_objects
+                    or not uri_annotations.isdisjoint(proof.annotation_objects)
+                    or any(
+                        start < proof.end_char and proof.start_char < end for start, end in ranges
+                    )
+                ):
+                    raise ValueError("Duplicate or foreign literal URI display source proof.")
+                uri_objects.add(object_key)
+                uri_annotations.update(proof.annotation_objects)
+                ranges.append((proof.start_char, proof.end_char))
         for selector in self.source_selectors:
             if selector.representation_id != representation_id:
                 raise ValueError("DocumentSourceSelector must belong to the representation.")

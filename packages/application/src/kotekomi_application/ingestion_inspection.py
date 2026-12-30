@@ -61,6 +61,7 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
+    MentionBoundaryStatus,
     hybrid_source_segment_id,
 )
 from kotekomi_application.hybrid_proposed_changes import HybridProposalPlan, PlannedProposedChange
@@ -1129,6 +1130,12 @@ def inspection_records(
         judgments = {
             j.candidate_id: j.status.value for a in hp1.boundary_adjudications for j in a.judgments
         }
+        source_exclusions = {
+            candidate_id: d.rule_id
+            for d in hp1.boundary_decisions
+            if d.status is MentionBoundaryStatus.SOURCE_EXCLUDED
+            for candidate_id in d.candidate_ids
+        }
         for c, item in zip(hp1.candidates, profile.mentions, strict=True):
             related = tuple(d.id for d in hp1.boundary_decisions if c.id in d.candidate_ids)
             adjudications = tuple(
@@ -1144,6 +1151,10 @@ def inspection_records(
                     c.id, "selected" if item.selected else "unresolved"
                 ),
             }
+            if c.id in source_exclusions:
+                data.update(
+                    boundary_status="source_excluded", boundary_source_rule=source_exclusions[c.id]
+                )
             if interpretation is not None:
                 data.update(
                     contextual_kind=interpretation.contextual_kind.value,
