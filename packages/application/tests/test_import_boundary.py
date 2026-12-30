@@ -359,11 +359,19 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("read_static_mention_receipt", "verify_static_mention_execution")
     calls("run_hybrid_document_ingestion", "named_source_context_packet")
     calls("_run_paragraph", "run_hybrid_reference_preview")
-    calls("run_hybrid_reference_preview", "run_bounded_reference_task")
-    calls("run_hybrid_reference_preview", "named_source_judgment_targets")
-    calls("verify_named_source_decisions", "named_source_judgment_targets")
-    calls("run_hybrid_reference_preview", "named_source_context_task_input")
-    calls("verify_named_source_decisions", "named_source_context_task_input")
+    calls("run_hybrid_reference_preview", "_run_named_source_judgments")
+    calls("run_hybrid_document_ingestion", "prepare_late_named_identity")
+    calls("run_hybrid_document_ingestion", "run_late_named_source_judgments")
+    calls("run_late_named_source_judgments", "_run_named_source_judgments")
+    calls("_run_named_source_judgments", "named_source_judgment_targets")
+    calls("_run_named_source_judgments", "named_source_context_task_input")
+    calls("_run_named_source_judgments", "run_bounded_reference_task")
+    calls("verify_named_source_decisions", "verify_named_source_judgment_evidence")
+    calls("verify_late_named_source_judgments", "verify_named_source_judgment_evidence")
+    calls("verify_named_source_judgment_evidence", "named_source_judgment_targets")
+    calls("verify_named_source_judgment_evidence", "named_source_context_task_input")
+    calls("named_source_context_task_input", "exact_earlier_named_role_segment")
+    owner("exact_earlier_named_role_segment")
     calls("validate_hybrid_paragraph_receipt", "verify_named_source_decisions")
     assert len(named_owners) == 1, "Named source context must have one discoverable fold owner."
     named_fold, named_packet = named_owners[0]
@@ -649,18 +657,41 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("qualified_standing_fact_members", "_standing_fact_proposition_lineage_required")
     calls("_standing_fact_assertion_lineage", "_standing_fact_proposition_lineage_required")
     graph_fold = ast.parse((roots[0] / "committed_graph_delta.py").read_text())
-    (graph_prepare,) = [
+    (graph_identity_prepare,) = [
         method
         for node in graph_fold.body
         if isinstance(node, ast.ClassDef) and node.name == "CommittedGraphFold"
         for method in node.body
-        if isinstance(method, ast.FunctionDef) and method.name == "prepare"
+        if isinstance(method, ast.FunctionDef) and method.name == "_prepare_identity"
     ]
+    (graph_fold_class,) = [
+        node
+        for node in graph_fold.body
+        if isinstance(node, ast.ClassDef) and node.name == "CommittedGraphFold"
+    ]
+    methods = {
+        node.name: node for node in graph_fold_class.body if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("prepare_late_named_identity", "prepare"):
+        assert any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_prepare_identity"
+            for node in ast.walk(methods[name])
+        )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "verify_late_named_source_judgments"
+        for node in ast.walk(methods["prepare"])
+    )
+    calls("apply_late_named_identity", "_apply_contextual_named_references")
+    owner("_apply_contextual_named_references")
     assert any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "qualified_standing_fact_members"
-        for node in ast.walk(graph_prepare)
+        for node in ast.walk(graph_identity_prepare)
     )
     calls("run_hybrid_mention_preview", "build_context_manifest")
     calls("create_analysis_unit_from_retrieval_selection", "_dependency_nodes_for_focus")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Annotated, Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
@@ -40,16 +40,21 @@ from kotekomi_application.hybrid_document_orchestration import (
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
     bind_paragraph_context,
+    canonical_hybrid_paragraph_receipt_bytes,
     load_hybrid_pipeline_policy_manifest,
     named_source_policy,
     verify_authored_quote_prefix,
+    verify_late_named_source_judgments,
 )
 from kotekomi_application.hybrid_document_references import (
+    MAX_NAMED_SOURCE_JUDGMENTS,
     NAMED_SOURCE_CONTEXT_POLICY_ID,
     HybridReferencePreview,
+    LateNamedSourceScope,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
     NamedSourceContextPolicyId,
+    NamedSourceJudgmentEvidence,
 )
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
 from kotekomi_application.hybrid_event_semantics import (
@@ -83,6 +88,7 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityAuthority,
     LocalIdentityFold,
     LocalIdentityProjection,
+    apply_late_named_identity,
 )
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
@@ -275,7 +281,10 @@ class QualifiedStandingFactNeighborhood(BaseModel):
 
 
 type CommittedGraphDeltaVersion = Literal[
-    "committed_graph_delta_v1", "committed_graph_delta_v2", "committed_graph_delta_v3"
+    "committed_graph_delta_v1",
+    "committed_graph_delta_v2",
+    "committed_graph_delta_v3",
+    "committed_graph_delta_v4",
 ]
 
 
@@ -300,12 +309,26 @@ class CommittedGraphDelta(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    late_named_identity: tuple[NamedSourceJudgmentEvidence, ...] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
     @model_validator(mode="after")
     def validate_report_version(self) -> Self:
         reports = self.qualified_addressed_reports
-        if self.schema_version != "committed_graph_delta_v3" and any(
-            r.qualified_role_alias is not None for r in self.identity.redirects
+        if (self.schema_version == "committed_graph_delta_v4") != (
+            self.late_named_identity is not None
         ):
+            raise ValueError("Graph delta late named identity requires its exact current version.")
+        if self.late_named_identity is not None and (
+            len(self.late_named_identity) > 1
+            or any(e.packet.late_scope is None for e in self.late_named_identity)
+        ):
+            raise ValueError("Graph delta malformed late named identity evidence.")
+        if self.schema_version not in (
+            "committed_graph_delta_v3",
+            "committed_graph_delta_v4",
+        ) and any(r.qualified_role_alias is not None for r in self.identity.redirects):
             raise ValueError("Legacy graph delta cannot declare qualified role identity redirects.")
         if self.schema_version == "committed_graph_delta_v1":
             if reports is not None:
@@ -360,6 +383,17 @@ def committed_graph_delta_from_bytes(payload: bytes) -> CommittedGraphDelta:
     return delta
 
 
+@dataclass(frozen=True)
+class _PreparedParagraphIdentity:
+    checkpoint: IngestionParagraphCheckpoint
+    validated: ValidatedHybridParagraphReceipt
+    source_id: str
+    previous_delta_sha256: str | None
+    identity: LocalIdentityAppend
+    qualified_facts: tuple[QualifiedStandingFactMember, ...]
+    late_packet: NamedSourceContextPacket | None
+
+
 class CommittedGraphFold:
     """Single run-owned provisional cursor and indexed identity fold."""
 
@@ -393,6 +427,7 @@ class CommittedGraphFold:
         ) = None
         self._document_scope: tuple[str, str] | None = None
         self._named_context: NamedSourceContextIndex | None = None
+        self._prepared_identity: _PreparedParagraphIdentity | None = None
         self._prepared_named: (
             tuple[LocalIdentityAppend, tuple[NamedSourceContextCandidate, ...]] | None
         ) = None
@@ -431,59 +466,13 @@ class CommittedGraphFold:
             ),
         )
 
-    def prepare(
+    def _prepare_identity(
         self,
         checkpoint: IngestionParagraphCheckpoint,
         validated: ValidatedHybridParagraphReceipt,
-        *,
         source_id: str,
-        ledger: CommittedGraphLedger,
-        schema_version: CommittedGraphDeltaVersion | None = None,
-    ) -> CommittedGraphDelta:
+    ) -> _PreparedParagraphIdentity:
         receipt = validated.receipt
-        if schema_version is None:
-            schema_version = (
-                "committed_graph_delta_v3"
-                if validated.qualified_role_identity_enabled
-                else "committed_graph_delta_v2"
-            )
-        if (
-            schema_version == "committed_graph_delta_v3"
-        ) != validated.qualified_role_identity_enabled:
-            raise ValueError(
-                "Graph delta version differs from its pinned qualified role identity policy."
-            )
-        if (
-            checkpoint.ingestion_run_id != self._run_id
-            or checkpoint.receipt_id != receipt.id
-            or checkpoint.paragraph_node_id != validated.node.id
-        ):
-            raise ValueError(
-                "Graph delta requires the exact Run and validated paragraph checkpoint."
-            )
-        document_id = validated.bundle.representation.document_id
-        actual_scope = (source_id, document_id, receipt.representation_id)
-        if any(
-            expected is not None and expected != actual
-            for expected, actual in zip(self._expected_scope, actual_scope, strict=True)
-        ):
-            raise ValueError("Graph delta Source differs from its terminal IngestionRun.")
-        if self._document_scope is not None and self._document_scope != (source_id, document_id):
-            raise ValueError("Graph delta cannot mix foreign source scopes.")
-        if self._document_scope is None:
-            document = ledger.get_document(document_id)
-            if document is None or (document.id, document.source_id) != (document_id, source_id):
-                raise ValueError("Graph delta source differs from the validated Document.")
-        if checkpoint.ordinal < len(self._deltas):
-            prior = self._deltas[checkpoint.ordinal]
-            identity = self._identities.prepare(
-                validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
-            )
-            if prior.identity != identity or prior.schema_version != schema_version:
-                raise ValueError("Repeated committed graph delta differs from its exact receipt.")
-            return prior
-        if checkpoint.ordinal != len(self._deltas):
-            raise ValueError("Graph delta requires the next contiguous paragraph.")
         quote = receipt.context_packet.authored_quote if receipt.context_packet else None
         last = self._deltas[-1].identity if self._deltas else None
         verify_authored_quote_prefix(
@@ -525,6 +514,200 @@ class CommittedGraphFold:
             named_context_verified=self._named_context is not None,
             qualified_facts=qualified_facts,
         )
+        late_packet = None
+        if validated.late_named_identity_enabled:
+            if self._named_context is None:
+                raise ValueError("Late named identity requires the pinned existing named context.")
+            if isinstance(hp2, HybridReferencePreview):
+                hp1 = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
+                digest = receipt.stages[0].output_sha256
+                if not isinstance(hp1, HybridExtractionPreview) or digest is None:
+                    raise ValueError("Late named identity lacks exact current HP1.")
+                earlier_targets: set[str] = (
+                    {t.mention_id for t in named.targets} if named is not None else set()
+                )
+                excluded = (
+                    earlier_targets
+                    | {d.candidate_id for d in hp2.reference_decisions}
+                    | {d.target_mention_id for d in hp2.named_source_decisions}
+                    | set(hp2.named_source_overflow_mention_ids)
+                )
+                # Do not reopen an already established current identity/role anchor.
+                # This also prevents late judgments from extending a same-packet redirect chain.
+                current_candidates = self._named_context.prepare(
+                    identity, validated, qualified_facts
+                )
+                excluded.update(
+                    candidate.mention_id
+                    for candidate in current_candidates
+                    if candidate.qualified_roles
+                )
+                redirect_targets = {redirect.to_entity_id for redirect in identity.redirects}
+                eligible = frozenset(
+                    row.mention_id
+                    for row in identity.mentions
+                    if row.authority is LocalIdentityAuthority.PROVISIONAL
+                    and row.occurrence.record_type == "Actor"
+                    and row.mention_id not in excluded
+                    and row.provisional_entity_id not in redirect_targets
+                )
+                scope = LateNamedSourceScope(
+                    receipt_id=receipt.id,
+                    receipt_sha256=checkpoint.receipt_sha256,
+                    pre_identity_sha256=hashlib.sha256(
+                        canonical_record_json(identity).encode()
+                    ).hexdigest(),
+                    accepted_base_sha256=self._base_sha256,
+                    previous_delta_sha256=self._digests[-1] if self._digests else None,
+                    remaining_judgments=MAX_NAMED_SOURCE_JUDGMENTS
+                    - len(hp2.named_source_decisions),
+                )
+                late_packet = self._named_context.packet(
+                    hp1,
+                    digest,
+                    validated.bundle,
+                    checkpoint.ordinal,
+                    late_scope=scope,
+                    earlier_current=current_candidates,
+                    late_eligible_ids=eligible,
+                )
+        return _PreparedParagraphIdentity(
+            checkpoint,
+            validated,
+            source_id,
+            self._digests[-1] if self._digests else None,
+            identity,
+            qualified_facts,
+            late_packet,
+        )
+
+    def prepare_late_named_identity(
+        self,
+        checkpoint: IngestionParagraphCheckpoint,
+        validated: ValidatedHybridParagraphReceipt,
+        source_id: str,
+    ) -> NamedSourceContextPacket | None:
+        """Prepare one exact checked current receipt before its optional bounded judgment."""
+        receipt = validated.receipt
+        if (
+            not validated.late_named_identity_enabled
+            or checkpoint.ordinal != len(self._deltas)
+            or checkpoint.ingestion_run_id != self._run_id
+            or checkpoint.receipt_id != receipt.id
+            or checkpoint.paragraph_node_id != validated.node.id
+            or hashlib.sha256(canonical_hybrid_paragraph_receipt_bytes(receipt)).hexdigest()
+            != checkpoint.receipt_sha256
+            or any(
+                expected is not None and actual != expected
+                for expected, actual in zip(
+                    self._expected_scope,
+                    (
+                        source_id,
+                        validated.bundle.representation.document_id,
+                        receipt.representation_id,
+                    ),
+                    strict=True,
+                )
+            )
+        ):
+            raise ValueError(
+                "Late named identity requires the exact checked current source receipt."
+            )
+        prepared = self._prepare_identity(checkpoint, validated, source_id)
+        self._prepared_identity = prepared
+        return prepared.late_packet
+
+    def prepare(
+        self,
+        checkpoint: IngestionParagraphCheckpoint,
+        validated: ValidatedHybridParagraphReceipt,
+        *,
+        source_id: str,
+        ledger: CommittedGraphLedger,
+        schema_version: CommittedGraphDeltaVersion | None = None,
+        late_named_evidence: NamedSourceJudgmentEvidence | None = None,
+        archive: CommittedGraphArchive | None = None,
+    ) -> CommittedGraphDelta:
+        receipt = validated.receipt
+        if schema_version is None:
+            schema_version = (
+                "committed_graph_delta_v4"
+                if validated.late_named_identity_enabled
+                else "committed_graph_delta_v3"
+                if validated.qualified_role_identity_enabled
+                else "committed_graph_delta_v2"
+            )
+        if (schema_version == "committed_graph_delta_v4") != validated.late_named_identity_enabled:
+            raise ValueError(
+                "Graph delta version differs from its pinned late named identity policy."
+            )
+        if (
+            schema_version in ("committed_graph_delta_v3", "committed_graph_delta_v4")
+        ) != validated.qualified_role_identity_enabled:
+            raise ValueError(
+                "Graph delta version differs from its pinned qualified role identity policy."
+            )
+        if (
+            checkpoint.ingestion_run_id != self._run_id
+            or checkpoint.receipt_id != receipt.id
+            or checkpoint.paragraph_node_id != validated.node.id
+        ):
+            raise ValueError(
+                "Graph delta requires the exact Run and validated paragraph checkpoint."
+            )
+        document_id = validated.bundle.representation.document_id
+        actual_scope = (source_id, document_id, receipt.representation_id)
+        if any(
+            expected is not None and expected != actual
+            for expected, actual in zip(self._expected_scope, actual_scope, strict=True)
+        ):
+            raise ValueError("Graph delta Source differs from its terminal IngestionRun.")
+        if self._document_scope is not None and self._document_scope != (source_id, document_id):
+            raise ValueError("Graph delta cannot mix foreign source scopes.")
+        if self._document_scope is None:
+            document = ledger.get_document(document_id)
+            if document is None or (document.id, document.source_id) != (document_id, source_id):
+                raise ValueError("Graph delta source differs from the validated Document.")
+        if checkpoint.ordinal < len(self._deltas):
+            prior = self._deltas[checkpoint.ordinal]
+            identity = self._identities.prepare(
+                validated, checkpoint.receipt_sha256, ordinal=checkpoint.ordinal
+            )
+            if prior.identity != identity or prior.schema_version != schema_version:
+                raise ValueError("Repeated committed graph delta differs from its exact receipt.")
+            return prior
+        if checkpoint.ordinal != len(self._deltas):
+            raise ValueError("Graph delta requires the next contiguous paragraph.")
+        prepared = self._prepared_identity
+        if (
+            prepared is None
+            or prepared.checkpoint != checkpoint
+            or prepared.validated is not validated
+            or prepared.source_id != source_id
+            or prepared.previous_delta_sha256 != (self._digests[-1] if self._digests else None)
+        ):
+            prepared = self._prepare_identity(checkpoint, validated, source_id)
+        identity = prepared.identity
+        qualified_facts = prepared.qualified_facts
+        expected_late = prepared.late_packet
+        if (expected_late is None) != (late_named_evidence is None):
+            raise ValueError(
+                "Graph delta differs from its exact prepared late named identity packet."
+            )
+        if late_named_evidence is not None:
+            if late_named_evidence.packet != expected_late or archive is None:
+                raise ValueError(
+                    "Graph delta differs from its exact prepared late named identity packet."
+                )
+            hp2 = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
+            if not isinstance(hp2, HybridReferencePreview):
+                raise ValueError("Late named identity lacks exact HP2 evidence.")
+            manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+            verify_late_named_source_judgments(
+                late_named_evidence, hp2, manifest, validated.bundle, ledger, archive
+            )
+            identity = apply_late_named_identity(identity, late_named_evidence)
+        plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
         if self._named_context is not None:
             self._prepared_named = (
                 identity,
@@ -581,6 +764,9 @@ class CommittedGraphFold:
                 if schema_version != "committed_graph_delta_v1"
                 else None
             ),
+            late_named_identity=((late_named_evidence,) if late_named_evidence is not None else ())
+            if schema_version == "committed_graph_delta_v4"
+            else None,
         )
         self._prepared_neighborhoods = (
             delta,
@@ -630,6 +816,7 @@ class CommittedGraphFold:
         self._qualified_authored_quote_neighborhoods.extend(prepared[2])
         self._qualified_standing_fact_neighborhoods.extend(prepared[3])
         self._prepared_neighborhoods = None
+        self._prepared_identity = None
 
     def snapshot(self) -> CommittedGraphPrefix:
         identities = self._identities.snapshot().model_copy(
@@ -1306,15 +1493,25 @@ def bind_committed_graph_delta(
     source_id: str,
     ledger: CommittedGraphLedger,
     archive: CommittedGraphArchive,
+    late_named_evidence: NamedSourceJudgmentEvidence | None = None,
 ) -> tuple[IngestionParagraphCheckpoint, CommittedGraphDelta]:
     """Stage exact delta then bind it in the caller's checkpoint transaction."""
-    schema_version = (
-        _read_checkpoint_graph_delta(checkpoint.graph_delta_sha256, archive).schema_version
+    existing = (
+        _read_checkpoint_graph_delta(checkpoint.graph_delta_sha256, archive)
         if checkpoint.graph_delta_sha256 is not None
         else None
     )
+    schema_version = existing.schema_version if existing is not None else None
+    if existing is not None and existing.late_named_identity and late_named_evidence is None:
+        late_named_evidence = existing.late_named_identity[0]
     delta = fold.prepare(
-        checkpoint, validated, source_id=source_id, ledger=ledger, schema_version=schema_version
+        checkpoint,
+        validated,
+        source_id=source_id,
+        ledger=ledger,
+        schema_version=schema_version,
+        late_named_evidence=late_named_evidence,
+        archive=archive,
     )
     payload = canonical_committed_graph_delta_bytes(delta)
     digest = hashlib.sha256(payload).hexdigest()
@@ -1381,6 +1578,8 @@ def _replay_committed_graph_bindings(
             source_id=source_id,
             ledger=ledger,
             schema_version=delta.schema_version,
+            late_named_evidence=delta.late_named_identity[0] if delta.late_named_identity else None,
+            archive=archive,
         )
         if delta != expected:
             raise ValueError(

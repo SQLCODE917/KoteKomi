@@ -43,6 +43,9 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
+    NamedSourceContextDecision,
+    NamedSourceContextPacket,
+    NamedSourceJudgmentEvidence,
     QualifiedNamedRoleWitness,
     ReferenceDecision,
     ReferenceKind,
@@ -651,49 +654,13 @@ class LocalIdentityFold:
                         }
                     )
             if named_context_verified and references.named_source_context is not None:
-                targets = {
-                    entry.mention_id: entry for entry in references.named_source_context.targets
-                }
-                for decision in references.named_source_decisions:
-                    if decision.verdict is None or decision.verdict.value != "supported":
-                        continue
-                    row = mentions.get(decision.target_mention_id)
-                    if row is None or row.authority is not LocalIdentityAuthority.PROVISIONAL:
-                        continue
-                    target = targets[decision.target_mention_id]
-                    prior = next(
-                        entry
-                        for entry in target.candidates
-                        if entry.mention_id == decision.prior_mention_id
-                    )
-                    earlier = self._mentions.get(prior.mention_id)
-                    if (
-                        row.occurrence.record_type != "Actor"
-                        or earlier is None
-                        or earlier.occurrence.record_type != "Actor"
-                        or earlier.provisional_entity_id != prior.provisional_entity_id
-                        or earlier.current_entity_id != prior.current_entity_id
-                        or earlier.paragraph_ordinal >= row.paragraph_ordinal
-                        or _mention_span_key(row) != _span_key(target.span)
-                        or _mention_span_key(earlier) != _span_key(prior.span)
-                    ):
-                        raise ValueError(
-                            "Named context does not bind exact prior/current source occurrences."
-                        )
-                    redirects[row.provisional_entity_id] = LocalIdentityRedirect(
-                        from_entity_id=row.provisional_entity_id,
-                        to_entity_id=earlier.provisional_entity_id,
-                        basis="contextual_named_reference",
-                        contextual_named_trace_id=decision.trace_id,
-                        available_by_paragraph_ordinal=row.paragraph_ordinal,
-                    )
-                    mentions[row.mention_id] = row.model_copy(
-                        update={
-                            "authority": LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
-                            "current_entity_id": earlier.current_entity_id,
-                            "display_name": earlier.display_name,
-                        }
-                    )
+                _apply_contextual_named_references(
+                    mentions,
+                    self._mentions,
+                    redirects,
+                    references.named_source_context,
+                    references.named_source_decisions,
+                )
             # Existing exact qualified outer proposition context, never a new
             # named participant, coreference guess or inner action.
             decision_by_id = {d.id: d for d in references.reference_decisions}
@@ -810,6 +777,79 @@ class LocalIdentityFold:
             + tuple(r for r in redirects if r.basis == "qualified_role_source_alias"),
             role_reference_witnesses=tuple(self._witnesses),
         )
+
+
+def _apply_contextual_named_references(
+    mentions: dict[str, LocalIdentityMention],
+    earlier_mentions: Mapping[str, LocalIdentityMention],
+    redirects: dict[str, LocalIdentityRedirect],
+    packet: NamedSourceContextPacket,
+    decisions: tuple[NamedSourceContextDecision, ...],
+) -> None:
+    """Carry an actual supported named-source judgment into the same identity owner."""
+    targets = {entry.mention_id: entry for entry in packet.targets}
+    for decision in decisions:
+        if decision.verdict is None or decision.verdict.value != "supported":
+            continue
+        row = mentions.get(decision.target_mention_id)
+        if row is None or row.authority is not LocalIdentityAuthority.PROVISIONAL:
+            continue
+        target = targets[decision.target_mention_id]
+        prior = next(
+            entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
+        )
+        earlier = earlier_mentions.get(prior.mention_id)
+        if earlier is None:
+            raise ValueError("Named context does not bind exact prior/current source occurrences.")
+        earlier_ordered = (
+            earlier.paragraph_ordinal < row.paragraph_ordinal
+            if packet.late_scope is None
+            else earlier.paragraph_ordinal == row.paragraph_ordinal
+            and prior.span.node_id == target.span.node_id
+            and prior.span.end_char < target.span.start_char
+        )
+        if (
+            row.occurrence.record_type != "Actor"
+            or earlier.occurrence.record_type != "Actor"
+            or earlier.provisional_entity_id != prior.provisional_entity_id
+            or earlier.current_entity_id != prior.current_entity_id
+            or not earlier_ordered
+            or _mention_span_key(row) != _span_key(target.span)
+            or _mention_span_key(earlier) != _span_key(prior.span)
+        ):
+            raise ValueError("Named context does not bind exact prior/current source occurrences.")
+        redirects[row.provisional_entity_id] = LocalIdentityRedirect(
+            from_entity_id=row.provisional_entity_id,
+            to_entity_id=earlier.provisional_entity_id,
+            basis="contextual_named_reference",
+            contextual_named_trace_id=decision.trace_id,
+            available_by_paragraph_ordinal=row.paragraph_ordinal,
+        )
+        mentions[row.mention_id] = row.model_copy(
+            update={
+                "authority": LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
+                "current_entity_id": earlier.current_entity_id,
+                "display_name": earlier.display_name,
+            }
+        )
+
+
+def apply_late_named_identity(
+    append: LocalIdentityAppend,
+    evidence: NamedSourceJudgmentEvidence,
+) -> LocalIdentityAppend:
+    """Use the same redirect preparation for the retained, verified late judgment."""
+    if evidence.packet.late_scope is None:
+        raise ValueError("Late named identity lacks its exact current receipt scope.")
+    original = {row.mention_id: row for row in append.mentions}
+    mentions = dict(original)
+    redirects = {r.from_entity_id: r for r in append.redirects}
+    _apply_contextual_named_references(
+        mentions, original, redirects, evidence.packet, evidence.decisions
+    )
+    return append.model_copy(
+        update={"mentions": tuple(mentions.values()), "redirects": tuple(redirects.values())}
+    )
 
 
 def _role_actor_occurrence_matches(

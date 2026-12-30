@@ -20,6 +20,7 @@ from kotekomi_application import (
 )
 from kotekomi_application.accepted_graph_base import PinnedIdentityReadLedger
 from kotekomi_application.committed_graph_delta import (
+    CommittedGraphArchive,
     CommittedGraphDelta,
     CommittedGraphDeltaVersion,
     CommittedGraphFold,
@@ -33,6 +34,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
 )
+from kotekomi_application.hybrid_document_references import NamedSourceJudgmentEvidence
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceHold,
     IdentityOccurrenceProposalInput,
@@ -206,6 +208,8 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             source_id: str,
             ledger: CommittedGraphLedger,
             schema_version: CommittedGraphDeltaVersion | None = None,
+            late_named_evidence: NamedSourceJudgmentEvidence | None = None,
+            archive: CommittedGraphArchive | None = None,
         ) -> CommittedGraphDelta:
             counts[0] += 1
             return prepare(
@@ -214,6 +218,8 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
                 source_id=source_id,
                 ledger=ledger,
                 schema_version=schema_version,
+                late_named_evidence=late_named_evidence,
+                archive=archive,
             )
 
         def counted_apply(delta: CommittedGraphDelta, digest: str) -> None:

@@ -92,8 +92,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     HYBRID_REFERENCE_POLICY_ID,
+    LATE_NAMED_SOURCE_IDENTITY_POLICY_ID,
     NAMED_SOURCE_CONTEXT_POLICY_ID,
     NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    HybridReferencePreview,
     NamedSourceContextPacket,
 )
 from kotekomi_application.hybrid_entity_grounding import (
@@ -174,6 +176,7 @@ from kotekomi_application.hybrid_reference_preview import (
     HybridReferencePreviewCommand,
     HybridReferencePreviewResult,
     run_hybrid_reference_preview,
+    run_late_named_source_judgments,
 )
 from kotekomi_application.hybrid_standing_fact_model_output import standing_fact_schema_bytes
 from kotekomi_application.hybrid_standing_fact_qualification_model_output import (
@@ -843,6 +846,31 @@ def run_hybrid_document_ingestion(
                     receipt.id,
                     receipt_digest,
                 )
+                late_named_evidence = None
+                if validated.late_named_identity_enabled:
+                    late_packet = graph_fold.prepare_late_named_identity(
+                        checkpoint, validated, input.source_id
+                    )
+                    if late_packet is not None:
+                        hp1 = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
+                        hp2 = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
+                        if not isinstance(hp1, HybridExtractionPreview) or not isinstance(
+                            hp2, HybridReferencePreview
+                        ):
+                            raise ValueError("Late named-source packet lacks verified HP1/HP2.")
+                        late_named_evidence = run_late_named_source_judgments(
+                            late_packet,
+                            hp2,
+                            validated.bundle,
+                            hp1.context_manifest_id,
+                            profile,
+                            generation,
+                            prompts[f"{NAMED_SOURCE_CONTEXT_PROMPT_ID}.md"],
+                            ledger,
+                            archive,
+                            resources.runtime,
+                            model_run_id_factory,
+                        )
                 checkpoint, delta = bind_committed_graph_delta(
                     fold=graph_fold,
                     checkpoint=checkpoint,
@@ -850,6 +878,7 @@ def run_hybrid_document_ingestion(
                     source_id=input.source_id,
                     ledger=ledger,
                     archive=archive,
+                    late_named_evidence=late_named_evidence,
                 )
             # The immutable checkpoint and delta become visible together. No
             # in-memory prefix change until the SQLite transaction committed.
@@ -1480,6 +1509,13 @@ def _policy_input(
                 kind="policy",
                 identity=NAMED_SOURCE_CONTEXT_POLICY_ID,
                 sha256=_sha(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()),
+            )
+        )
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=LATE_NAMED_SOURCE_IDENTITY_POLICY_ID,
+                sha256=_sha(LATE_NAMED_SOURCE_IDENTITY_POLICY_ID.encode()),
             )
         )
     if native_metadata_policy is not None:

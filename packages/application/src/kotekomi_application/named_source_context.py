@@ -9,7 +9,11 @@ from collections.abc import Callable
 
 from kotekomi_domain import DocumentRepresentationBundle
 
-from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
+from kotekomi_application.context_planning import (
+    PARAGRAPH_SEGMENT_V2,
+    PARAGRAPH_SEGMENT_V3,
+    paragraph_source_segments,
+)
 from kotekomi_application.document_entity_reconciliation import (
     normalize_entity_name,
     terminal_entity_name_match,
@@ -21,6 +25,7 @@ from kotekomi_application.hybrid_document_references import (
     LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
     MAX_NAMED_SOURCE_JUDGMENTS,
     NAMED_SOURCE_CONTEXT_POLICY_ID,
+    LateNamedSourceScope,
     NamedSourceContextCandidate,
     NamedSourceContextPacket,
     NamedSourceContextPolicyId,
@@ -28,6 +33,7 @@ from kotekomi_application.hybrid_document_references import (
     QualifiedNamedRoleWitness,
     ReferenceSpan,
     build_reference_span,
+    exact_earlier_named_role_segment,
 )
 from kotekomi_application.hybrid_mention_boundary_adjudication import (
     effective_mention_candidate_ids,
@@ -137,6 +143,10 @@ class NamedSourceContextIndex:
         bundle: DocumentRepresentationBundle,
         ordinal: int,
         has_exact_authority: Callable[[ReferenceSpan], bool] | None = None,
+        *,
+        late_scope: LateNamedSourceScope | None = None,
+        earlier_current: tuple[NamedSourceContextCandidate, ...] = (),
+        late_eligible_ids: frozenset[str] = frozenset(),
     ) -> NamedSourceContextPacket | None:
         node = next(n for n in bundle.nodes if n.id == preview.paragraph_node_id)
         view = next(v for v in bundle.text_views if v.id == node.text_view_id)
@@ -145,6 +155,9 @@ class NamedSourceContextIndex:
             hybrid_source_segment_id(bundle.representation.id, node.id, seg): seg
             for seg in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2)
         }
+        v3_segments = (
+            paragraph_source_segments(text, PARAGRAPH_SEGMENT_V3) if late_scope is not None else ()
+        )
         selected = set(
             effective_mention_candidate_ids(
                 preview.boundary_decisions, preview.boundary_adjudications
@@ -163,13 +176,40 @@ class NamedSourceContextIndex:
             key = normalize_entity_name(current.text)
             if not key:
                 continue
+            segment = segments[current.source_segment_id]
+            span = build_reference_span(
+                bundle.representation.id,
+                node,
+                view,
+                node.start_char + segment.start_char + current.start,
+                node.start_char + segment.start_char + current.end,
+            )
+            if span.text != current.text:
+                raise ValueError("Named context target differs from its exact HP1 source.")
+            if late_scope is not None and current.id not in late_eligible_ids:
+                continue
+            current_matches = tuple(
+                entry
+                for entry in earlier_current
+                if late_scope is not None
+                and entry.paragraph_ordinal == ordinal
+                and entry.span.node_id == span.node_id
+                and entry.span.end_char < span.start_char
+                and entry.mention_id != current.id
+                and terminal_entity_name_match(key, normalize_entity_name(entry.span.text))
+            )
             matches = tuple(
                 sorted(
                     (
-                        entry
-                        for entry in self._by_terminal.get(key.split()[-1], [])
-                        if entry.paragraph_ordinal < ordinal
-                        and terminal_entity_name_match(key, normalize_entity_name(entry.span.text))
+                        *(
+                            entry
+                            for entry in self._by_terminal.get(key.split()[-1], [])
+                            if entry.paragraph_ordinal < ordinal
+                            and terminal_entity_name_match(
+                                key, normalize_entity_name(entry.span.text)
+                            )
+                        ),
+                        *current_matches,
                     ),
                     key=lambda entry: (
                         entry.paragraph_ordinal,
@@ -181,18 +221,19 @@ class NamedSourceContextIndex:
             # Same-spelling evidence is not a full-name hypothesis by itself.
             if not any(normalize_entity_name(entry.span.text) != key for entry in matches):
                 continue
-            segment = segments[current.source_segment_id]
-            span = build_reference_span(
-                bundle.representation.id,
-                node,
-                view,
-                node.start_char + segment.start_char + current.start,
-                node.start_char + segment.start_char + current.end,
-            )
-            if span.text != current.text:
-                raise ValueError("Named context target differs from its exact HP1 source.")
             if has_exact_authority is not None and has_exact_authority(span):
                 continue
+            current_role_candidates = tuple(
+                entry
+                for entry in current_matches
+                if entry.record_type == "Actor"
+                and entry.qualified_roles
+                and entry.authority in {"provisional", "contextual_named_reference"}
+                and normalize_entity_name(entry.span.text) != key
+            )
+            if late_scope is not None and not current_role_candidates:
+                continue
+
             digest = hashlib.sha256(
                 json.dumps(
                     [entry.model_dump(mode="json") for entry in matches],
@@ -209,6 +250,18 @@ class NamedSourceContextIndex:
                 and entry.authority in {"provisional", "contextual_named_reference"}
                 and normalize_entity_name(entry.span.text) != key
             )
+            hold_reason: str | None = None
+            if late_scope is not None:
+                qualified = tuple(
+                    entry
+                    for entry in current_role_candidates
+                    if exact_earlier_named_role_segment(
+                        entry, span, segment, node, view, tuple(segments.values()), v3_segments
+                    )
+                    is not None
+                )
+                if not qualified:
+                    hold_reason = "late_earlier_distinct_exact_segment_unavailable"
             status = (
                 "overflow"
                 if len(matches) > _MAX_CANDIDATES
@@ -232,6 +285,7 @@ class NamedSourceContextIndex:
                     candidate_digest=digest,
                     candidates=matches if len(matches) <= _MAX_CANDIDATES else (),
                     selected_prior_mention_id=selected_prior,
+                    hold_reason=hold_reason,
                 )
             )
         if not targets:
@@ -253,4 +307,5 @@ class NamedSourceContextIndex:
             hp1_preview_sha256=preview_sha256,
             paragraph_ordinal=ordinal,
             targets=tuple(targets),
+            late_scope=late_scope,
         )

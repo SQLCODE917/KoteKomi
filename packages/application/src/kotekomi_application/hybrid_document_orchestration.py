@@ -57,11 +57,16 @@ from kotekomi_application.document_entity_reconciliation import (
 )
 from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
 from kotekomi_application.hybrid_document_references import (
+    LATE_NAMED_SOURCE_IDENTITY_POLICY_ID,
     LEGACY_NAMED_SOURCE_CONTEXT_POLICY_ID,
     NAMED_SOURCE_CONTEXT_POLICY_ID,
     NAMED_SOURCE_CONTEXT_TASK_TYPE,
     HybridReferencePreview,
+    NamedSourceContextDecision,
+    NamedSourceContextPacket,
     NamedSourceContextPolicyId,
+    NamedSourceJudgmentEvidence,
+    ReferenceDecision,
     canonical_hybrid_reference_preview_bytes,
     hybrid_reference_preview_from_bytes,
     named_source_context_task_input,
@@ -779,6 +784,7 @@ class ValidatedHybridParagraphReceipt:
     stage_outputs: Mapping[HybridStageId, object]
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
     qualified_role_identity_enabled: bool = False
+    late_named_identity_enabled: bool = False
 
 
 QUALIFIED_ROLE_IDENTITY_POLICY_ID = "qualified_role_identity_alias_v1"
@@ -797,6 +803,25 @@ def qualified_role_identity_enabled(manifest: HybridPipelinePolicyManifest) -> b
         or pins[0].sha256 != hashlib.sha256(QUALIFIED_ROLE_IDENTITY_POLICY_ID.encode()).hexdigest()
     ):
         raise ValueError("Qualified role identity policy is invalid.")
+    return True
+
+
+def late_named_identity_enabled(manifest: HybridPipelinePolicyManifest) -> bool:
+    pins = tuple(
+        pin for pin in manifest.pins if pin.identity.startswith("late_named_source_identity_")
+    )
+    if not pins:
+        return False
+    if (
+        len(pins) != 1
+        or pins[0].identity != LATE_NAMED_SOURCE_IDENTITY_POLICY_ID
+        or pins[0].kind != "policy"
+        or pins[0].sha256
+        != hashlib.sha256(LATE_NAMED_SOURCE_IDENTITY_POLICY_ID.encode()).hexdigest()
+        or named_source_policy(manifest) != NAMED_SOURCE_CONTEXT_POLICY_ID
+        or not qualified_role_identity_enabled(manifest)
+    ):
+        raise ValueError("Late named source identity policy is invalid.")
     return True
 
 
@@ -1418,22 +1443,71 @@ def verify_named_source_decisions(
     archive: HybridDocumentArchive,
 ) -> None:
     """Reopen exact named-source local task, trace and actual bounded verdict."""
-    packet = preview.named_source_context
-    eligible, overflow = named_source_judgment_targets(packet, preview.reference_decisions)
+    verify_named_source_judgment_evidence(
+        preview.named_source_context,
+        preview.reference_decisions,
+        preview.named_source_decisions,
+        tuple(
+            trace for trace in preview.traces if trace.stage_id == NAMED_SOURCE_CONTEXT_TASK_TYPE
+        ),
+        preview.named_source_overflow_mention_ids,
+        manifest,
+        bundle,
+        ledger,
+        archive,
+    )
+
+
+def verify_late_named_source_judgments(
+    evidence: NamedSourceJudgmentEvidence,
+    reference_preview: HybridReferencePreview,
+    manifest: HybridPipelinePolicyManifest,
+    bundle: DocumentRepresentationBundle,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> None:
+    if evidence.packet.late_scope is None or not late_named_identity_enabled(manifest):
+        raise ValueError("Late named-source judgment lacks its exact pinned scope.")
+    verify_named_source_judgment_evidence(
+        evidence.packet,
+        reference_preview.reference_decisions,
+        evidence.decisions,
+        evidence.traces,
+        evidence.overflow_mention_ids,
+        manifest,
+        bundle,
+        ledger,
+        archive,
+    )
+
+
+def verify_named_source_judgment_evidence(
+    packet: NamedSourceContextPacket | None,
+    reference_decisions: tuple[ReferenceDecision, ...],
+    decisions: tuple[NamedSourceContextDecision, ...],
+    traces: tuple[ExtractionStageTrace, ...],
+    overflow_ids: tuple[str, ...],
+    manifest: HybridPipelinePolicyManifest,
+    bundle: DocumentRepresentationBundle,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+) -> None:
+    """One exact raw-output, trace and context verifier for earlier or late source judgments."""
+    eligible, overflow = named_source_judgment_targets(packet, reference_decisions)
     expected_targets = {target.mention_id for target in eligible}
-    actual_targets = {decision.target_mention_id for decision in preview.named_source_decisions}
-    expected_traces = {decision.trace_id for decision in preview.named_source_decisions}
+    actual_targets = {decision.target_mention_id for decision in decisions}
+    expected_traces = {decision.trace_id for decision in decisions}
     actual_traces = {
-        trace.id for trace in preview.traces if trace.stage_id == NAMED_SOURCE_CONTEXT_TASK_TYPE
+        trace.id for trace in traces if trace.stage_id == NAMED_SOURCE_CONTEXT_TASK_TYPE
     }
     if (
         expected_targets != actual_targets
-        or tuple(d.target_mention_id for d in preview.named_source_decisions)
-        != tuple(t.mention_id for t in eligible)
-        or preview.named_source_overflow_mention_ids != overflow
-        or len(preview.named_source_decisions) != len(expected_targets)
+        or tuple(d.target_mention_id for d in decisions) != tuple(t.mention_id for t in eligible)
+        or overflow_ids != overflow
+        or len(decisions) != len(expected_targets)
         or expected_traces != actual_traces
         or len(expected_traces) != len(expected_targets)
+        or len(traces) != len(expected_traces)
     ):
         raise ValueError("Paragraph Receipt lacks exact named source judgment coverage.")
     if packet is None or not eligible:
@@ -1441,20 +1515,22 @@ def verify_named_source_decisions(
     prompt_id = named_source_prompt_id(packet.policy_id)
     error = "Named source judgment differs from its exact retained execution."
     targets = {target.mention_id: target for target in packet.targets}
-    traces = {trace.id: trace for trace in preview.traces}
+    trace_by_id = {trace.id: trace for trace in traces}
     pins = {(pin.kind, pin.identity): pin.sha256 for pin in manifest.pins}
     contexts: dict[str, ContextManifest] = {}
-    for decision in preview.named_source_decisions:
+    for decision in decisions:
         target = targets[decision.target_mention_id]
+        if target.selected_prior_mention_id != decision.prior_mention_id:
+            raise ValueError(error)
         prior = next(
             entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
         )
         local_input = named_source_context_task_input(
-            target, prior, policy_id=packet.policy_id, bundle=bundle
+            target, prior, policy_id=packet.policy_id, bundle=bundle, late_scope=packet.late_scope
         )
         task = ledger.get_extraction_task(decision.extraction_task_id)
         run = ledger.get_model_run(decision.model_run_id)
-        trace = traces[decision.trace_id]
+        trace = trace_by_id[decision.trace_id]
         if (
             task is None
             or run is None
@@ -1465,6 +1541,7 @@ def verify_named_source_decisions(
             or run.extraction_task_id != task.id
             or run.task_fingerprint != task.task_fingerprint
             or run.execution_spec_digest != task.execution_spec_digest
+            or (decision.verdict is not None) != (run.status is ModelRunStatus.SUCCEEDED)
             or run.status != decision.model_status
             or run.output_digest != decision.raw_output_sha256
             or trace.stage_id != NAMED_SOURCE_CONTEXT_TASK_TYPE
@@ -1492,6 +1569,25 @@ def verify_named_source_decisions(
             )
         context = contexts[task.context_manifest_id]
         rendered = context.rendered_input + b"\n\n[task]\n" + local_input
+        if packet.late_scope is not None:
+            node = next(n for n in bundle.nodes if n.id == target.span.node_id)
+            view = next(v for v in bundle.text_views if v.id == node.text_view_id)
+            segment = next(
+                s
+                for s in paragraph_source_segments(
+                    view.text[node.start_char : node.end_char], PARAGRAPH_SEGMENT_V3
+                )
+                if hybrid_source_segment_id(bundle.representation.id, node.id, s)
+                == target.source_segment_id
+            )
+            if (
+                context.source_segment_policy_id != PARAGRAPH_SEGMENT_V3
+                or context.source_segment_label != segment.label
+                or context.analysis_unit_payload.get("source_segment_label") != segment.label
+                or context.analysis_unit_payload.get("planner_policy_id")
+                != LATE_NAMED_SOURCE_IDENTITY_POLICY_ID
+            ):
+                raise ValueError(error)
         if (
             context.analysis_unit_payload.get("focus_node_ids") != [target.span.node_id]
             or context.prompt_id != prompt_id
@@ -1772,6 +1868,7 @@ def validate_hybrid_paragraph_receipt(
         outputs,
         replayed_parent.native_direct_sources if replayed_parent else (),
         qualified_role_identity_enabled(manifest),
+        late_named_identity_enabled(manifest),
     )
 
 

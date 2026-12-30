@@ -1539,20 +1539,37 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert project_qualified_event_subject_links(document_plan.stem, ledger, archive) == links
 
 
-@pytest.mark.parametrize("verdict", ("supported", "unsupported", "unclear", "scheduled"))
+@pytest.mark.parametrize(
+    "verdict",
+    (
+        "supported",
+        "unsupported",
+        "unclear",
+        "scheduled",
+        "late_supported",
+        "late_unclear",
+        "late_competing",
+        "late_future",
+        "late_budget",
+        "late_future_competitor",
+    ),
+)
 def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     verdict: str,
 ) -> None:
+    import hashlib
     from datetime import UTC, datetime
 
     from kotekomi_application.committed_graph_delta import (
+        canonical_committed_graph_delta_bytes,
         open_committed_graph_fold,
         read_committed_graph_prefix,
     )
     from kotekomi_application.hybrid_document_orchestration import (
         HybridStageId,
+        IngestionParagraphCheckpoint,
         load_hybrid_pipeline_policy_manifest,
         read_hybrid_stage_output,
         verify_named_source_decisions,
@@ -1594,8 +1611,20 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         ),
     )
     scheduled = verdict == "scheduled"
+    budget = verdict == "late_budget"
+    late = verdict.startswith("late_")
     paragraphs = (
-        (first, alternate_prior, " ".join(later_clauses), competing, later)
+        (first, " ".join((alternate_prior, *later_clauses[1:5], "Holt announced a plan.")))
+        if budget
+        else (" ".join((first, competing, later)),)
+        if verdict == "late_competing"
+        else (" ".join((later, first)),)
+        if verdict == "late_future"
+        else (" ".join((first, later, competing)),)
+        if verdict == "late_future_competitor"
+        else (" ".join((first, later)),)
+        if late
+        else (first, alternate_prior, " ".join(later_clauses), competing, later)
         if scheduled
         else (first, later, competing, later)
     )
@@ -1605,12 +1634,17 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         alternate_prior: ("Northstar", "Nadia Holt"),
         **{clause: (clause.split()[0],) for clause in later_clauses},
     }
+    if budget:
+        later_clauses += ("Holt announced a plan.",)
+        names_by_segment["Holt announced a plan."] = ("Holt",)
+    if late:
+        names_by_segment[first] = (*names_by_segment[first], "Northstar director Mira Linden")
     names = tuple(dict.fromkeys(name for values in names_by_segment.values() for name in values))
 
     class NamedAnalyzer(ChosenAnalyzer):
         def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-            if request.source_text in (first, competing, alternate_prior):
-                given, surname = names_by_segment[request.source_text][1].split()
+            if request.source_text.rstrip() in (first, competing, alternate_prior):
+                given, surname = names_by_segment[request.source_text.rstrip()][1].split()
                 rows = [
                     ("Northstar", "PROPN", "compound", 2),
                     ("director", "NOUN", "nmod:desc", 4),
@@ -1682,13 +1716,26 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                             "discourse_role: participant\nsupport: s1\n"
                         ).encode(),
                     )
+        if task.task_type == "hybrid_mention_boundary_adjudication" and late:
+            labels = [
+                line.split(" |")[0]
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("c") and line.endswith(" |")
+            ]
+            return replace(
+                reply, raw_output="\n".join(f"{label} | complete" for label in labels).encode()
+            )
         if task.task_type == "named_source_context_validation":
             named_calls.append(task)
+            named_verdict = (
+                "supported"
+                if scheduled or budget or verdict == "late_future_competitor"
+                else verdict.removeprefix("late_")
+            )
             return replace(
                 reply,
                 raw_output=(
-                    f"verdict: {'supported' if scheduled else verdict}\n"
-                    "reason: Fixture bounded source judgment."
+                    f"verdict: {named_verdict}\nreason: Fixture bounded source judgment."
                 ).encode(),
             )
         if task.task_type == "hybrid_standing_fact_proposal":
@@ -1717,7 +1764,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
     runs: list[list[HybridParagraphProgress]] = []
-    for _ in range(2):
+    for _ in range(1 if late else 2):
         progress: list[HybridParagraphProgress] = []
         err = StringIO()
         assert (
@@ -1734,6 +1781,131 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         ), err.getvalue()
         assert len(progress) == len(paragraphs)
         runs.append(progress)
+    if late:
+        (progress,) = runs
+        expected = (
+            4
+            if budget
+            else int(verdict in ("late_supported", "late_unclear", "late_future_competitor"))
+        )
+        assert len(named_calls) == expected, (
+            "Only a new exact earlier qualified role may dispatch the late named judgment."
+        )
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            run_id = progress[0].checkpoint.ingestion_run_id
+            graph = read_committed_graph_prefix(run_id, ledger, archive)
+            completed = load_committed_paragraph_receipts(run_id, ledger, archive)
+            if budget:
+                hp2 = completed[1].stage_outputs[HybridStageId.HP2_REFERENCES]
+                assert isinstance(hp2, HybridReferencePreview)
+                assert len(hp2.named_source_decisions) == 4
+                assert graph.deltas[1].late_named_identity is not None
+                (evidence,) = graph.deltas[1].late_named_identity
+                assert evidence.packet.late_scope is not None
+                assert evidence.packet.late_scope.remaining_judgments == 0
+                assert not evidence.decisions and not evidence.traces
+                (target,) = evidence.packet.targets
+                assert target.span.text == "Holt"
+                assert evidence.overflow_mention_ids == (target.mention_id,)
+                assert not ledger.list_assertions()
+                return
+            hp2 = completed[0].stage_outputs[HybridStageId.HP2_REFERENCES]
+            assert isinstance(hp2, HybridReferencePreview) and not hp2.named_source_decisions
+            delta = graph.deltas[0]
+            assert delta.schema_version == "committed_graph_delta_v4"
+            assert delta.late_named_identity is not None
+            if verdict == "late_future":
+                assert delta.late_named_identity == ()
+            else:
+                (evidence,) = delta.late_named_identity
+                assert evidence.packet.late_scope is not None
+                assert evidence.packet.late_scope.remaining_judgments == 4
+                if verdict in ("late_supported", "late_unclear", "late_future_competitor"):
+                    (judgment,) = evidence.decisions
+                    assert len(evidence.traces) == 1
+                    marked = json.loads(named_calls[0].rendered_input.rsplit(b"\n\n[task]\n", 1)[1])
+                    assert marked["target_reference"] == "Linden"
+                    assert marked["source_context_before_target"] == ""
+                    assert marked["source_context_after_target"].strip() == "announced a plan."
+                    assert judgment.target_mention_id == evidence.packet.targets[0].mention_id
+                    assert marked["prior_exact_source_segment"].strip() == first
+                    if verdict == "late_future_competitor":
+                        assert b"Leona Linden" not in named_calls[0].rendered_input
+                    assert marked["late_source_scope_sha256"]
+                    # Real cold replay rejects rehashed missing/changed evidence, including unclear.
+                    scope = evidence.packet.late_scope
+                    forged_packet = evidence.packet.model_copy(
+                        update={
+                            "late_scope": scope.model_copy(
+                                update={"pre_identity_sha256": "a" * 64}
+                            ),
+                        }
+                    )
+                    checkpoint = ledger.list_ingestion_paragraph_checkpoints(run_id)[0]
+                    for forged in (
+                        delta.model_copy(
+                            update={
+                                "late_named_identity": (evidence.model_copy(update={"traces": ()}),)
+                            }
+                        ),
+                        delta.model_copy(
+                            update={
+                                "late_named_identity": (
+                                    evidence.model_copy(update={"packet": forged_packet}),
+                                )
+                            }
+                        ),
+                        delta.model_copy(update={"late_named_identity": ()}),
+                        delta.model_copy(
+                            update={
+                                "schema_version": "committed_graph_delta_v3",
+                                "late_named_identity": None,
+                            }
+                        ),
+                    ):
+                        payload = canonical_committed_graph_delta_bytes(forged)
+                        digest = hashlib.sha256(payload).hexdigest()
+
+                        def forged_checkpoints(
+                            _run: str, digest: str = digest
+                        ) -> tuple[IngestionParagraphCheckpoint, ...]:
+                            return (replace(checkpoint, graph_delta_sha256=digest),)
+
+                        def forged_delta(_digest: str, payload: bytes = payload) -> bytes:
+                            return payload
+
+                        with monkeypatch.context() as custody:
+                            custody.setattr(
+                                ledger, "list_ingestion_paragraph_checkpoints", forged_checkpoints
+                            )
+                            custody.setattr(archive, "read_committed_graph_delta", forged_delta)
+                            with pytest.raises(
+                                ValueError,
+                                match=(
+                                    "exact named source judgment coverage|"
+                                    "exact prepared late named identity packet|"
+                                    "pinned late named identity policy"
+                                ),
+                            ):
+                                read_committed_graph_prefix(run_id, ledger, archive)
+                    assert read_committed_graph_prefix(run_id, ledger, archive) == graph
+                    assert len(named_calls) == expected
+                else:
+                    assert not evidence.decisions and not evidence.traces
+                    assert evidence.packet.targets[0].status == "ambiguous"
+
+            target = next(
+                m for m in graph.identities.mentions if m.occurrence.observed_name == "Linden"
+            )
+            earlier = next(
+                m for m in graph.identities.mentions if m.occurrence.observed_name == "Mira Linden"
+            )
+            assert (target.current_entity_id == earlier.current_entity_id) == (
+                verdict in ("late_supported", "late_future_competitor")
+            )
+            assert target.mention_id != earlier.mention_id
+            assert not ledger.list_assertions()
+        return
     before, retry = runs
     if scheduled:
         assert all(item.receipt_reused for item in retry)
