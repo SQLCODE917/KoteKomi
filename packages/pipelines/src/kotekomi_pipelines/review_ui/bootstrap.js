@@ -205,6 +205,11 @@ function renderSource() {
       ["Predicate", n.predicate_expression || n.relation_expression],
       ["Object", n.literal_object || n.object?.span], ["Role", n.role_title],
       ["Time", n.time], ["Manner", n.manner],
+      ["Report recipient", n.addressed_report?.recipient.span],
+      ["Reported content (not independently asserted)", n.addressed_report?.content.span],
+      ["Reported predicate", n.addressed_report?.content.predicate],
+      ["Reported modal expression", n.addressed_report?.content.modality_expression],
+      ["Reported time expression", n.addressed_report?.content.time_expression],
     ];
     for (const [name, span] of slots) {
       if (span?.text !== undefined) {
@@ -381,6 +386,17 @@ function renderGraph() {
   graphRelation(target, body, names);
   if (p.neighborhood.subject_edge_id) {
     add(target, "p", "Qualified Event subject evidence is retained. Participant changes are shown only in the typed operations below.", "meta");
+  }
+  if (p.neighborhood.addressed_report) {
+    const report = p.neighborhood.addressed_report;
+    const context = add(target, "article", "", "operation held");
+    add(context, "strong", "Retained report roles · not acceptance operations");
+    graphNode(context, "Recipient", report.recipient.span.text, true);
+    add(context, "p", "Identity: " + label(report.recipient.identity_authority || report.recipient.binding_status) +
+      " · not approved by this patch.", "meta");
+    graphNode(context, "Reported content (not independently asserted)", report.content.span.text, true);
+    if (report.content.modality_expression) add(context, "p", "Reported modality: " + report.content.modality_expression.text, "meta");
+    if (report.content.time_expression) add(context, "p", "Reported time: " + report.content.time_expression.text, "meta");
   }
   if (state.plan?.request.edit) {
     add(target, "p", "Human edit: " + state.plan.request.edit.reason +

@@ -2771,3 +2771,155 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
         from kotekomi_pipelines.event_review_workflow import validate_event_proposals_acceptance
 
         validate_event_proposals_acceptance(state / "kotekomi.db", state / "archive", (claim.id,))
+
+
+@pytest.mark.parametrize("swapped_roles", (False, True))
+def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped_roles: bool
+) -> None:
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphPrefix,
+        read_committed_graph_prefix,
+    )
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = "Northstar told Harbor that it might open a clinic in May."
+    rows = [
+        ("Northstar", "PROPN", "nsubj", 2),
+        ("told", "VERB", "root", 0),
+        ("Harbor", "PROPN", "iobj", 2),
+        ("that", "SCONJ", "mark", 7),
+        ("it", "PRON", "nsubj", 7),
+        ("might", "AUX", "aux", 7),
+        ("open", "VERB", "ccomp", 2),
+        ("a", "DET", "det", 9),
+        ("clinic", "NOUN", "obj", 7),
+        ("in", "ADP", "case", 11),
+        ("May", "PROPN", "obl:tmod", 7),
+        (".", "PUNCT", "punct", 2),
+    ]
+
+    class AddressedReportAnalyzer(AppositionAnalyzer):
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            value = super().analyze(request)
+            return replace(
+                value,
+                tokens=tuple(
+                    replace(token, lemma="open") if token.text == "open" else token
+                    for token in value.tokens
+                ),
+            )
+
+    analyzer = AddressedReportAnalyzer(source, rows, "tell")
+    names = ("Northstar", "Harbor")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("told", "open"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture outer report.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "told" not in window:
+            return ()
+        expected = tuple(word for word, *_ in rows)
+        assert window == expected
+        specs = (
+            (
+                ("ARG0", 0, 1),
+                ("PRED", 1, 2),
+                ("ARG1" if swapped_roles else "ARG2", 2, 3),
+                ("ARG2" if swapped_roles else "ARG1", 3, 11),
+            ),
+            (
+                ("ARG0", 4, 5),
+                ("ARGM-MOD", 5, 6),
+                ("PRED", 6, 7),
+                ("ARG1", 7, 9),
+                ("ARGM-TMP", 9, 11),
+            ),
+        )
+        return tuple(
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in spec
+            )
+            for spec in specs
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    visible: list[CommittedGraphPrefix] = []
+
+    def paragraph_committed(progress: HybridParagraphProgress) -> None:
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            visible.append(
+                read_committed_graph_prefix(progress.checkpoint.ingestion_run_id, ledger, archive)
+            )
+
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/addressed-report",
+        paragraph_progress=paragraph_committed,
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None and fixture.batches == 1
+    (live,) = visible
+    (neighborhood,) = live.qualified_event_neighborhoods
+    assert neighborhood.literal_object.text == "Harbor that it might open a clinic in May"
+    assert neighborhood.time is None and neighborhood.modality == "actual"
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        original = tuple(ledger.list_proposed_changes())
+        cold = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        assert cold == live
+        board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+        (patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
+        assert patch.proofs[0].neighborhood == neighborhood
+        assert len(patch.dependency_proposal_ids) == 2
+        assert not ledger.list_assertions() and not ledger.list_events()
+        assert tuple(ledger.list_proposed_changes()) == original
+    report = neighborhood.addressed_report
+    if swapped_roles:
+        assert report is None
+        return
+    assert report is not None and report.recipient.span.text == "Harbor"
+    assert report.recipient.binding_status == "exact_occurrence"
+    assert report.recipient.provisional_entity_id is not None
+    assert report.content.span.text == "that it might open a clinic in May"
+    assert report.content.modality_expression is not None
+    assert report.content.modality_expression.text == "might"
+    assert report.content.time_expression is not None
+    assert report.content.time_expression.text == "in May"
+    assert report.content.status == "reported_not_independently_asserted"

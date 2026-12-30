@@ -8,6 +8,7 @@ import pytest
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     derive_direct_source_event,
+    native_addressed_report_arguments,
     native_auxiliary_presentation_policy,
 )
 from kotekomi_application.event_entity_connections import (
@@ -184,19 +185,24 @@ def _native_receipt(
     source: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     roles: tuple[tuple[str, int, int], ...],
+    *additional_frames: tuple[tuple[str, int, int], ...],
 ) -> PredicateArgumentReceipt:
     (window,) = (w for w in source_token_windows(source, tokens) if w.tokens[0].sentence_id == "s1")
     aligned = window.bind_echo(window.token_texts)
     raw = PredicateArgumentOutput(
         token_echo=window.token_texts,
-        frames=(
+        frames=tuple(
             tuple(
                 PredicateRoleInterval(label=label, start=start, end=end)
-                for label, start, end in roles
-            ),
+                for label, start, end in frame
+            )
+            for frame in (roles, *additional_frames)
         ),
     )
-    mapped = tuple(aligned.project_role(label, start, end) for label, start, end in roles)
+    mapped = tuple(
+        tuple(aligned.project_role(label, start, end) for label, start, end in frame)
+        for frame in (roles, *additional_frames)
+    )
     return PredicateArgumentReceipt(
         parent_preview_id="fixture",
         parent_preview_sha256="a" * 64,
@@ -207,16 +213,17 @@ def _native_receipt(
         model_fingerprint="c" * 64,
         raw_result=raw,
         raw_result_sha256=hashlib.sha256(raw.model_dump_json().encode()).hexdigest(),
-        frames=(
+        frames=tuple(
             PredicateArgumentFrame(
                 status="complete",
                 roles=tuple(
                     PredicateArgumentRole(
                         label=r.label, source_range=r.source_range, token_ids=r.token_ids
                     )
-                    for r in mapped
+                    for r in frame
                 ),
-            ),
+            )
+            for frame in mapped
         ),
     )
 
@@ -660,3 +667,98 @@ def test_native_bound_time_preserves_outer_announcement_and_nested_projected_sco
     )
     assert legacy is not None and legacy.time == bound.time
     assert legacy.time_attachment_token_id is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "complete",
+        "nonreport",
+        "nested_recipient",
+        "swapped_core",
+        "partial_recipient",
+        "competing_frame",
+        "wrong_modal",
+        "wrong_time",
+        "no_inner_frame",
+    ),
+)
+def test_qualified_report_subroles_require_exact_native_and_parser_agreement(case: str) -> None:
+    # Independent source with a multi-token recipient and a prospective inner clause.
+    specification = (
+        ("Mira", "Mira", "PROPN", "nsubj", 2),
+        ("taught", "teach", "VERB", "root", None)
+        if case == "nonreport"
+        else ("told", "tell", "VERB", "root", None),
+        ("Harbor", "Harbor", "PROPN", "compound", 4),
+        ("News", "News", "PROPN", "iobj", 8 if case == "nested_recipient" else 2),
+        ("that", "that", "SCONJ", "mark", 8),
+        ("it", "it", "PRON", "nsubj", 8),
+        ("might", "might", "AUX", "aux", 8),
+        ("open", "open", "VERB", "ccomp", 2),
+        ("a", "a", "DET", "det", 10),
+        ("clinic", "clinic", "NOUN", "obj", 8),
+        ("in", "in", "ADP", "case", 12),
+        ("May", "May", "PROPN", "obl:tmod", 8),
+        (".", ".", "PUNCT", "punct", 2),
+    )
+    source, tokens = _sentence(specification)
+    roles = (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG2", 2, 4), ("ARG1", 4, 12))
+    if case == "swapped_core":
+        roles = (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG1", 2, 4), ("ARG2", 4, 12))
+    if case == "partial_recipient":
+        roles = (
+            ("ARG0", 0, 1),
+            ("PRED", 1, 2),
+            ("ARG1", 2, 3),
+            ("ARG2", 3, 4),
+            ("ARG1", 4, 12),
+        )
+    inner = (
+        ("ARG0", 5, 6),
+        ("ARGM-MOD", 5, 6) if case == "wrong_modal" else ("ARGM-MOD", 6, 7),
+        ("PRED", 7, 8),
+        ("ARG1", 8, 10),
+        ("ARGM-TMP", 8, 10) if case == "wrong_time" else ("ARGM-TMP", 10, 12),
+    )
+    receipt = _native_receipt(
+        source, tokens, roles, *(() if case == "no_inner_frame" else (inner,))
+    )
+    subject, head = tokens[:2]
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(head.start, head.end),
+        named_subjects=(SourceRange(start=subject.start, end=subject.end, text=subject.text),),
+        carry_source_context=True,
+    )
+    assert bound is not None  # The old exact literal proposition still qualifies for review.
+    assert bound.object.text == "Harbor News that it might open a clinic in May"
+    if case == "competing_frame":
+        receipt = _native_receipt(source, tokens, roles, roles, inner)
+    report = native_addressed_report_arguments(
+        bound=bound, receipt=receipt, source_text=source, tokens=tokens
+    )
+    if case in {
+        "nonreport",
+        "nested_recipient",
+        "swapped_core",
+        "partial_recipient",
+        "competing_frame",
+    }:
+        assert report is None
+        return
+    assert report is not None
+    assert report.recipient.text == "Harbor News"
+    assert report.content.text == "that it might open a clinic in May"
+    assert report.content_predicate.text == "open"
+    assert (report.modality_expression.text if report.modality_expression else None) == (
+        None if case in {"wrong_modal", "no_inner_frame"} else "might"
+    )
+    assert (report.time_expression.text if report.time_expression else None) == (
+        None if case in {"wrong_time", "no_inner_frame"} else "in May"
+    )
+    for span in (report.recipient, report.content, report.content_predicate):
+        assert source[span.start : span.end] == span.text
+    assert bound.time is None and bound.statement.text == source[:-1]

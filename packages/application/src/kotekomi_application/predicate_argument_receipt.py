@@ -107,6 +107,25 @@ class PredicateArgumentReceipt(BaseModel):
     frames: tuple[PredicateArgumentFrame, ...]
 
 
+def complete_predicate_frame(
+    receipt: PredicateArgumentReceipt, predicate_span: tuple[int, int]
+) -> PredicateArgumentFrame | None:
+    """Choose the unique complete native frame for this exact predicate."""
+    matches = tuple(
+        frame
+        for frame in receipt.frames
+        if frame.status == "complete"
+        and any(
+            role.label == "PRED"
+            and (role.source_range.start, role.source_range.end) == predicate_span
+            for role in frame.roles
+        )
+    )
+    if len(matches) != 1 or sum(role.label == "PRED" for role in matches[0].roles) != 1:
+        return None
+    return matches[0]
+
+
 # The exact trace/receipt pair is passed forward only after the existing source replay.
 type PredicateArgumentCandidate = tuple[ExtractionStageTrace, PredicateArgumentReceipt]
 
@@ -477,15 +496,20 @@ def _trace_for_verified_receipt(
     )
 
 
+def predicate_argument_receipt_from_trace(trace: ExtractionStageTrace) -> PredicateArgumentReceipt:
+    """Decode the typed receipt; callers still own source/lineage verification."""
+    if trace.stage_id != PREDICATE_ARGUMENT_STAGE:
+        raise ValueError("Not a Predicate argument candidate trace.")
+    return PredicateArgumentReceipt.model_validate_json(json.dumps(trace.output.get("receipt")))
+
+
 def replay_predicate_argument_trace(
     trace: ExtractionStageTrace,
     parent: HybridEventTriggerPreview,
     source_text: str,
 ) -> PredicateArgumentReceipt:
     """Cold replay rejects fabricated, stale or unsupported receipt wrappers."""
-    if trace.stage_id != PREDICATE_ARGUMENT_STAGE:
-        raise ValueError("Not a Predicate argument candidate trace.")
-    receipt = PredicateArgumentReceipt.model_validate_json(json.dumps(trace.output.get("receipt")))
+    receipt = predicate_argument_receipt_from_trace(trace)
     if trace != predicate_argument_trace(receipt, parent, source_text):
         raise ValueError("Predicate argument trace differs from retained Source and lineage.")
     return receipt
@@ -514,9 +538,7 @@ def replay_predicate_argument_stage_evidence(
     for trace in derived_traces:
         if trace.source_segment_id not in sources:
             raise ValueError("Predicate argument trace references a foreign Source segment.")
-        receipt = PredicateArgumentReceipt.model_validate_json(
-            json.dumps(trace.output.get("receipt"))
-        )
+        receipt = predicate_argument_receipt_from_trace(trace)
         key = (receipt.source_segment_id, receipt.sentence_id)
         if key in seen:
             raise ValueError("Predicate argument receipts repeat a Source sentence window.")

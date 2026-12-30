@@ -27,10 +27,14 @@ from kotekomi_application.accepted_graph_base import (
     PinnedIdentityReadLedger,
     load_accepted_graph_base,
 )
+from kotekomi_application.direct_source_event import native_addressed_report_arguments
 from kotekomi_application.document_entity_reconciliation import (
     DirectEventSubjectBinding,
     ProposalEvidenceSelector,
     bind_direct_event_subject,
+)
+from kotekomi_application.event_entity_connections import (
+    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphStageRecord,
@@ -76,11 +80,13 @@ from kotekomi_application.ingestion_inspection_reader import (
 from kotekomi_application.ingestion_observability import IngestionObservabilityArchive
 from kotekomi_application.local_identity_projection import (
     LocalIdentityAppend,
+    LocalIdentityAuthority,
     LocalIdentityFold,
     LocalIdentityProjection,
 )
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
+from kotekomi_application.predicate_argument_receipt import predicate_argument_receipt_from_trace
 from kotekomi_application.record_serialization import canonical_record_json
 from kotekomi_application.source_ranges import SourceRange
 
@@ -135,6 +141,39 @@ class ProvisionalQualifiedSubjectEdge(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
+class QualifiedReportRecipient(BaseModel):
+    """Qualified source role, without any implicit accepted identity or edge."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    id: str
+    span: SourceRange
+    mention_id: str | None
+    provisional_entity_id: str | None
+    proposal_id: str | None
+    identity_authority: LocalIdentityAuthority | None
+    binding_status: Literal["exact_occurrence", "identity_held"]
+
+
+class QualifiedReportedContent(BaseModel):
+    """Exact governed content; its Event candidate is not a realized fact."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    span: SourceRange
+    predicate: SourceRange
+    modality_expression: SourceRange | None
+    time_expression: SourceRange | None
+    source_grounded_event_candidate_id: str | None
+    status: Literal["reported_not_independently_asserted"] = "reported_not_independently_asserted"
+
+
+class QualifiedAddressedReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    recipient: QualifiedReportRecipient
+    content: QualifiedReportedContent
+    predicate_argument_trace_id: str
+    linguistic_trace_id: str
+
+
 class QualifiedEventNeighborhood(BaseModel):
     """Source-bound literal roles of one qualified Event at its original commit.
 
@@ -151,6 +190,9 @@ class QualifiedEventNeighborhood(BaseModel):
     literal_object: SourceRange
     time: SourceRange | None
     manner: SourceRange | None
+    addressed_report: QualifiedAddressedReport | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     epistemic_scope: EpistemicScope
     attribution_basis: AttributionBasis
     polarity: Literal["affirmed"] = "affirmed"
@@ -457,7 +499,8 @@ class CommittedGraphFold:
             plan_stage = HybridStageId.HP7_PROPOSAL_PLAN
         planned, events = _draft_record_references(plan)
         semantics = validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
-        edges, neighborhoods = _qualified_subject_edges(plan, identity, ledger, semantics)
+        triggers = validated.stage_outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+        edges, neighborhoods = _qualified_subject_edges(plan, identity, ledger, semantics, triggers)
         quote_neighborhoods = _project_qualified_authored_quote_neighborhoods(
             plan, semantics, self._deltas[-1] if self._deltas else None, receipt.id, ledger
         )
@@ -618,6 +661,7 @@ def _qualified_subject_edges(
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
     semantics: object,
+    triggers: object,
 ) -> tuple[tuple[ProvisionalQualifiedSubjectEdge, ...], tuple[QualifiedEventNeighborhood, ...]]:
     if not isinstance(plan, StandingFactPlan):
         return (), ()
@@ -668,7 +712,9 @@ def _qualified_subject_edges(
         ):
             raise ValueError("Qualified Event neighborhood lacks its verified HP-6 assessment.")
         neighborhoods.append(
-            _project_qualified_event_neighborhood(edge, binding, assessment, semantics.id)
+            _project_qualified_event_neighborhood(
+                edge, binding, assessment, semantics, triggers, identity, ledger
+            )
         )
         edges.append(edge)
     return tuple(edges), tuple(neighborhoods)
@@ -678,7 +724,10 @@ def _project_qualified_event_neighborhood(
     edge: ProvisionalQualifiedSubjectEdge,
     binding: DirectEventSubjectBinding,
     assessment: DirectEventAssessment,
-    preview_id: str,
+    semantics: HybridEventSemanticsPreview,
+    triggers: object,
+    identity: LocalIdentityAppend,
+    ledger: CommittedGraphLedger,
 ) -> QualifiedEventNeighborhood:
     """Carry exact already-qualified roles; no new role or identity decision."""
     support, claim, bound = binding.support, binding.assertion, assessment.bound
@@ -706,7 +755,7 @@ def _project_qualified_event_neighborhood(
     return QualifiedEventNeighborhood(
         subject_edge_id=edge.id,
         complete_proposition_id=binding.complete_proposition_id,
-        assessment_preview_id=preview_id,
+        assessment_preview_id=semantics.id,
         source_context=ProposalEvidenceSelector.model_validate_json(
             json.dumps(pinned_text_evidence_selector(support))
         ),
@@ -714,8 +763,135 @@ def _project_qualified_event_neighborhood(
         literal_object=_absolute_source_range(support, bound.object),
         time=_absolute_source_range(support, bound.time) if bound.time else None,
         manner=_absolute_source_range(support, bound.manner) if bound.manner else None,
+        addressed_report=_project_qualified_addressed_report(
+            edge, binding, assessment, semantics, triggers, identity, ledger
+        ),
         epistemic_scope=claim.epistemic_scope,
         attribution_basis=claim.attribution_basis,
+    )
+
+
+def _project_qualified_addressed_report(
+    edge: ProvisionalQualifiedSubjectEdge,
+    binding: DirectEventSubjectBinding,
+    assessment: DirectEventAssessment,
+    semantics: HybridEventSemanticsPreview,
+    triggers: object,
+    identity: LocalIdentityAppend,
+    ledger: CommittedGraphLedger,
+) -> QualifiedAddressedReport | None:
+    """Project the exact subroles already retained by the verified HP4/HP6 receipt.
+
+    The committed delta pins those stages. Keep its historical encoding unchanged;
+    the read projection supplies the connection without a new acceptance action.
+    """
+    if assessment.predicate_argument_trace_id is None:
+        return None
+    if (
+        not isinstance(triggers, HybridEventTriggerPreview)
+        or triggers.id != semantics.parent_preview_id
+    ):
+        raise ValueError("Qualified report lacks its exact HP4 predicate parent.")
+    (role_trace,) = tuple(
+        trace for trace in semantics.traces if trace.id == assessment.predicate_argument_trace_id
+    )
+    (linguistic_trace,) = tuple(
+        trace for trace in triggers.traces if trace.id == assessment.linguistic_trace_id
+    )
+    receipt = predicate_argument_receipt_from_trace(role_trace)
+    if (
+        receipt.parent_preview_id != triggers.id
+        or receipt.parent_preview_sha256 != semantics.parent_preview_sha256
+        or receipt.linguistic_trace_id != linguistic_trace.id
+        or receipt.source_segment_id != linguistic_trace.source_segment_id
+        or receipt.source_text_sha256 != assessment.source_text_sha256
+    ):
+        raise ValueError("Qualified report differs from its exact native role and source proof.")
+    support = binding.support
+    linguistic = event_entity_linguistic_evidence_from_trace(
+        linguistic_trace, source_text=support.exact_text
+    )
+    bound = native_addressed_report_arguments(
+        bound=assessment.bound,
+        receipt=receipt,
+        source_text=support.exact_text,
+        tokens=linguistic.tokens,
+    )
+    if bound is None:
+        return None
+    recipient_span = _absolute_source_range(support, bound.recipient)
+    matches = tuple(
+        row
+        for row in identity.mentions
+        if (selector := row.occurrence.evidence).source_id == support.source_id
+        and selector.document_id == support.document_id
+        and selector.location.representation_id == support.representation_id
+        and selector.location.text_view_id == support.text_view_id
+        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
+        == (recipient_span.start, recipient_span.end, recipient_span.text)
+    )
+    row = matches[0] if len(matches) == 1 else None
+    predicate = _absolute_source_range(support, bound.content_predicate)
+    candidate_ids: list[str] = []
+    for candidate in semantics.source_grounded_events:
+        if candidate.mention.support_evidence_target_id != support.id:
+            continue
+        target = ledger.get_evidence_target(candidate.mention.head_evidence_target_id)
+        if target is not None and (
+            target.source_id,
+            target.document_id,
+            target.representation_id,
+            target.text_view_id,
+            target.start_char,
+            target.end_char,
+            target.exact_text,
+        ) == (
+            support.source_id,
+            support.document_id,
+            support.representation_id,
+            support.text_view_id,
+            predicate.start,
+            predicate.end,
+            predicate.text,
+        ):
+            candidate_ids.append(candidate.id)
+    return QualifiedAddressedReport(
+        recipient=QualifiedReportRecipient(
+            id=_qualified_edge_id(
+                edge.event_mention_id,
+                edge.complete_proposition_id,
+                f"recipient:{recipient_span.start}:{recipient_span.end}",
+            ),
+            span=recipient_span,
+            mention_id=row.mention_id if row else None,
+            provisional_entity_id=row.provisional_entity_id if row else None,
+            proposal_id=row.occurrence.proposed_change_id if row else None,
+            identity_authority=row.authority if row else None,
+            binding_status=(
+                "exact_occurrence"
+                if row and row.authority is not LocalIdentityAuthority.HELD
+                else "identity_held"
+            ),
+        ),
+        content=QualifiedReportedContent(
+            span=_absolute_source_range(support, bound.content),
+            predicate=predicate,
+            modality_expression=(
+                _absolute_source_range(support, bound.modality_expression)
+                if bound.modality_expression
+                else None
+            ),
+            time_expression=(
+                _absolute_source_range(support, bound.time_expression)
+                if bound.time_expression
+                else None
+            ),
+            source_grounded_event_candidate_id=candidate_ids[0]
+            if len(candidate_ids) == 1
+            else None,
+        ),
+        predicate_argument_trace_id=role_trace.id,
+        linguistic_trace_id=linguistic_trace.id,
     )
 
 

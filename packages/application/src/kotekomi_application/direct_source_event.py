@@ -6,6 +6,8 @@ meaning of an unresolved subordinate or reported action.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationRoleKind,
     ObjectComplementUnsupported,
@@ -22,6 +24,8 @@ from kotekomi_application.parser_constituent_candidate_generation import (
 from kotekomi_application.predicate_argument_receipt import (
     CORE_PREDICATE_ROLES,
     PredicateArgumentReceipt,
+    PredicateArgumentRole,
+    complete_predicate_frame,
 )
 from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
@@ -46,6 +50,7 @@ from kotekomi_application.trigger_dependencies import (
     source_exact_range,
     trigger_head_token,
 )
+from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -396,6 +401,112 @@ def _exact_time_attachment(
     return matches[0] if len(matches) == 1 else None
 
 
+@dataclass(frozen=True)
+class NativeAddressedReportArguments:
+    """Exact subroles of an already qualified literal report, not new claims."""
+
+    recipient: SourceRange
+    content: SourceRange
+    content_predicate: SourceRange
+    modality_expression: SourceRange | None
+    time_expression: SourceRange | None
+
+
+def native_addressed_report_arguments(
+    *,
+    bound: DirectSourceEvent,
+    receipt: PredicateArgumentReceipt,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> NativeAddressedReportArguments | None:
+    """Carry a native report recipient and complement without reinterpreting the claim.
+
+    Both native core-role intervals and the independent parser's direct attachment
+    must agree. No role label alone supplies a recipient, and the inner content
+    remains reported wording rather than an independently qualified Event.
+    """
+    head = trigger_head_token(bound.predicate.start, bound.predicate.end, tokens)
+    if (
+        head is None
+        or (head.start, head.end) != (bound.predicate.start, bound.predicate.end)
+        or head.sentence_id != receipt.sentence_id
+        or head.lemma.casefold() not in REPORTING_PREDICATE_LEMMAS
+    ):
+        return None
+    frame = complete_predicate_frame(receipt, (head.start, head.end))
+    if frame is None:
+        return None
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    direct = direct_dependents(head, sentence)
+    recipients = tuple(t for t in direct if t.dependency_relation == "iobj")
+    complements = tuple(t for t in direct if t.dependency_relation == "ccomp")
+    if len(recipients) != 1 or len(complements) != 1:
+        return None
+    (recipient_head,), (content_head,) = recipients, complements
+    children = children_by_head(sentence)
+
+    def exact_role(label: str, words: tuple[EventEntityLinguisticToken, ...]) -> SourceRange | None:
+        roles = tuple(role for role in frame.roles if role.label == label)
+        if len(roles) != 1 or roles[0].token_ids != tuple(t.token_id for t in words):
+            return None
+        span = source_exact_range(source_text, words, sentence)
+        return span if span == roles[0].source_range else None
+
+    recipient = exact_role("ARG2", dependency_subtree(recipient_head, children))
+    content = exact_role("ARG1", dependency_subtree(content_head, children))
+    core_roles = tuple(role for role in frame.roles if role.label in CORE_PREDICATE_ROLES)
+    if (
+        recipient is None
+        or content is None
+        or len(core_roles) != 3
+        or sum(role.source_range == bound.subject for role in core_roles) != 1
+        or recipient.start != bound.object.start
+        or recipient.end > content.start
+        or content.end != bound.object.end
+        or source_text[recipient.end : content.start].strip()
+    ):
+        return None
+    predicate = SourceRange(start=content_head.start, end=content_head.end, text=content_head.text)
+    inner = complete_predicate_frame(receipt, (predicate.start, predicate.end))
+
+    def inner_role(label: str) -> PredicateArgumentRole | None:
+        candidates = tuple(role for role in inner.roles if role.label == label) if inner else ()
+        if len(candidates) != 1:
+            return None
+        (candidate,) = candidates
+        span = candidate.source_range
+        if not content.start <= span.start < span.end <= content.end:
+            return None
+        return candidate
+
+    modal = inner_role("ARGM-MOD")
+    auxiliaries = tuple(
+        token
+        for token in direct_dependents(content_head, sentence)
+        if token.part_of_speech == "AUX" and token.dependency_relation == "aux"
+    )
+    modality_expression = (
+        modal.source_range
+        if modal is not None
+        and len(auxiliaries) == 1
+        and modal.token_ids == (auxiliaries[0].token_id,)
+        and modal.source_range == source_exact_range(source_text, auxiliaries, sentence)
+        else None
+    )
+    time = inner_role("ARGM-TMP")
+    time_expression = (
+        time.source_range
+        if time is not None
+        and _exact_time_attachment(
+            source_text, sentence, content_head, time.source_range, allow_ud_subtypes=True
+        )
+        else None
+    )
+    return NativeAddressedReportArguments(
+        recipient, content, predicate, modality_expression, time_expression
+    )
+
+
 def bind_complete_predicate_arguments(
     *,
     receipt: PredicateArgumentReceipt,
@@ -428,19 +539,10 @@ def bind_complete_predicate_arguments(
     ):
         return None
     sentence = tuple(t for t in tokens if t.sentence_id == receipt.sentence_id)
-    matches = [
-        frame
-        for frame in receipt.frames
-        if frame.status == "complete"
-        and any(
-            role.label == "PRED"
-            and (role.source_range.start, role.source_range.end) == trigger_span
-            for role in frame.roles
-        )
-    ]
-    if len(matches) != 1:
+    frame = complete_predicate_frame(receipt, trigger_span)
+    if frame is None:
         return None
-    roles = matches[0].roles
+    roles = frame.roles
     core = CORE_PREDICATE_ROLES
     labels = {role.label for role in roles}
     allowed = set(core) | {"PRED", "ARGM-TMP"}
@@ -454,10 +556,7 @@ def bind_complete_predicate_arguments(
     if len(subjects) != 1:
         return None
     (subject_head,) = subjects
-    predicates = tuple(role for role in roles if role.label == "PRED")
-    if len(predicates) != 1:
-        return None
-    predicate = predicates[0].source_range
+    predicate = next(role.source_range for role in roles if role.label == "PRED")
     subject_candidates = tuple(
         role
         for role in roles
