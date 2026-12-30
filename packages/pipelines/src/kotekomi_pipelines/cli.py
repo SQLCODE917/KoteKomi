@@ -3540,9 +3540,14 @@ def list_reviewed_proposed_changes(
 ) -> int:
     if ingestion_run_id is not None and not config.ledger_path.is_file():
         raise ValueError("A saved ingestion queue requires an existing Ledger.")
-    with sqlite_ledger_transaction(
-        config.ledger_path, create=ingestion_run_id is None
-    ) as ledger_repository:
+    with (
+        sqlite_ledger_transaction(
+            config.ledger_path, create=ingestion_run_id is None
+        ) as ledger_repository,
+        ledger_repository.reuse_verified_document_representation_bundles()
+        if ingestion_run_id is not None
+        else contextlib.nullcontext(),
+    ):
         paragraphs = ()
         run_proposal_ids = None
         if ingestion_run_id is not None:

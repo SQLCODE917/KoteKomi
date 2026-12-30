@@ -346,6 +346,76 @@ def test_review_board_reads_exact_completed_ingestion_without_writes(
         cli.main([*argv[:4], "--run", "igr_missing", *argv[6:]])
 
 
+def test_saved_review_list_reuses_one_verified_source_bundle_per_command(
+    tmp_path: Path,
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
+    original, _ = fresh_worker_capture
+    state = shutil.copytree(original, tmp_path / "state")
+    ledger_path = state / "kotekomi.db"
+    archive = state / "archive"
+    config_path = write_fixture_ingestion_config(tmp_path)
+    before = ledger_path.read_bytes()
+    argv = [
+        "--config",
+        str(config_path),
+        "review",
+        "list",
+        "--run",
+        "igr_isc01_worker",
+        "--format",
+        "json",
+    ]
+    source_reads: list[str] = []
+    read_references = SQLiteLedgerRepository.list_document_references_for_representation
+
+    def count_source_reads(repository: SQLiteLedgerRepository, representation_id: str):
+        source_reads.append(representation_id)
+        return read_references(repository, representation_id)
+
+    monkeypatch.setattr(
+        SQLiteLedgerRepository, "list_document_references_for_representation", count_source_reads
+    )
+    assert cli.main(argv) == 0
+    first = capsys.readouterr().out
+    assert json.loads(first)["items"]
+    assert len(source_reads) == 1
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out == first
+    assert source_reads == source_reads[:1] * 2
+    assert ledger_path.read_bytes() == before
+
+    # A fresh command must still check its exact archived receipt and source bytes.
+    receipt = next((archive / "extraction" / "paragraph-receipts").glob("*.json"))
+    payload = receipt.read_bytes()
+    receipt.write_bytes(payload + b"\n")
+    with pytest.raises(ValueError, match="canonical|digest|receipt"):
+        cli.main(argv)
+    receipt.write_bytes(payload)
+    assert ledger_path.read_bytes() == before
+    with sqlite3.connect(ledger_path) as connection:
+        connection.execute("DROP TRIGGER immutable_text_views_no_update")
+        row = connection.execute("SELECT id, payload_json FROM text_views LIMIT 1").fetchone()
+        assert row is not None
+        record_id, raw = row
+        record = json.loads(raw)
+        record["text"] += " tampered"
+        connection.execute(
+            "UPDATE text_views SET payload_json = ? WHERE id = ?",
+            (json.dumps(record), record_id),
+        )
+    tampered = ledger_path.read_bytes()
+    with pytest.raises(ValueError, match="content_digest"):
+        cli.main(argv)
+    assert ledger_path.read_bytes() == tampered
+
+
 def test_ingestion_extraction_is_interface_independent(
     tmp_path: Path, fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:
