@@ -167,6 +167,7 @@ class FakeLedgerRepository:
         self.processing_tasks: dict[str, ProcessingTaskFingerprint] = {}
         self.processing_attempts: dict[str, ProcessingAttempt] = {}
         self.processing_outcomes: dict[str, ProcessingAttemptOutcome] = {}
+        self.pdf_page_accounting: dict[str, PdfPageAccountingBundle] = {}
         self.fail_on_save_document = fail_on_save_document
 
     def get_source(self, record_id: str) -> Source | None:
@@ -402,9 +403,15 @@ class FakeLedgerRepository:
     def save_provenance_activity(self, record: ProvenanceActivity) -> None:
         self.provenance_activities[record.id] = record
 
+    def get_pdf_page_accounting_bundle(
+        self, preflight_report_id: str
+    ) -> PdfPageAccountingBundle | None:
+        return self.pdf_page_accounting.get(preflight_report_id)
+
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
     ) -> tuple[BundleCommitDisposition, PdfPageAccountingBundle]:
+        self.pdf_page_accounting[page_accounting.preflight_report.id] = page_accounting
         return BundleCommitDisposition.CREATED, page_accounting
 
     def commit_pdf_document_processing(

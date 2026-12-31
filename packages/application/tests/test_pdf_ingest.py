@@ -224,6 +224,9 @@ class FakePdfLedger:
     def get_document(self, record_id: str) -> Document | None:
         return self.document if record_id == self.document.id else None
 
+    def get_document_representation_bundle(self, record_id: str) -> None:
+        return None
+
     def get_raw_blob(self, record_id: str) -> RawBlob | None:
         return self.raw_blob if record_id == self.raw_blob.id else None
 

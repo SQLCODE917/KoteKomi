@@ -70,6 +70,7 @@ from kotekomi_domain import (
     NewsRightsProfile,
     Organization,
     Outcome,
+    OutputDisposition,
     ParseQualityReport,
     PdfPageAccountingBundle,
     PdfPageExtractionStatus,
@@ -81,6 +82,7 @@ from kotekomi_domain import (
     ProcessingArtifactKind,
     ProcessingAttempt,
     ProcessingAttemptOutcome,
+    ProcessingAttemptStatus,
     ProcessingTaskFingerprint,
     ProposedChange,
     ProvenanceActivity,
@@ -2322,6 +2324,19 @@ class SQLiteLedgerRepository:
             raise ValueError(f"ProcessingAttempt not found: {record.attempt_id}")
         if record.finished_at < attempt.started_at:
             raise ValueError("ProcessingAttemptOutcome cannot finish before its attempt starts.")
+        if record.reused_from_attempt_id is not None:
+            prior_attempt = self.get_processing_attempt(record.reused_from_attempt_id)
+            prior_outcome = self.get_processing_attempt_outcome(record.reused_from_attempt_id)
+            if (
+                prior_attempt is None
+                or prior_outcome is None
+                or prior_attempt.task_fingerprint_id != attempt.task_fingerprint_id
+                or prior_outcome.attempt_id != prior_attempt.id
+                or prior_outcome.status is not ProcessingAttemptStatus.SUCCEEDED
+                or prior_outcome.output_disposition is not OutputDisposition.CREATED
+                or prior_outcome.output_artifacts != record.output_artifacts
+            ):
+                raise ValueError("Retained-result reuse differs from its exact prior task outcome.")
         self._validate_processing_output_references(record)
         self._connection.execute(
             """

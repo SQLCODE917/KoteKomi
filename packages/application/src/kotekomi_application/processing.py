@@ -225,6 +225,7 @@ def processing_attempt_outcome(
     cancellation_reason: str | None = None,
     interruption_basis: str | None = None,
     provenance_activity_id: str | None = None,
+    reused_from_attempt_id: str | None = None,
 ) -> ProcessingAttemptOutcome:
     return ProcessingAttemptOutcome(
         id=f"pao_{attempt.id.removeprefix('pat_')}",
@@ -238,6 +239,7 @@ def processing_attempt_outcome(
         cancellation_reason=cancellation_reason,
         interruption_basis=interruption_basis,
         provenance_activity_id=provenance_activity_id,
+        reused_from_attempt_id=reused_from_attempt_id,
     )
 
 

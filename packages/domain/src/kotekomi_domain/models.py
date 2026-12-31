@@ -2737,9 +2737,21 @@ class ProcessingAttemptOutcome(DomainModel):
     cancellation_reason: NonEmptyStr | None = None
     interruption_basis: NonEmptyStr | None = None
     provenance_activity_id: ProvenanceActivityId | None = None
+    reused_from_attempt_id: ProcessingAttemptId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_result_shape(self) -> Self:
+        if self.reused_from_attempt_id is not None and (
+            self.status is not ProcessingAttemptStatus.SUCCEEDED
+            or self.output_disposition is not OutputDisposition.REUSED
+            or self.reused_from_attempt_id == self.attempt_id
+            or self.provenance_activity_id is not None
+        ):
+            raise ValueError(
+                "A retained-result reuse must name its distinct prior successful attempt."
+            )
         if self.status is ProcessingAttemptStatus.SUCCEEDED:
             if not self.output_artifacts or self.output_disposition is None:
                 raise ValueError(

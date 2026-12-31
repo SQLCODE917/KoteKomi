@@ -33,6 +33,7 @@ from kotekomi_domain import (
     DocumentRepresentation,
     DocumentRepresentationBundle,
     DocumentVersionKind,
+    OutputDisposition,
     ParseQualityReport,
     PdfExtractionPath,
     PdfPageInventoryDisposition,
@@ -577,7 +578,10 @@ def test_pdf_production_path_creates_then_reuses_after_restart(tmp_path: Path) -
             repository.get_processing_attempt_outcome(attempt.id) for attempt in attempts
         )
 
-    assert parser.parse_calls == 2
+    assert reused.preflight_report_id == created.preflight_report_id
+    assert parser.parse_calls == 1, (
+        "A verified identical source task must not invoke the parser twice."
+    )
     assert page_accounting is not None
     assert page_accounting.preflight_report.page_count == 1
     assert len(page_accounting.page_inventory) == 1
@@ -586,6 +590,19 @@ def test_pdf_production_path_creates_then_reuses_after_restart(tmp_path: Path) -
     assert page_accounting.page_extraction_statuses[0].extraction_path.value == "embedded"
     assert len(attempts) == 2
     assert all(outcome is not None for outcome in outcomes)
+    producer = next(
+        outcome
+        for outcome in outcomes
+        if outcome is not None and outcome.output_disposition is OutputDisposition.CREATED
+    )
+    retained = next(
+        outcome
+        for outcome in outcomes
+        if outcome is not None and outcome.output_disposition is OutputDisposition.REUSED
+    )
+    assert retained.reused_from_attempt_id == producer.attempt_id
+    assert retained.output_artifacts == producer.output_artifacts
+    assert producer.reused_from_attempt_id is None
     assert {
         outcome.output_disposition.value
         for outcome in outcomes
@@ -594,6 +611,192 @@ def test_pdf_production_path_creates_then_reuses_after_restart(tmp_path: Path) -
         "created",
         "reused",
     }
+
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        repeated = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            parser,
+            Uuid4ProcessingAttemptIdFactory(),
+        )
+        assert repeated.preflight_report_id == created.preflight_report_id
+        attempts = repository.list_processing_attempts(task_id)
+        assert len(attempts) == 3
+        outcomes = tuple(repository.get_processing_attempt_outcome(a.id) for a in attempts)
+        assert (
+            sum(o is not None and o.reused_from_attempt_id == producer.attempt_id for o in outcomes)
+            == 2
+        )
+    assert parser.parse_calls == 1
+
+
+@pytest.mark.parametrize(
+    "corruption", ("provenance", "provenance_duplicate", "page_status", "missing_outcome")
+)
+def test_retained_pdf_result_rejects_corrupt_or_missing_prior_authority(
+    tmp_path: Path,
+    corruption: str,
+) -> None:
+    import json
+
+    ledger_path = tmp_path / "ledger.db"
+    document_id, raw_blob_id = _initialize_captured_pdf(ledger_path)
+    parser = FixturePdfParser()
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        created = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            parser,
+            Uuid4ProcessingAttemptIdFactory(),
+        )
+        assert created.representation_id is not None and created.provenance_activity_id is not None
+    task_id = _only_processing_task_id(ledger_path)
+    with sqlite3.connect(ledger_path) as con:
+        if corruption in ("provenance", "provenance_duplicate"):
+            con.execute("DROP TRIGGER immutable_provenance_activities_no_update")
+            (raw,) = con.execute(
+                "SELECT payload_json FROM provenance_activities WHERE id=?",
+                (created.provenance_activity_id,),
+            ).fetchone()
+            record = json.loads(raw)
+            if corruption == "provenance":
+                record["output_ids"].pop()
+            else:
+                record["output_ids"].append(record["output_ids"][0])
+            con.execute(
+                "UPDATE provenance_activities SET payload_json=? WHERE id=?",
+                (json.dumps(record), created.provenance_activity_id),
+            )
+        elif corruption == "page_status":
+            con.execute("DROP TRIGGER immutable_pdf_page_extraction_statuses_no_update")
+            row_id, raw = con.execute(
+                "SELECT id, payload_json FROM pdf_page_extraction_statuses"
+            ).fetchone()
+            record = json.loads(raw)
+            record["extracted_character_count"] += 1
+            con.execute(
+                "UPDATE pdf_page_extraction_statuses SET payload_json=? WHERE id=?",
+                (json.dumps(record), row_id),
+            )
+        else:
+            con.execute("DROP TRIGGER immutable_processing_attempt_outcomes_no_delete")
+            con.execute("DELETE FROM processing_attempt_outcomes")
+    with pytest.raises(ValueError, match="successful processing receipt|Successful PDF receipt"):
+        with sqlite_ledger_transaction(ledger_path) as repository:
+            ingest_pdf(
+                _ingest_input(document_id, raw_blob_id),
+                repository,
+                parser,
+                Uuid4ProcessingAttemptIdFactory(),
+            )
+    assert parser.parse_calls == 1
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        attempts = repository.list_processing_attempts(task_id)
+        assert len(attempts) == 2
+        failed = repository.get_processing_attempt_outcome(attempts[-1].id)
+        assert failed is not None and failed.status.value == "failed"
+        assert (
+            failed.failure is not None
+            and failed.failure.code == "pdf_retained_result_validation_failure"
+        )
+
+
+def test_changed_pdf_processor_config_requires_a_new_parse(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    class ChangedConfigParser(FixturePdfParser):
+        def processing_identity(self, policy_id: str) -> PdfProcessorIdentity:
+            return replace(super().processing_identity(policy_id), processor_config_digest="d" * 64)
+
+        def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
+            self.parse_calls += 1
+            raise RuntimeError("Changed processor identity requires real parsing.")
+
+    ledger_path = tmp_path / "ledger.db"
+    document_id, raw_blob_id = _initialize_captured_pdf(ledger_path)
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        prior = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            FixturePdfParser(),
+            Uuid4ProcessingAttemptIdFactory(),
+        )
+        assert prior.representation_id
+    parser = ChangedConfigParser()
+    with pytest.raises(RuntimeError, match="Changed processor identity"):
+        with sqlite_ledger_transaction(ledger_path) as repository:
+            ingest_pdf(
+                _ingest_input(document_id, raw_blob_id),
+                repository,
+                parser,
+                Uuid4ProcessingAttemptIdFactory(),
+            )
+    assert parser.parse_calls == 1
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        assert repository.get_document_representation_bundle(prior.representation_id) is not None
+
+
+def test_retained_pdf_result_checks_exact_archived_transformation_bytes(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from kotekomi_adapters import LocalArchiveStore
+    from kotekomi_application.pdf_ingest import PdfTransformationPayload
+    from kotekomi_domain import PdfTransformationType
+
+    class RepairFixtureParser(FixturePdfParser):
+        def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
+            original = super().parse(parse_input)
+            payload = PdfTransformationPayload(
+                activity_type=PdfTransformationType.REPAIR,
+                input_digest=hashlib.sha256(parse_input.raw_bytes).hexdigest(),
+                output_payload=b"fixture repaired bytes",
+                output_media_type="application/pdf",
+                tool_name="fixture",
+                tool_version="1",
+                model_name="fixture",
+                model_version="1",
+                model_digest="f" * 64,
+                configuration_digest="c" * 64,
+                page_scope=(),
+            )
+            return replace(original, transformation_payloads=(payload,))
+
+    ledger_path = tmp_path / "ledger.db"
+    document_id, raw_blob_id = _initialize_captured_pdf(ledger_path)
+    parser = RepairFixtureParser()
+    archive = LocalArchiveStore(tmp_path / "archive")
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        created = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            parser,
+            Uuid4ProcessingAttemptIdFactory(),
+            transformation_archive=archive,
+        )
+        accounting = repository.get_pdf_page_accounting_bundle(created.preflight_report_id)
+        assert accounting is not None
+        (blob,) = accounting.transformation_blobs
+        reused = ingest_pdf(
+            _ingest_input(document_id, raw_blob_id),
+            repository,
+            parser,
+            Uuid4ProcessingAttemptIdFactory(),
+            transformation_archive=archive,
+        )
+        assert reused.preflight_report_id == created.preflight_report_id
+    assert parser.parse_calls == 1
+    transformed = tmp_path / "archive" / blob.storage_locator
+    transformed.write_bytes(b"corrupt exact retained transformation")
+    with pytest.raises(ValueError, match="digest"):
+        with sqlite_ledger_transaction(ledger_path) as repository:
+            ingest_pdf(
+                _ingest_input(document_id, raw_blob_id),
+                repository,
+                parser,
+                Uuid4ProcessingAttemptIdFactory(),
+                transformation_archive=archive,
+            )
+    assert parser.parse_calls == 1
 
 
 def test_pdf_retry_reconciles_a_process_interrupted_attempt(tmp_path: Path) -> None:
