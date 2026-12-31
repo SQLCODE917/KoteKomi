@@ -158,7 +158,7 @@ def _native_literal_owned_tokens(
     roots = tuple(
         token
         for token in direct_dependents(head, tokens)
-        if token.dependency_relation in {"obj", "obl"}
+        if token.dependency_relation in {"obj", "obl", "ccomp"}
         and selected.start <= token.start < token.end <= selected.end
     )
     children = children_by_head(tokens)
@@ -214,3 +214,30 @@ def complete_owned_native_literal(
     ):
         return complete
     return selected
+
+
+def exact_temporal_attachment(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    time: SourceRange,
+    *,
+    allow_ud_subtypes: bool = False,
+) -> str | None:
+    """Confirm one native temporal role with the parser's exact outer attachment."""
+    children = children_by_head(tokens)
+    matches: list[str] = []
+    for dependent in direct_dependents(head, tokens):
+        relation = dependent.dependency_relation
+        if allow_ud_subtypes:
+            relation = relation.split(":", maxsplit=1)[0]
+        if relation not in {"obl", "advmod", "obl:tmod"}:
+            continue
+        subtree = tuple(
+            t
+            for t in dependency_subtree(dependent, children)
+            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
+        )
+        if source_exact_range(source_text, subtree, tokens) == time:
+            matches.append(dependent.token_id)
+    return matches[0] if len(matches) == 1 else None

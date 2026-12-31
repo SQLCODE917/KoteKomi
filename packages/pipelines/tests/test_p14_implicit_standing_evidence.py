@@ -4429,6 +4429,10 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         "reject_patch",
         "native_required",
         "native_unrelated_tail",
+        "native_report",
+        "native_report_embedded_time",
+        "native_report_detached",
+        "native_report_partial_object",
     ),
 )
 def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
@@ -4471,8 +4475,57 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         install_predicate_argument_fixture,
     )
 
-    native_required = participant_mode in {"native_required", "native_unrelated_tail"}
-    if native_required:
+    native_report = participant_mode.startswith("native_report")
+    unsupported_native = participant_mode in {
+        "native_unrelated_tail",
+        "native_report_embedded_time",
+        "native_report_detached",
+        "native_report_partial_object",
+    }
+    native_required = native_report or participant_mode in {
+        "native_required",
+        "native_unrelated_tail",
+    }
+    if native_report:
+        source = "That month, Northstar reported that Cedar had funded clinics."
+        rows = [
+            ("That", "DET", "det", 2),
+            (
+                "month",
+                "NOUN",
+                "obl:unmarked",
+                9 if participant_mode == "native_report_embedded_time" else 5,
+            ),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 5),
+            ("reported", "VERB", "root", 0),
+            ("that", "SCONJ", "mark", 9),
+            ("Cedar", "PROPN", "nsubj", 9),
+            ("had", "AUX", "aux", 9),
+            (
+                "funded",
+                "VERB",
+                "parataxis" if participant_mode == "native_report_detached" else "ccomp",
+                5,
+            ),
+            ("clinics", "NOUN", "obj", 9),
+            (".", "PUNCT", "punct", 5),
+        ]
+        names = ("Northstar", "Cedar")
+        verb = "reported"
+        analyzer = AppositionAnalyzer(
+            source, rows, "report", verb_lemmas={"funded": "fund", "had": "have"}
+        )
+        role_intervals = (
+            ("ARGM-TMP", 0, 2),
+            ("ARG0", 3, 4),
+            ("PRED", 4, 5),
+            ("ARG1", 5, 9 if participant_mode == "native_report_partial_object" else 10),
+        )
+        expected_expression = "reported"
+        expected_object = "that Cedar had funded clinics"
+        expected_time = "That month"
+    elif native_required:
         unrelated_tail = participant_mode == "native_unrelated_tail"
         source = "In May 2025, Northstar adopted a policy" + (
             " and Harbor funded clinics." if unrelated_tail else " for regional clinics."
@@ -4619,7 +4672,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     )
     choices = view.held_choices
     assert choices is not None
-    if participant_mode == "native_unrelated_tail":
+    if unsupported_native:
         assert choices.native_literal_choice is None
         return
     assert choices.supported, (
@@ -4760,6 +4813,11 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         item.record_id for item in selected_participants
     )
     assert plan.construction.statement_evidence.exact_text == native.option.statement.text
+    if native_report:
+        assert prepared.epistemic_scope.value == "source_report"
+        assert prepared.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+        assert prepared.subject_entity_id == plan.construction.identity.id
+        assert prepared.object_entity_id is None and not prepared.object_participants
     assert db.read_bytes() == before
     command = ReviewPatchCommitCommandInput(
         displayed_plan=plan,
@@ -4830,7 +4888,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         )
     after = db.read_bytes()
     validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
-    if participant_mode in {"both", "native_required"}:
+    if participant_mode == "both" or native_required:
         import shutil
         import sqlite3
 

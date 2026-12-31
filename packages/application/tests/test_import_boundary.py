@@ -630,6 +630,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("native_held_literal_packet", "with_verified_native_literal_roles")
     calls("compose_event_from_resolution", "with_verified_native_literal_roles")
     calls("with_verified_native_literal_roles", "validate_exact_argument_interpretation")
+    calls("validate_exact_argument_interpretation", "exact_temporal_attachment")
+    calls("bind_complete_predicate_arguments", "exact_temporal_attachment")
     calls("with_verified_native_literal_roles", "native_literal_extent_owned")
     calls("with_verified_native_literal_roles", "_source_constituent")
     calls("build_constituent_candidate_inventory", "_source_constituent")

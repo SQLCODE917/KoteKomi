@@ -340,10 +340,15 @@ def native_held_literal_option(
             if packet.time_qualifier_text is not None
             else None
         )
-        if ((time.start, time.end, time.text) if time else None) != expected_time:
+        if ((time.start, time.end, time.text) if time else None) != expected_time and (
+            not native_inventory_required
+            or expected_time is not None
+            or bound.time_attachment_token_id is None
+        ):
             continue
         if (
-            statement.start != packet.statement_start
+            statement.start > packet.statement_start
+            or (not native_inventory_required and statement.start != packet.statement_start)
             or statement.end < packet.statement_end
             or selected.start != literal.start
             or selected.end > literal.end
@@ -408,6 +413,7 @@ def native_held_literal_packet(
             option.predicate,
             option.subject,
             option.object,
+            time=option.time,
         )
         is None
     ):
@@ -440,6 +446,9 @@ def native_held_literal_packet(
             object_text=option.object.text,
             statement_start=option.statement.start,
             statement_end=option.statement.end,
+            time_qualifier_start=option.time.start if option.time else None,
+            time_qualifier_end=option.time.end if option.time else None,
+            time_qualifier_text=option.time.text if option.time else None,
             candidates=candidates,
         )
     return replace(

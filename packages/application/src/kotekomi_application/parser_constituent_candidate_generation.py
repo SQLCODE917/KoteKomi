@@ -39,6 +39,7 @@ from kotekomi_application.trigger_containment_candidate_split import CorrectedAt
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
+    exact_temporal_attachment,
     native_literal_extent_owned,
     trigger_head_token,
 )
@@ -122,6 +123,8 @@ def with_verified_native_literal_roles(
     predicate: SourceRange,
     subject: SourceRange,
     literal: SourceRange,
+    *,
+    time: SourceRange | None = None,
 ) -> ConstituentCandidateInventory | None:
     """Carry verified exact native roles into the existing constituent selector.
 
@@ -145,10 +148,18 @@ def with_verified_native_literal_roles(
     objects = tuple(
         t
         for t in dependents
-        if t.dependency_relation in {"obj", "obl"}
+        if t.dependency_relation in {"obj", "obl", "ccomp"}
         and literal.start <= t.start < t.end <= literal.end
     )
-    if len(subjects) != 1 or len(objects) != 1:
+    if (
+        len(subjects) != 1
+        or len(objects) != 1
+        or (
+            time is not None
+            and exact_temporal_attachment(source_text, tokens, head, time, allow_ud_subtypes=True)
+            is None
+        )
+    ):
         return None
     exact = ExactArgumentInterpretation(
         rule=ExactArgumentRule.NATIVE_REVIEW_LITERAL,
@@ -159,6 +170,7 @@ def with_verified_native_literal_roles(
         subject_head_token_id=subjects[0].token_id,
         object=literal,
         object_head_token_id=objects[0].token_id,
+        native_time=time,
     )
     validate_exact_argument_interpretation(
         interpretation=exact, source_text=source_text, tokens=tokens

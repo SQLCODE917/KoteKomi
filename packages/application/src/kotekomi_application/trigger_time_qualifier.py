@@ -198,6 +198,14 @@ def derive_trigger_arguments(
             source_text=source_text,
             tokens=tokens,
         )
+        if exact_arguments.rule is ExactArgumentRule.NATIVE_REVIEW_LITERAL:
+            return TriggerArguments(
+                time=(
+                    TriggerTimeQualifier(event_id=event_id, exact_range=exact_arguments.native_time)
+                    if exact_arguments.native_time is not None
+                    else None
+                )
+            )
         if exact_arguments.rule is ExactArgumentRule.PREPOSITIONAL_PREDICATE:
             return TriggerArguments(
                 prepositional=PrepositionalPredicateArguments(
@@ -216,18 +224,8 @@ def derive_trigger_arguments(
             return TriggerArguments(prepositional=prepositional)
     children = children_by_head(tokens)
     dependents = children.get(head.token_id, ())
-    # The reviewed complete native object already owns its argument. Classify
-    # only the remaining exact time attachment, not another legacy object.
-    native_literal = (
-        exact_arguments is not None
-        and exact_arguments.rule is ExactArgumentRule.NATIVE_REVIEW_LITERAL
-    )
-    bound = (
-        None
-        if native_literal
-        else derive_bound_arguments(
-            head, tokens, children, source_text, review_recipient=review_recipient
-        )
+    bound = derive_bound_arguments(
+        head, tokens, children, source_text, review_recipient=review_recipient
     )
     if isinstance(bound, NominalPredicate):
         # A trailing time (for example "on Monday") cannot supply the object.
@@ -260,7 +258,7 @@ def derive_trigger_arguments(
     if bound is not None:
         # Shared participation consumes its only oblique.
         return TriggerArguments(bound=bound)
-    partners = None if native_literal else derive_partner_pair(head, children, source_text)
+    partners = derive_partner_pair(head, children, source_text)
     clauses = announcement_clauses(head, dependents)
     adjuncts = [
         child

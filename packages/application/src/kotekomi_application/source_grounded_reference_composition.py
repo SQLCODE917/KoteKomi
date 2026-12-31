@@ -165,6 +165,7 @@ def compose_event_from_resolution(
             reviewed_native_literal.predicate,
             reviewed_native_literal.subject,
             reviewed_native_literal.object,
+            time=reviewed_native_literal.time,
         )
         if native_inventory is None:
             return EventCompositionRecord.held(event_id, source_text_sha256, "selection_gap")

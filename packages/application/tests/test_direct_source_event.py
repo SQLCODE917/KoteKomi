@@ -1079,3 +1079,45 @@ def test_native_literal_extent_uses_existing_complement_not_unrelated_clause(
         assert carried is not None and carried.exact_arguments is not None
         assert carried.exact_arguments.object == full_literal
         assert sum(c.constituent_range == full_literal for c in carried.constituents) == 1
+
+
+def test_exact_reported_literal_carries_only_outer_attached_native_time() -> None:
+    source, tokens = _sentence(
+        (
+            ("That", "that", "DET", "det", 2),
+            ("month", "month", "NOUN", "obl:unmarked", 5),
+            (",", ",", "PUNCT", "punct", 2),
+            ("Mira", "Mira", "PROPN", "nsubj", 5),
+            ("reported", "report", "VERB", "root", None),
+            ("that", "that", "SCONJ", "mark", 8),
+            ("Cedar", "Cedar", "PROPN", "nsubj", 8),
+            ("worked", "work", "VERB", "ccomp", 5),
+            ("in", "in", "ADP", "case", 10),
+            ("June", "June", "PROPN", "obl", 8),
+        )
+    )
+
+    def exact(first: int, last: int) -> SourceRange:
+        start, end = tokens[first].start, tokens[last].end
+        return SourceRange(start=start, end=end, text=source[start:end])
+
+    predicate, subject, content = exact(4, 4), exact(3, 3), exact(5, 9)
+    inventory = build_constituent_candidate_inventory(
+        source_text=source,
+        event_id="sge_native_report",
+        tokens=tokens,
+        event_expression_start=predicate.start,
+        event_expression_end=predicate.end,
+    )
+    carried = with_verified_native_literal_roles(
+        inventory, source, tokens, predicate, subject, content, time=exact(0, 1)
+    )
+    assert carried is not None and carried.exact_arguments is not None
+    assert carried.exact_arguments.native_time == exact(0, 1)
+    assert carried.exact_arguments.object == content
+    assert (
+        with_verified_native_literal_roles(
+            inventory, source, tokens, predicate, subject, content, time=exact(8, 9)
+        )
+        is None
+    )
