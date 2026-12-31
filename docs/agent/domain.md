@@ -90,7 +90,13 @@ The graph displays that source wording without replacing the original label or o
 A verified Event and subject participant may be attached in the same approval.
 A rejected, changed or incompatible Event draft does not block an independently qualified Assertion.
 Post-capture Event review inventory retains exact tokens and initial holds; it does not recompose a qualified Assertion or supply imagined reviewed inputs. Explicit human Event composition uses the selected Event and its reviewed source evidence.
-An explicitly reviewed complete native source statement retains its exact relation expression, time and full literal independently of the optional Event. Only independently evidenced and explicitly selected source participant identities join that same atomic review; approve exact pending identities or reuse exact prior approvals, and leave unsupported roles unlinked without changing the literal.
+An explicitly reviewed source statement retains its exact relation expression, supported qualifiers and bounded literal independently of the optional Event.
+A complete native source choice retains the full verified proposition; a bounded source-only choice leaves unsupported source content unasserted.
+Only independently evidenced and explicitly selected participant identities join that same atomic review.
+The review approves exact pending identities or reuses exact prior approvals.
+Unsupported roles remain unlinked without changing the literal.
+A report recipient retains its own role, separate from the literal object.
+The graph reaches one Assertion from its independently evidenced participants; co-occurrence does not establish a relation between them.
 
 An Assertion has either one object entity or one object value, except that a reviewed complete multiword action has neither. This exception requires the exact predicate phrase, a matching canonical predicate, the construction review and statement evidence.
 
@@ -178,7 +184,16 @@ A context-only variant miss reuses exact HP-1 evidence from an existing
 verified v1 receipt, or the first verified contextual receipt linked by the
 immutable static Work mention receipt binding. This is a receipt reference,
 not a separate stage cache. The exact Source, manifest, prompt/schema, actual
-task/ModelRun/trace and raw output are checked before reuse. The stage carries
+task/ModelRun/trace and raw output are checked before reuse. Ordinary cold
+receipt reads also check exact HP-1 execution trace and raw digest custody,
+including abstained or invalid-output runs with retained digests.
+A failed run with no recorded output digest does not require a raw output.
+Explicitly reduced inspection of historical v1 receipts, bound to a persisted
+legacy Run and ChangeSet, can omit the entire execution package without claiming
+full execution verification. Current committed or complete receipts and
+partially present historical execution require their exact retained proof.
+HP-6 and HP-7 carry one verified HP-4 parent chain within an owning replay;
+independent reads verify the chain again. Reused HP-1 carries
 its original preview ID, digest, context manifest and execution lineage.
 A missing or altered bound receipt is an error, not a new inference request.
 The static mention binding itself is a compatibility seam, not new identity
