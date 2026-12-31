@@ -44,6 +44,7 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
    Consider affected statements, expected user benefit, effort, risk, dependencies, and confidence in the evidence.
    Compare alternatives outside the last edited component when the observed failures provide them.
    Explain the selection briefly; do not invent precise benefit estimates or alternatives without evidence.
+   For model-dependent corrections, use [Task design and verification](model-runtime.md#task-design-and-verification).
 4. Implement the smallest independently shippable correction that advances the intended operator workflow.
    Name its affected cases, expected production behavior, and stop condition before starting.
    Write a focused TDD when a boundary changes.

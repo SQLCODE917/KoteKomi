@@ -267,12 +267,36 @@ defines this contract.
 
 ## Prompt Rules
 
-Prompts live in `prompts/`.
+### Task design and verification
 
-Prompts use canonical terms from `docs/agent/domain.md`.
+Design the model task as part of the ordinary operator workflow, not as a stand-alone benchmark.
+Start from the missing [whole-Document outcome](pipeline-improvement.md#whole-document-assessment), actual Source, and retained execution records.
+Identify the smallest unresolved judgment that changes that outcome.
 
-Prompts must ask for structured output when a Pipeline consumes the output.
+1. Adopt established specialists and tools instead of adding Source-specific linguistic recognizers.
+   The Application Layer owns feasibility, stable IDs, exact Source selectors, counts, provenance, validation, and write authorization.
+   Reuse verified inputs and decisions from earlier stages instead of asking a model to rediscover them.
+   Specialists supply evidence; they do not authorize Assertions.
+   This separates proposal from independent verification, as in [SayCan](https://arxiv.org/abs/2204.01691) and [LLM-Modulo](https://arxiv.org/abs/2402.01817).
+2. Supply a compact typed request containing the decision, allowed alternatives, and evidence that distinguishes them.
+   Give alternatives comparable fields, the same shape, and stable referenced IDs.
+   Distinguish unknown or stale evidence from confirmed absence.
+   Keep only context that the decision needs; see [DSPy](https://arxiv.org/abs/2310.03714) and [context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents).
+3. Require the simplest valid typed answer, including abstention when evidence is insufficient.
+   The owning use case verifies allowed choices, Source support, and the actual persisted result independently.
+   Leave unsupported or ambiguous meaning held; do not manufacture correctness or bypass human review.
+4. Check semantic invariance under independent changes to alternative order, identifiers, and equivalent wording or answer grammar where these can bias selection.
+   Check sensitivity by changing decision-bearing evidence while leaving the alternatives unchanged.
+   Include source-disjoint positive and adverse cases, stale evidence, and genuine ambiguity.
+   [Option-order](https://aclanthology.org/2024.findings-naacl.130/) and [option-ID](https://arxiv.org/abs/2309.03882) bias make a valid-looking answer insufficient.
+5. Establish an attainable baseline from independently assessed Source meanings and a suitable reference before increasing model capability.
+   Compare the same requests, model settings, and assessed outcomes; measure tokens and calls.
+   Verify the complete operator result, not only the selected alternative.
+   Prefer improving the task to blind reruns, new frameworks, or model tournaments; see [agent evaluations](https://www.anthropic.com/research/demystifying-evals-for-ai-agents).
+   Apply [completion and retention](pipeline-improvement.md#completion-and-retention) to adopt independently verified gains and revise obsolete guidance from the evidence.
 
-Prompts must separate Source report confidence from world truth confidence.
+### Prompt contracts
 
-Prompts must label analytic inference as analytic inference.
+Prompts live in `prompts/` and use canonical terms from `docs/agent/domain.md`.
+Prompts request structured output when a Pipeline consumes the output.
+They distinguish Source report confidence from world truth confidence and label analytic inference explicitly.
