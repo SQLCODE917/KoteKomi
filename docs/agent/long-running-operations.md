@@ -52,7 +52,7 @@ Gate the credentialed step on the successful no-key preflight.
    Missing optional measurements are unmeasured, not zero. Keep JUnit output if the runner emits it.
    Record the run identifier for jobs that provide one.
    Use ordinary logs outside the checkout or the GitHub run link.
-   Preserve raw logs and test results outside each group's scratch directory before reclaiming its disposable state.
+   Preserve raw logs and test results at distinct artifact paths from derived summaries, outside each group's scratch directory before reclaiming its disposable state.
    Retain the pinned assets for subsequent groups.
 3. Prefer a completion notification or a blocking wait with a timeout.
    If only status queries exist, use spaced checks with backoff under the same deadline.
