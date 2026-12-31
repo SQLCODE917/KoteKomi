@@ -49,8 +49,6 @@ from kotekomi_application.extraction_stage_trace import (
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
     ReferenceStatus,
-    canonical_hybrid_reference_preview_bytes,
-    hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
     DirectEventAssessment,
@@ -77,8 +75,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
     MentionCandidate,
     Referentiality,
-    canonical_hybrid_extraction_preview_bytes,
-    hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
@@ -973,22 +969,7 @@ def _load_lineage(
         preview_id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
     )
     preview, hp4 = replayed.preview, replayed.trigger
-    mention_payload = archive.read_hybrid_extraction_preview(hp4.mention_preview_id)
-    mentions = hybrid_extraction_preview_from_bytes(mention_payload)
-    if (
-        mentions.id != hp4.mention_preview_id
-        or canonical_hybrid_extraction_preview_bytes(mentions) != mention_payload
-        or hashlib.sha256(mention_payload).hexdigest() != hp4.mention_preview_sha256
-    ):
-        raise ValueError("HP-7 HP-1 lineage does not match its pinned identity.")
-    reference_payload = archive.read_hybrid_reference_preview(hp4.reference_preview_id)
-    references = hybrid_reference_preview_from_bytes(reference_payload)
-    if (
-        references.id != hp4.reference_preview_id
-        or canonical_hybrid_reference_preview_bytes(references) != reference_payload
-        or hashlib.sha256(reference_payload).hexdigest() != hp4.reference_preview_sha256
-    ):
-        raise ValueError("HP-7 HP-2 lineage does not match its pinned identity.")
+    mentions, references = replayed.trigger_lineage.mentions, replayed.trigger_lineage.references
     bundle = (
         source_bundle
         if source_bundle is not None

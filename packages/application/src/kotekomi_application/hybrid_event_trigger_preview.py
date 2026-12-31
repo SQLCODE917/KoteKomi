@@ -318,11 +318,28 @@ class _BinarySemanticSchemaRegistry:
         )
 
 
+@dataclass(frozen=True)
+class ReplayedHybridEventTriggerLineage:
+    """One verified HP4 parent chain, carried only within its owning operation."""
+
+    preview: HybridEventTriggerPreview
+    mentions: HybridExtractionPreview
+    references: HybridReferencePreview
+
+
 def load_hybrid_event_trigger_preview(
     preview_id: str,
     archive: HybridEventTriggerArchive,
 ) -> HybridEventTriggerPreview:
-    """Reload one canonical trigger Preview and verify its complete parent chain."""
+    """Independent readers still verify the complete parent chain."""
+    return replay_hybrid_event_trigger_lineage(preview_id, archive).preview
+
+
+def replay_hybrid_event_trigger_lineage(
+    preview_id: str,
+    archive: HybridEventTriggerArchive,
+) -> ReplayedHybridEventTriggerLineage:
+    """Reload canonical HP4 and carry the exact HP1/HP2 evidence it verified."""
     _, preview = archive.read_hybrid_event_trigger_preview(preview_id)
     if preview.id != preview_id:
         raise ValueError("Event-trigger Preview identity does not match its path.")
@@ -366,7 +383,7 @@ def load_hybrid_event_trigger_preview(
         != 1
     ):
         raise ValueError("Event-trigger representation lineage is inconsistent.")
-    return preview
+    return ReplayedHybridEventTriggerLineage(preview, mentions, references)
 
 
 def run_hybrid_event_trigger_preview(

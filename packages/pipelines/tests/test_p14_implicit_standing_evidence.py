@@ -2949,6 +2949,9 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                         _direct_name_candidates,  # pyright: ignore[reportPrivateUsage]
                         _load_context,  # pyright: ignore[reportPrivateUsage]
                     )
+                    from kotekomi_application.hybrid_event_trigger_preview import (
+                        replay_hybrid_event_trigger_lineage,
+                    )
                     from kotekomi_application.hybrid_mention_interpretation import ContextualKind
 
                     assert native_literal_binding_matches_route(
@@ -2978,7 +2981,12 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                         ValueError, match="Specialist literal presentation route policy differs"
                     ):
                         load_hybrid_event_semantics_preview(forged.id, ledger, archive)
-                    context = _load_context(event_preview.parent_preview_id, ledger, archive)
+                    context = _load_context(
+                        replay_hybrid_event_trigger_lineage(
+                            event_preview.parent_preview_id, archive
+                        ),
+                        ledger,
+                    )
                     source_event = next(
                         item
                         for item in event_preview.source_grounded_events

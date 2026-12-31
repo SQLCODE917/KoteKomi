@@ -77,8 +77,6 @@ from kotekomi_application.hybrid_document_references import (
     ReferenceDecision,
     ReferenceSpan,
     ReferenceStatus,
-    canonical_hybrid_reference_preview_bytes,
-    hybrid_reference_preview_from_bytes,
 )
 from kotekomi_application.hybrid_event_semantics import (
     AUTHORED_QUOTE_ATTRIBUTION_POLICY_ID,
@@ -160,7 +158,8 @@ from kotekomi_application.hybrid_event_semantics_model_output import (
 from kotekomi_application.hybrid_event_trigger_preview import (
     HybridEventTriggerArchive,
     HybridEventTriggerLedger,
-    load_hybrid_event_trigger_preview,
+    ReplayedHybridEventTriggerLineage,
+    replay_hybrid_event_trigger_lineage,
     source_occurrences,
 )
 from kotekomi_application.hybrid_event_triggers import (
@@ -179,7 +178,6 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionCandidate,
     MentionInterpretation,
     Referentiality,
-    hybrid_extraction_preview_from_bytes,
     hybrid_source_segment_id,
 )
 from kotekomi_application.ports import ArchivePutOutcome
@@ -341,11 +339,15 @@ class VerifiedNativeRoleSource:
 @dataclass(frozen=True)
 class ReplayedHybridEventSemantics:
     preview: HybridEventSemanticsPreview
-    trigger: HybridEventTriggerPreview
+    trigger_lineage: ReplayedHybridEventTriggerLineage
     quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
     native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
     native_role_sources: tuple[VerifiedNativeRoleSource, ...] = ()
+
+    @property
+    def trigger(self) -> HybridEventTriggerPreview:
+        return self.trigger_lineage.preview
 
 
 @dataclass(frozen=True)
@@ -448,7 +450,9 @@ def run_hybrid_event_semantics_preview(
     nli_runtime: NaturalLanguageInferencePort,
 ) -> HybridEventSemanticsResult:
     """Build governed semantic drafts and independently verify every statement."""
-    context = _load_context(command.parent_preview_id, ledger, archive)
+    context = _load_context(
+        replay_hybrid_event_trigger_lineage(command.parent_preview_id, archive), ledger
+    )
     registry: TaskSchemaRegistry = _SemanticSchemaRegistry()
     frame_selection_schema = registry.resolve(HYBRID_EVENT_FRAME_SELECTION_SCHEMA_ID)
     frame_fit_schema = registry.resolve(HYBRID_EVENT_FRAME_FIT_SCHEMA_ID)
@@ -1750,7 +1754,8 @@ def load_hybrid_event_semantics_with_trigger(
         for item in preview.direct_assessments
     ):
         raise ValueError("Native predicate-context binding and Event route policy disagree.")
-    parent = load_hybrid_event_trigger_preview(preview.parent_preview_id, archive)
+    parent_lineage = replay_hybrid_event_trigger_lineage(preview.parent_preview_id, archive)
+    parent = parent_lineage.preview
     if (
         hashlib.sha256(canonical_hybrid_event_trigger_preview_bytes(parent)).hexdigest()
         != preview.parent_preview_sha256
@@ -1810,7 +1815,7 @@ def load_hybrid_event_semantics_with_trigger(
     context: _SourceContext | None = None
     verified_candidates: list[PredicateArgumentCandidate] = []
     if receipt_traces or has_observations:
-        context = _load_context(parent.id, ledger, archive)
+        context = _load_context(parent_lineage, ledger)
         for item in replay_predicate_argument_stage_evidence(
             parent,
             {key: segment.support_target.exact_text for key, segment in context.segments.items()},
@@ -1936,7 +1941,7 @@ def load_hybrid_event_semantics_with_trigger(
             native_direct_sources.append(native_source)
     return ReplayedHybridEventSemantics(
         preview,
-        parent,
+        parent_lineage,
         quote_carrier,
         tuple(verified_candidates),
         tuple(native_direct_sources),
@@ -2216,22 +2221,10 @@ def _predicate_argument_candidates(
 
 
 def _load_context(
-    parent_id: str,
+    lineage: ReplayedHybridEventTriggerLineage,
     ledger: EvidenceTargetReplayLedger,
-    archive: HybridEventSemanticsArchive,
 ) -> _SourceContext:
-    parent = load_hybrid_event_trigger_preview(parent_id, archive)
-    mentions = hybrid_extraction_preview_from_bytes(
-        archive.read_hybrid_extraction_preview(parent.mention_preview_id)
-    )
-    reference_payload = archive.read_hybrid_reference_preview(parent.reference_preview_id)
-    references = hybrid_reference_preview_from_bytes(reference_payload)
-    if (
-        references.id != parent.reference_preview_id
-        or hashlib.sha256(reference_payload).hexdigest() != parent.reference_preview_sha256
-        or canonical_hybrid_reference_preview_bytes(references) != reference_payload
-    ):
-        raise ValueError("HP-6 reference evidence does not match HP-4 lineage.")
+    parent, mentions, references = lineage.preview, lineage.mentions, lineage.references
     bundle = ledger.get_document_representation_bundle(parent.representation_id)
     if bundle is None:
         raise ValueError("HP-6 DocumentRepresentationBundle is missing.")

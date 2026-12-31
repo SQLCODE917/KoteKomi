@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
@@ -2967,7 +2969,9 @@ def _bundle(document_id: str, text: str) -> DocumentRepresentationBundle:
     )
 
 
-def test_predicate_argument_receipt_replays_through_source_grounding_without_admission() -> None:
+def test_predicate_argument_receipt_replays_through_source_grounding_without_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from kotekomi_application.event_entity_connections import (
         event_entity_linguistic_evidence_from_trace,
     )
@@ -3031,6 +3035,109 @@ def test_predicate_argument_receipt_replays_through_source_grounding_without_adm
     assert retained.output["receipt"] == receipt.model_dump(mode="json")
     loaded = load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
     assert loaded == result.preview
+
+    # Native HP6 and HP7 need the exact same already-checked HP4 parent chain.
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    publish_hybrid_proposal_plan(plan, archive)
+    reads: Counter[str] = Counter()
+
+    def count_read(name: str, read: Callable[[str], object]) -> Callable[[str], object]:
+        def counted(record_id: str) -> object:
+            reads[name] += 1
+            return read(record_id)
+
+        return counted
+
+    with monkeypatch.context() as counted:
+        for name, read in (
+            ("read_hybrid_extraction_preview", archive.read_hybrid_extraction_preview),
+            ("read_hybrid_reference_preview", archive.read_hybrid_reference_preview),
+            ("read_hybrid_entity_grounding_preview", archive.read_hybrid_entity_grounding_preview),
+            ("read_hybrid_event_trigger_preview", archive.read_hybrid_event_trigger_preview),
+        ):
+            counted.setattr(archive, name, count_read(name, read))
+        assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+    assert reads == {
+        "read_hybrid_extraction_preview": 1,
+        "read_hybrid_reference_preview": 1,
+        "read_hybrid_entity_grounding_preview": 1,
+        "read_hybrid_event_trigger_preview": 1,
+    }
+    # The one-operation carry is not a cache: each independent replay must still
+    # read and verify every original parent, including foreign and missing evidence.
+    foreign_mentions = (("Mira", "person"),)
+    foreign_runtime = _Runtime(
+        mentions=foreign_mentions, trigger_output=b"event: o2 | praised\n", semantic_output=b""
+    )
+    _, foreign_archive, foreign_hp4 = _run_to_triggers(
+        "Events\nMira praised a draft",
+        foreign_mentions,
+        foreign_runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"praised": UniversalPartOfSpeech.VERB}),
+        source_key="hp4-lineage-foreign",
+    )
+
+    def swap_after_read(
+        read: Callable[[str], object], records: dict[str, bytes], record_id: str, raw: bytes
+    ) -> Callable[[str], object]:
+        def swapped(requested: str) -> object:
+            value = read(requested)
+            assert requested == record_id
+            records[record_id] = raw
+            return value
+
+        return swapped
+
+    for name, read, records, record_id, foreign in (
+        (
+            "read_hybrid_extraction_preview",
+            archive.read_hybrid_extraction_preview,
+            archive.mention_previews,
+            hp4.preview.mention_preview_id,
+            foreign_archive.mention_previews[foreign_hp4.preview.mention_preview_id],
+        ),
+        (
+            "read_hybrid_reference_preview",
+            archive.read_hybrid_reference_preview,
+            archive.reference_previews,
+            hp4.preview.reference_preview_id,
+            foreign_archive.reference_previews[foreign_hp4.preview.reference_preview_id],
+        ),
+        (
+            "read_hybrid_entity_grounding_preview",
+            archive.read_hybrid_entity_grounding_preview,
+            archive.grounding_previews,
+            hp4.preview.parent_preview_id,
+            foreign_archive.grounding_previews[foreign_hp4.preview.parent_preview_id],
+        ),
+        (
+            "read_hybrid_event_trigger_preview",
+            archive.read_hybrid_event_trigger_preview,
+            archive.trigger_previews,
+            hp4.preview.id,
+            foreign_archive.trigger_previews[foreign_hp4.preview.id],
+        ),
+    ):
+        original = records[record_id]
+        assert original != foreign
+        try:
+            with monkeypatch.context() as swapped:
+                swapped.setattr(
+                    archive, name, swap_after_read(read, records, record_id, original + b" ")
+                )
+                assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+            with pytest.raises(ValueError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+            records[record_id] = foreign
+            with pytest.raises(ValueError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+            del records[record_id]
+            with pytest.raises(KeyError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+        finally:
+            records[record_id] = original
+    assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+    assert len(runtime.requests) == before
 
     # Earlier candidates cannot become authoritative under a different parent, raw digest,
     # source geometry or version, even when submitted as immutable model_copy objects.
