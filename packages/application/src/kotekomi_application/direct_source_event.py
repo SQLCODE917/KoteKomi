@@ -491,30 +491,44 @@ def native_literal_object_participants(
         and t.dependency_relation in {"obj", "obl"}
         and t.part_of_speech == "PROPN"
     }
-    heads = set(direct)
+    heads: set[str] = set()
     for root_id in direct:
-        conjuncts = tuple(
-            t
-            for t in children.get(root_id, ())
-            if t.dependency_relation == "conj" and t.token_id in object_ids
-        )
-        connectors = {
-            t.token_id: tuple(
-                c
-                for c in children.get(t.token_id, ())
-                if c.dependency_relation == "cc" and c.token_id in object_ids
-            )
-            for t in conjuncts
-        }
-        if any(c.text.casefold() != "and" for group in connectors.values() for c in group):
-            # An alternative does not establish either named participant.
-            heads.discard(root_id)
-            continue
-        heads.update(
-            t.token_id
-            for t in conjuncts
-            if t.part_of_speech == "PROPN" and len(connectors[t.token_id]) == 1
-        )
+        # A nested coordination can change the meaning of the whole connected
+        # component. Visit every conjunct, even when it is not independently
+        # named. Promote only an explicitly additive path inside the core role.
+        component: set[str] = {root_id}
+        additive_heads: set[str] = {root_id}
+        pending = [root_id]
+        ambiguous = False
+        while pending:
+            parent_id = pending.pop()
+            for child in children.get(parent_id, ()):
+                if child.dependency_relation != "conj":
+                    continue
+                connectors = tuple(
+                    c for c in children.get(child.token_id, ()) if c.dependency_relation == "cc"
+                )
+                if (
+                    child.token_id in component
+                    or child.token_id not in object_ids
+                    or len(connectors) > 1
+                    or any(
+                        c.token_id not in object_ids or c.text.casefold() != "and"
+                        for c in connectors
+                    )
+                ):
+                    ambiguous = True
+                    continue
+                component.add(child.token_id)
+                pending.append(child.token_id)
+                if (
+                    parent_id in additive_heads
+                    and len(connectors) == 1
+                    and child.part_of_speech == "PROPN"
+                ):
+                    additive_heads.add(child.token_id)
+        if not ambiguous:
+            heads.update(additive_heads)
 
     names = tuple(sorted(set(named_occurrences), key=lambda r: (r.start, r.end, r.text)))
     selected: list[SourceRange] = []

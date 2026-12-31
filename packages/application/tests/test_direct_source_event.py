@@ -891,3 +891,48 @@ def test_native_literal_object_participants_require_exact_core_role_and_direct_a
         else ("Atlas",)
     )
     assert tuple(item.text for item in actual) == expected
+
+
+@pytest.mark.parametrize("second_connector", ("and", "or"))
+def test_native_literal_object_participants_inspect_entire_coordinate_component(
+    second_connector: str,
+) -> None:
+    source, tokens = _sentence(
+        (
+            ("Mira", "Mira", "PROPN", "nsubj", 2),
+            ("collaborated", "collaborate", "VERB", "root", None),
+            ("with", "with", "ADP", "case", 4),
+            ("Atlas", "Atlas", "PROPN", "obl", 2),
+            ("and", "and", "CCONJ", "cc", 6),
+            ("Harbor", "Harbor", "PROPN", "conj", 4),
+            (second_connector, second_connector, "CCONJ", "cc", 8),
+            ("Cedar", "Cedar", "PROPN", "conj", 6),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+
+    def span(index: int) -> SourceRange:
+        token = tokens[index - 1]
+        return SourceRange(start=token.start, end=token.end, text=token.text)
+
+    receipt = _native_receipt(source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG2", 2, 8)))
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[1].start, tokens[1].end),
+        named_subjects=(span(1),),
+        carry_source_context=True,
+    )
+    assert bound is not None
+    assert bound.object.text == f"with Atlas and Harbor {second_connector} Cedar"
+    assert tuple(
+        p.text
+        for p in native_literal_object_participants(
+            bound=bound,
+            receipt=receipt,
+            source_text=source,
+            tokens=tokens,
+            named_occurrences=(span(1), span(4), span(6), span(8)),
+        )
+    ) == (("Atlas", "Harbor", "Cedar") if second_connector == "and" else ())
