@@ -55,7 +55,7 @@ def _words(
                 start=start,
                 end=end,
                 lemma=lemma,
-                part_of_speech="NOUN",
+                part_of_speech="AUX" if deprel == "aux" else "NOUN",
                 dependency_relation=deprel,
                 head_token_id=by_word[head] if head else None,
             )
@@ -393,13 +393,18 @@ def _compose(
     )
 
 
-def test_advmod_negation_and_modal_derive_negated_hypothetical_content() -> None:
-    source = "Mira would not sign the agreement."
+@pytest.mark.parametrize(
+    "modal,expected", (("would", EventModality.HYPOTHETICAL), ("may", EventModality.POSSIBLE))
+)
+def test_advmod_negation_and_modal_derive_negated_content(
+    modal: str, expected: EventModality
+) -> None:
+    source = f"Mira {modal} not sign the agreement."
     tokens = _words(
         source,
         [
             ("Mira", "sign", "nsubj", "mira"),
-            ("would", "sign", "aux", "would"),
+            (modal, "sign", "aux", modal),
             ("not", "sign", "advmod", "not"),
             ("sign", None, "root", "sign"),
             ("the", "agreement", "det", "the"),
@@ -429,9 +434,55 @@ def test_advmod_negation_and_modal_derive_negated_hypothetical_content() -> None
     assert result.object is not None
     assert result.object.object_value == "the agreement"
     assert result.polarity is EventPolarity.NEGATED
-    assert result.modality is EventModality.HYPOTHETICAL
+    assert result.modality is expected
     assert result.attribution is not None
     assert result.attribution.kind is DecontextualizationAttributionKind.SOURCE_NARRATOR
+
+
+def test_calendar_may_is_not_a_modal_auxiliary() -> None:
+    source = "In May 2025, Mira signed the agreement."
+    tokens = _words(
+        source,
+        [
+            ("In", "May", "case", "in"),
+            ("May", "signed", "obl", "May"),
+            ("2025", "May", "nmod:unmarked", "2025"),
+            (",", "May", "punct", ","),
+            ("Mira", "signed", "nsubj", "Mira"),
+            ("signed", None, "root", "sign"),
+            ("the", "agreement", "det", "the"),
+            ("agreement", "signed", "obj", "agreement"),
+        ],
+    )
+    pos = {
+        "In": "ADP",
+        "May": "PROPN",
+        "2025": "NUM",
+        ",": "PUNCT",
+        "Mira": "PROPN",
+        "signed": "VERB",
+        "the": "DET",
+        "agreement": "NOUN",
+    }
+    tokens = tuple(t.model_copy(update={"part_of_speech": pos[t.text]}) for t in tokens)
+    constituents = (
+        _constituent(source, "AHE-904", ("t5",), "Mira", "Mira"),
+        _constituent(source, "AHE-904", ("t6",), "signed", "signed"),
+        _constituent(source, "AHE-904", ("t7", "t8"), "the", "agreement"),
+    )
+    result = _compose(
+        event_id="AHE-904",
+        source=source,
+        tokens=tokens,
+        constituents=constituents,
+        selected_indexes=(1, 2, 3),
+        entities=(_entity("EGE-901", "actor", "Mira", source, "Mira", "Mira"),),
+        head_lemma="sign",
+    )
+    assert result.status is DecontextualizationStatus.PROPOSITION
+    assert result.modality is EventModality.ACTUAL
+    assert result.adjunct_qualifier is not None
+    assert result.adjunct_qualifier.exact_range.text == "In May 2025"
 
 
 def test_copular_predicate_adjective_composes_copula_relation_and_subject_value() -> None:
