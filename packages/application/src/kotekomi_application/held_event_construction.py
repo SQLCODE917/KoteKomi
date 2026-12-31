@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 from kotekomi_domain import (
     Actor,
@@ -20,6 +20,7 @@ from kotekomi_domain import (
     ProvenanceActivity,
     SourceAuthority,
 )
+from kotekomi_domain.models import ReviewedSourceIdentity
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from kotekomi_application.decontextualization_composition import ObjectContentCompletion
@@ -32,6 +33,18 @@ from kotekomi_application.event_construction_review import (
 from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
 from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
 from kotekomi_application.source_ranges import SourceRange
+
+
+@dataclass(frozen=True)
+class HeldNativeParticipantOperation:
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
+    identity: ReviewedSourceIdentity
+    accepted_record: Actor | Organization
+    approval_provenance: ProvenanceActivity
+    prepared_acceptance: Annotated[
+        PreparedProposedChangeAcceptance | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +70,9 @@ class HeldEventConstruction:
     pending_subject_acceptance: Annotated[
         PreparedProposedChangeAcceptance | None, Field(exclude_if=lambda value: value is None)
     ] = None
+    native_participant_operations: Annotated[
+        tuple[HeldNativeParticipantOperation, ...], Field(exclude_if=lambda value: not value)
+    ] = ()
 
     @property
     def revision_sha256(self) -> str:
@@ -91,18 +107,15 @@ class HeldAcceptedIdentity(BaseModel):
     identity_kind: IdentityOccurrenceKind
 
 
-class HeldPendingSubjectIdentity(BaseModel):
-    """One exact existing source proposal available for the same atomic review."""
+HeldPendingSubjectIdentity = ReviewedSourceIdentity
+
+
+class HeldNativeLiteralParticipantChoice(BaseModel):
+    """Stable source identity role and the current explicit review operation."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    proposal_id: str
-    record_id: str
-    mention_id: str
-    identity_kind: IdentityOccurrenceKind
-    name: str
-    start: int
-    end: int
-    exact_text: str
+    identity: ReviewedSourceIdentity
+    disposition: Literal["pending", "accepted", "held"]
 
 
 class HeldSubjectReferenceChoice(BaseModel):
@@ -128,6 +141,9 @@ class HeldNativeLiteralChoice(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     choice_id: str
     option: NativeLiteralReviewOption
+    participants: tuple[HeldNativeLiteralParticipantChoice, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 class HeldEventChoices(BaseModel):

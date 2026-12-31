@@ -63,8 +63,16 @@ class ReviewPatchDecisionResult(BaseModel):
     superseded_assertion_id: str | None = None
 
 
+def review_patch_decision_receipt_id(
+    ingestion_run_id: str, patch_id: str, proof_proposal_id: str
+) -> str:
+    return "rpd_" + _sha((ingestion_run_id, patch_id, proof_proposal_id))
+
+
 def _decision_receipt_id(request: ReviewPatchPlanInput) -> str:
-    return "rpd_" + _sha((request.ingestion_run_id, request.patch_id, request.proof_proposal_id))
+    return review_patch_decision_receipt_id(
+        request.ingestion_run_id, request.patch_id, request.proof_proposal_id
+    )
 
 
 class ReviewPatchDecisionReceipt(BaseModel):
@@ -147,6 +155,31 @@ class ReviewPatchDecisionReceipt(BaseModel):
                     raise ValueError(
                         "Held approval receipt differs from exact pending identity choice."
                     )
+            participants = held_choice.decision.native_literal_participants
+            start = int(held_choice.pending_subject_proposal_id is not None)
+            participant_results = self.results[start : start + len(participants)]
+            if len(participant_results) != len(participants) or any(
+                result.proposal_id != item.proposal_id
+                or result.record_id != item.record_id
+                or result.record_type
+                != ("Actor" if item.identity_kind.value == "actor" else "Organization")
+                or result.disposition not in {"approved", "reused_accepted"}
+                for item, result in zip(participants, participant_results, strict=True)
+            ):
+                raise ValueError(
+                    "Held approval receipt differs from exact source participant choices."
+                )
+            expected = (
+                *expected[:start],
+                *(
+                    (
+                        "Actor" if item.identity_kind.value == "actor" else "Organization",
+                        r.disposition,
+                    )
+                    for item, r in zip(participants, participant_results, strict=True)
+                ),
+                *expected[start:],
+            )
             if tuple((r.record_type, r.disposition) for r in self.results) != expected:
                 raise ValueError("Held approval receipt differs from exact construction effects.")
         if self.rebase is not None and (
@@ -358,12 +391,27 @@ def commit_held_review_patch(
             else ()
         )
         pending = staged.pending_subject_acceptance
+        participant_results = tuple(
+            _result(prepared_proposed_change_result(op.prepared_acceptance), "approved")
+            if op.prepared_acceptance is not None
+            else ReviewPatchDecisionResult(
+                proposal_id=op.identity.proposal_id,
+                disposition="reused_accepted",
+                record_id=op.accepted_record.id,
+                record_type="Actor"
+                if op.identity.identity_kind.value == "actor"
+                else "Organization",
+                review_provenance_id=op.approval_provenance.id,
+            )
+            for op in staged.native_participant_operations
+        )
         results = (
             *(
                 (_result(prepared_proposed_change_result(pending), "approved"),)
                 if pending is not None
                 else ()
             ),
+            *participant_results,
             ReviewPatchDecisionResult(
                 proposal_id=staged.identity_proposal.id,
                 disposition="approved",

@@ -311,11 +311,11 @@ def _ordered_members(
     return tuple(ordered)
 
 
-def _reuse_approved_dependency(
+def reuse_approved_dependency(
     member: ReviewPatchMember,
     current: ProposedChange,
     accepted: object,
-    overlay: _ApprovalReadOverlay,
+    activities: tuple[ProvenanceActivity, ...],
     qualified_subject_id: str | None = None,
 ) -> ProvenanceActivity:
     original = member.proposed_body.get("record")
@@ -351,10 +351,6 @@ def _reuse_approved_dependency(
         raise ValueError("Approved prerequisite does not match its original typed record.")
     # Prior approval reviewer is not recorded directly on ProposedChange.
     # Match the exact existing approval activity; never infer from accepted ID.
-    activities = cast(
-        tuple[ProvenanceActivity, ...],
-        overlay.read("list_provenance_activities_for_input", current.id),
-    )
     matching = [
         activity
         for activity in activities
@@ -696,11 +692,14 @@ def _prepare_selected_review_patch(
         if edits is None:
             validate_acceptance(current)
         if current.review_status == ReviewStatus.APPROVED and member != root:
-            provenance = _reuse_approved_dependency(
+            provenance = reuse_approved_dependency(
                 member,
                 current,
                 before,
-                overlay,
+                cast(
+                    tuple[ProvenanceActivity, ...],
+                    overlay.read("list_provenance_activities_for_input", current.id),
+                ),
                 subject_id if member == event_attachment else None,
             )
             assert current.accepted_json is not None

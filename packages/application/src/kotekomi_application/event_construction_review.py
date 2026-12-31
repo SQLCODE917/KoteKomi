@@ -29,6 +29,7 @@ from kotekomi_domain import (
 from kotekomi_domain.models import (
     ReviewedEventParticipant,
     ReviewedRecipient,
+    ReviewedSourceIdentity,
     complete_action_predicate,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -378,6 +379,9 @@ class EventReviewPacket:
     native_literal_option: Annotated[
         NativeLiteralReviewOption | None, Field(exclude_if=lambda value: value is None)
     ] = None
+    native_literal_participants: Annotated[
+        tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
+    ] = ()
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -596,6 +600,17 @@ def native_literal_choice_id(packet: EventReviewPacket) -> str | None:
         option.model_dump(mode="json"),
     )
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def exact_native_literal_participants(
+    packet: EventReviewPacket, selected: tuple[ReviewedSourceIdentity, ...]
+) -> bool:
+    """Only exact, source-ordered, independently offered identity roles may be reviewed."""
+    return (
+        len({item.proposal_id for item in selected}) == len(selected)
+        and tuple(item for item in packet.native_literal_participants if item in selected)
+        == selected
+    )
 
 
 def apply_reviewed_native_literal(
@@ -923,6 +938,10 @@ class EventConstructionDecisionInput(ParticipantDecision):
         str | None, Field(exclude_if=lambda value: value is None)
     ] = None
 
+    native_literal_participants: Annotated[
+        tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
+    ] = ()
+
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
         return tuple(sorted((self, *self.additional_subjects), key=lambda c: c.candidate_start))
@@ -971,6 +990,16 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             **(
                 {"reviewed_native_literal_id": decision.native_literal_choice_id}
                 if decision.native_literal_choice_id is not None
+                else {}
+            ),
+            **(
+                {
+                    "reviewed_native_literal_participants": [
+                        item.model_dump(mode="json")
+                        for item in decision.native_literal_participants
+                    ]
+                }
+                if decision.native_literal_participants
                 else {}
             ),
             "predicate": decision.predicate,
@@ -1056,6 +1085,13 @@ RENEW_EVENT_OBJECT_TITLE = "renew_event_object_title"
 type RenewalValidator = Callable[[EventConstructionReview, EventConstructionReview], None]
 
 
+def review_decision_binding_sha256(packet: EventReviewPacket, decision_digest: str) -> str:
+    """Bind the human decision to the exact retained token-analysis revision."""
+    return hashlib.sha256(
+        f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
+    ).hexdigest()
+
+
 def bind_review_decision(
     packet: EventReviewPacket,
     decision_digest: str,
@@ -1068,9 +1104,7 @@ def bind_review_decision(
     untitled_decision_digest: str | None = None,
 ) -> tuple[str, EventConstructionReview | None]:
     """Bind a decision to analysis, or explicitly renew the same legacy decision."""
-    digest = hashlib.sha256(
-        f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
-    ).hexdigest()
+    digest = review_decision_binding_sha256(packet, decision_digest)
     prior = repository.get_event_construction_review_for_event(packet.event_id)
     if prior is None:
         return digest, None
@@ -1085,9 +1119,7 @@ def bind_review_decision(
         and prior.reviewed_object_title_id is None
         and prior.token_artifact_sha256 == packet.token_artifact_sha256
         and prior.decision_sha256
-        == hashlib.sha256(
-            f"event_construction_analysis_v1:{untitled_decision_digest}:{packet.token_artifact_sha256}".encode()
-        ).hexdigest()
+        == review_decision_binding_sha256(packet, untitled_decision_digest)
         and validate_renewal is not None
     )
     historical_rebind = (
@@ -1274,6 +1306,11 @@ def record_event_construction_decision(
         or decision.recipient is not None
     ):
         raise EventConstructionReviewError("Review one exact complete direct source statement.")
+    if decision.native_literal_participants and (
+        decision.native_literal_choice_id is None
+        or not exact_native_literal_participants(packet, decision.native_literal_participants)
+    ):
+        raise EventConstructionReviewError("Select only the exact offered source participants.")
     decision_digest = decision_sha256(packet, decision)
     if decision.native_literal_choice_id is not None:
         packet = apply_reviewed_native_literal(packet, decision.native_literal_choice_id)
@@ -1360,6 +1397,7 @@ def record_event_construction_decision(
         reviewed_subject_reference_id=decision.subject_reference_choice_id,
         reviewed_object_title_id=decision.object_title_choice_id,
         reviewed_native_literal_id=decision.native_literal_choice_id,
+        reviewed_native_literal_participants=decision.native_literal_participants,
         source_subject_option_id=decision.source_subject_option_id,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,

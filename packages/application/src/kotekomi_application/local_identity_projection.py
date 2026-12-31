@@ -116,6 +116,28 @@ class LocalIdentityMention(BaseModel):
     hold_reason: str | None = None
 
 
+def source_local_named_ranges(
+    mentions: tuple[LocalIdentityMention, ...], support: EvidenceTarget
+) -> tuple[SourceRange, ...]:
+    """Exact support-relative occurrence ranges, shared by native role consumers."""
+    return tuple(
+        SourceRange(
+            start=selector.location.start_char - support.start_char,
+            end=selector.location.end_char - support.start_char,
+            text=selector.exact_text,
+        )
+        for row in mentions
+        if (selector := row.occurrence.evidence).source_id == support.source_id
+        and selector.document_id == support.document_id
+        and selector.location.representation_id == support.representation_id
+        and selector.location.text_view_id == support.text_view_id
+        and support.start_char
+        <= selector.location.start_char
+        < selector.location.end_char
+        <= support.end_char
+    )
+
+
 def exact_source_local_mention(
     mentions: tuple[LocalIdentityMention, ...],
     *,

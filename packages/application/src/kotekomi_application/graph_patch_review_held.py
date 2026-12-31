@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Self
 
@@ -13,19 +13,23 @@ from kotekomi_domain import (
     Event,
     IdentityOccurrenceKind,
     Organization,
+    ProvenanceActivity,
     ReviewStatus,
 )
+from kotekomi_domain.models import ReviewedSourceIdentity
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     native_literal_extent_owned,
+    native_literal_object_participants,
 )
 from kotekomi_application.event_construction_review import (
     EventConstructionDecisionInput,
     EventReviewPacket,
     NativeLiteralReviewOption,
+    exact_native_literal_participants,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -43,9 +47,12 @@ from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlanInput,
     ReviewPatchPlanLedger,
     require_review_plan_timestamp,
+    reuse_approved_dependency,
 )
 from kotekomi_application.held_event_construction import (
     HeldEventConstruction,
+    HeldNativeLiteralParticipantChoice,
+    HeldNativeParticipantOperation,
     HeldPendingSubjectIdentity,
 )
 from kotekomi_application.hybrid_document_orchestration import HybridStageId
@@ -62,6 +69,7 @@ from kotekomi_application.ingestion_inspection_reader import (
 from kotekomi_application.local_identity_projection import (
     LocalIdentityAuthority,
     exact_source_local_mention,
+    source_local_named_ranges,
 )
 from kotekomi_application.proposed_change_review import (
     PreparedProposedChangeAcceptance,
@@ -159,9 +167,15 @@ class VerifiedHeldEventSource:
         return paragraph
 
 
+@dataclass(frozen=True)
+class NativeHeldLiteralOffer:
+    option: NativeLiteralReviewOption
+    participants: tuple[ReviewedSourceIdentity, ...]
+
+
 def native_held_literal_option(
     packet: EventReviewPacket, source: VerifiedHeldEventSource
-) -> NativeLiteralReviewOption | None:
+) -> NativeHeldLiteralOffer | None:
     """Offer the full verified native literal only when the existing human scope agrees."""
     if (
         packet.event_id != source.event_id
@@ -211,7 +225,7 @@ def native_held_literal_option(
     if len(matched) != 1:
         return None
     (trigger,) = matched
-    options: list[NativeLiteralReviewOption] = []
+    options: list[NativeHeldLiteralOffer] = []
     for evidence in validated.native_role_sources:
         trace, receipt = evidence.candidate
         if receipt.source_segment_id != trigger.source_segment_id:
@@ -298,92 +312,124 @@ def native_held_literal_option(
             or (literal == selected and expression == predicate)
         ):
             continue
-        options.append(
-            NativeLiteralReviewOption(
-                predicate_argument_trace_id=trace.id,
-                linguistic_trace_id=linguistic[0].id,
-                support_target_id=support.id,
-                subject=subject,
-                subject_name=subject_name,
-                predicate=predicate,
-                predicate_expression=expression,
-                selected_object=selected,
-                object=literal,
-                time=time,
-                statement=statement,
-            )
+        option = NativeLiteralReviewOption(
+            predicate_argument_trace_id=trace.id,
+            linguistic_trace_id=linguistic[0].id,
+            support_target_id=support.id,
+            subject=subject,
+            subject_name=subject_name,
+            predicate=predicate,
+            predicate_expression=expression,
+            selected_object=selected,
+            object=literal,
+            time=time,
+            statement=statement,
         )
+        names = source_local_named_ranges(source.source.prefix.identities.mentions, support)
+        spans = native_literal_object_participants(
+            bound=bound,
+            receipt=receipt,
+            source_text=support.exact_text,
+            tokens=tokens,
+            named_occurrences=names,
+        )
+        participants = tuple(
+            choice
+            for role in spans
+            if (choice := _held_source_identity(packet, source, paragraph_span(role))) is not None
+        )
+        options.append(NativeHeldLiteralOffer(option, participants))
     return options[0] if len(options) == 1 else None
 
 
-def _held_source_subject_identities(
+def native_held_literal_packet(
     packet: EventReviewPacket, source: VerifiedHeldEventSource
-) -> tuple[HeldPendingSubjectIdentity, ...]:
-    """Map an offered exact occurrence to the verified current HP9 source proposal."""
+) -> EventReviewPacket:
+    offer = native_held_literal_option(packet, source)
+    return replace(
+        packet,
+        native_literal_option=offer.option if offer is not None else None,
+        native_literal_participants=offer.participants if offer is not None else (),
+    )
+
+
+def _held_source_identity(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource, span: SourceRange
+) -> ReviewedSourceIdentity | None:
+    """Map an exact role occurrence to its verified current HP9 identity proposal."""
     if (
         packet.event_id != source.event_id
         or packet.ingestion_run_id != source.source.run.id
         or packet.representation_id != source.source.run.representation_id
     ):
-        raise ValueError("Pending subject choice belongs to another held source.")
-    result: list[HeldPendingSubjectIdentity] = []
-    for candidate in packet.candidates:
-        if not candidate.subject_role:
-            continue
-        span = SourceRange(
-            start=packet.node_start_char + candidate.start,
-            end=packet.node_start_char + candidate.end,
-            text=candidate.exact_text,
-        )
-        mention = exact_source_local_mention(
-            source.source.prefix.identities.mentions,
-            source_id=packet.source_id,
-            document_id=packet.document_id,
-            representation_id=packet.representation_id,
-            text_view_id=packet.text_view_id,
-            span=span,
-        )
-        if (
-            mention is None
-            or mention.authority is LocalIdentityAuthority.HELD
-            or mention.receipt_id not in source.member.source_receipt_ids
-            or packet.paragraph_node_id not in mention.occurrence.evidence.location.node_ids
-        ):
-            continue
-        matches = tuple(
-            member
-            for member in source.source.board.members
-            if mention.occurrence.proposed_change_id in member.parent_proposal_ids
-        )
-        if len(matches) != 1:
-            raise ValueError("Exact held source identity has ambiguous HP9 membership.")
-        (member,) = matches
-        body = member.proposed_body.get("record")
-        if not isinstance(body, dict):
-            raise ValueError("Exact held identity proposal has no record body.")
-        record = proposed_record_from_json(record_type=member.record_type, record_json=body)
-        if not isinstance(record, (Actor, Organization)) or record.id != member.record_id:
-            raise ValueError("Exact held identity proposal is not its verified named record.")
-        result.append(
-            HeldPendingSubjectIdentity(
-                proposal_id=member.proposal_id,
-                record_id=record.id,
-                mention_id=mention.mention_id,
-                identity_kind=(
-                    IdentityOccurrenceKind.ACTOR
-                    if isinstance(record, Actor)
-                    else IdentityOccurrenceKind.ORGANIZATION
-                ),
-                name=record.name,
-                start=candidate.start,
-                end=candidate.end,
-                exact_text=candidate.exact_text,
+        raise ValueError("Held source identity belongs to another held source.")
+    absolute = SourceRange(
+        start=packet.node_start_char + span.start,
+        end=packet.node_start_char + span.end,
+        text=span.text,
+    )
+    mention = exact_source_local_mention(
+        source.source.prefix.identities.mentions,
+        source_id=packet.source_id,
+        document_id=packet.document_id,
+        representation_id=packet.representation_id,
+        text_view_id=packet.text_view_id,
+        span=absolute,
+    )
+    if (
+        mention is None
+        or mention.authority is LocalIdentityAuthority.HELD
+        or mention.receipt_id not in source.member.source_receipt_ids
+        or packet.paragraph_node_id not in mention.occurrence.evidence.location.node_ids
+    ):
+        return None
+    matches = tuple(
+        member
+        for member in source.source.board.members
+        if mention.occurrence.proposed_change_id in member.parent_proposal_ids
+    )
+    if len(matches) != 1:
+        raise ValueError("Exact held source identity has ambiguous HP9 membership.")
+    (member,) = matches
+    body = member.proposed_body.get("record")
+    if not isinstance(body, dict):
+        raise ValueError("Exact held identity proposal has no record body.")
+    record = proposed_record_from_json(record_type=member.record_type, record_json=body)
+    if not isinstance(record, (Actor, Organization)) or record.id != member.record_id:
+        raise ValueError("Exact held identity proposal is not its verified named record.")
+    return ReviewedSourceIdentity(
+        proposal_id=member.proposal_id,
+        record_id=record.id,
+        mention_id=mention.mention_id,
+        identity_kind=IdentityOccurrenceKind.ACTOR
+        if isinstance(record, Actor)
+        else IdentityOccurrenceKind.ORGANIZATION,
+        name=record.name,
+        start=span.start,
+        end=span.end,
+        exact_text=span.text,
+    )
+
+
+def _held_source_subject_identities(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource
+) -> tuple[HeldPendingSubjectIdentity, ...]:
+    return tuple(
+        identity
+        for candidate in packet.candidates
+        if candidate.subject_role
+        and (
+            identity := _held_source_identity(
+                packet,
+                source,
+                SourceRange(start=candidate.start, end=candidate.end, text=candidate.exact_text),
             )
         )
-    return tuple(result)
+        is not None
+    )
 
 
-def _current_held_subject_identity(
+def _current_held_source_identity(
     choice: HeldPendingSubjectIdentity, ledger: ReviewPatchPlanLedger
 ) -> Actor | Organization | None:
     return (
@@ -393,7 +439,7 @@ def _current_held_subject_identity(
     )
 
 
-def _pending_subject_identity_available(
+def _pending_source_identity_available(
     choice: HeldPendingSubjectIdentity,
     source: VerifiedHeldEventSource,
     ledger: ReviewPatchPlanLedger,
@@ -402,7 +448,7 @@ def _pending_subject_identity_available(
     return (
         member.review_status is ReviewStatus.PENDING
         and member.current_body_sha256 == member.proposed_body_sha256
-        and _current_held_subject_identity(choice, ledger) is None
+        and _current_held_source_identity(choice, ledger) is None
     )
 
 
@@ -412,7 +458,7 @@ def held_pending_subject_identities(
     return tuple(
         choice
         for choice in _held_source_subject_identities(packet, source)
-        if _pending_subject_identity_available(choice, source, ledger)
+        if _pending_source_identity_available(choice, source, ledger)
     )
 
 
@@ -439,11 +485,11 @@ def stage_held_pending_subject_identity(
         )
     )
     offers = tuple(
-        choice for choice in exact if _pending_subject_identity_available(choice, source, ledger)
+        choice for choice in exact if _pending_source_identity_available(choice, source, ledger)
     )
     if pending_proposal_id is None:
         if decision.identity_decision == "new_identity" and any(
-            _current_held_subject_identity(choice, ledger) is not None for choice in exact
+            _current_held_source_identity(choice, ledger) is not None for choice in exact
         ):
             raise ValueError("Select the existing accepted identity explicitly.")
         if exact and decision.identity_decision == "new_identity":
@@ -466,6 +512,25 @@ def stage_held_pending_subject_identity(
     if len(matches) != 1:
         raise ValueError("Pending subject identity differs from the exact displayed source choice.")
     (choice,) = matches
+    return _stage_pending_source_identity(
+        choice,
+        source,
+        ledger,
+        reviewer=decision.reviewer,
+        reviewed_at=reviewed_at,
+        validate_acceptance=validate_acceptance,
+    )
+
+
+def _stage_pending_source_identity(
+    choice: ReviewedSourceIdentity,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+    *,
+    reviewer: str,
+    reviewed_at: datetime,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> PreparedProposedChangeAcceptance:
     member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
     current = ledger.get_proposed_change(choice.proposal_id)
     if (
@@ -474,24 +539,118 @@ def stage_held_pending_subject_identity(
         or current.proposed_json != member.current_body
         or current.updated_at != member.current_updated_at
     ):
-        raise ValueError("Pending subject identity changed after the displayed source choice.")
-    require_pending_record_absence(_current_held_subject_identity(choice, ledger))
+        raise ValueError("Pending source identity changed after the displayed source choice.")
+    require_pending_record_absence(_current_held_source_identity(choice, ledger))
     prepared = prepare_proposed_change_approval(
         ReviewProposedChangeInput(
             choice.proposal_id,
-            decision.reviewer,
+            reviewer,
             reviewed_at,
             validate_acceptance=validate_acceptance,
         ),
         ledger,
     )
     if prepared.accepted_record.id != choice.record_id:
-        raise ValueError("Pending subject acceptance changed its selected canonical identity.")
+        raise ValueError("Pending source acceptance changed its selected canonical identity.")
     require_prepared_effect_absence(
         prepared, ledger.get_provenance_activity, ledger.get_assertion_evidence_link
     )
     apply_prepared_proposed_change_acceptance(prepared, ledger)
     return prepared
+
+
+def _accepted_held_identity_provenance(
+    choice: ReviewedSourceIdentity, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> ProvenanceActivity:
+    member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
+    current = ledger.get_proposed_change(choice.proposal_id)
+    accepted = _current_held_source_identity(choice, ledger)
+    if (
+        current is None
+        or current.review_status is not member.review_status
+        or current.updated_at != member.current_updated_at
+        or current.proposed_json != member.current_body
+    ):
+        raise ValueError("Source participant identity changed after the displayed choice.")
+    return reuse_approved_dependency(
+        member, current, accepted, ledger.list_provenance_activities_for_input(current.id)
+    )
+
+
+def held_native_literal_participant_choices(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> tuple[HeldNativeLiteralParticipantChoice, ...]:
+    result: list[HeldNativeLiteralParticipantChoice] = []
+    for identity in packet.native_literal_participants:
+        if _pending_source_identity_available(identity, source, ledger):
+            result.append(
+                HeldNativeLiteralParticipantChoice(identity=identity, disposition="pending")
+            )
+        else:
+            try:
+                _accepted_held_identity_provenance(identity, source, ledger)
+            except ValueError:
+                result.append(
+                    HeldNativeLiteralParticipantChoice(identity=identity, disposition="held")
+                )
+            else:
+                result.append(
+                    HeldNativeLiteralParticipantChoice(identity=identity, disposition="accepted")
+                )
+    return tuple(result)
+
+
+def stage_native_literal_participant_operations(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+    *,
+    reviewed_at: datetime,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> tuple[HeldNativeParticipantOperation, ...]:
+    """Stage only explicitly selected exact identities in the caller's same transaction."""
+    selected = decision.native_literal_participants
+    if not selected:
+        return ()
+    if (
+        decision.native_literal_choice_id is None
+        or not exact_native_literal_participants(packet, selected)
+        or any(item.record_id == decision.existing_identity_id for item in selected)
+        or len({item.record_id for item in selected}) != len(selected)
+    ):
+        raise ValueError("Select only the exact distinct offered source participants.")
+    results: list[HeldNativeParticipantOperation] = []
+    for choice in selected:
+        if _pending_source_identity_available(choice, source, ledger):
+            prepared = _stage_pending_source_identity(
+                choice,
+                source,
+                ledger,
+                reviewer=decision.reviewer,
+                reviewed_at=reviewed_at,
+                validate_acceptance=validate_acceptance,
+            )
+            record = prepared.accepted_record
+            if not isinstance(record, (Actor, Organization)):
+                raise ValueError("Source participant acceptance must be a named identity.")
+            results.append(
+                HeldNativeParticipantOperation(
+                    choice,
+                    record,
+                    prepared.provenance_activity,
+                    prepared,
+                )
+            )
+        else:
+            provenance = _accepted_held_identity_provenance(choice, source, ledger)
+            current = ledger.get_proposed_change(choice.proposal_id)
+            accepted = _current_held_source_identity(choice, ledger)
+            if current is None or accepted is None:
+                raise ValueError("Selected source participant lacks exact approved reuse.")
+            validate_acceptance(current)
+            results.append(HeldNativeParticipantOperation(choice, accepted, provenance))
+    return tuple(results)
 
 
 type HeldConstructionStage = Callable[
@@ -571,6 +730,26 @@ class HeldReviewPatchPlan(BaseModel):
             )
         ):
             raise ValueError("Held plan differs from the exact pending source identity choice.")
+        operations = self.construction.native_participant_operations
+        selected = choice.decision.native_literal_participants
+        if (
+            tuple(op.identity for op in operations) != selected
+            or self.construction.review.reviewed_native_literal_participants != selected
+            or any(item.record_id == self.construction.identity.id for item in selected)
+            or any(
+                op.accepted_record.id != op.identity.record_id
+                or (
+                    op.prepared_acceptance is not None
+                    and (
+                        op.prepared_acceptance.reviewed_change.id != op.identity.proposal_id
+                        or op.prepared_acceptance.accepted_record != op.accepted_record
+                        or op.prepared_acceptance.provenance_activity != op.approval_provenance
+                    )
+                )
+                for op in operations
+            )
+        ):
+            raise ValueError("Held plan differs from exact source participant choices.")
         digest = _sha(self.model_dump(mode="json", exclude={"revision_sha256"}))
         if self.revision_sha256 and self.revision_sha256 != digest:
             raise ValueError("Held plan revision differs from exact content.")

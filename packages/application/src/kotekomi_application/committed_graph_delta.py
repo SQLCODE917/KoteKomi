@@ -100,6 +100,7 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityProjection,
     apply_late_named_identity,
     exact_source_local_mention,
+    source_local_named_ranges,
 )
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
@@ -1122,22 +1123,7 @@ def _project_qualified_object_participants(
 ) -> tuple[QualifiedSourceParticipant, ...]:
     if native_source is None:
         return ()
-    names = tuple(
-        SourceRange(
-            start=selector.location.start_char - support.start_char,
-            end=selector.location.end_char - support.start_char,
-            text=selector.exact_text,
-        )
-        for row in identity.mentions
-        if (selector := row.occurrence.evidence).source_id == support.source_id
-        and selector.document_id == support.document_id
-        and selector.location.representation_id == support.representation_id
-        and selector.location.text_view_id == support.text_view_id
-        and support.start_char
-        <= selector.location.start_char
-        < selector.location.end_char
-        <= support.end_char
-    )
+    names = source_local_named_ranges(identity.mentions, support)
     spans = native_literal_object_participants(
         bound=assessment.bound,
         receipt=native_source.receipt,

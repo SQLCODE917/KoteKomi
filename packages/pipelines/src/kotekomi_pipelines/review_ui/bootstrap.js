@@ -77,6 +77,10 @@ function controls() {
     const refresh = control.id === "refresh";
     control.disabled = state.busy || (Boolean(state.pending) && !inRetry && !(refresh && state.conflict));
   }
+  for (const [i, offer] of (held()?.native_literal_choice?.participants || []).entries()) {
+    const input = $("held-native-role-" + i);
+    if (input) input.disabled ||= offer.disposition === "held" || !$("held-native-literal")?.checked;
+  }
   $("prepare").disabled ||= Boolean(held()?.supported) && (!$("predicate").value.trim() || !heldDecision());
   $("reject").disabled ||= !$("reject-reason").value.trim() || state.editing;
   $("approve").disabled ||= state.editing;
@@ -337,6 +341,10 @@ function heldDecision() {
     object_title_choice_id:h.object_title_choice?.choice_id,
     native_literal_choice_id:h.native_literal_choice && $("held-native-literal")?.checked
       ? h.native_literal_choice.choice_id : undefined,
+    native_literal_participants:h.native_literal_choice && $("held-native-literal")?.checked
+      ? (h.native_literal_choice.participants || []).filter((offer,i)=>
+          offer.disposition !== "held" && $("held-native-role-"+i)?.checked).map(offer=>offer.identity)
+      : undefined,
   };
 }
 function heldForm(parent) {
@@ -352,6 +360,15 @@ function heldForm(parent) {
     const check = add(native,"input"); check.type="checkbox"; check.id="held-native-literal";
     check.checked=previous?.native_literal_choice_id===h.native_literal_choice.choice_id;
     check.addEventListener("change",controls);
+    for (const [i,offer] of (h.native_literal_choice.participants || []).entries()) {
+      const role=offer.identity;
+      const action=offer.disposition==="pending" ? "Approve exact pending identity" :
+        offer.disposition==="accepted" ? "Reuse approved identity" : "Identity held";
+      const field=add(fields,"label",action+" / "+role.exact_text+" ["+role.start+","+role.end+")");
+      const input=add(field,"input"); input.type="checkbox"; input.id="held-native-role-"+i;
+      input.checked=Boolean(previous?.native_literal_participants?.some(p=>p.mention_id===role.mention_id));
+      input.addEventListener("change",controls);
+    }
   }
   function selectField(id,title,options,value="") {
     const field = add(fields,"label",title);
@@ -408,15 +425,22 @@ function renderHeldGraph(target,view) {
     return;
   }
   const c=state.plan.construction;
-  const names=recordNames([c.identity]);
+  const roles=c.native_participant_operations || [];
+  const names=recordNames([c.identity,...roles.map(op=>op.accepted_record)]);
   add(target,"h3","Human-prepared source Assertion");
   graphRelation(target,c.prepared_assertion.accepted_record,names);
   const pending = c.pending_subject_acceptance;
-  add(target,"h3","Required operations · "+(2+(pending ? 1 : 0)+(state.plan.prepared_event ? 1 : 0)));
+  add(target,"h3","Required operations · "+(2+(pending ? 1 : 0)+roles.length+(state.plan.prepared_event ? 1 : 0)));
   if (pending) {
     const sourceIdentity=add(target,"article","","operation");
     badge(sourceIdentity,"approve"); add(sourceIdentity,"strong"," Existing pending source identity · "+pending.accepted_record.name);
     details(sourceIdentity,"Exact pending proposal and prepared approval",pending);
+  }
+  for (const role of roles) {
+    const node=add(target,"article","","operation");
+    badge(node,role.prepared_acceptance ? "approve" : "reuse_accepted");
+    add(node,"strong"," Exact object participant / "+role.identity.exact_text);
+    details(node,"Reviewed identity operation and exact source role",role);
   }
   const identity=add(target,"article","","operation");
   badge(identity,"approve"); add(identity,"strong"," Exact identity occurrence · "+c.identity.name);

@@ -2379,6 +2379,19 @@ class IdentityOccurrence(DomainModel):
         return self
 
 
+class ReviewedSourceIdentity(DomainModel):
+    """Exact source-local named occurrence and its retained HP9 identity proposal."""
+
+    proposal_id: str
+    record_id: str
+    mention_id: str
+    identity_kind: IdentityOccurrenceKind
+    name: str
+    start: int
+    end: int
+    exact_text: str
+
+
 class ReviewedEventParticipant(DomainModel):
     """The accepted identity occurrence and its exact evidence for a named participant."""
 
@@ -2450,6 +2463,9 @@ class EventConstructionReview(DomainModel):
     reviewed_native_literal_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_native_literal_participants: tuple[ReviewedSourceIdentity, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     source_subject_option_id: Annotated[str, Field(pattern=r"^sro_[a-f0-9]{24}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2498,6 +2514,10 @@ class EventConstructionReview(DomainModel):
         )
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
+        if self.reviewed_native_literal_participants and self.reviewed_native_literal_id is None:
+            raise ValueError(
+                "Native object participants require their reviewed complete source statement."
+            )
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
         if self.reviewed_native_literal_id is not None and (
             title_or_reference is not None

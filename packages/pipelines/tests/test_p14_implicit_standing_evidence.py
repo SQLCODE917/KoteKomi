@@ -4419,8 +4419,14 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         )
 
 
+@pytest.mark.parametrize(
+    "participant_mode", ("none", "both", "one_rejected", "one_approved", "reject_patch")
+)
 def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    participant_mode: str,
 ) -> None:
     from datetime import UTC, datetime
 
@@ -4440,6 +4446,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
     from kotekomi_application.proposed_change_review import (
         ReviewProposedChangeInput,
+        approve_proposed_change,
         reject_proposed_change,
     )
     from kotekomi_domain import (
@@ -4565,6 +4572,38 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert native.option.predicate_expression.text == "had already partnered"
     assert native.option.object.text == "with Atlas and Harbor, organizations that funded Cedar"
     assert native.option.time is not None and native.option.time.text == "By March 2025"
+    assert tuple(offer.identity.exact_text for offer in native.participants) == ("Atlas", "Harbor")
+    assert all(offer.disposition == "pending" for offer in native.participants)
+    if participant_mode in {"one_rejected", "one_approved"}:
+        harbor = native.participants[1].identity
+        with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+            prior = ReviewProposedChangeInput(
+                harbor.proposal_id,
+                "prior-human",
+                datetime.now(UTC),
+                reason="Prior independent identity review",
+                validate_acceptance=validate_event_proposal_acceptance(db, archive_path, ledger),
+            )
+            if participant_mode == "one_rejected":
+                reject_proposed_change(prior, ledger)
+            else:
+                approve_proposed_change(prior, ledger)
+        view = service.show(
+            ReviewPatchShowInput(
+                ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id
+            )
+        )
+        choices = view.held_choices
+        assert choices is not None and choices.native_literal_choice is not None
+        native = choices.native_literal_choice
+        assert native.participants[1].disposition == (
+            "held" if participant_mode == "one_rejected" else "accepted"
+        )
+    selected_participants = (
+        tuple(offer.identity for offer in native.participants if offer.disposition != "held")
+        if participant_mode != "none"
+        else ()
+    )
     (subject,) = choices.subject_choices
     decision = EventConstructionDecisionInput(
         candidate_start=subject.start,
@@ -4580,6 +4619,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
         reviewer="fixture",
         native_literal_choice_id=native.choice_id,
+        native_literal_participants=selected_participants,
     )
     choice = choose_held_fixture_subject(choices, decision)
     now = datetime.now(UTC)
@@ -4600,6 +4640,28 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     with pytest.raises(ReviewPatchCommandError, match="exact offer"):
         service.plan_held(request.model_copy(update={"held_choice": forged}))
     assert db.read_bytes() == before
+    if selected_participants:
+        wrong = selected_participants[0].model_copy(update={"exact_text": "Cedar"})
+        forged_role = choice.model_copy(
+            update={"decision": replace(choice.decision, native_literal_participants=(wrong,))}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact.*source participants"):
+            service.plan_held(request.model_copy(update={"held_choice": forged_role}))
+        assert db.read_bytes() == before
+    if participant_mode == "one_rejected":
+        rejected_role = choice.model_copy(
+            update={
+                "decision": replace(
+                    choice.decision,
+                    native_literal_participants=tuple(
+                        offer.identity for offer in native.participants
+                    ),
+                )
+            }
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact approved reuse authority"):
+            service.plan_held(request.model_copy(update={"held_choice": rejected_role}))
+        assert db.read_bytes() == before
     plan = service.plan_held(request)
     assert plan.prepared_event is None
     prepared = plan.construction.prepared_assertion.accepted_record
@@ -4611,6 +4673,12 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert (
         prepared.qualifiers["time"] == "By March 2025"
         and prepared.qualifiers["modality"] == "actual"
+    )
+    assert tuple(p.exact_text for p in prepared.object_participants) == (
+        tuple(item.exact_text for item in selected_participants)
+    )
+    assert tuple(p.entity_id for p in prepared.object_participants) == tuple(
+        item.record_id for item in selected_participants
     )
     assert plan.construction.statement_evidence.exact_text == native.option.statement.text
     assert db.read_bytes() == before
@@ -4624,6 +4692,26 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
             decision="approve",
         ),
     )
+    if participant_mode == "reject_patch":
+        reject = command.model_copy(
+            update={
+                "decision": command.decision.model_copy(
+                    update={"decision": "reject", "reason": "Decline statement"}
+                )
+            }
+        )
+        receipt = service.commit(reject)
+        assert len(receipt.results) == 1 and receipt.results[0].proposal_id == member.proposal_id
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            assert not ledger.list_assertions() and not ledger.list_organizations()
+            for item in selected_participants:
+                pending_role = ledger.get_proposed_change(item.proposal_id)
+                assert (
+                    pending_role is not None and pending_role.review_status is ReviewStatus.PENDING
+                )
+        after = db.read_bytes()
+        assert service.commit(reject) == receipt and db.read_bytes() == after
+        return
     original_save = SQLiteLedgerRepository.save_review_patch_decision_receipt
 
     def fail_after_statement(
@@ -4644,6 +4732,14 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     with sqlite_ledger_transaction(db, create=False) as ledger:
         (saved,) = ledger.list_assertions()
         assert saved == prepared and not ledger.list_events()
+        assert len(ledger.list_organizations()) == 1 + len(selected_participants)
+        assert not any(row.name == "Cedar" for row in ledger.list_organizations())
+        if participant_mode == "one_approved":
+            reused = [r for r in receipt.results if r.disposition == "reused_accepted"]
+            assert (
+                len(reused) == 1
+                and reused[0].proposal_id == native.participants[1].identity.proposal_id
+            )
         root = ledger.get_proposed_change(member.proposal_id)
         assert root is not None and root.review_status is ReviewStatus.PENDING
     with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
@@ -4655,6 +4751,44 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         )
     after = db.read_bytes()
     validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
+    if participant_mode == "both":
+        import shutil
+        import sqlite3
+
+        from kotekomi_adapters.sqlite_ledger import ImmutableRecordConflict
+
+        tampered_state = tmp_path / "tampered-role-receipt"
+        shutil.copytree(db.parent, tampered_state)
+        tampered_db = tampered_state / db.name
+        altered = receipt.model_dump(mode="json")
+        removed = altered["review_request"]["held_choice"]["decision"][
+            "native_literal_participants"
+        ].pop()
+        altered["results"] = [
+            r for r in altered["results"] if r["proposal_id"] != removed["proposal_id"]
+        ]
+        altered["receipt_sha256"] = ""
+        rehashed = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
+        assert rehashed.receipt_sha256 != receipt.receipt_sha256
+        with sqlite_ledger_transaction(tampered_db, create=False, immediate=True) as ledger:
+            with pytest.raises(ImmutableRecordConflict):
+                ledger.save_review_patch_decision_receipt(rehashed)
+        # Physical corruption of the isolated copy, not an application mutation route.
+        with sqlite3.connect(tampered_db) as connection:
+            assert (
+                connection.execute(
+                    "UPDATE review_patch_decision_receipts SET payload_json = ? WHERE id = ?",
+                    (rehashed.model_dump_json(), rehashed.id),
+                ).rowcount
+                == 1
+            )
+        with sqlite_ledger_transaction(tampered_db, create=False) as ledger:
+            proposal = ledger.get_proposed_change(receipt.results[-1].proposal_id)
+            assert proposal is not None
+            with pytest.raises(ValueError, match="exact human decision receipt"):
+                validate_event_proposal_acceptance(tampered_db, tampered_state / "archive", ledger)(
+                    proposal
+                )
     assert service.commit(command) == receipt and db.read_bytes() == after
     with sqlite_ledger_transaction(db, create=False) as ledger:
         assert (
@@ -4662,6 +4796,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
             and not ledger.list_events()
             and not ledger.list_relationships()
         )
+    _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
 
 
 @pytest.mark.parametrize("reject_context", (False, True))
