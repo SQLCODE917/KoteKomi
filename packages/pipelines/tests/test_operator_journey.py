@@ -572,7 +572,12 @@ def test_cli_renews_legacy_review_only_after_explicit_decide(
     historical = pending.model_copy(
         update={"id": "pcg_" + hashlib.sha256(proposal_key.encode()).hexdigest()[:24]}
     )
-    # Model the historical payloads in this disposable Ledger only.
+    # Model the historical payloads in this disposable Ledger only,
+    # including the identity proposal keyed by the pre-token decision digest.
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        identity = repository.get_proposed_change("pcg_" + reviewed.decision_sha256[:24])
+        assert identity is not None
+        historical_identity = identity.model_copy(update={"id": "pcg_" + digest[:24]})
     with sqlite3.connect(journey.ledger) as connection:
         connection.execute(
             "UPDATE event_construction_reviews SET id = ?, payload_json = ? WHERE id = ?",
@@ -581,6 +586,13 @@ def test_cli_renews_legacy_review_only_after_explicit_decide(
         connection.execute(
             "UPDATE proposed_changes SET id = ?, payload_json = ? WHERE id = ?",
             (historical.id, historical.model_dump_json(), pending.id),
+        )
+        assert (
+            connection.execute(
+                "UPDATE proposed_changes SET id = ?, payload_json = ? WHERE id = ?",
+                (historical_identity.id, historical_identity.model_dump_json(), identity.id),
+            ).rowcount
+            == 1
         )
     base = ["--config", str(journey.config), "review"]
     event = ["--run", journey.run_id, "--event", journey.event_id]
@@ -640,6 +652,24 @@ def test_cli_renews_legacy_review_only_after_explicit_decide(
     assert proposals == [historical]
     assert cli.main(recompose) == 0
     assert journey.assertion_proposals() == proposals
+    assert (
+        cli.main(
+            [
+                *base,
+                "approve",
+                "--proposed-change-id",
+                historical.id,
+                "--reviewer",
+                "operator",
+            ]
+        )
+        == 0
+    )
+    with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+        accepted = repository.get_proposed_change(historical.id)
+        assert accepted is not None and accepted.accepted_json is not None
+        assert repository.get_event_construction_review(legacy.id) == legacy
+        assert repository.get_event_construction_review(renewed_id) == renewed
 
 
 def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(

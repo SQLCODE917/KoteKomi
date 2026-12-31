@@ -4446,6 +4446,10 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         for mode in (
             "strip_relation",
             "strip_both",
+            "strip_all",
+            "missing_identity_proof",
+            "changed_identity_decision",
+            "foreign_identity_node",
             "foreign_result",
             "foreign_label",
             "foreign_predicate",
@@ -4457,9 +4461,37 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 proposal = ledger.get_proposed_change(assertion_proposal_id)
                 assert proposal is not None
                 payload = proposal.model_dump(mode="json")
+                (review,) = ledger.list_event_construction_reviews()
+                identity = ledger.get_proposed_change("pcg_" + review.decision_sha256[:24])
+                assert identity is not None
             with sqlite3.connect(corrupted_db) as connection:
-                if mode != "foreign_result":
-                    if mode in {"strip_relation", "strip_both"}:
+                if mode in {
+                    "missing_identity_proof",
+                    "changed_identity_decision",
+                    "foreign_identity_node",
+                }:
+                    if mode == "missing_identity_proof":
+                        assert (
+                            connection.execute(
+                                "DELETE FROM proposed_changes WHERE id = ?", (identity.id,)
+                            ).rowcount
+                            == 1
+                        )
+                    else:
+                        changed = identity.model_dump(mode="json")
+                        if mode == "changed_identity_decision":
+                            changed["proposed_json"]["identity_name"] = "Invented identity"
+                        else:
+                            changed["proposed_json"]["occurrence"]["node_id"] = "nod_foreign"
+                        assert (
+                            connection.execute(
+                                "UPDATE proposed_changes SET payload_json = ? WHERE id = ?",
+                                (json.dumps(changed), identity.id),
+                            ).rowcount
+                            == 1
+                        )
+                elif mode != "foreign_result":
+                    if mode in {"strip_relation", "strip_both", "strip_all"}:
                         payload["accepted_json"].pop("source_relation")
                     elif mode == "foreign_label":
                         payload["accepted_json"]["relation_label"] = "invented"
@@ -4472,13 +4504,24 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                         ).rowcount
                         == 1
                     )
-                if mode == "strip_both":
+                if mode in {"strip_both", "strip_all"}:
                     assert (
                         connection.execute(
                             "DELETE FROM review_patch_decision_receipts WHERE id = ?", (receipt.id,)
                         ).rowcount
                         == 1
                     )
+                    if mode == "strip_all":
+                        stripped = review.model_dump(mode="json")
+                        stripped.pop("reviewed_source_statement_only")
+                        assert (
+                            connection.execute(
+                                "UPDATE event_construction_reviews "
+                                "SET payload_json = ? WHERE id = ?",
+                                (json.dumps(stripped), review.id),
+                            ).rowcount
+                            == 1
+                        )
                 elif mode == "foreign_result":
                     altered = receipt.model_dump(mode="json")
                     altered["results"][-1]["record_id"] = "ast_foreign"
@@ -4499,6 +4542,14 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                     if mode == "strip_relation"
                     else "Accepted literal differs"
                     if mode in {"foreign_label", "foreign_predicate"}
+                    else "decision binding"
+                    if mode
+                    in {
+                        "strip_all",
+                        "missing_identity_proof",
+                        "changed_identity_decision",
+                        "foreign_identity_node",
+                    }
                     else "human decision receipt"
                 ),
             ):

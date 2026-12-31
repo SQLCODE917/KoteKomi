@@ -22,6 +22,7 @@ from kotekomi_domain import (
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
+    ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
     SourceAuthority,
@@ -69,6 +70,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     IngestedGroundingCandidate,
     SourceSubjectReviewOption,
     accept_identity_occurrence,
+    build_identity_occurrence_evidence_target,
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.multiword_predicates import reviewed_action_span
@@ -1097,6 +1099,82 @@ def review_decision_binding_sha256(packet: EventReviewPacket, decision_digest: s
     return hashlib.sha256(
         f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
     ).hexdigest()
+
+
+def verify_direct_statement_decision_binding(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    identity_proposal: ProposedChange,
+) -> None:
+    """Rebind the persisted direct review from its original exact identity decision."""
+    payload = identity_proposal.proposed_json
+    occurrence = payload.get("occurrence")
+    mode = payload.get("decision")
+    name = payload.get("identity_name")
+    existing = payload.get("existing_identity_id")
+    if (
+        not review.direct_single_statement
+        or review.subject_identity_kind is None
+        or identity_proposal.review_status is not ReviewStatus.APPROVED
+        or payload.get("record_type") != "IdentityOccurrence"
+        or payload.get("basis") != "operator"
+        or payload.get("identity_kind") != review.subject_identity_kind.value
+        or not isinstance(occurrence, dict)
+        or mode not in ("new_identity", "existing_identity")
+        or (name is not None and not isinstance(name, str))
+        or (existing is not None and not isinstance(existing, str))
+        or identity_proposal.accepted_json is None
+    ):
+        raise EventConstructionReviewError(
+            "Direct review decision binding lost its identity proof."
+        )
+    target = build_identity_occurrence_evidence_target(occurrence)
+    accepted = IdentityOccurrence.model_validate_json(json.dumps(identity_proposal.accepted_json))
+    start = target.start_char - packet.node_start_char
+    end = target.end_char - packet.node_start_char
+    candidate = packet.select_candidate(target.exact_text, start)
+    if (
+        target.id != review.evidence_target_id
+        or target.source_id != packet.source_id
+        or target.document_id != packet.document_id
+        or target.representation_id != packet.representation_id
+        or target.text_view_id != packet.text_view_id
+        or target.text_view_digest != packet.text_view_digest
+        or target.node_ids != (packet.paragraph_node_id,)
+        or candidate.end != end
+        or accepted.id != review.identity_occurrence_id
+        or accepted.identity_id != review.subject_identity_id
+        or accepted.identity_kind != review.subject_identity_kind
+        or accepted.evidence_target_id != target.id
+        or (mode == "existing_identity" and existing != accepted.identity_id)
+    ):
+        raise EventConstructionReviewError(
+            "Direct review decision binding differs from its source."
+        )
+    decision = EventConstructionDecisionInput(
+        candidate_start=start,
+        candidate_end=end,
+        exact_text=target.exact_text,
+        identity_kind=review.subject_identity_kind,
+        identity_decision="new_identity" if mode == "new_identity" else "existing_identity",
+        identity_name=name,
+        existing_identity_id=existing,
+        predicate=review.predicate,
+        assertion_type=review.assertion_type,
+        source_authority=review.source_authority,
+        attribution_basis=review.attribution_basis,
+        reviewer=review.reviewer,
+        subject_reference_choice_id=review.reviewed_subject_reference_id,
+        object_title_choice_id=review.reviewed_object_title_id,
+        source_statement_only=review.reviewed_source_statement_only,
+    )
+    digest = decision_sha256(packet, decision)
+    if review.token_artifact_sha256 is not None:
+        digest = review_decision_binding_sha256(packet, digest)
+    if digest != review.decision_sha256 or review.id != "ecr_" + digest[:24]:
+        raise EventConstructionReviewError(
+            "Direct review decision binding differs from its authorization."
+        )
 
 
 def bind_review_decision(

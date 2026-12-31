@@ -71,6 +71,7 @@ from kotekomi_application.event_construction_review import (
     review_decision_binding_sha256,
     source_bound_reporting_origin,
     subject_reference_choice_id,
+    verify_direct_statement_decision_binding,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -2137,6 +2138,40 @@ def validate_event_proposal_acceptance(
     return validate
 
 
+def _original_review_identity_proposal(
+    review: EventConstructionReview, repository: SQLiteLedgerRepository
+) -> ProposedChange:
+    """Follow existing title/analysis renewals back to the same accepted source occurrence."""
+    origin = review
+    seen: set[str] = set()
+    while origin.id not in seen:
+        seen.add(origin.id)
+        proposal = repository.get_proposed_change("pcg_" + origin.decision_sha256[:24])
+        if proposal is not None:
+            return proposal
+        activity = repository.get_provenance_activity(origin.provenance_activity_id)
+        if (
+            activity is None
+            or activity.activity_type
+            not in (RENEW_EVENT_CONSTRUCTION_REVIEW, RENEW_EVENT_OBJECT_TITLE)
+            or len(activity.input_ids) != 1
+            or origin.id not in activity.output_ids
+        ):
+            break
+        prior = repository.get_event_construction_review(activity.input_ids[0])
+        if (
+            prior is None
+            or prior.event_id != review.event_id
+            or prior.ingestion_run_id != review.ingestion_run_id
+            or prior.evidence_target_id != review.evidence_target_id
+            or prior.identity_occurrence_id != review.identity_occurrence_id
+            or prior.subject_identity_id != review.subject_identity_id
+        ):
+            break
+        origin = prior
+    raise EventConstructionReviewError("Direct review decision binding lost its original proposal.")
+
+
 def _event_proposal_scope_validator(
     ledger_path: Path,
     archive_path: Path,
@@ -2208,8 +2243,19 @@ def _event_proposal_scope_validator(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
+        bound_packet = None
+        if review.direct_single_statement:
+            bound_packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            verify_direct_statement_decision_binding(
+                bound_packet, review, _original_review_identity_proposal(review, repository)
+            )
         if review.reviewed_native_literal_id is not None or review.reviewed_source_statement_only:
-            packet = _build_event_review_packet(
+            packet = bound_packet or _build_event_review_packet(
                 ledger_path=ledger_path,
                 ingestion_run_id=review.ingestion_run_id,
                 context=context,
@@ -2348,7 +2394,7 @@ def _event_proposal_scope_validator(
             or review.reviewed_object_title_id is not None
             or signing_title_trigger(context.argument_span, artifact.tokens) is not None
         ):
-            packet = _build_event_review_packet(
+            packet = bound_packet or _build_event_review_packet(
                 ledger_path=ledger_path,
                 ingestion_run_id=review.ingestion_run_id,
                 context=context,

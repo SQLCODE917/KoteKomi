@@ -2506,6 +2506,19 @@ class EventConstructionReview(DomainModel):
     def participant_organization_ids(self) -> tuple[str, ...]:
         return tuple(p.identity_id for p in self.participants if p.identity_id.startswith("org_"))
 
+    @property
+    def direct_single_statement(self) -> bool:
+        return (
+            self.reviewed_native_literal_id is None
+            and self.source_subject_option_id is None
+            and self.subject_identity_id is not None
+            and self.quoted_subject_value is None
+            and not self.additional_subjects
+            and self.recipient is None
+            and self.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+            and self.assertion_type is AssertionType.REPORTED_OBSERVATION
+        )
+
     @model_validator(mode="after")
     def validate_review(self) -> Self:
         identity = (
@@ -2520,15 +2533,7 @@ class EventConstructionReview(DomainModel):
                 "Native object participants require their reviewed complete source statement."
             )
         if self.reviewed_source_statement_only and (
-            self.reviewed_native_literal_id is not None
-            or self.source_subject_option_id is not None
-            or self.token_artifact_sha256 is None
-            or self.subject_identity_id is None
-            or self.quoted_subject_value is not None
-            or self.additional_subjects
-            or self.recipient is not None
-            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
-            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            not self.direct_single_statement or self.token_artifact_sha256 is None
         ):
             raise ValueError("A source-statement-only review requires one exact direct statement.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
