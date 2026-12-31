@@ -2021,10 +2021,24 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
     assert binding.receipt_sha256 == a.checkpoint.receipt_sha256
     assert binding.mention_preview_id == a.receipt.stages[0].output_id
     assert binding.mention_preview_sha256 == a.receipt.stages[0].output_sha256
+    from typing import Any
+
+    from kotekomi_application import hybrid_document_orchestration as orchestration
+
+    checked: list[str] = []
+    verify = orchestration.verify_static_mention_execution
+
+    def count_verify(*args: Any, **kwargs: Any) -> None:
+        checked.append(args[2].receipt.id)
+        verify(*args, **kwargs)
+
     with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
-        original = read_static_mention_receipt(
-            manifest=manifest, work=work, ledger=ledger, archive=archive
-        )
+        with monkeypatch.context() as count:
+            count.setattr(orchestration, "verify_static_mention_execution", count_verify)
+            original = read_static_mention_receipt(
+                manifest=manifest, work=work, ledger=ledger, archive=archive
+            )
+        assert checked == [a.receipt.id]
         assert original is not None and original[0].receipt == a.receipt
         hp1 = original[0].stage_outputs[a.receipt.stages[0].stage_id]
         assert isinstance(hp1, HybridExtractionPreview)

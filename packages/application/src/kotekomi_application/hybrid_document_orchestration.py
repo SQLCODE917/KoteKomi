@@ -1044,6 +1044,9 @@ def _static_mention_stage(validated: ValidatedHybridParagraphReceipt) -> HybridP
         stage.stage_id is not HybridStageId.HP1_MENTIONS
         or stage.output_id is None
         or stage.output_sha256 is None
+        or not isinstance(
+            validated.stage_outputs.get(HybridStageId.HP1_MENTIONS), HybridExtractionPreview
+        )
     ):
         raise ValueError("Static mention binding requires verified HP1 evidence.")
     return stage
@@ -1056,7 +1059,7 @@ def verify_static_mention_execution(
     ledger: HybridDocumentLedger,
     archive: HybridDocumentArchive,
 ) -> None:
-    """Verify the actual HP1 evidence before reusing it across context variants."""
+    """Verify retained HP1 execution and raw custody, including non-success outcomes."""
     preview = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
     if not isinstance(preview, HybridExtractionPreview):
         raise ValueError("Static mention receipt lacks its verified HP1 preview.")
@@ -1246,7 +1249,7 @@ def read_static_mention_receipt(
             else None
         )
         if loaded is not None:
-            verify_static_mention_execution(manifest, work, loaded[0], ledger, archive)
+            _static_mention_stage(loaded[0])
         return loaded
     binding = static_mention_receipt_binding_from_bytes(raw)
     if binding.id != binding_id or binding.work_input_fingerprint != work.input_fingerprint:
@@ -1268,7 +1271,6 @@ def read_static_mention_receipt(
         binding.mention_preview_sha256,
     ):
         raise ValueError("Static mention binding differs from its verified HP1 stage.")
-    verify_static_mention_execution(manifest, work, validated, ledger, archive)
     return validated, digest
 
 
@@ -1879,7 +1881,7 @@ def validate_hybrid_paragraph_receipt(
             raise ValueError("Paragraph Receipt ProposedChange IDs do not match HP-10.")
     elif receipt.proposed_change_ids:
         raise ValueError("Paragraph Receipt has proposals without an HP-10 Plan.")
-    return ValidatedHybridParagraphReceipt(
+    validated = ValidatedHybridParagraphReceipt(
         receipt,
         bundle,
         node,
@@ -1890,6 +1892,9 @@ def validate_hybrid_paragraph_receipt(
         late_named_identity_enabled(manifest),
         replayed_parent.native_role_sources if replayed_parent else (),
     )
+    if isinstance(hp1, HybridExtractionPreview):
+        verify_static_mention_execution(manifest, work, validated, ledger, archive)
+    return validated
 
 
 def build_hybrid_document_coverage_report(

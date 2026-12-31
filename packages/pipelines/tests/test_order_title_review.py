@@ -370,6 +370,31 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         stage_path = journey.archive / archive.ingestion_evidence_path(
             stage["stage_id"], stage["output_id"]
         )
+        # The same selected paragraph contains a legitimate model abstention
+        # with a retained raw response; absence of a semantic proposal is not
+        # permission to accept changed execution bytes.
+        hp1 = next(
+            row
+            for row in json.loads(receipt_bytes)["stages"]
+            if row["stage_id"] == HybridStageId.HP1_MENTIONS.value
+        )
+        hp1_path = journey.archive / archive.ingestion_evidence_path(
+            hp1["stage_id"], hp1["output_id"]
+        )
+        from hashlib import sha256
+
+        with sqlite_ledger_transaction(journey.ledger, create=False) as repository:
+            abstained = next(
+                run
+                for run_id in json.loads(hp1_path.read_bytes())["model_run_ids"]
+                if (run := repository.get_model_run(run_id)) is not None
+                and run.status.value == "abstained"
+                and run.output_digest is not None
+            )
+        abstained_path = journey.archive / archive.ingestion_evidence_path(
+            "ModelRunOutput", abstained.id
+        )
+        assert sha256(abstained_path.read_bytes()).hexdigest() == abstained.output_digest
         load_selected = VerifiedHeldEventSource.load_paragraph
         project_selected = VerifiedHeldEventSource.project_verified_paragraph
         token_path = (
@@ -382,6 +407,8 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
             (receipt_path, True, False),
             (stage_path, False, True),
             (token_path, False, True),
+            (abstained_path, False, True),
+            (abstained_path, True, True),
         ):
             original_bytes = target.read_bytes()
             selected_reads = 0

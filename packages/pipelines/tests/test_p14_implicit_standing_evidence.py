@@ -122,13 +122,7 @@ def _install_apposition_source(
         return QuotationPdfParser(source, paragraph_texts)
 
     def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
-        return MentionProposalBatch(
-            "fixture:1",
-            "names",
-            "1",
-            (),
-            0,
-            0,
+        return _FixtureMentionProposer.batch(
             tuple(
                 MentionProposal(
                     segment.label,
@@ -1705,9 +1699,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                         0.99,
                     )
                 )
-        return MentionProposalBatch(
-            "fixture:1", "fixture-empty-mention-proposer", "1", (), 0, 0, tuple(proposals)
-        )
+        return _FixtureMentionProposer.batch(tuple(proposals))
 
     monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)

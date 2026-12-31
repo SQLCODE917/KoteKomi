@@ -46,7 +46,10 @@ from kotekomi_application.mention_proposer import (
 )
 from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
 from kotekomi_application.source_occurrences import source_occurrences
-from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
+from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureLinguisticAnalyzer,
+    _FixtureMentionProposer,
+)
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 from packages.adapters.tests.pdf_press_release_capture import press_release_capture
@@ -368,13 +371,7 @@ def named_mentions(
     names: tuple[str, ...], proposal_input: MentionProposalInput
 ) -> MentionProposalBatch:
     text = proposal_input.source_segments[0].exact_text
-    return MentionProposalBatch(
-        "fixture:1",
-        "names",
-        "1",
-        (),
-        0,
-        0,
+    return _FixtureMentionProposer.batch(
         tuple(
             MentionProposal(
                 proposal_input.source_segments[0].label,
