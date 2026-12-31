@@ -1229,32 +1229,49 @@ def read_held_event_choices(
     )
 
 
-def _reviewed_native_literal_connection(
-    packet: EventReviewPacket, review: EventConstructionReview, statement: EvidenceTarget
+def _reviewed_source_statement_connection(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    statement: EvidenceTarget,
+    composition: EventCompositionRecord,
 ) -> QualifiedSourceConnection | None:
-    """One exact source role proof for prepared acceptance and historical cold validation."""
+    """One exact reviewed source proof, independent of optional Event acceptance."""
     if review.reviewed_native_literal_id is None:
-        return None
-    option = packet.native_literal_option
-    selected = review.reviewed_native_literal_participants
+        if not review.reviewed_source_statement_only:
+            return None
+        expression = composition.supporting_relation_span
+        literal = None
+        selected = ()
+    else:
+        option = packet.native_literal_option
+        selected = review.reviewed_native_literal_participants
+        if (
+            option is None
+            or native_literal_choice_id(packet) != review.reviewed_native_literal_id
+            or not exact_native_literal_participants(packet, selected)
+        ):
+            raise EventConstructionReviewError(
+                "Complete native source choice no longer matches the review."
+            )
+        expression = option.predicate_expression
+        literal = option.object
     if (
-        option is None
-        or native_literal_choice_id(packet) != review.reviewed_native_literal_id
-        or not exact_native_literal_participants(packet, selected)
+        expression is None
         or review.subject_identity_id is None
+        or composition.assertion is None
+        or composition.assertion.subject_entity_id != review.subject_identity_id
     ):
-        raise EventConstructionReviewError(
-            "Complete native source choice no longer matches the review."
-        )
-    expression = option.predicate_expression
-    literal = option.object
+        raise EventConstructionReviewError("Reviewed statement lacks its exact source relation.")
+    relation = AssertionRelationSource(
+        evidence_target_id=statement.id,
+        start_char=packet.node_start_char + expression.start,
+        end_char=packet.node_start_char + expression.end,
+        exact_text=expression.text,
+    )
+    if not relation.matches(statement):
+        raise EventConstructionReviewError("Reviewed statement relation differs from its evidence.")
     return QualifiedSourceConnection(
-        relation=AssertionRelationSource(
-            evidence_target_id=statement.id,
-            start_char=packet.node_start_char + expression.start,
-            end_char=packet.node_start_char + expression.end,
-            exact_text=expression.text,
-        ),
+        relation=relation,
         subject_id=review.subject_identity_id,
         event_id=None,
         literal_object_source=AssertionRelationSource(
@@ -1263,7 +1280,7 @@ def _reviewed_native_literal_connection(
             end_char=packet.node_start_char + literal.end,
             exact_text=literal.text,
         )
-        if selected
+        if selected and literal is not None
         else None,
         object_participants=tuple(
             AssertionObjectParticipant(
@@ -1334,6 +1351,8 @@ def stage_held_event_construction(
         or decision.source_subject_option_id is not None
     ):
         raise EventConstructionReviewError("Choose the exact direct single subject.")
+    if decision.source_statement_only and verified_source is None:
+        raise EventConstructionReviewError("Source-only approval requires an exact graph patch.")
     if (
         packet.native_literal_option is not None
         and packet.native_literal_option.native_inventory_required
@@ -1463,7 +1482,9 @@ def stage_held_event_construction(
         raise EventConstructionReviewError(
             "The staged Event construction has incomplete exact effects."
         )
-    connection = _reviewed_native_literal_connection(packet, review, statement_evidence)
+    connection = _reviewed_source_statement_connection(
+        packet, review, statement_evidence, composition
+    )
     prepared = prepare_proposed_change_approval(
         ReviewProposedChangeInput(
             assertion_proposal.id,
@@ -1616,7 +1637,33 @@ def _compose_review_packet(
         reviewed_native_literal=(
             packet.native_literal_option if review.reviewed_native_literal_id is not None else None
         ),
+        capture_source_relation=review.reviewed_source_statement_only,
     )
+
+
+def _verified_held_source_for_review(
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    archive_path: Path,
+    verified_held_source: VerifiedHeldEventSource | None = None,
+) -> VerifiedHeldEventSource:
+    if verified_held_source is not None:
+        return verified_held_source
+    verified = read_verified_review_source(
+        review.ingestion_run_id, repository, LocalArchiveStore(archive_path)
+    )
+    members = tuple(
+        member
+        for member in verified.board.members
+        if member.record_type == "Event"
+        and isinstance(lineage := member.proposed_body.get("hybrid_lineage"), dict)
+        and lineage.get("source_grounded_event_id") == review.event_id
+    )
+    if len(members) != 1:
+        raise EventConstructionReviewError(
+            "Reviewed source statement lacks its exact retained source Event."
+        )
+    return VerifiedHeldEventSource(verified, members[0])
 
 
 def _attach_reviewed_native_option(
@@ -1629,23 +1676,9 @@ def _attach_reviewed_native_option(
 ) -> tuple[EventReviewPacket, VerifiedHeldEventSource | None]:
     if review.reviewed_native_literal_id is None:
         return packet, None
-    source = verified_held_source
-    if source is None:
-        verified = read_verified_review_source(
-            review.ingestion_run_id, repository, LocalArchiveStore(archive_path)
-        )
-        members = tuple(
-            member
-            for member in verified.board.members
-            if member.record_type == "Event"
-            and isinstance(lineage := member.proposed_body.get("hybrid_lineage"), dict)
-            and lineage.get("source_grounded_event_id") == review.event_id
-        )
-        if len(members) != 1:
-            raise EventConstructionReviewError(
-                "Reviewed native statement lacks its exact retained source Event."
-            )
-        source = VerifiedHeldEventSource(verified, members[0])
+    source = _verified_held_source_for_review(
+        review, repository, archive_path, verified_held_source
+    )
     return native_held_literal_packet(
         packet, source, context.inventory, context.artifact.tokens
     ), source
@@ -2175,7 +2208,7 @@ def _event_proposal_scope_validator(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
-        if review.reviewed_native_literal_id is not None:
+        if review.reviewed_native_literal_id is not None or review.reviewed_source_statement_only:
             packet = _build_event_review_packet(
                 ledger_path=ledger_path,
                 ingestion_run_id=review.ingestion_run_id,
@@ -2185,42 +2218,58 @@ def _event_proposal_scope_validator(
             packet, native_source = _attach_reviewed_native_option(
                 packet, review, repository, archive_path, context, verified_held_source
             )
+            packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
             packet = apply_reviewed_native_literal(packet, review.reviewed_native_literal_id)
             _require_reviewed_statement(packet, review, repository)
             target = repository.get_evidence_target(review.statement_evidence_target_id)
             if target is None:
-                raise EventConstructionReviewError(
-                    "Reviewed native statement lost its source evidence."
+                raise EventConstructionReviewError("Reviewed statement lost its source evidence.")
+            replay = _compose_review_packet(
+                context, packet, review, repository, now=proposal.created_at
+            )
+            expected_proposal = (
+                _proposal_payload(
+                    replay.assertion, review, _statement_validation_attempt_id(target_id)
                 )
-            connection = _reviewed_native_literal_connection(packet, review, target)
+                if replay.assertion is not None
+                else None
+            )
+            if replay.assertion is None or proposal.proposed_json != expected_proposal:
+                raise EventConstructionReviewError(
+                    "Proposed source statement differs from the exact human-reviewed statement."
+                )
+            connection = _reviewed_source_statement_connection(packet, review, target, replay)
             if connection is None:
-                raise EventConstructionReviewError(
-                    "Reviewed native statement lost its exact connection."
-                )
+                raise EventConstructionReviewError("Reviewed statement lost its exact connection.")
+            native_first = (
+                packet.native_literal_option is not None
+                and packet.native_literal_option.native_inventory_required
+            )
             if proposal.accepted_json is not None:
-                if review.reviewed_native_literal_participants or (
-                    packet.native_literal_option is not None
-                    and packet.native_literal_option.native_inventory_required
+                if (
+                    review.reviewed_source_statement_only
+                    or review.reviewed_native_literal_participants
+                    or native_first
                 ):
-                    if native_source is None:
-                        raise EventConstructionReviewError(
-                            "Reviewed native participant source is missing."
-                        )
-                    root = native_source.member.proposal_id
+                    source = native_source or _verified_held_source_for_review(
+                        review, repository, archive_path, verified_held_source
+                    )
+                    root = source.member.proposal_id
                     receipt = repository.get_review_patch_decision_receipt(
                         review_patch_decision_receipt_id(review.ingestion_run_id, root, root)
                     )
                     choice = receipt.review_request.held_choice if receipt is not None else None
-                    subject = native_review_subject_identity(packet, native_source)
-                    native_first = (
-                        packet.native_literal_option is not None
-                        and packet.native_literal_option.native_inventory_required
+                    subject = (
+                        native_review_subject_identity(packet, source) if native_first else None
                     )
                     if (
                         receipt is None
                         or receipt.commit_input.decision != "approve"
                         or receipt.results[-1].proposal_id != proposal.id
+                        or receipt.results[-1].record_id != replay.assertion.id
                         or choice is None
+                        or choice.decision.source_statement_only
+                        != review.reviewed_source_statement_only
                         or (
                             native_first
                             and (
@@ -2237,8 +2286,7 @@ def _event_proposal_scope_validator(
                         != review.decision_sha256
                     ):
                         raise EventConstructionReviewError(
-                            "Accepted native source participants lack their exact "
-                            "human decision receipt."
+                            "Accepted source statement lacks its exact human decision receipt."
                         )
                 expected = {
                     "source_relation": connection.relation.model_dump(mode="json"),
@@ -2257,26 +2305,13 @@ def _event_proposal_scope_validator(
                     for key, value in expected.items()
                 ):
                     raise EventConstructionReviewError(
-                        "Accepted native source roles differ from the exact reviewed proof."
+                        "Accepted source roles differ from the exact reviewed proof."
                     )
-            replay = _compose_review_packet(
-                context, packet, review, repository, now=proposal.created_at
-            )
-            if replay.assertion is None or proposal.proposed_json != _proposal_payload(
-                replay.assertion, review, _statement_validation_attempt_id(target_id)
-            ):
-                raise EventConstructionReviewError(
-                    "Proposed native literal differs from the exact human-reviewed statement."
-                )
-            if (
-                proposal.accepted_json is not None
-                and packet.native_literal_option is not None
-                and packet.native_literal_option.native_inventory_required
-            ):
-                replayed = replay.assertion.model_dump(mode="json")
-                if any(
-                    proposal.accepted_json.get(field) != replayed.get(field)
-                    for field in (
+                if native_first or review.reviewed_source_statement_only:
+                    # Acceptance persists the canonical ProposedAssertion record,
+                    # not the bare composition Assertion's omitted relation label.
+                    replayed = replay.assertion.model_dump(mode="json")
+                    core_fields = (
                         "subject_entity_id",
                         "object_entity_id",
                         "object_value",
@@ -2286,11 +2321,28 @@ def _event_proposal_scope_validator(
                         "source_authority",
                         "attribution_basis",
                     )
-                ):
-                    raise EventConstructionReviewError(
-                        "Accepted native literal differs from the exact human-reviewed statement."
-                    )
-        if (
+                    if review.reviewed_source_statement_only:
+                        assert expected_proposal is not None
+                        replayed = expected_proposal["record"]
+                        core_fields += (
+                            "id",
+                            "relation_label",
+                            "subject_value",
+                            "attributed_to_id",
+                            "source_ids",
+                            "evidence_target_ids",
+                        )
+                    if (
+                        review.reviewed_source_statement_only
+                        and proposal.accepted_json.get("predicate") != review.predicate
+                    ) or any(
+                        proposal.accepted_json.get(field) != replayed.get(field)
+                        for field in core_fields
+                    ):
+                        raise EventConstructionReviewError(
+                            "Accepted literal differs from the exact human-reviewed statement."
+                        )
+        if not review.reviewed_source_statement_only and (
             review.source_subject_option_id is not None
             or review.reviewed_subject_reference_id is not None
             or review.reviewed_object_title_id is not None

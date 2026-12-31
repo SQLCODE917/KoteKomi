@@ -402,6 +402,17 @@ async function heldReview(page, patchId, titleMode = false) {
     assert(await page.locator("#prepare").isDisabled(), "Exact title must be expressly confirmed");
     await page.locator("#held-title").check();
   }
+  assert(!view.held_choices.native_literal_choice, "This legacy fixture exercises source-only without a native option");
+  await page.locator("#held-native-literal").check();
+  const sourceOnly=await prepare(page);
+  assert.equal(sourceOnly.request.held_choice.decision.source_statement_only,true);
+  assert.equal(sourceOnly.construction.review.reviewed_source_statement_only,true);
+  assert(!sourceOnly.prepared_event);
+  assert(sourceOnly.construction.prepared_assertion.accepted_record.source_relation.exact_text);
+  await page.locator("#graph-diff").getByText("Optional source Event remains pending",{exact:false}).waitFor();
+  await clickVisible(page,"#edit-toggle");
+  assert(await page.locator("#held-native-literal").isChecked());
+  await page.locator("#held-native-literal").uncheck();
   const first=await prepare(page);
   if (pending) {
     assert.equal(first.request.held_choice.pending_subject_proposal_id,pending.proposal_id);

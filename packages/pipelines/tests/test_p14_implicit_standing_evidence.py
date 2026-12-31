@@ -4172,9 +4172,9 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
 
 
-@pytest.mark.parametrize("resolved", (True, False))
+@pytest.mark.parametrize(("resolved", "source_only"), ((True, False), (True, True), (False, False)))
 def test_ordinary_held_reference_requires_an_explicit_source_choice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool, source_only: bool
 ) -> None:
     from datetime import UTC, datetime
 
@@ -4353,6 +4353,12 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         canonical_predicate=decision.predicate,
         held_choice=choice,
     )
+    if source_only:
+        payload = request.model_dump(mode="json")
+        payload["held_choice"]["decision"]["source_statement_only"] = True
+        request = ReviewPatchPlanInput.model_validate_json(json.dumps(payload))
+        assert request.held_choice is not None
+        choice, decision = request.held_choice, request.held_choice.decision
     ledger_path = tmp_path / "state/kotekomi.db"
     before = ledger_path.read_bytes()
     for invalid in (None, "0" * 64):
@@ -4370,6 +4376,12 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
     assert isinstance(prepared_assertion, Assertion)
     assert prepared_assertion.predicate == "threaten"
     assert prepared_assertion.object_value == "to close the center"
+    assert (plan.prepared_event is None) is source_only
+    if source_only:
+        assert prepared_assertion.relation_text == "threatened"
+        assert prepared_assertion.source_relation is not None
+        assert prepared_assertion.source_relation.matches(plan.construction.statement_evidence)
+        assert plan.construction.review.reviewed_source_statement_only
     assert ledger_path.read_bytes() == before
     command = ReviewPatchCommitCommandInput(
         displayed_plan=plan,
@@ -4389,7 +4401,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         save_receipt(repository, receipt)
         (review,) = repository.list_event_construction_reviews()
         assert review.reviewed_subject_reference_id == reference.choice_id
-        assert repository.list_assertions() and repository.list_events()
+        assert repository.list_assertions() and bool(repository.list_events()) is not source_only
         assert repository.list_identity_occurrences()
         raise RuntimeError("late reference review failure")
 
@@ -4406,17 +4418,93 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
     assert service.commit(command) == receipt
     with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
         (assertion,) = ledger.list_assertions()
-        (event,) = ledger.list_events()
+        events = ledger.list_events()
         (identity,) = ledger.list_organizations()
         assert assertion.subject_entity_id == identity.id and assertion.predicate == "threaten"
         assert (
             assertion.object_value == "to close the center"
             and assertion.qualifiers["modality"] == "actual"
         )
-        assert event.participant_organization_ids == (identity.id,)
+        if source_only:
+            assert not events and assertion.source_relation is not None
+            assert assertion.relation_text == "threatened"
+            current = ledger.get_proposed_change(held.proposal_id)
+            assert current is not None and current.review_status is ReviewStatus.PENDING
+        else:
+            (event,) = events
+            assert event.participant_organization_ids == (identity.id,)
         assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == (
-            4 if choice.pending_subject_proposal_id else 3
+            (4 if choice.pending_subject_proposal_id else 3) - int(source_only)
         )
+    if source_only:
+        import shutil
+        import sqlite3
+
+        assertion_proposal_id = receipt.results[-1].proposal_id
+        archive_path = ledger_path.parent / "archive"
+        validate_event_proposals_acceptance(ledger_path, archive_path, (assertion_proposal_id,))
+        for mode in (
+            "strip_relation",
+            "strip_both",
+            "foreign_result",
+            "foreign_label",
+            "foreign_predicate",
+        ):
+            corrupted = tmp_path / mode
+            shutil.copytree(ledger_path.parent, corrupted)
+            corrupted_db = corrupted / ledger_path.name
+            with sqlite_ledger_transaction(corrupted_db, create=False) as ledger:
+                proposal = ledger.get_proposed_change(assertion_proposal_id)
+                assert proposal is not None
+                payload = proposal.model_dump(mode="json")
+            with sqlite3.connect(corrupted_db) as connection:
+                if mode != "foreign_result":
+                    if mode in {"strip_relation", "strip_both"}:
+                        payload["accepted_json"].pop("source_relation")
+                    elif mode == "foreign_label":
+                        payload["accepted_json"]["relation_label"] = "invented"
+                    elif mode == "foreign_predicate":
+                        payload["accepted_json"]["predicate"] = "invented"
+                    assert (
+                        connection.execute(
+                            "UPDATE proposed_changes SET payload_json = ? WHERE id = ?",
+                            (json.dumps(payload), assertion_proposal_id),
+                        ).rowcount
+                        == 1
+                    )
+                if mode == "strip_both":
+                    assert (
+                        connection.execute(
+                            "DELETE FROM review_patch_decision_receipts WHERE id = ?", (receipt.id,)
+                        ).rowcount
+                        == 1
+                    )
+                elif mode == "foreign_result":
+                    altered = receipt.model_dump(mode="json")
+                    altered["results"][-1]["record_id"] = "ast_foreign"
+                    altered["receipt_sha256"] = ""
+                    rehashed = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
+                    assert (
+                        connection.execute(
+                            "UPDATE review_patch_decision_receipts "
+                            "SET payload_json = ? WHERE id = ?",
+                            (rehashed.model_dump_json(), receipt.id),
+                        ).rowcount
+                        == 1
+                    )
+            with pytest.raises(
+                ValueError,
+                match=(
+                    "source roles differ"
+                    if mode == "strip_relation"
+                    else "Accepted literal differs"
+                    if mode in {"foreign_label", "foreign_predicate"}
+                    else "human decision receipt"
+                ),
+            ):
+                validate_event_proposals_acceptance(
+                    corrupted_db, corrupted / "archive", (assertion_proposal_id,)
+                )
 
 
 @pytest.mark.parametrize(

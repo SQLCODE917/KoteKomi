@@ -935,6 +935,7 @@ class EventConstructionDecisionInput(ParticipantDecision):
     subject_reference_choice_id: str | None = None
     object_title_choice_id: str | None = None
     source_subject_option_id: str | None = None
+    source_statement_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     native_literal_choice_id: Annotated[
         str | None, Field(exclude_if=lambda value: value is None)
     ] = None
@@ -942,6 +943,10 @@ class EventConstructionDecisionInput(ParticipantDecision):
     native_literal_participants: Annotated[
         tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
     ] = ()
+
+    @property
+    def source_only(self) -> bool:
+        return self.source_statement_only or self.native_literal_choice_id is not None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -988,6 +993,7 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
                 if decision.source_subject_option_id is not None
                 else {}
             ),
+            **({"source_statement_only": True} if decision.source_statement_only else {}),
             **(
                 {"reviewed_native_literal_id": decision.native_literal_choice_id}
                 if decision.native_literal_choice_id is not None
@@ -1295,6 +1301,8 @@ def record_event_construction_decision(
             raise EventConstructionReviewError(
                 "Review the exact governed Event's subject and action."
             )
+    if decision.source_statement_only and decision.native_literal_choice_id is not None:
+        raise EventConstructionReviewError("Select one explicit source-statement choice.")
     if decision.native_literal_choice_id is not None and (
         len(choices) != 1
         or not candidates
@@ -1397,6 +1405,7 @@ def record_event_construction_decision(
         statement_evidence_target_id=statement_target.id,
         reviewed_subject_reference_id=decision.subject_reference_choice_id,
         reviewed_object_title_id=decision.object_title_choice_id,
+        reviewed_source_statement_only=decision.source_statement_only,
         reviewed_native_literal_id=decision.native_literal_choice_id,
         reviewed_native_literal_participants=decision.native_literal_participants,
         source_subject_option_id=decision.source_subject_option_id,

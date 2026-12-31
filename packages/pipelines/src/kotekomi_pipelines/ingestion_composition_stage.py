@@ -54,6 +54,7 @@ def compose_ingested_event(
     covered_by_nominal: bool = False,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
     reviewed_native_literal: NativeLiteralReviewOption | None = None,
+    capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -101,6 +102,7 @@ def compose_ingested_event(
         object_completion=object_completion,
         reviewed_quotation=reviewed_quotation,
         reviewed_native_literal=reviewed_native_literal,
+        capture_source_relation=capture_source_relation,
     )
 
 

@@ -107,7 +107,7 @@ class ReviewPatchDecisionReceipt(BaseModel):
         held_choice = self.review_request.held_choice
         source_only = (
             held_choice is not None
-            and held_choice.decision.native_literal_choice_id is not None
+            and held_choice.decision.source_only
             and self.commit_input.decision == "approve"
         )
         ids = tuple(result.proposal_id for result in self.results)

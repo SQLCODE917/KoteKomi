@@ -194,36 +194,43 @@ def test_review_ui_shutdown_bounds_incomplete_header_trickle(tmp_path: Path) -> 
     listener.start()
     stop = Event()
     closed = Event()
-    with create_connection(("127.0.0.1", server.server_port), timeout=2) as client:
-        client.sendall(b"POST /api/commit HTTP/1.1\r\nX-Incomplete: ")
+    sender: Thread | None = None
+    closer: Thread | None = None
+    try:
+        with create_connection(("127.0.0.1", server.server_port), timeout=2) as client:
+            client.sendall(b"POST /api/commit HTTP/1.1\r\nX-Incomplete: ")
 
-        def trickle() -> None:
-            while not stop.wait(0.04):
-                try:
-                    client.sendall(b"x")
-                except OSError:
-                    return
+            def trickle() -> None:
+                while not stop.wait(0.04):
+                    try:
+                        client.sendall(b"x")
+                    except OSError:
+                        return
 
-        def close_server() -> None:
+            def close_server() -> None:
+                server.shutdown()
+                server.server_close()
+                closed.set()
+
+            sender = Thread(target=trickle)
+            sender.start()
+            # Let bytes arrive more often than the per-read inactivity timeout.
+            assert not stop.wait(0.12)
+            closer = Thread(target=close_server)
+            closer.start()
+            assert closed.wait(0.65), "Trickled incomplete header prevented owned server exit."
+    finally:
+        stop.set()
+        if sender is not None:
+            sender.join(timeout=2)
+        if closer is None:
             server.shutdown()
             server.server_close()
-            closed.set()
-
-        sender = Thread(target=trickle)
-        sender.start()
-        # Let bytes arrive more often than the per-read inactivity timeout.
-        assert not stop.wait(0.12)
-        closer = Thread(target=close_server)
-        closer.start()
-        try:
-            assert closed.wait(0.65), "Trickled incomplete header prevented owned server exit."
-        finally:
-            stop.set()
-            client.close()
-            sender.join(timeout=2)
+        else:
             closer.join(timeout=2)
-            listener.join(timeout=2)
-        assert not any(worker.is_alive() for worker in (sender, closer, listener))
+        listener.join(timeout=2)
+    assert sender is not None and closer is not None
+    assert not any(worker.is_alive() for worker in (sender, closer, listener))
     assert server.first_unexpected_failure is None
 
 

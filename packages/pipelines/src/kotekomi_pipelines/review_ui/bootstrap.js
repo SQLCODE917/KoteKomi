@@ -340,6 +340,8 @@ function heldDecision() {
     source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
     subject_reference_choice_id:h.subject_reference_choice?.choice_id,
     object_title_choice_id:h.object_title_choice?.choice_id,
+    source_statement_only:!h.native_literal_choice && $("held-native-literal")?.checked
+      ? true : undefined,
     native_literal_choice_id:h.native_literal_choice && $("held-native-literal")?.checked
       ? h.native_literal_choice.choice_id : undefined,
     native_literal_participants:h.native_literal_choice && $("held-native-literal")?.checked
@@ -355,13 +357,16 @@ function heldForm(parent) {
   const fields = add(parent,"div","","held-form");
   fields.id = "held-form";
   add(fields,"h3","Explicit manual source decision");
-  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. The ordinary Event and Assertion can be reviewed together; a complete-source choice reviews the statement only.","meta");
-  if (h.native_literal_choice) {
-    const native = add(fields,"label",h.native_literal_choice.option.native_inventory_required ? "Confirm required complete native source statement (Event remains pending)" : "Review complete source statement only (Event remains pending)");
-    const check = add(native,"input"); check.type="checkbox"; check.id="held-native-literal";
-    check.checked=previous?.native_literal_choice_id===h.native_literal_choice.choice_id;
-    check.addEventListener("change",controls);
-    for (const [i,offer] of (h.native_literal_choice.participants || []).entries()) {
+  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. You can review the bounded source statement without accepting the optional Event.","meta");
+  const nativeChoice=h.native_literal_choice;
+  const sourceOnly=add(fields,"label",nativeChoice
+    ? (nativeChoice.option.native_inventory_required ? "Confirm required complete native source statement (Event remains pending)" : "Review complete source statement only (Event remains pending)")
+    : "Review this bounded source statement only (Event remains pending; other source content unasserted)");
+  const sourceCheck=add(sourceOnly,"input"); sourceCheck.type="checkbox"; sourceCheck.id="held-native-literal";
+  sourceCheck.checked=nativeChoice ? previous?.native_literal_choice_id===nativeChoice.choice_id : Boolean(previous?.source_statement_only);
+  sourceCheck.addEventListener("change",controls);
+  if (nativeChoice) {
+    for (const [i,offer] of (nativeChoice.participants || []).entries()) {
       const role=offer.identity;
       const action=offer.disposition==="pending" ? "Approve exact pending identity" :
         offer.disposition==="accepted" ? "Reuse approved identity" : "Identity held";

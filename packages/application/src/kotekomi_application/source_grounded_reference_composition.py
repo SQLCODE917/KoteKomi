@@ -100,6 +100,9 @@ class EventCompositionRecord(BaseModel):
     assertion: Assertion | None = None
     supporting_subject_span: SourceRange | None = None
     supporting_object_span: SourceRange | None = None
+    supporting_relation_span: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     hold_reason: Annotated[str, Field(min_length=1)] | None = None
     unavailable_reference: Annotated[str, Field(min_length=1)] | None = None
 
@@ -145,6 +148,7 @@ def compose_event_from_resolution(
     object_completion: ObjectContentCompletion | None = None,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
     reviewed_native_literal: NativeLiteralReviewOption | None = None,
+    capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds."""
     quoted_review = assertion_inputs.quoted_value_review
@@ -222,6 +226,11 @@ def compose_event_from_resolution(
                 ),
                 supporting_object_span=(
                     proposition.object.exact_fragment if proposition.object else None
+                ),
+                supporting_relation_span=(
+                    proposition.predicate_phrase or proposition.relation_range
+                    if capture_source_relation
+                    else None
                 ),
             )
         reason = construction.block_reason.value if construction.block_reason else "assertion"

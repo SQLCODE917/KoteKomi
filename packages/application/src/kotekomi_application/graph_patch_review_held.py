@@ -938,12 +938,24 @@ class HeldReviewPatchPlan(BaseModel):
             or self.construction.review.reviewed_object_title_id
             != choice.decision.object_title_choice_id
             or self.construction.review.event_id != held_event_id(self.selected_member)
+            or self.construction.review.reviewed_source_statement_only
+            != choice.decision.source_statement_only
             or self.construction.review.reviewed_native_literal_id
             != choice.decision.native_literal_choice_id
             or not isinstance(self.construction.prepared_assertion.accepted_record, Assertion)
         ):
             raise ValueError("Held plan differs from the exact displayed human construction.")
-        source_only = choice.decision.native_literal_choice_id is not None
+        source_only = choice.decision.source_only
+        if choice.decision.source_statement_only:
+            assertion = self.construction.prepared_assertion.accepted_record
+            span = self.construction.composition.supporting_relation_span
+            if (
+                span is None
+                or assertion.source_relation is None
+                or assertion.source_relation.exact_text != span.text
+                or not assertion.source_relation.matches(self.construction.statement_evidence)
+            ):
+                raise ValueError("Source-only plan lacks its exact reviewed relation.")
         event = self.prepared_event
         if (event is None) != source_only or (
             event is not None
@@ -1009,7 +1021,7 @@ def prepare_held_review_patch(
     member = selected_held_event(board, request)
     assert board.current_head_sha256 is not None
     assert request.held_choice is not None
-    source_only = request.held_choice.decision.native_literal_choice_id is not None
+    source_only = request.held_choice.decision.source_only
     if not source_only:
         require_pending_record_absence(ledger.get_event(member.record_id))
     construction = stage(request, VerifiedHeldEventSource(source, member))

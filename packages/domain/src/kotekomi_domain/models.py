@@ -2460,6 +2460,7 @@ class EventConstructionReview(DomainModel):
     reviewed_object_title_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_source_statement_only: bool = Field(default=False, exclude_if=lambda value: not value)
     reviewed_native_literal_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2518,6 +2519,18 @@ class EventConstructionReview(DomainModel):
             raise ValueError(
                 "Native object participants require their reviewed complete source statement."
             )
+        if self.reviewed_source_statement_only and (
+            self.reviewed_native_literal_id is not None
+            or self.source_subject_option_id is not None
+            or self.token_artifact_sha256 is None
+            or self.subject_identity_id is None
+            or self.quoted_subject_value is not None
+            or self.additional_subjects
+            or self.recipient is not None
+            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        ):
+            raise ValueError("A source-statement-only review requires one exact direct statement.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
         if self.reviewed_native_literal_id is not None and (
             title_or_reference is not None
