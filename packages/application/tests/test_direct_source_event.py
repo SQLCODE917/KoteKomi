@@ -10,6 +10,7 @@ from kotekomi_application.direct_source_event import (
     derive_direct_source_event,
     native_addressed_report_arguments,
     native_auxiliary_presentation_policy,
+    native_literal_object_participants,
 )
 from kotekomi_application.event_entity_connections import (
     EventEntityLinguisticEvidence,
@@ -811,3 +812,82 @@ def test_qualified_report_subroles_require_exact_native_and_parser_agreement(cas
     for span in (report.recipient, report.content, report.content_predicate):
         assert source[span.start : span.end] == span.text
     assert bound.time is None and bound.statement.text == source[:-1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("exact", "nested", "uncoordinated", "foreign_role", "ambiguous", "partial", "alternative"),
+)
+def test_native_literal_object_participants_require_exact_core_role_and_direct_attachment(
+    case: str,
+) -> None:
+    source, tokens = _sentence(
+        (
+            ("Mira", "Mira", "PROPN", "nsubj", 2),
+            ("collaborated", "collaborate", "VERB", "root", None),
+            ("with", "with", "ADP", "case", 4),
+            ("Atlas", "Atlas", "PROPN", "obl", 2),
+            ("or", "or", "CCONJ", "cc", 7)
+            if case == "alternative"
+            else ("and", "and", "CCONJ", "cc", 7),
+            ("Harbor", "Harbor", "PROPN", "compound", 7),
+            ("Labs", "Labs", "PROPN", "conj", 4),
+            (",", ",", "PUNCT", "punct", 9),
+            ("teams", "team", "NOUN", "conj", 4),
+            ("that", "that", "PRON", "nsubj", 11),
+            ("funded", "fund", "VERB", "acl:relcl", 9),
+            ("Cedar", "Cedar", "PROPN", "compound", 13),
+            ("project", "project", "NOUN", "obj", 11),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+
+    def span(start: int, end: int) -> SourceRange:
+        a, b = tokens[start - 1].start, tokens[end - 1].end
+        return SourceRange(start=a, end=b, text=source[a:b])
+
+    receipt = _native_receipt(
+        source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG2", 2, 9), ("ARG2", 9, 13))
+    )
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[1].start, tokens[1].end),
+        named_subjects=(span(1, 1),),
+        carry_source_context=True,
+    )
+    assert bound is not None
+    assert bound.object.text == (
+        "with Atlas or Harbor Labs, teams that funded Cedar project"
+        if case == "alternative"
+        else "with Atlas and Harbor Labs, teams that funded Cedar project"
+    )
+    names = (span(1, 1), span(4, 4), span(6, 7), span(12, 12))
+    if case == "nested":
+        tokens = (*tokens[:6], tokens[6].model_copy(update={"head_token_id": "t11"}), *tokens[7:])
+    if case == "uncoordinated":
+        tokens = (*tokens[:4], tokens[4].model_copy(update={"head_token_id": "t9"}), *tokens[5:])
+    if case == "foreign_role":
+        receipt = _native_receipt(
+            source, tokens, (("ARG0", 0, 1), ("PRED", 1, 2), ("ARGM-LOC", 2, 9), ("ARG2", 9, 13))
+        )
+    if case == "ambiguous":
+        names = (*names, span(7, 7))
+    if case == "partial":
+        names = (span(1, 1), span(4, 4), span(7, 7), span(12, 12))
+    actual = native_literal_object_participants(
+        bound=bound,
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        named_occurrences=names,
+    )
+    expected = (
+        ()
+        if case in {"foreign_role", "alternative"}
+        else ("Atlas", "Harbor Labs")
+        if case == "exact"
+        else ("Atlas",)
+    )
+    assert tuple(item.text for item in actual) == expected

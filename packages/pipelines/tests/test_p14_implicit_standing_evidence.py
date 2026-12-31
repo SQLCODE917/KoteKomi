@@ -4088,3 +4088,244 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         )
         assert event.participant_organization_ids == (identity.id,)
         assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == 3
+
+
+@pytest.mark.parametrize("reject_context", (False, True))
+def test_ordinary_native_literal_participants_reach_one_statement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reject_context: bool,
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = "Mira collaborated with Atlas and Harbor, teams that funded Cedar."
+    rows = [
+        ("Mira", "PROPN", "nsubj", 2),
+        ("collaborated", "VERB", "root", 0),
+        ("with", "ADP", "case", 4),
+        ("Atlas", "PROPN", "obl", 2),
+        ("and", "CCONJ", "cc", 6),
+        ("Harbor", "PROPN", "conj", 4),
+        (",", "PUNCT", "punct", 8),
+        ("teams", "NOUN", "appos", 4),
+        ("that", "PRON", "nsubj", 10),
+        ("funded", "VERB", "acl:relcl", 8),
+        ("Cedar", "PROPN", "obj", 10),
+        (".", "PUNCT", "punct", 2),
+    ]
+    names = ("Mira", "Atlas", "Harbor", "Cedar")
+    analyzer = AppositionAnalyzer(source, rows, "collaborate", verb_lemmas={"funded": "fund"})
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("collaborated", "funded"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture exact outer statement.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "collaborated" not in window:
+            return ()
+        assert window == tuple(word for word, *_ in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG2", 2, 11))
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    state = tmp_path / "state"
+    db = state / "kotekomi.db"
+    archive = LocalArchiveStore(state / "archive")
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/literal-participants",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        cold = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        (neighborhood,) = cold.qualified_event_neighborhoods
+        assert tuple(p.span.text for p in neighborhood.object_participants) == ("Atlas", "Harbor")
+        board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+        patch = next(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = patch.proofs
+        assert tuple(p.exact_text for p in proof.object_participants) == ("Atlas", "Harbor")
+        assert not proof.object_participant_omissions
+        if reject_context:
+            harbor = next(
+                member.proposal_id
+                for member in board.members
+                if member.record_id == proof.object_participants[1].entity_id
+            )
+            assert proof.event_attachment_proposal_id is not None
+            for proposal_id in (harbor, proof.event_attachment_proposal_id):
+                reject_proposed_change(
+                    ReviewProposedChangeInput(
+                        proposal_id,
+                        "fixture-review",
+                        datetime.now(UTC),
+                        reason="Do not attach context",
+                    ),
+                    ledger,
+                )
+            board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+            patch = next(p for p in board.patches if p.source_kind == "direct_event")
+            (proof,) = patch.proofs
+            assert patch.status == "ready" and proof.event_attachment_proposal_id is None
+            assert tuple(p.exact_text for p in proof.object_participants) == ("Atlas",)
+            assert len(proof.object_participant_omissions) == 1
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=result.ingestion_run_id,
+            patch_id=patch.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture-review",
+            reviewed_at=datetime.now(UTC),
+        )
+        preview = plan_review_patch(
+            request,
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, state / "archive", ledger),
+        )
+        assert not ledger.list_assertions()
+    plan_path = tmp_path / "review-plan.json"
+    plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
+    decision = ReviewPatchCommitInput(
+        patch_id=request.patch_id,
+        proof_proposal_id=request.proof_proposal_id,
+        expected_board_revision_sha256=request.expected_revision_sha256,
+        expected_plan_revision_sha256=preview.revision_sha256,
+        decision="approve",
+    )
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "commit",
+                "--plan",
+                str(plan_path),
+                "--patch",
+                decision.patch_id,
+                "--proof",
+                decision.proof_proposal_id,
+                "--revision",
+                decision.expected_board_revision_sha256,
+                "--plan-revision",
+                decision.expected_plan_revision_sha256,
+                "--decision",
+                "approve",
+                "--ledger-path",
+                str(db),
+                "--archive-path",
+                str(state / "archive"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.relation_text == "collaborated"
+        assert saved.object_value == "with Atlas and Harbor, teams that funded Cedar"
+        assert saved.object_entity_id is None
+        assert tuple(p.exact_text for p in saved.object_participants) == (
+            ("Atlas",) if reject_context else ("Atlas", "Harbor")
+        )
+        assert (saved.qualified_event_id is None) == reject_context
+        assert not any(
+            row.name == "Cedar" for row in (*ledger.list_actors(), *ledger.list_organizations())
+        )
+        accepted_base = ledger.read_current_accepted_graph_base()
+        wrong = saved.model_copy(
+            update={
+                "object_participants": (
+                    saved.object_participants[0].model_copy(update={"exact_text": "Other"}),
+                )
+            }
+        )
+        forged = accepted_base.model_copy(
+            update={
+                "records": tuple(
+                    wrong if row.id == saved.id else row for row in accepted_base.records
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="Object participant differs"):
+            type(accepted_base).model_validate_json(forged.model_dump_json())
+        assert not ledger.list_relationships()
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == cold
+    graph_args = ["--ledger-path", str(db), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    for seed, entity_id in (
+        ("Mira", saved.subject_entity_id),
+        *((p.exact_text, p.entity_id) for p in saved.object_participants),
+    ):
+        assert (
+            cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    *graph_args,
+                    "--seed",
+                    seed,
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            == 0
+        )
+        output = json.loads(capsys.readouterr().out)
+        assert output["selected_record_ids"] == [saved.id]
+        (hit,) = output["hits"]
+        assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
+        assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)

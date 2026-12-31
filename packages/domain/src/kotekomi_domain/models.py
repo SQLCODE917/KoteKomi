@@ -2873,6 +2873,12 @@ class AssertionRelationSource(DomainModel):
         )
 
 
+class AssertionObjectParticipant(AssertionRelationSource):
+    """An independently resolved named participant inside one literal object."""
+
+    entity_id: ActorId | OrganizationId
+
+
 class Assertion(DomainModel):
     id: AssertionId
     assertion_type: AssertionType
@@ -2888,6 +2894,12 @@ class Assertion(DomainModel):
     )
     object_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     object_value: JsonValue = None
+    literal_object_source: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    object_participants: tuple[AssertionObjectParticipant, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     status: AssertionStatus
     source_authority: SourceAuthority
     attribution_basis: AttributionBasis
@@ -2951,6 +2963,36 @@ class Assertion(DomainModel):
             (self.relation_label == "role assignment") != ("role_title" in self.qualifiers)
         ):
             raise ValueError("A role assignment must retain its typed role title.")
+        literal = self.literal_object_source
+        if self.object_participants:
+            if (
+                literal is None
+                or self.source_relation is None
+                or self.object_entity_id is not None
+                or self.object_value != literal.exact_text
+                or literal.evidence_target_id != self.source_relation.evidence_target_id
+            ):
+                raise ValueError("Object participants require their exact literal source object.")
+            previous_end = literal.start_char
+            for participant in self.object_participants:
+                if (
+                    participant.evidence_target_id != literal.evidence_target_id
+                    or not previous_end
+                    <= participant.start_char
+                    < participant.end_char
+                    <= literal.end_char
+                    or participant.exact_text
+                    != literal.exact_text[
+                        participant.start_char - literal.start_char : participant.end_char
+                        - literal.start_char
+                    ]
+                ):
+                    raise ValueError(
+                        "Object participant differs from its exact literal source span."
+                    )
+                previous_end = participant.end_char
+        elif literal is not None:
+            raise ValueError("Literal object source requires a qualified participant.")
         has_subject_entity = self.subject_entity_id is not None
         has_subject_value = self.subject_value is not None
         if has_subject_entity == has_subject_value:

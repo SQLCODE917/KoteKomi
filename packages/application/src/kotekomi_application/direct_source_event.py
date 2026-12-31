@@ -42,7 +42,7 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
-from kotekomi_application.subject_names import name_after_subject_title
+from kotekomi_application.subject_names import exact_named_occurrence, name_after_subject_title
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
@@ -440,6 +440,114 @@ class NativeAddressedReportArguments:
     content_predicate: SourceRange
     modality_expression: SourceRange | None
     time_expression: SourceRange | None
+
+
+def native_literal_object_participants(
+    *,
+    bound: DirectSourceEvent,
+    receipt: PredicateArgumentReceipt,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    named_occurrences: tuple[SourceRange, ...],
+) -> tuple[SourceRange, ...]:
+    """Carry independently named exact source participants of a qualified literal.
+
+    The native core-role receipt supplies the object boundary. The independent
+    parser supplies direct argument or additive nominal coordination ownership.
+    Neither a nested name nor co-occurrence makes a participant.
+    """
+    head = trigger_head_token(bound.predicate.start, bound.predicate.end, tokens)
+    if (
+        head is None
+        or (head.start, head.end) != (bound.predicate.start, bound.predicate.end)
+        or head.sentence_id != receipt.sentence_id
+    ):
+        return ()
+    frame = complete_predicate_frame(receipt, (head.start, head.end))
+    if frame is None:
+        return ()
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    core = tuple(role for role in frame.roles if role.label in CORE_PREDICATE_ROLES)
+    subjects = tuple(role for role in core if role.source_range == bound.subject)
+    if len(subjects) != 1:
+        return ()
+    object_roles = tuple(role for role in core if role not in subjects)
+    if (
+        _literal_role_span(
+            source_text,
+            tuple(role.source_range for role in object_roles),
+            sentence,
+            allow_punctuation=True,
+        )
+        != bound.object
+    ):
+        return ()
+    object_ids = {token_id for role in object_roles for token_id in role.token_ids}
+    children = children_by_head(sentence)
+    direct = {
+        t.token_id: t
+        for t in direct_dependents(head, sentence)
+        if t.token_id in object_ids
+        and t.dependency_relation in {"obj", "obl"}
+        and t.part_of_speech == "PROPN"
+    }
+    heads = set(direct)
+    for root_id in direct:
+        conjuncts = tuple(
+            t
+            for t in children.get(root_id, ())
+            if t.dependency_relation == "conj" and t.token_id in object_ids
+        )
+        connectors = {
+            t.token_id: tuple(
+                c
+                for c in children.get(t.token_id, ())
+                if c.dependency_relation == "cc" and c.token_id in object_ids
+            )
+            for t in conjuncts
+        }
+        if any(c.text.casefold() != "and" for group in connectors.values() for c in group):
+            # An alternative does not establish either named participant.
+            heads.discard(root_id)
+            continue
+        heads.update(
+            t.token_id
+            for t in conjuncts
+            if t.part_of_speech == "PROPN" and len(connectors[t.token_id]) == 1
+        )
+
+    names = tuple(sorted(set(named_occurrences), key=lambda r: (r.start, r.end, r.text)))
+    selected: list[SourceRange] = []
+    for name in names:
+        if not bound.object.start <= name.start < name.end <= bound.object.end or any(
+            other != name and name.start < other.end and other.start < name.end for other in names
+        ):
+            continue
+        binding = exact_named_occurrence(source_text, name, sentence)
+        if binding is None:
+            continue
+        named_head, name_ids = binding
+        if named_head.token_id not in heads or not name_ids <= object_ids:
+            continue
+        # The exact named head must retain all of its proper-name components;
+        # a partial surname/company token cannot become a separate identity.
+        if any(
+            child.part_of_speech == "PROPN"
+            and child.dependency_relation in {"compound", "flat"}
+            and child.token_id not in name_ids
+            for token_id in name_ids
+            for child in children.get(token_id, ())
+        ):
+            continue
+        if any(
+            t.token_id in name_ids
+            and t != named_head
+            and (t.part_of_speech != "PROPN" or t.dependency_relation not in {"compound", "flat"})
+            for t in sentence
+        ):
+            continue
+        selected.append(name)
+    return tuple(selected)
 
 
 def native_addressed_report_arguments(

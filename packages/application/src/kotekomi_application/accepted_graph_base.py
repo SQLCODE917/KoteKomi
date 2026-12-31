@@ -227,6 +227,7 @@ def _graph_references(
                     (
                         row.subject_entity_id,
                         row.object_entity_id,
+                        *(participant.entity_id for participant in row.object_participants),
                         row.attributed_to_id,
                         row.qualified_event_id,
                         row.supersedes_assertion_id,

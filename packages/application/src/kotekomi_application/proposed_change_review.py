@@ -36,7 +36,7 @@ from kotekomi_domain import (
     Source,
     SourceLineageRelation,
 )
-from kotekomi_domain.models import AssertionRelationSource, JsonValue
+from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource, JsonValue
 from pydantic import ConfigDict
 
 from kotekomi_application.assertion_participants import require_qualified_event_attachment
@@ -159,6 +159,8 @@ class QualifiedSourceConnection:
     relation: AssertionRelationSource
     subject_id: str | None
     event_id: str | None
+    literal_object_source: AssertionRelationSource | None = None
+    object_participants: tuple[AssertionObjectParticipant, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -856,6 +858,22 @@ def prepare_proposed_change_edit(
             connection is None or given_relation != connection.relation.model_dump(mode="json")
         ):
             raise ValueError("Source relation requires its exact qualified review proof.")
+        for field in ("literal_object_source", "object_participants"):
+            given = record_json.pop(field, None)
+            if given is not None:
+                expected = (
+                    connection.literal_object_source.model_dump(mode="json")
+                    if connection
+                    and connection.literal_object_source
+                    and field == "literal_object_source"
+                    else [p.model_dump(mode="json") for p in connection.object_participants]
+                    if connection and field == "object_participants"
+                    else None
+                )
+                if given != expected:
+                    raise ValueError(
+                        "Source object participants require their exact qualified review proof."
+                    )
     accepted_record = _accepted_record_from_json(
         record_type=record_type,
         record_json=record_json,
@@ -1008,6 +1026,11 @@ def _carry_qualified_source_connection(
             raise ValueError("Qualified relation differs from its retained subject.")
         body = record.model_dump(mode="json")
         body["source_relation"] = relation.model_dump(mode="json")
+        if connection.literal_object_source is not None:
+            body["literal_object_source"] = connection.literal_object_source.model_dump(mode="json")
+            body["object_participants"] = [
+                p.model_dump(mode="json") for p in connection.object_participants
+            ]
         if event_id is not None:
             existing = record.qualifiers.get("event_id")
             if existing is not None and existing != event_id:
@@ -1156,13 +1179,13 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         or target.id not in assertion.evidence_target_ids
     ):
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
-    relation = assertion.source_relation
-    if (
-        relation is not None
-        and relation.evidence_target_id == target.id
-        and not relation.matches(target)
+    for span in (
+        assertion.source_relation,
+        assertion.literal_object_source,
+        *assertion.object_participants,
     ):
-        raise ValueError("Assertion source relation differs from its exact EvidenceTarget.")
+        if span is not None and span.evidence_target_id == target.id and not span.matches(target):
+            raise ValueError("Assertion source relation differs from its exact EvidenceTarget.")
 
 
 def require_reviewed_assertion_link_activity(
@@ -1393,6 +1416,8 @@ def _validate_accepted_record_references(
                 accepted_record.object_entity_id,
                 accepted_record.id,
             )
+        for participant in accepted_record.object_participants:
+            _require_entity_reference(ledger_repository, participant.entity_id, accepted_record.id)
         for source_id in accepted_record.source_ids:
             _require_source(ledger_repository, source_id, accepted_record.id)
         for evidence_target_id in accepted_record.evidence_target_ids:

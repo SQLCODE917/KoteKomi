@@ -663,7 +663,11 @@ def _prepare_selected_review_patch(
                 ordering[event_attachment.proposal_id] = subject.proposal_id
     connection = (
         QualifiedSourceConnection(
-            source_relation, subject_id, event_attachment.record_id if event_attachment else None
+            source_relation,
+            subject_id,
+            event_attachment.record_id if event_attachment else None,
+            proof.literal_object_source,
+            proof.object_participants,
         )
         if source_relation is not None
         else None

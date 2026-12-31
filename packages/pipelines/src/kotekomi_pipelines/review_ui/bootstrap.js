@@ -430,6 +430,16 @@ function renderGraph() {
   } else if (p.event_attachment_omission) {
     add(target, "p", "Event attachment unavailable: " + label(p.event_attachment_omission) + ". The qualified statement can still be reviewed.", "meta");
   }
+  if (p.neighborhood.object_participants?.length) {
+    const context = add(target, "article", "", "operation");
+    add(context, "strong", "Named participants of this same literal statement");
+    for (const participant of p.neighborhood.object_participants) {
+      const approved = (p.object_participants || []).find(candidate =>
+        candidate.start_char === participant.span.start && candidate.end_char === participant.span.end);
+      graphNode(context, approved ? "Included in review" : "Identity held or unavailable", participant.span.text, true);
+    }
+    add(context, "p", "Exact source roles, not separate claims between these participants.", "meta");
+  }
   if (p.neighborhood.addressed_report) {
     const report = p.neighborhood.addressed_report;
     const context = add(target, "article", "", "operation held");

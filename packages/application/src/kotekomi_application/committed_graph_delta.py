@@ -28,7 +28,10 @@ from kotekomi_application.accepted_graph_base import (
     PinnedIdentityReadLedger,
     load_accepted_graph_base,
 )
-from kotekomi_application.direct_source_event import native_addressed_report_arguments
+from kotekomi_application.direct_source_event import (
+    native_addressed_report_arguments,
+    native_literal_object_participants,
+)
 from kotekomi_application.document_entity_reconciliation import (
     GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
     DirectEventSubjectBinding,
@@ -153,7 +156,7 @@ class ProvisionalQualifiedSubjectEdge(BaseModel):
     status: Literal["qualified_pending"] = "qualified_pending"
 
 
-class QualifiedReportRecipient(BaseModel):
+class QualifiedSourceParticipant(BaseModel):
     """Qualified source role, without any implicit accepted identity or edge."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -181,7 +184,7 @@ class QualifiedReportedContent(BaseModel):
 class QualifiedAddressedReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     subject_edge_id: str
-    recipient: QualifiedReportRecipient
+    recipient: QualifiedSourceParticipant
     content: QualifiedReportedContent
     predicate_argument_trace_id: str
     linguistic_trace_id: str
@@ -205,6 +208,9 @@ class QualifiedEventNeighborhood(BaseModel):
     manner: SourceRange | None
     addressed_report: QualifiedAddressedReport | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    object_participants: tuple[QualifiedSourceParticipant, ...] = Field(
+        default=(), exclude_if=lambda value: not value
     )
     epistemic_scope: EpistemicScope
     attribution_basis: AttributionBasis
@@ -1010,6 +1016,10 @@ def _project_qualified_event_neighborhood(
             "Qualified Event neighborhood differs from its exact supported proposition."
         )
 
+    _require_native_direct_source(assessment, semantics, native_source)
+    report = _project_qualified_addressed_report(
+        edge, binding, assessment, semantics, native_source, identity, ledger
+    )
     return QualifiedEventNeighborhood(
         subject_edge_id=edge.id,
         complete_proposition_id=binding.complete_proposition_id,
@@ -1021,11 +1031,115 @@ def _project_qualified_event_neighborhood(
         literal_object=_absolute_source_range(support, bound.object),
         time=_absolute_source_range(support, bound.time) if bound.time else None,
         manner=_absolute_source_range(support, bound.manner) if bound.manner else None,
-        addressed_report=_project_qualified_addressed_report(
-            edge, binding, assessment, semantics, native_source, identity, ledger
+        addressed_report=report,
+        object_participants=(
+            _project_qualified_object_participants(
+                edge, binding.support, assessment, native_source, identity
+            )
+            if report is None
+            else ()
         ),
         epistemic_scope=claim.epistemic_scope,
         attribution_basis=claim.attribution_basis,
+    )
+
+
+def _require_native_direct_source(
+    assessment: DirectEventAssessment,
+    semantics: HybridEventSemanticsPreview,
+    native_source: VerifiedNativeDirectSource | None,
+) -> None:
+    if assessment.predicate_argument_trace_id is None:
+        if native_source is not None:
+            raise ValueError("Qualified Event has foreign verified native source.")
+        return
+    if native_source is None or (
+        native_source.complete_proposition_id != assessment.proposition.id
+        or native_source.source_grounded_event_id != assessment.source_grounded_event_id
+        or native_source.receipt_trace_id != assessment.predicate_argument_trace_id
+        or native_source.linguistic_trace_id != assessment.linguistic_trace_id
+        or native_source.receipt.parent_preview_id != semantics.parent_preview_id
+        or native_source.receipt.parent_preview_sha256 != semantics.parent_preview_sha256
+        or native_source.receipt.linguistic_trace_id != native_source.linguistic_trace_id
+        or native_source.receipt.source_text_sha256 != assessment.source_text_sha256
+    ):
+        raise ValueError("Qualified Event differs from its exact verified native source.")
+
+
+def _qualified_source_participant(
+    edge: ProvisionalQualifiedSubjectEdge,
+    support: EvidenceTarget,
+    span: SourceRange,
+    identity: LocalIdentityAppend,
+    role: str,
+) -> QualifiedSourceParticipant:
+    matches = tuple(
+        row
+        for row in identity.mentions
+        if (selector := row.occurrence.evidence).source_id == support.source_id
+        and selector.document_id == support.document_id
+        and selector.location.representation_id == support.representation_id
+        and selector.location.text_view_id == support.text_view_id
+        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
+        == (span.start, span.end, span.text)
+    )
+    row = matches[0] if len(matches) == 1 else None
+    return QualifiedSourceParticipant(
+        id=_qualified_edge_id(
+            edge.event_mention_id,
+            edge.complete_proposition_id,
+            f"{role}:{span.start}:{span.end}",
+        ),
+        span=span,
+        mention_id=row.mention_id if row else None,
+        provisional_entity_id=row.provisional_entity_id if row else None,
+        proposal_id=row.occurrence.proposed_change_id if row else None,
+        identity_authority=row.authority if row else None,
+        binding_status=(
+            "exact_occurrence"
+            if row and row.authority is not LocalIdentityAuthority.HELD
+            else "identity_held"
+        ),
+    )
+
+
+def _project_qualified_object_participants(
+    edge: ProvisionalQualifiedSubjectEdge,
+    support: EvidenceTarget,
+    assessment: DirectEventAssessment,
+    native_source: VerifiedNativeDirectSource | None,
+    identity: LocalIdentityAppend,
+) -> tuple[QualifiedSourceParticipant, ...]:
+    if native_source is None:
+        return ()
+    names = tuple(
+        SourceRange(
+            start=selector.location.start_char - support.start_char,
+            end=selector.location.end_char - support.start_char,
+            text=selector.exact_text,
+        )
+        for row in identity.mentions
+        if (selector := row.occurrence.evidence).source_id == support.source_id
+        and selector.document_id == support.document_id
+        and selector.location.representation_id == support.representation_id
+        and selector.location.text_view_id == support.text_view_id
+        and support.start_char
+        <= selector.location.start_char
+        < selector.location.end_char
+        <= support.end_char
+    )
+    spans = native_literal_object_participants(
+        bound=assessment.bound,
+        receipt=native_source.receipt,
+        source_text=support.exact_text,
+        tokens=native_source.tokens,
+        named_occurrences=names,
+    )
+    return tuple(
+        _qualified_source_participant(
+            edge, support, _absolute_source_range(support, span), identity, "object"
+        )
+        for span in spans
     )
 
 
@@ -1043,21 +1157,8 @@ def _project_qualified_addressed_report(
     Legacy graph deltas derive this same connection; new deltas carry it on
     their existing checkpoint digest without a new qualification or acceptance.
     """
-    if assessment.predicate_argument_trace_id is None:
-        if native_source is not None:
-            raise ValueError("Qualified report has foreign verified native source.")
+    if native_source is None:
         return None
-    if native_source is None or (
-        native_source.complete_proposition_id != assessment.proposition.id
-        or native_source.source_grounded_event_id != assessment.source_grounded_event_id
-        or native_source.receipt_trace_id != assessment.predicate_argument_trace_id
-        or native_source.linguistic_trace_id != assessment.linguistic_trace_id
-        or native_source.receipt.parent_preview_id != semantics.parent_preview_id
-        or native_source.receipt.parent_preview_sha256 != semantics.parent_preview_sha256
-        or native_source.receipt.linguistic_trace_id != native_source.linguistic_trace_id
-        or native_source.receipt.source_text_sha256 != assessment.source_text_sha256
-    ):
-        raise ValueError("Qualified report differs from its exact verified native source.")
     support = binding.support
     bound = native_addressed_report_arguments(
         bound=assessment.bound,
@@ -1068,17 +1169,6 @@ def _project_qualified_addressed_report(
     if bound is None:
         return None
     recipient_span = _absolute_source_range(support, bound.recipient)
-    matches = tuple(
-        row
-        for row in identity.mentions
-        if (selector := row.occurrence.evidence).source_id == support.source_id
-        and selector.document_id == support.document_id
-        and selector.location.representation_id == support.representation_id
-        and selector.location.text_view_id == support.text_view_id
-        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
-        == (recipient_span.start, recipient_span.end, recipient_span.text)
-    )
-    row = matches[0] if len(matches) == 1 else None
     predicate = _absolute_source_range(support, bound.content_predicate)
     candidate_ids: list[str] = []
     for candidate in semantics.source_grounded_events:
@@ -1105,22 +1195,8 @@ def _project_qualified_addressed_report(
             candidate_ids.append(candidate.id)
     return QualifiedAddressedReport(
         subject_edge_id=edge.id,
-        recipient=QualifiedReportRecipient(
-            id=_qualified_edge_id(
-                edge.event_mention_id,
-                edge.complete_proposition_id,
-                f"recipient:{recipient_span.start}:{recipient_span.end}",
-            ),
-            span=recipient_span,
-            mention_id=row.mention_id if row else None,
-            provisional_entity_id=row.provisional_entity_id if row else None,
-            proposal_id=row.occurrence.proposed_change_id if row else None,
-            identity_authority=row.authority if row else None,
-            binding_status=(
-                "exact_occurrence"
-                if row and row.authority is not LocalIdentityAuthority.HELD
-                else "identity_held"
-            ),
+        recipient=_qualified_source_participant(
+            edge, support, recipient_span, identity, "recipient"
         ),
         content=QualifiedReportedContent(
             span=_absolute_source_range(support, bound.content),

@@ -10,15 +10,17 @@ from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 
 from kotekomi_domain import (
+    Actor,
     Event,
     IngestionChangeSet,
     IngestionRun,
     IngestionRunStatus,
+    Organization,
     ProposedAssertion,
     ProposedChange,
     ReviewStatus,
 )
-from kotekomi_domain.models import AssertionRelationSource, JsonValue
+from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource, JsonValue
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.accepted_graph_base import (
@@ -119,6 +121,15 @@ class ReviewPatchProof(BaseModel):
     blocked_reasons: tuple[str, ...]
     source_relation: AssertionRelationSource | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    literal_object_source: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    object_participants: tuple[AssertionObjectParticipant, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    object_participant_omissions: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
     )
     event_attachment_proposal_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -744,6 +755,57 @@ def _project_board(
                         variant_blocked.add(f"missing_committed_dependency:{parent_id}")
                     else:
                         queue.append(final_id)
+            object_participants: list[AssertionObjectParticipant] = []
+            participant_omissions: list[str] = []
+            literal_object_source: AssertionRelationSource | None = None
+            if (
+                proof is not None
+                and isinstance(proof.neighborhood, QualifiedEventNeighborhood)
+                and proof.source_relation is not None
+                and proof.neighborhood.object_participants
+            ):
+                literal = proof.neighborhood.literal_object
+                claim = records[change.id]
+                for participant in proof.neighborhood.object_participants:
+                    final_id = parent_to_final.get(participant.proposal_id or "")
+                    member = records.get(final_id) if final_id is not None else None
+                    if (
+                        not isinstance(claim, ProposedAssertion)
+                        or claim.object_value != literal.text
+                        or claim.object_entity_id is not None
+                        or participant.binding_status != "exact_occurrence"
+                        or not isinstance(member, (Actor, Organization))
+                        or final_id is None
+                        or final_id in changed_ids
+                        or (
+                            member.id not in base_ids
+                            and actual[final_id].review_status != ReviewStatus.PENDING
+                        )
+                        or any(
+                            kind not in {"Source", "Document", "EvidenceTarget"}
+                            and ref not in base_ids
+                            for kind, ref in review_record_references(member)
+                        )
+                    ):
+                        participant_omissions.append(f"participant_unavailable:{participant.id}")
+                        continue
+                    queue.append(final_id)
+                    object_participants.append(
+                        AssertionObjectParticipant(
+                            evidence_target_id=proof.source_relation.evidence_target_id,
+                            start_char=participant.span.start,
+                            end_char=participant.span.end,
+                            exact_text=participant.span.text,
+                            entity_id=member.id,
+                        )
+                    )
+                if object_participants:
+                    literal_object_source = AssertionRelationSource(
+                        evidence_target_id=proof.source_relation.evidence_target_id,
+                        start_char=literal.start,
+                        end_char=literal.end,
+                        exact_text=literal.text,
+                    )
             seen: set[str] = set()
             while queue:
                 proposal_id = queue.pop()
@@ -861,6 +923,11 @@ def _project_board(
                         accepted_context_record_ids=tuple(sorted(variant_context)),
                         blocked_reasons=tuple(sorted(variant_blocked)),
                         source_relation=proof.source_relation,
+                        literal_object_source=literal_object_source,
+                        object_participants=tuple(
+                            sorted(object_participants, key=lambda item: item.start_char)
+                        ),
+                        object_participant_omissions=tuple(participant_omissions),
                         event_attachment_proposal_id=attachment_id,
                         event_attachment_omission=attachment_omission,
                     )

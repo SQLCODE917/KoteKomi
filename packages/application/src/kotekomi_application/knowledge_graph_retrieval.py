@@ -477,6 +477,10 @@ def _edges(
                 destinations.append((roles.recipient_id, "assertion_recipient"))
             if record.object_entity_id is not None:
                 destinations.append((record.object_entity_id, "assertion_object"))
+            destinations.extend(
+                (entity_id, "assertion_object_participant")
+                for entity_id in roles.object_participant_ids
+            )
             if record.qualified_event_id is not None:
                 try:
                     require_qualified_event_attachment(

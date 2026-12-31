@@ -1,5 +1,53 @@
 {
   "$defs": {
+    "AssertionObjectParticipant": {
+      "additionalProperties": false,
+      "description": "An independently resolved named participant inside one literal object.",
+      "properties": {
+        "end_char": {
+          "exclusiveMinimum": 0,
+          "title": "End Char",
+          "type": "integer"
+        },
+        "entity_id": {
+          "anyOf": [
+            {
+              "pattern": "^act_[A-Za-z0-9][A-Za-z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "pattern": "^org_[A-Za-z0-9][A-Za-z0-9_-]*$",
+              "type": "string"
+            }
+          ],
+          "title": "Entity Id"
+        },
+        "evidence_target_id": {
+          "pattern": "^etg_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "title": "Evidence Target Id",
+          "type": "string"
+        },
+        "exact_text": {
+          "minLength": 1,
+          "title": "Exact Text",
+          "type": "string"
+        },
+        "start_char": {
+          "minimum": 0,
+          "title": "Start Char",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "evidence_target_id",
+        "start_char",
+        "end_char",
+        "exact_text",
+        "entity_id"
+      ],
+      "title": "AssertionObjectParticipant",
+      "type": "object"
+    },
     "AssertionRelationSource": {
       "additionalProperties": false,
       "description": "Exact absolute subspan of an Assertion's existing EvidenceTarget.",
@@ -223,6 +271,17 @@
       "title": "Id",
       "type": "string"
     },
+    "literal_object_source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AssertionRelationSource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "object_entity_id": {
       "anyOf": [
         {
@@ -251,6 +310,14 @@
       ],
       "default": null,
       "title": "Object Entity Id"
+    },
+    "object_participants": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AssertionObjectParticipant"
+      },
+      "title": "Object Participants",
+      "type": "array"
     },
     "object_value": {
       "$ref": "#/$defs/JsonValue",

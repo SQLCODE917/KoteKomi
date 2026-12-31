@@ -10,6 +10,7 @@ from kotekomi_domain import Assertion, Event
 class AssertionParticipants:
     subject_ids: tuple[str, ...]
     recipient_id: str | None = None
+    object_participant_ids: tuple[str, ...] = ()
 
     def matches(self, event: Event) -> bool:
         members = self.subject_ids
@@ -53,11 +54,16 @@ def require_qualified_event_attachment(assertion: Assertion, event: Event | None
 def assertion_participants(
     assertion: Assertion, events: Mapping[str, Event]
 ) -> AssertionParticipants:
-    """Expose reviewed roles together only when the accepted Event confirms the full group."""
+    """Expose literal participants independently; legacy reviewed groups require their Event."""
     q = assertion.qualifiers
     subject = assertion.subject_entity_id
     if "subject_ids" not in q and "recipient_id" not in q:
-        return AssertionParticipants((subject,) if subject else ())
+        return AssertionParticipants(
+            (subject,) if subject else (),
+            object_participant_ids=tuple(
+                sorted({p.entity_id for p in assertion.object_participants})
+            ),
+        )
 
     event_id = q.get("event_id")
     if not isinstance(event_id, str) or not event_id.startswith("evt_"):
