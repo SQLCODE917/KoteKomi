@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal
@@ -65,6 +65,7 @@ class ReviewPatchShowInput(ReviewPatchRunInput):
 
 class ReviewPatchWorkspaceInput(ReviewPatchRunInput):
     patch_id: str | None = None
+    inspect_held_choices: bool = False
 
 
 class ReviewPatchEditCommandInput(BaseModel):
@@ -100,6 +101,22 @@ class ReviewPatchQueueItem(BaseModel):
     preflight_proof_ids: tuple[str, ...]
 
 
+class ReviewPatchHeldChoiceStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    patch_id: str
+    status: Literal["source_choices_available", "still_held", "not_checked"]
+    hold_reason: str | None
+
+
+class ReviewPatchHeldChoiceSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    revision_sha256: str
+    checked: int
+    available: int
+    not_checked: int
+    items: tuple[ReviewPatchHeldChoiceStatus, ...]
+
+
 class ReviewPatchQueue(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     ingestion_run_id: str
@@ -109,6 +126,9 @@ class ReviewPatchQueue(BaseModel):
     member_counts: dict[str, int]
     patch_counts: dict[str, int]
     items: tuple[ReviewPatchQueueItem, ...]
+    held_choice_summary: ReviewPatchHeldChoiceSummary | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ReviewPatchView(BaseModel):
@@ -360,6 +380,59 @@ def _selection(
     return _show(board, selected, members) if selected is not None else None
 
 
+type HeldChoicesBatch = Callable[
+    [tuple[VerifiedHeldEventSource, ...]], Iterable[tuple[str, HeldEventChoices]]
+]
+
+
+def _held_choice_summary(
+    source: VerifiedReviewSource,
+    selected_patch_id: str | None,
+    batch: HeldChoicesBatch | None,
+) -> tuple[ReviewPatchHeldChoiceSummary, HeldEventChoices | None]:
+    members = _held_event_members(source.board)
+    exact = {
+        member.proposal_id: VerifiedHeldEventSource(source, member)
+        for member in members
+        if source.board.current_head_sha256 is not None and has_exact_held_event_source(member)
+    }
+    remaining = dict(exact)
+    results: dict[str, ReviewPatchHeldChoiceStatus] = {}
+    selected = None
+    if exact:
+        if batch is None:
+            raise ValueError("Held source choice scan is unavailable.")
+        for root, choices in batch(tuple(exact.values())):
+            bound = remaining.pop(root, None)
+            if bound is None or choices.event_id != bound.event_id:
+                raise ValueError("Held choice scan differs from its exact source roots.")
+            results[root] = ReviewPatchHeldChoiceStatus(
+                patch_id=root,
+                status="source_choices_available" if choices.supported else "still_held",
+                hold_reason=choices.hold_reason,
+            )
+            if root == selected_patch_id:
+                selected = choices
+        if remaining:
+            raise ValueError("Held choice scan did not cover every exact source root.")
+    summary = ReviewPatchHeldChoiceSummary(
+        revision_sha256=source.board.revision_sha256,
+        checked=len(results),
+        available=sum(item.status == "source_choices_available" for item in results.values()),
+        not_checked=len(members) - len(results),
+        items=tuple(
+            results.get(member.proposal_id)
+            or ReviewPatchHeldChoiceStatus(
+                patch_id=member.proposal_id,
+                status="not_checked",
+                hold_reason=member.held_reason or "Exact current source is unavailable.",
+            )
+            for member in members
+        ),
+    )
+    return summary, selected
+
+
 @dataclass(frozen=True)
 class ReviewPatchCommandSession:
     ledger: ReviewPatchCommitLedger
@@ -367,6 +440,7 @@ class ReviewPatchCommandSession:
     held_stage: HeldConstructionStage | None = None
     held_preview: Callable[[], AbstractContextManager[None]] | None = None
     held_choices: Callable[[VerifiedHeldEventSource], HeldEventChoices] | None = None
+    held_choices_batch: HeldChoicesBatch | None = None
 
 
 type ReviewPatchSessionFactory = Callable[[bool], AbstractContextManager[ReviewPatchCommandSession]]
@@ -425,9 +499,23 @@ class ReviewPatchCommandService:
             source = read_verified_review_source(
                 request.ingestion_run_id, session.ledger, self._archive
             )
+            queue = _queue(source.board)
+            choices = session.held_choices
+            if request.inspect_held_choices:
+                summary, selected = _held_choice_summary(
+                    source, request.patch_id, session.held_choices_batch
+                )
+                queue = queue.model_copy(update={"held_choice_summary": summary})
+
+                def scanned_choice(held: VerifiedHeldEventSource) -> HeldEventChoices:
+                    if selected is None or held.member.proposal_id != request.patch_id:
+                        raise ValueError("Selected held choice differs from its exact scan.")
+                    return selected
+
+                choices = scanned_choice
             return ReviewPatchWorkspace(
-                queue=_queue(source.board),
-                selection=_selection(source.board, request.patch_id, session.held_choices, source),
+                queue=queue,
+                selection=_selection(source.board, request.patch_id, choices, source),
             )
 
         return self._run(False, workspace)

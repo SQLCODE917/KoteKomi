@@ -1173,12 +1173,23 @@ def test_held_patch_offers_exact_pending_subject_identity(journey: Journey) -> N
 
 
 def test_held_patch_rejected_pending_source_identity_cannot_be_recreated(journey: Journey) -> None:
-    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchWorkspaceInput,
+    )
     from kotekomi_application.proposed_change_review import reject_proposed_change
 
     service, request = _held_patch_request(journey)
     assert request.held_choice is not None and request.held_choice.pending_subject_proposal_id
     displayed = service.plan_held(request)
+    scan_request = ReviewPatchWorkspaceInput(
+        ingestion_run_id=request.ingestion_run_id,
+        patch_id=request.patch_id,
+        inspect_held_choices=True,
+    )
+    original_summary = service.workspace(scan_request).queue.held_choice_summary
+    assert original_summary is not None
+    assert original_summary.revision_sha256 == displayed.request.expected_revision_sha256
     selected = request.held_choice.pending_subject_proposal_id
     with sqlite_ledger_transaction(journey.ledger, immediate=True) as ledger:
         reject_proposed_change(
@@ -1189,6 +1200,10 @@ def test_held_patch_rejected_pending_source_identity_cannot_be_recreated(journey
     with pytest.raises(ReviewPatchCommandError):
         service.commit(_held_commit_input(displayed, "approve"))
     refreshed_service, refreshed = _held_patch_request(journey)
+    refreshed_summary = refreshed_service.workspace(scan_request).queue.held_choice_summary
+    assert refreshed_summary is not None
+    assert refreshed_summary.revision_sha256 != original_summary.revision_sha256
+    assert refreshed_summary.revision_sha256 == refreshed.expected_revision_sha256
     assert refreshed.held_choice is not None
     assert refreshed.held_choice.pending_subject_proposal_id is None
     with pytest.raises(

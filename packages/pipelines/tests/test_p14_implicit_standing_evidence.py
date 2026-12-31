@@ -4174,7 +4174,11 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
 
 @pytest.mark.parametrize(("resolved", "source_only"), ((True, False), (True, True), (False, False)))
 def test_ordinary_held_reference_requires_an_explicit_source_choice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved: bool, source_only: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    resolved: bool,
+    source_only: bool,
 ) -> None:
     from datetime import UTC, datetime
 
@@ -4185,6 +4189,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         ReviewPatchCommitCommandInput,
         ReviewPatchRunInput,
         ReviewPatchShowInput,
+        ReviewPatchWorkspaceInput,
     )
     from kotekomi_application.graph_patch_review_commit import (
         ReviewPatchCommitInput,
@@ -4316,6 +4321,129 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
     assert choices is not None
     assert choices.supported is resolved
     assert (choices.subject_reference_choice is not None) is resolved
+    if source_only:
+        from collections.abc import Iterator
+        from typing import Any
+
+        from kotekomi_application.graph_patch_review_held import (
+            VerifiedHeldEventSource,
+            has_exact_held_event_source,
+        )
+        from kotekomi_application.held_event_construction import HeldEventChoices
+        from kotekomi_application.ingestion_inspection import ParagraphInput
+        from kotekomi_pipelines import event_review_workflow
+        from kotekomi_pipelines.ingestion_token_artifact import IngestionTokenArtifact
+
+        ledger_path = tmp_path / "state/kotekomi.db"
+        before_scan = ledger_path.read_bytes()
+        held_members = tuple(
+            m
+            for m in board.members
+            if m.record_type == "Event"
+            and m.disposition == "held"
+            and m.review_status is ReviewStatus.PENDING
+        )
+        exact_members = tuple(m for m in held_members if has_exact_held_event_source(m))
+        receipts = {m.source_receipt_ids[0] for m in exact_members}
+        assert len(exact_members) > len(receipts) > 0
+        scanned_request = ReviewPatchWorkspaceInput(
+            ingestion_run_id=result.ingestion_run_id,
+            patch_id=held.proposal_id,
+            inspect_held_choices=True,
+        )
+        expected = {
+            m.proposal_id: service.show(
+                ReviewPatchShowInput(
+                    ingestion_run_id=result.ingestion_run_id, patch_id=m.proposal_id
+                )
+            ).held_choices
+            for m in held_members
+        }
+        loads: list[str] = []
+        artifacts: list[str] = []
+        load = VerifiedHeldEventSource.load_paragraph
+        read_artifact = event_review_workflow._read_review_artifact  # pyright: ignore[reportPrivateUsage]
+
+        def count_load(self: VerifiedHeldEventSource, *args: Any, **kwargs: Any) -> ParagraphInput:
+            loads.append(self.member.source_receipt_ids[0])
+            return load(self, *args, **kwargs)
+
+        def count_artifact(ledger_path: Path, paragraph: ParagraphInput) -> IngestionTokenArtifact:
+            artifacts.append(paragraph.paragraph_node_id)
+            return read_artifact(ledger_path, paragraph)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(VerifiedHeldEventSource, "load_paragraph", count_load)
+            observe.setattr(event_review_workflow, "_read_review_artifact", count_artifact)
+            normal = service.workspace(
+                ReviewPatchWorkspaceInput(
+                    ingestion_run_id=result.ingestion_run_id,
+                    patch_id=held.proposal_id,
+                )
+            )
+            assert "held_choice_summary" not in normal.queue.model_dump(mode="json")
+            assert len(loads) == len(artifacts) == 1
+            loads.clear()
+            artifacts.clear()
+            scanned = service.workspace(scanned_request)
+        assert set(loads) == receipts and len(loads) == len(artifacts) == len(receipts)
+        assert scanned.selection == normal.selection == view
+        summary = scanned.queue.held_choice_summary
+        assert summary is not None and summary.revision_sha256 == normal.queue.revision_sha256
+        assert {item.patch_id for item in summary.items} == set(expected)
+        assert len(summary.items) == len(expected)
+        assert summary.checked == len(exact_members)
+        assert summary.available == sum(c is not None and c.supported for c in expected.values())
+        assert summary.not_checked == len(held_members) - len(exact_members)
+        for item in summary.items:
+            prior = expected[item.patch_id]
+            assert item.status == (
+                "not_checked"
+                if prior is None
+                else "source_choices_available"
+                if prior.supported
+                else "still_held"
+            )
+            if prior is not None:
+                assert item.hold_reason == prior.hold_reason
+        from kotekomi_pipelines import cli, graph_patch_review_service
+
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(config),
+                    "review",
+                    "board",
+                    "--run",
+                    result.ingestion_run_id,
+                    "--held-choices",
+                ]
+            )
+            == 0
+        )
+        cli_queue = json.loads(capsys.readouterr().out)
+        assert cli_queue["held_choice_summary"] == summary.model_dump(mode="json")
+        real_batch = event_review_workflow.read_held_event_choices_batch
+
+        def incomplete(**kwargs: Any) -> Iterator[tuple[str, HeldEventChoices]]:
+            yield from tuple(real_batch(**kwargs))[:-1]
+
+        def duplicate_batch(**kwargs: Any) -> Iterator[tuple[str, HeldEventChoices]]:
+            rows = tuple(real_batch(**kwargs))
+            yield from (rows[0], *rows)
+
+        for batch_fault, error in (
+            (incomplete, "did not cover every exact source root"),
+            (duplicate_batch, "differs from its exact source roots"),
+        ):
+            with monkeypatch.context() as inject:
+                inject.setattr(
+                    graph_patch_review_service, "read_held_event_choices_batch", batch_fault
+                )
+                with pytest.raises(ReviewPatchCommandError, match=error):
+                    service.workspace(scanned_request)
+        assert ledger_path.read_bytes() == before_scan
     if not resolved:
         return
     reference = choices.subject_reference_choice

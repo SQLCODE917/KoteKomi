@@ -17,6 +17,7 @@ from kotekomi_application.held_event_construction import HeldEventConstruction
 from kotekomi_pipelines.config import PipelineConfig
 from kotekomi_pipelines.event_review_workflow import (
     read_held_event_choices,
+    read_held_event_choices_batch,
     stage_held_event_construction,
     validate_event_proposal_acceptance,
 )
@@ -69,6 +70,12 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
                         event_id=source.event_id,
                         repository=repository,
                         verified_source=source,
+                    ),
+                    held_choices_batch=lambda sources: read_held_event_choices_batch(
+                        ledger_path=config.ledger_path,
+                        archive_path=config.archive_path,
+                        repository=repository,
+                        sources=sources,
                     ),
                 )
         except sqlite3.Error as error:

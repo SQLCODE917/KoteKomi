@@ -7,6 +7,7 @@ const nonce = document.querySelector('meta[name="kotekomi-review-session"]').con
 const state = {
   workspace: null, reviewer: "", proofId: null, original: null, plan: null,
   editing: false, busy: false, pending: null, conflict: false, completed: false,
+  heldSummary: null, heldScan: null,
 };
 const label = value => String(value ?? "").replaceAll("_", " ");
 const short = value => value ? value.slice(0, 12) : "unavailable";
@@ -77,6 +78,7 @@ function controls() {
     const refresh = control.id === "refresh";
     control.disabled = state.busy || (Boolean(state.pending) && !inRetry && !(refresh && state.conflict));
   }
+  if (state.heldScan && !state.heldScan.cancelled) $("show-held-choices").disabled = false;
   for (const [i, offer] of (held()?.native_literal_choice?.participants || []).entries()) {
     const input = $("held-native-role-" + i);
     if (input) input.disabled ||= offer.disposition === "held" || !$("held-native-literal")?.checked;
@@ -102,18 +104,28 @@ function renderQueue() {
     count(members.held) + " held candidate records · " +
     count(members.dependency) + " dependency records · " +
     Object.values(members).reduce((a, b) => a + b, 0) + " total records";
+  const summary = state.heldSummary?.revision_sha256 === queue.revision_sha256 ? state.heldSummary : null;
+  const heldItems = new Map((summary?.items || []).map(item => [item.patch_id,item]));
+  const filter = $("show-held-choices").checked && summary;
+  if (summary) $("counts").textContent += " | " + summary.available +
+    " held with source choices (" + summary.checked + " checked, " + summary.not_checked + " not checked)";
   $("reviewer").textContent = state.reviewer;
   const container = $("queue-items");
   const scroll = container.scrollTop;
   container.replaceChildren();
   for (const item of queue.items) {
-    if (!$("show-held").checked && !item.preflight_proof_ids.length && item.status !== "ready") continue;
+    const available = heldItems.get(item.patch_id);
+    if (filter && item.source_kind === "unqualified" && item.status === "held") {
+      if (available?.status !== "source_choices_available" && selection()?.patch.id !== item.patch_id) continue;
+    } else if (!$("show-held").checked && !item.preflight_proof_ids.length && item.status !== "ready") continue;
     const button = add(container, "button", "", "queue-item");
     button.type = "button";
     button.dataset.patchId = item.patch_id;
     button.setAttribute("aria-current", String(selection()?.patch.id === item.patch_id));
     add(button, "strong", item.relation_label || label(item.source_kind));
     badge(button, item.status);
+    if (available?.status === "source_choices_available") add(button, "span", "Source choices available; review required", "meta");
+    else if (available?.hold_reason) add(button, "span", available.hold_reason, "meta");
     if (item.proof_count > 1) add(button, "span", " · " + item.proof_count + " proofs", "meta");
     add(button, "span", item.source_preview, "preview");
     button.addEventListener("click", () => loadWorkspace(item.patch_id));
@@ -579,6 +591,10 @@ async function loadWorkspace(patchId = null) {
   try {
     const value = await request("workspace", patchId ? {patch_id: patchId} : {});
     state.workspace = value.workspace;
+    if (state.heldSummary?.revision_sha256 !== value.workspace.queue.revision_sha256) {
+      state.heldSummary = null;
+      $("show-held-choices").checked = false;
+    }
     state.reviewer = value.reviewer;
     state.pending = null;
     state.conflict = false;
@@ -591,6 +607,47 @@ async function loadWorkspace(patchId = null) {
   } catch (error) {
     reportError(error);
   } finally {
+    busy(false);
+  }
+}
+async function inspectHeldChoices() {
+  const filter = $("show-held-choices");
+  if (!filter.checked) {
+    if (state.heldScan) {
+      state.heldScan.cancelled = true;
+      status("Scan cancelled for display; the current decision is unchanged.");
+      controls();
+    }
+    if (state.workspace) renderQueue();
+    return;
+  }
+  if (state.busy || state.pending || !state.workspace) { filter.checked = false; return; }
+  const revision = state.workspace.queue.revision_sha256;
+  if (state.heldSummary?.revision_sha256 === revision) { renderQueue(); controls(); return; }
+  const scan = {revision, cancelled: false};
+  state.heldScan = scan;
+  busy(true);
+  status("Checking held source choices; this may take a minute. Your current patch is unchanged.");
+  try {
+    const value = await request("workspace", {
+      patch_id: selection()?.patch.id ?? null, inspect_held_choices: true
+    });
+    if (scan.cancelled) return;
+    const summary = value.workspace.queue.held_choice_summary;
+    if (!summary || summary.revision_sha256 !== scan.revision ||
+        value.workspace.queue.revision_sha256 !== scan.revision) {
+      filter.checked = false;
+      status("The board changed during the scan. Refresh explicitly before checking again.", true);
+      return;
+    }
+    state.heldSummary = summary;
+    renderQueue();
+    status(summary.available + " held groups have source choices; each still requires explicit review.");
+  } catch (error) {
+    filter.checked = false;
+    if (!scan.cancelled) reportError(error);
+  } finally {
+    state.heldScan = null;
     busy(false);
   }
 }
@@ -750,6 +807,7 @@ function decide(action) {
 }
 
 $("show-held").addEventListener("change", () => { if (state.workspace) { renderQueue(); controls(); } });
+$("show-held-choices").addEventListener("change", inspectHeldChoices);
 $("refresh").addEventListener("click", () => loadWorkspace(state.completed ? null : selection()?.patch.id));
 $("predicate").addEventListener("input", controls);
 $("reject-reason").addEventListener("input", controls);

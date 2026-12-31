@@ -391,6 +391,10 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("replay_whole_paragraph_analysis", "event_entity_linguistic_evidence_from_trace")
     calls("replay_whole_paragraph_analysis", "LinguisticAnalysis")
     owner("replay_whole_paragraph_analysis")
+    calls("read_held_event_choices", "_held_event_choices_from_evidence")
+    calls("read_held_event_choices_batch", "_held_event_choices_from_evidence")
+    calls("read_held_event_choices_batch", "_load_event_review_evidence")
+    calls("read_held_event_choices_batch", "_bind_review_evidence")
     calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
     calls("run_hybrid_document_ingestion", "bind_committed_graph_delta")
     calls("run_hybrid_document_ingestion", "read_validated_hybrid_paragraph_receipt")
@@ -505,9 +509,16 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         and node.value is workspace_board_calls[0]
         for node in owned_workspace.body
     )
+    assert any(
+        isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "choices"
+        and ast.unparse(node.value) == "session.held_choices"
+        for node in owned_workspace.body
+    ), "Default workspace uses the existing one-choice reader."
     for exact_call in (
         "_queue(source.board)",
-        "_selection(source.board, request.patch_id, session.held_choices, source)",
+        "_selection(source.board, request.patch_id, choices, source)",
+        "_held_choice_summary(source, request.patch_id, session.held_choices_batch)",
     ):
         assert any(
             isinstance(node, ast.Call) and ast.unparse(node) == exact_call
@@ -637,8 +648,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("prepare_held_review_patch", "read_verified_review_source")
     calls("prepare_held_review_patch", "selected_held_event")
     calls("prepare_held_review_patch", "stage")
-    calls("read_held_event_choices", "subject_reference_choice_id")
-    calls("read_held_event_choices", "native_held_literal_packet")
+    calls("_held_event_choices_from_evidence", "subject_reference_choice_id")
+    calls("_held_event_choices_from_evidence", "native_held_literal_packet")
     calls("stage_held_event_construction", "native_held_literal_packet")
     calls("native_held_literal_packet", "native_held_literal_option")
     calls("native_held_literal_option", "bind_complete_predicate_arguments")
@@ -668,7 +679,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_compose_review_packet", "_require_reviewed_subject_choice")
     calls("_require_reviewed_subject_choice", "subject_reference_choice_id")
     calls("stage_held_event_construction", "_recompose_review_packet")
-    calls("read_held_event_choices", "held_pending_subject_identities")
+    calls("_held_event_choices_from_evidence", "held_pending_subject_identities")
     calls("held_pending_subject_identities", "_held_source_subject_identities")
     calls("_held_source_subject_identities", "_held_source_identity")
     calls("_held_source_identity", "exact_source_local_mention")

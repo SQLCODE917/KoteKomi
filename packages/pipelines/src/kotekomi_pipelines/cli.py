@@ -1558,6 +1558,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     board_view.add_argument("--patch", dest="patch_id", help="Show one exact graph patch.")
     board_view.add_argument(
+        "--held-choices",
+        dest="inspect_held_choices",
+        action="store_true",
+        help="Read the compact queue with held source choice availability; never approve.",
+    )
+    board_view.add_argument(
         "--next",
         dest="next_patch",
         action="store_true",
@@ -3653,6 +3659,7 @@ def _review_patch_command(args: argparse.Namespace) -> int:
         ReviewPatchEditCommandInput,
         ReviewPatchRunInput,
         ReviewPatchShowInput,
+        ReviewPatchWorkspaceInput,
     )
     from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
     from kotekomi_application.graph_patch_review_edits import ReviewPatchEditInput
@@ -3674,6 +3681,12 @@ def _review_patch_command(args: argparse.Namespace) -> int:
         request = ReviewPatchRunInput(ingestion_run_id=args.ingestion_run_id)
         if args.list_patches:
             result = service.list(request)
+        elif args.inspect_held_choices:
+            result = service.workspace(
+                ReviewPatchWorkspaceInput(
+                    ingestion_run_id=args.ingestion_run_id, inspect_held_choices=True
+                )
+            ).queue
         elif args.patch_id:
             result = service.show(
                 ReviewPatchShowInput(ingestion_run_id=args.ingestion_run_id, patch_id=args.patch_id)

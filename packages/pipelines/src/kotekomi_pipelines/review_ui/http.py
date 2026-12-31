@@ -44,6 +44,7 @@ _STATIC: dict[str, tuple[str, str]] = {
 class ReviewUiWorkspaceInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     patch_id: str | None = None
+    inspect_held_choices: bool = False
 
 
 class ReviewUiWorkspace(BaseModel):
@@ -294,6 +295,7 @@ class _ReviewUiHandler(BaseHTTPRequestHandler):
                         ReviewPatchWorkspaceInput(
                             ingestion_run_id=self.review.ingestion_run_id,
                             patch_id=workspace.patch_id,
+                            inspect_held_choices=workspace.inspect_held_choices,
                         )
                     ),
                 )

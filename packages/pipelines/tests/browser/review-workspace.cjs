@@ -372,6 +372,65 @@ async function longSource(page, quote) {
   return {initial,reading,after:await layout(page,"#approve",false),anchor};
 }
 
+async function inspectHeldChoices(page, view, anchor, predicate) {
+  const filter = page.locator("#show-held-choices");
+  const assertDraft = async () => {
+    assert.equal(await page.locator("#predicate").inputValue(),predicate);
+    assert.equal(await page.locator("#selection-title").getAttribute("data-patch-id"),view.patch.id);
+    assert.equal(await page.locator("#source-pane .source-block").first().getAttribute("data-selector"),anchor);
+  };
+  // Delay only the transport response to the real read-only command.
+  let release, arrived;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const ready = new Promise(resolve => { arrived = resolve; });
+  await page.route("**/api/workspace", async route => {
+    if (!route.request().postDataJSON().inspect_held_choices) return route.continue();
+    const response = await route.fetch();
+    arrived();
+    await waiting;
+    await route.fulfill({response});
+  });
+  const cancelled = page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace");
+  await filter.check();
+  await ready;
+  await filter.uncheck();
+  release();
+  assert.equal((await cancelled).status(),200);
+  await page.waitForFunction(() => !document.querySelector("#show-held-choices").disabled);
+  await page.unroute("**/api/workspace");
+  assert(!(await filter.isChecked()));
+  assert(!(await page.locator("#counts").textContent()).includes("held with source choices"));
+  await assertDraft();
+
+  // A stale revision must not replace an active draft or its source selection.
+  await page.route("**/api/workspace", async route => {
+    if (!route.request().postDataJSON().inspect_held_choices) return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.workspace.queue.revision_sha256 = "0".repeat(64);
+    await route.fulfill({response,json});
+  });
+  await responseFor(page,"/api/workspace",() => filter.check());
+  await page.waitForFunction(() => !document.querySelector("#show-held-choices").checked);
+  await page.unroute("**/api/workspace");
+  assert((await page.locator("#status").textContent()).includes("board changed"));
+  await assertDraft();
+
+  const result = await responseFor(page,"/api/workspace",() => filter.check());
+  const summary = result.workspace.queue.held_choice_summary;
+  assert.equal(summary.revision_sha256,view.revision_sha256);
+  assert.equal(summary.items.find(item=>item.patch_id===view.patch.id).status,"source_choices_available");
+  assert.equal(new Set(summary.items.map(item=>item.patch_id)).size,summary.items.length);
+  assert(summary.available>0);
+  await page.waitForFunction(() => document.querySelector("#counts").textContent.includes("held with source choices"));
+  for(const item of summary.items) {
+    if (item.status !== "source_choices_available" && item.patch_id !== view.patch.id) {
+      assert.equal(await page.locator('#queue-items [data-patch-id="'+item.patch_id+'"]').count(),0);
+    }
+  }
+  await assertDraft();
+}
+
 async function heldReview(page, patchId, titleMode = false) {
   await page.locator("#show-held").check();
   const view = await selectPatch(page,patchId);
@@ -403,6 +462,7 @@ async function heldReview(page, patchId, titleMode = false) {
     await page.locator("#held-title").check();
   }
   assert(!view.held_choices.native_literal_choice, "This legacy fixture exercises source-only without a native option");
+  if (!titleMode) await inspectHeldChoices(page,view,anchor,firstPredicate);
   await page.locator("#held-native-literal").check();
   const sourceOnly=await prepare(page);
   assert.equal(sourceOnly.request.held_choice.decision.source_statement_only,true);
@@ -441,7 +501,9 @@ async function heldReview(page, patchId, titleMode = false) {
     assert.equal(revised.construction.prepared_assertion.accepted_record.object_value,offeredTitle.evidence.completed_range.text);
   }
   assert.equal(await block.getAttribute("data-selector"),anchor);
-  return await commit(page,revised,"approve");
+  const receipt = await commit(page,revised,"approve");
+  if (!titleMode) await page.waitForFunction(() => !document.querySelector("#show-held-choices").checked);
+  return receipt;
 }
 
 async function main() {

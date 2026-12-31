@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -96,6 +97,7 @@ from kotekomi_application.graph_patch_review import (
 from kotekomi_application.graph_patch_review_commit import review_patch_decision_receipt_id
 from kotekomi_application.graph_patch_review_held import (
     VerifiedHeldEventSource,
+    has_exact_held_event_source,
     held_native_literal_participant_choices,
     held_pending_subject_identities,
     native_held_literal_packet,
@@ -1129,6 +1131,73 @@ def read_held_event_choices(
         ledger=repository,
         verified_source=verified_source,
     )
+    return _held_event_choices_from_evidence(
+        ledger_path, ingestion_run_id, evidence, repository, verified_source
+    )
+
+
+def read_held_event_choices_batch(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    sources: tuple[VerifiedHeldEventSource, ...],
+) -> Iterator[tuple[str, HeldEventChoices]]:
+    """Read each exact retained paragraph once in this owned review snapshot."""
+    if not sources:
+        return
+    source = sources[0].source
+    if any(
+        item.source is not source
+        or source.ledger is not repository
+        or item.member not in source.board.members
+        or not has_exact_held_event_source(item.member)
+        for item in sources
+    ):
+        raise ValueError("Held choice scan differs from its exact verified board.")
+    source.verify_retained_pins()
+    ordered = sorted(sources, key=lambda item: item.member.source_receipt_ids[0])
+    for _, group in groupby(ordered, key=lambda item: item.member.source_receipt_ids[0]):
+        first, *remaining = group
+        evidence = _load_event_review_evidence(
+            ledger_path=ledger_path,
+            archive_path=archive_path,
+            ingestion_run_id=source.run.id,
+            event_id=first.event_id,
+            ledger=repository,
+            verified_source=first,
+        )
+        yield (
+            first.member.proposal_id,
+            _held_event_choices_from_evidence(
+                ledger_path, source.run.id, evidence, repository, first
+            ),
+        )
+        for item in remaining:
+            event = next(
+                (event for event in evidence.events if event.event_id == item.event_id), None
+            )
+            if event is None:
+                raise ValueError("Held choice Event differs from its verified paragraph.")
+            selected = _bind_review_evidence(
+                evidence.paragraph, evidence.events, event, evidence.artifact
+            )
+            yield (
+                item.member.proposal_id,
+                _held_event_choices_from_evidence(
+                    ledger_path, source.run.id, selected, repository, item
+                ),
+            )
+    source.verify_retained_pins()
+
+
+def _held_event_choices_from_evidence(
+    ledger_path: Path,
+    ingestion_run_id: str,
+    evidence: _EventReviewEvidence,
+    repository: SQLiteLedgerRepository,
+    verified_source: VerifiedHeldEventSource | None,
+) -> HeldEventChoices:
     context = _build_event_review_context(evidence)
     packet = _packet_from_evidence(
         ledger_path,
@@ -1204,7 +1273,7 @@ def read_held_event_choices(
         for identity in (*repository.list_actors(), *repository.list_organizations())
     )
     return HeldEventChoices(
-        event_id=event_id,
+        event_id=evidence.event.event_id,
         packet_sha256=held_event_packet_sha256(packet),
         hold_reason=blocker or packet.hold_reason,
         supported=blocker is None,
