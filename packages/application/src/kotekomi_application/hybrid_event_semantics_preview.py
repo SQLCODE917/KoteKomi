@@ -330,12 +330,22 @@ class VerifiedNativeDirectSource:
 
 
 @dataclass(frozen=True)
+class VerifiedNativeRoleSource:
+    """Already replayed native receipt and its exact segment, not a qualification."""
+
+    candidate: PredicateArgumentCandidate
+    support_target: EvidenceTarget
+    citation_markers: tuple[SourceCitationMarker, ...]
+
+
+@dataclass(frozen=True)
 class ReplayedHybridEventSemantics:
     preview: HybridEventSemanticsPreview
     trigger: HybridEventTriggerPreview
     quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
     native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
+    native_role_sources: tuple[VerifiedNativeRoleSource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1925,7 +1935,21 @@ def load_hybrid_event_semantics_with_trigger(
         ):
             native_direct_sources.append(native_source)
     return ReplayedHybridEventSemantics(
-        preview, parent, quote_carrier, tuple(verified_candidates), tuple(native_direct_sources)
+        preview,
+        parent,
+        quote_carrier,
+        tuple(verified_candidates),
+        tuple(native_direct_sources),
+        tuple(
+            VerifiedNativeRoleSource(
+                candidate,
+                context.segments[candidate[1].source_segment_id].support_target,
+                context.segments[candidate[1].source_segment_id].source_citations,
+            )
+            for candidate in verified_candidates
+        )
+        if context is not None
+        else (),
     )
 
 

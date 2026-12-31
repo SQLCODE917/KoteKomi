@@ -27,6 +27,7 @@ from kotekomi_application.event_construction_review import (
     ControllerReferenceEvidence,
     EventConstructionDecisionInput,
     EventReviewPacket,
+    NativeLiteralReviewOption,
 )
 from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
 from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
@@ -121,6 +122,14 @@ class HeldObjectTitleChoice(BaseModel):
     evidence: ObjectContentCompletion
 
 
+class HeldNativeLiteralChoice(BaseModel):
+    """Explicit full source statement; optional Event remains pending."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    choice_id: str
+    option: NativeLiteralReviewOption
+
+
 class HeldEventChoices(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     event_id: str
@@ -144,6 +153,9 @@ class HeldEventChoices(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     object_title_choice: HeldObjectTitleChoice | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    native_literal_choice: HeldNativeLiteralChoice | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

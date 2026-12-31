@@ -10,6 +10,7 @@ from kotekomi_application.direct_source_event import (
     derive_direct_source_event,
     native_addressed_report_arguments,
     native_auxiliary_presentation_policy,
+    native_literal_extent_owned,
     native_literal_object_participants,
 )
 from kotekomi_application.event_entity_connections import (
@@ -1002,3 +1003,50 @@ def test_native_subject_uses_independently_admitted_complete_nested_name(
             )
             is None
         )
+
+
+@pytest.mark.parametrize("unrelated", (False, True))
+def test_native_literal_extent_uses_existing_complement_not_unrelated_clause(
+    unrelated: bool,
+) -> None:
+    # Both full intervals begin with the very same reviewed short object.
+    # Only the first remains under that object's retained dependency head.
+    prefix = (
+        ("Mira", "Mira", "PROPN", "nsubj", 2),
+        ("described", "describe", "VERB", "root", None),
+        ("a", "a", "DET", "det", 4),
+        ("plan", "plan", "NOUN", "obj", 2),
+    )
+    suffix = (
+        (
+            (",", ",", "PUNCT", "punct", 7),
+            ("and", "and", "CCONJ", "cc", 7),
+            ("approved", "approve", "VERB", "conj", 2),
+            ("a", "a", "DET", "det", 9),
+            ("budget", "budget", "NOUN", "obj", 7),
+        )
+        if unrelated
+        else (
+            (",", ",", "PUNCT", "punct", 7),
+            ("a", "a", "DET", "det", 7),
+            ("project", "project", "NOUN", "appos", 4),
+            ("that", "that", "PRON", "nsubj", 9),
+            ("helped", "help", "VERB", "acl:relcl", 7),
+            ("clinics", "clinic", "NOUN", "obj", 9),
+        )
+    )
+    text, tokens = _sentence((*prefix, *suffix))
+
+    def span(start: int, end: int) -> SourceRange:
+        return SourceRange(
+            start=tokens[start].start,
+            end=tokens[end].end,
+            text=text[tokens[start].start : tokens[end].end],
+        )
+
+    assert (
+        native_literal_extent_owned(span(2, 3), span(2, len(tokens) - 1), span(1, 1), tokens)
+        is not unrelated
+    )
+    wrong = span(3, len(tokens) - 1)
+    assert not native_literal_extent_owned(span(2, 3), wrong, span(1, 1), tokens)

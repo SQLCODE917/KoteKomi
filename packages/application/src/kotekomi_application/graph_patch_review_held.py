@@ -15,12 +15,20 @@ from kotekomi_domain import (
     Organization,
     ReviewStatus,
 )
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.direct_source_event import (
+    bind_complete_predicate_arguments,
+    native_literal_extent_owned,
+)
 from kotekomi_application.event_construction_review import (
     EventConstructionDecisionInput,
     EventReviewPacket,
+    NativeLiteralReviewOption,
+)
+from kotekomi_application.event_entity_connections import (
+    event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
@@ -40,7 +48,12 @@ from kotekomi_application.held_event_construction import (
     HeldEventConstruction,
     HeldPendingSubjectIdentity,
 )
-from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
+from kotekomi_application.hybrid_document_orchestration import HybridStageId
+from kotekomi_application.hybrid_event_semantics import (
+    HybridEventSemanticsPreview,
+    source_grounded_event_record_id,
+)
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.ingestion_inspection_reader import (
     InspectParagraphInput,
@@ -144,6 +157,163 @@ class VerifiedHeldEventSource:
         ):
             raise ValueError(error)
         return paragraph
+
+
+def native_held_literal_option(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource
+) -> NativeLiteralReviewOption | None:
+    """Offer the full verified native literal only when the existing human scope agrees."""
+    if (
+        packet.event_id != source.event_id
+        or packet.ingestion_run_id != source.source.run.id
+        or packet.scope_prerequisite is not None
+        or packet.reporting_carrier is not None
+        or packet.subject_members
+        or packet.recipient_candidate is not None
+        or packet.subject_start is None
+        or packet.subject_end is None
+        or packet.subject_text is None
+        or packet.object_start is None
+        or packet.object_end is None
+        or packet.object_text is None
+    ):
+        return None
+    selected_names = tuple(c for c in packet.candidates if c.subject_role)
+    if len(selected_names) != 1:
+        return None
+    (named,) = selected_names
+    bindings = tuple(
+        v
+        for checkpoint, v in source.source.bindings
+        if checkpoint.receipt_id in source.member.source_receipt_ids
+    )
+    if len(bindings) != 1:
+        return None
+    (validated,) = bindings
+    if (
+        validated.source_text != packet.source_text
+        or validated.node.start_char != packet.node_start_char
+        or validated.receipt.representation_id != packet.representation_id
+        or validated.receipt.paragraph_node_id != packet.paragraph_node_id
+    ):
+        raise ValueError("Native held choice differs from the exact selected paragraph.")
+    semantics = validated.stage_outputs.get(HybridStageId.HP6_EVENT_SEMANTICS)
+    triggers = validated.stage_outputs.get(HybridStageId.HP4_EVENT_TRIGGERS)
+    if not isinstance(semantics, HybridEventSemanticsPreview) or not isinstance(
+        triggers, HybridEventTriggerPreview
+    ):
+        return None
+    events = tuple(e for e in semantics.source_grounded_events if e.id == source.event_id)
+    if len(events) != 1 or events[0].scope_prerequisite is not None:
+        return None
+    (event,) = events
+    matched = tuple(t for t in triggers.triggers if t.id == event.trigger_id)
+    if len(matched) != 1:
+        return None
+    (trigger,) = matched
+    options: list[NativeLiteralReviewOption] = []
+    for evidence in validated.native_role_sources:
+        trace, receipt = evidence.candidate
+        if receipt.source_segment_id != trigger.source_segment_id:
+            continue
+        support = evidence.support_target
+        offset = support.start_char - packet.node_start_char
+        if (
+            support.source_id != packet.source_id
+            or support.document_id != packet.document_id
+            or support.representation_id != packet.representation_id
+            or support.text_view_id != packet.text_view_id
+            or offset < 0
+            or packet.source_text[offset : offset + len(support.exact_text)] != support.exact_text
+        ):
+            raise ValueError("Native held role support differs from the exact review source.")
+        if not offset <= named.start < named.end <= offset + len(support.exact_text):
+            continue
+        linguistic = tuple(t for t in triggers.traces if t.id == receipt.linguistic_trace_id)
+        if len(linguistic) != 1:
+            raise ValueError("Native held role lacks its exact linguistic trace.")
+        tokens = event_entity_linguistic_evidence_from_trace(
+            linguistic[0], source_text=support.exact_text
+        ).tokens
+        bound = bind_complete_predicate_arguments(
+            receipt=receipt,
+            source_text=support.exact_text,
+            tokens=tokens,
+            trigger_span=(trigger.head_start, trigger.head_end),
+            named_subjects=(
+                SourceRange(
+                    start=named.start - offset, end=named.end - offset, text=named.exact_text
+                ),
+            ),
+            carry_source_context=True,
+            carry_source_bound_time=True,
+            carry_predicate_context=True,
+            citation_markers=evidence.citation_markers,
+        )
+        if bound is None or bound.manner is not None:
+            continue
+
+        def paragraph_span(span: SourceRange, offset: int = offset) -> SourceRange:
+            return SourceRange(start=span.start + offset, end=span.end + offset, text=span.text)
+
+        subject = paragraph_span(bound.subject)
+        subject_name = paragraph_span(bound.subject_name)
+        predicate = paragraph_span(bound.predicate)
+        expression = paragraph_span(bound.predicate_expression)
+        literal = paragraph_span(bound.object)
+        time = paragraph_span(bound.time) if bound.time is not None else None
+        statement = paragraph_span(bound.statement)
+        selected = SourceRange(
+            start=packet.object_start, end=packet.object_end, text=packet.object_text
+        )
+        if (
+            (subject.start, subject.end, subject.text)
+            != (packet.subject_start, packet.subject_end, packet.subject_text)
+            or (subject_name.start, subject_name.end, subject_name.text)
+            != (named.start, named.end, named.exact_text)
+            or not packet.trigger_start <= predicate.start < predicate.end <= packet.trigger_end
+        ):
+            continue
+        expected_time = (
+            (packet.time_qualifier_start, packet.time_qualifier_end, packet.time_qualifier_text)
+            if packet.time_qualifier_text is not None
+            else None
+        )
+        if ((time.start, time.end, time.text) if time else None) != expected_time:
+            continue
+        if (
+            statement.start != packet.statement_start
+            or statement.end < packet.statement_end
+            or selected.start != literal.start
+            or selected.end > literal.end
+            or not literal.text.startswith(selected.text)
+            or not native_literal_extent_owned(
+                SourceRange(
+                    start=selected.start - offset, end=selected.end - offset, text=selected.text
+                ),
+                bound.object,
+                bound.predicate,
+                tokens,
+            )
+            or (literal == selected and expression == predicate)
+        ):
+            continue
+        options.append(
+            NativeLiteralReviewOption(
+                predicate_argument_trace_id=trace.id,
+                linguistic_trace_id=linguistic[0].id,
+                support_target_id=support.id,
+                subject=subject,
+                subject_name=subject_name,
+                predicate=predicate,
+                predicate_expression=expression,
+                selected_object=selected,
+                object=literal,
+                time=time,
+                statement=statement,
+            )
+        )
+    return options[0] if len(options) == 1 else None
 
 
 def _held_source_subject_identities(
@@ -357,7 +527,9 @@ class HeldReviewPatchPlan(BaseModel):
     committed_delta_sha256s: tuple[str, ...]
     selected_member: ReviewPatchMember
     construction: HeldEventConstruction
-    prepared_event: PreparedProposedChangeAcceptance
+    prepared_event: PreparedProposedChangeAcceptance | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_revision(self) -> Self:
@@ -373,12 +545,22 @@ class HeldReviewPatchPlan(BaseModel):
             or self.construction.review.reviewed_object_title_id
             != choice.decision.object_title_choice_id
             or self.construction.review.event_id != held_event_id(self.selected_member)
-            or self.prepared_event.reviewed_change.id != self.selected_member.proposal_id
-            or not isinstance(self.prepared_event.accepted_record, Event)
-            or self.prepared_event.accepted_record.id != self.selected_member.record_id
+            or self.construction.review.reviewed_native_literal_id
+            != choice.decision.native_literal_choice_id
             or not isinstance(self.construction.prepared_assertion.accepted_record, Assertion)
         ):
             raise ValueError("Held plan differs from the exact displayed human construction.")
+        source_only = choice.decision.native_literal_choice_id is not None
+        event = self.prepared_event
+        if (event is None) != source_only or (
+            event is not None
+            and (
+                event.reviewed_change.id != self.selected_member.proposal_id
+                or not isinstance(event.accepted_record, Event)
+                or event.accepted_record.id != self.selected_member.record_id
+            )
+        ):
+            raise ValueError("Held plan differs from the explicitly selected Event context.")
         pending = self.construction.pending_subject_acceptance
         pending_id = choice.pending_subject_proposal_id
         if (pending is None) != (pending_id is None) or (
@@ -413,7 +595,10 @@ def prepare_held_review_patch(
     board = source.board
     member = selected_held_event(board, request)
     assert board.current_head_sha256 is not None
-    require_pending_record_absence(ledger.get_event(member.record_id))
+    assert request.held_choice is not None
+    source_only = request.held_choice.decision.native_literal_choice_id is not None
+    if not source_only:
+        require_pending_record_absence(ledger.get_event(member.record_id))
     construction = stage(request, VerifiedHeldEventSource(source, member))
     if (
         construction.review.source_id != construction.assertion_proposal.source_id
@@ -433,40 +618,42 @@ def prepare_held_review_patch(
         != (construction.review.source_id, construction.review.document_id)
     ):
         raise ValueError("Held Event changed while preparing the reviewed construction.")
-    original = prepare_proposed_change_approval(
-        ReviewProposedChangeInput(
-            member.proposal_id,
-            request.reviewer,
-            request.reviewed_at,
-            validate_acceptance=validate_acceptance,
-        ),
-        ledger,
-    ).accepted_record
-    if (
-        not isinstance(original, Event)
-        or original.participant_actor_ids
-        or original.participant_organization_ids
-    ):
-        raise ValueError("Held Event is not an unchanged source Event without participants.")
-    revised = reviewed_event_subject_body(
-        original.model_dump(mode="json"),
-        "Actor" if isinstance(construction.identity, Actor) else "Organization",
-        construction.identity.id,
-        present=True,
-    )
-    prepared_event = prepare_proposed_change_edit(
-        ReviewProposedChangeInput(
-            member.proposal_id,
-            request.reviewer,
-            request.reviewed_at,
-            accepted_record_json=revised,
-            validate_acceptance=validate_acceptance,
-        ),
-        ledger,
-    )
-    require_prepared_effect_absence(
-        prepared_event, ledger.get_provenance_activity, ledger.get_assertion_evidence_link
-    )
+    prepared_event = None
+    if not source_only:
+        original = prepare_proposed_change_approval(
+            ReviewProposedChangeInput(
+                member.proposal_id,
+                request.reviewer,
+                request.reviewed_at,
+                validate_acceptance=validate_acceptance,
+            ),
+            ledger,
+        ).accepted_record
+        if (
+            not isinstance(original, Event)
+            or original.participant_actor_ids
+            or original.participant_organization_ids
+        ):
+            raise ValueError("Held Event is not an unchanged source Event without participants.")
+        revised = reviewed_event_subject_body(
+            original.model_dump(mode="json"),
+            "Actor" if isinstance(construction.identity, Actor) else "Organization",
+            construction.identity.id,
+            present=True,
+        )
+        prepared_event = prepare_proposed_change_edit(
+            ReviewProposedChangeInput(
+                member.proposal_id,
+                request.reviewer,
+                request.reviewed_at,
+                accepted_record_json=revised,
+                validate_acceptance=validate_acceptance,
+            ),
+            ledger,
+        )
+        require_prepared_effect_absence(
+            prepared_event, ledger.get_provenance_activity, ledger.get_assertion_evidence_link
+        )
     return HeldReviewPatchPlan(
         request=request,
         pinned_base_sha256=board.pinned_base_sha256,

@@ -82,7 +82,10 @@ from kotekomi_application.hybrid_event_semantics import (
     HybridEventSemanticsStatus,
     native_literal_binding_matches_route,
 )
-from kotekomi_application.hybrid_event_semantics_preview import VerifiedNativeDirectSource
+from kotekomi_application.hybrid_event_semantics_preview import (
+    VerifiedNativeDirectSource,
+    VerifiedNativeRoleSource,
+)
 from kotekomi_application.hybrid_event_triggers import (
     HYBRID_EVENT_TRIGGER_POLICY_ID,
     TRIGGER_RECONCILIATION_POLICY_ID,
@@ -786,6 +789,7 @@ class ValidatedHybridParagraphReceipt:
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
     qualified_role_identity_enabled: bool = False
     late_named_identity_enabled: bool = False
+    native_role_sources: tuple[VerifiedNativeRoleSource, ...] = ()
 
 
 QUALIFIED_ROLE_IDENTITY_POLICY_ID = "qualified_role_identity_alias_v1"
@@ -1876,6 +1880,7 @@ def validate_hybrid_paragraph_receipt(
         replayed_parent.native_direct_sources if replayed_parent else (),
         qualified_role_identity_enabled(manifest),
         late_named_identity_enabled(manifest),
+        replayed_parent.native_role_sources if replayed_parent else (),
     )
 
 

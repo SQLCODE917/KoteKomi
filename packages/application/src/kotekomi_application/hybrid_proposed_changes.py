@@ -63,6 +63,7 @@ from kotekomi_application.hybrid_event_semantics_preview import (
     HybridEventSemanticsArchive,
     VerifiedAuthoredQuoteCarrier,
     VerifiedNativeDirectSource,
+    VerifiedNativeRoleSource,
     hybrid_event_evidence_attempt_id,
     load_hybrid_event_semantics_with_trigger,
 )
@@ -298,6 +299,7 @@ class ReplayedHybridProposalPlan:
     evidence_by_id: Mapping[str, EvidenceTarget]
     native_role_candidates: tuple[PredicateArgumentCandidate, ...] = ()
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...] = ()
+    native_role_sources: tuple[VerifiedNativeRoleSource, ...] = ()
     quote_subject_dependency: AuthoredQuoteSubjectDependency | None = None
     authored_quote_scope: bool = False
 
@@ -316,6 +318,7 @@ class _Lineage:
     specialist_proof_by_event: dict[str, str]
     native_role_candidates: tuple[PredicateArgumentCandidate, ...]
     native_direct_sources: tuple[VerifiedNativeDirectSource, ...]
+    native_role_sources: tuple[VerifiedNativeRoleSource, ...]
     quote_carrier: VerifiedAuthoredQuoteCarrier | None = None
 
 
@@ -952,6 +955,9 @@ def replay_hybrid_proposal_plan(
         if any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in lineage.triggers.traces)
         else (),
         native_direct_sources=lineage.native_direct_sources,
+        native_role_sources=lineage.native_role_sources
+        if any(t.stage_id == PREDICATE_ARGUMENT_OBSERVATION_STAGE for t in lineage.triggers.traces)
+        else (),
     )
 
 
@@ -1028,6 +1034,7 @@ def _load_lineage(
         quote_carrier=replayed.quote_carrier,
         native_role_candidates=replayed.native_role_candidates,
         native_direct_sources=replayed.native_direct_sources,
+        native_role_sources=replayed.native_role_sources,
         specialist_proof_by_event={
             assessment.source_grounded_event_id: specialist_semantic_proof_sha256(
                 assessment, preview, ledger, native_by_event[assessment.source_grounded_event_id]

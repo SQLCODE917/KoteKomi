@@ -21,6 +21,7 @@ from kotekomi_application import (
     compose_event_from_resolution,
 )
 from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
+from kotekomi_application.event_construction_review import NativeLiteralReviewOption
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
 from kotekomi_application.parser_constituent_candidate_generation import (
@@ -52,6 +53,7 @@ def compose_ingested_event(
     object_completion: ObjectContentCompletion | None = None,
     covered_by_nominal: bool = False,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_native_literal: NativeLiteralReviewOption | None = None,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -98,6 +100,7 @@ def compose_ingested_event(
         assertion_inputs=assertion_inputs,
         object_completion=object_completion,
         reviewed_quotation=reviewed_quotation,
+        reviewed_native_literal=reviewed_native_literal,
     )
 
 

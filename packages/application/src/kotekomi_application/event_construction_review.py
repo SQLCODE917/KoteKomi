@@ -300,6 +300,27 @@ def source_bound_reporting_origin(
     )
 
 
+class NativeLiteralReviewOption(BaseModel):
+    """One exact complete native literal available for an explicit human source choice.
+
+    All ranges are paragraph-relative and bound to the retained role receipt and
+    exact segment support. This is structural evidence, not model qualification.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    predicate_argument_trace_id: str
+    linguistic_trace_id: str
+    support_target_id: str
+    subject: SourceRange
+    subject_name: SourceRange
+    predicate: SourceRange
+    predicate_expression: SourceRange
+    selected_object: SourceRange
+    object: SourceRange
+    time: SourceRange | None
+    statement: SourceRange
+
+
 @dataclass(frozen=True)
 class EventReviewPacket:
     """One Event's review packet assembled from stored ingestion records."""
@@ -354,6 +375,9 @@ class EventReviewPacket:
     reporting_carrier: SourceRange | None = None
     reporting_origin_evidence: ReportingOriginEvidence | None = None
     source_subject_option: SourceSubjectReviewOption | None = None
+    native_literal_option: Annotated[
+        NativeLiteralReviewOption | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -559,6 +583,38 @@ def apply_reviewed_object_title(
         object_text=completed.text,
         object_completion=option,
         statement_end=max(packet.statement_end, completed.end),
+    )
+
+
+def native_literal_choice_id(packet: EventReviewPacket) -> str | None:
+    """Bind the explicit complete native source option to the original reviewed packet."""
+    option = packet.native_literal_option
+    if option is None:
+        return None
+    payload = (
+        *_review_choice_source_binding(packet),
+        option.model_dump(mode="json"),
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def apply_reviewed_native_literal(
+    packet: EventReviewPacket, choice_id: str | None
+) -> EventReviewPacket:
+    if choice_id is None:
+        return packet
+    option = packet.native_literal_option
+    if option is None or choice_id != native_literal_choice_id(packet):
+        raise EventConstructionReviewError(
+            "The selected native literal differs from its exact offer."
+        )
+    return replace(
+        packet,
+        object_start=option.object.start,
+        object_end=option.object.end,
+        object_text=option.object.text,
+        statement_start=option.statement.start,
+        statement_end=option.statement.end,
     )
 
 
@@ -863,6 +919,9 @@ class EventConstructionDecisionInput(ParticipantDecision):
     subject_reference_choice_id: str | None = None
     object_title_choice_id: str | None = None
     source_subject_option_id: str | None = None
+    native_literal_choice_id: Annotated[
+        str | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -907,6 +966,11 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
             **(
                 {"source_subject_option_id": decision.source_subject_option_id}
                 if decision.source_subject_option_id is not None
+                else {}
+            ),
+            **(
+                {"reviewed_native_literal_id": decision.native_literal_choice_id}
+                if decision.native_literal_choice_id is not None
                 else {}
             ),
             "predicate": decision.predicate,
@@ -1198,7 +1262,22 @@ def record_event_construction_decision(
             raise EventConstructionReviewError(
                 "Review the exact governed Event's subject and action."
             )
+    if decision.native_literal_choice_id is not None and (
+        len(choices) != 1
+        or not candidates
+        or not candidates[0].subject_role
+        or not exact_reported_action
+        or chosen_phrase is not None
+        or decision.subject_reference_choice_id is not None
+        or decision.object_title_choice_id is not None
+        or decision.source_subject_option_id is not None
+        or decision.recipient is not None
+    ):
+        raise EventConstructionReviewError("Review one exact complete direct source statement.")
     decision_digest = decision_sha256(packet, decision)
+    if decision.native_literal_choice_id is not None:
+        packet = apply_reviewed_native_literal(packet, decision.native_literal_choice_id)
+        validate_packet_bindings(packet)
     untitled_digest = None
     if decision.object_title_choice_id is not None:
         if len(choices) != 1 or not candidates[0].subject_role or not exact_reported_action:
@@ -1280,6 +1359,7 @@ def record_event_construction_decision(
         statement_evidence_target_id=statement_target.id,
         reviewed_subject_reference_id=decision.subject_reference_choice_id,
         reviewed_object_title_id=decision.object_title_choice_id,
+        reviewed_native_literal_id=decision.native_literal_choice_id,
         source_subject_option_id=decision.source_subject_option_id,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,

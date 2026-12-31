@@ -23,11 +23,13 @@ from kotekomi_application.assertion_construction import (
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     DecontextualizationStatus,
+    DecontextualizedProposition,
     DecontextualizedRole,
     ObjectContentCompletion,
     ReviewedQuotedSubject,
     build_decontextualized_proposition,
 )
+from kotekomi_application.event_construction_review import NativeLiteralReviewOption
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.event_entity_reference_provider import EventEntityReferences
 from kotekomi_application.ingestion_inspection import CompositionAnnotation, Span
@@ -141,6 +143,7 @@ def compose_event_from_resolution(
     assertion_inputs: AssertionConstructionInputs,
     object_completion: ObjectContentCompletion | None = None,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_native_literal: NativeLiteralReviewOption | None = None,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds."""
     quoted_review = assertion_inputs.quoted_value_review
@@ -188,6 +191,10 @@ def compose_event_from_resolution(
     )
 
     if proposition.status is DecontextualizationStatus.PROPOSITION:
+        if reviewed_native_literal is not None:
+            proposition = _carry_reviewed_native_literal(
+                proposition, reviewed_native_literal, source_text
+            )
         construction = construct_inspectable_assertion(proposition, assertion_inputs)
         if construction.status is AssertionConstructionStatus.CONSTRUCTED:
             return EventCompositionRecord(
@@ -221,6 +228,40 @@ def compose_event_from_resolution(
         unavailable = diagnostic.identity_id
     return EventCompositionRecord.held(
         event_id, source_text_sha256, reason, unavailable_reference=unavailable
+    )
+
+
+def _carry_reviewed_native_literal(
+    proposition: DecontextualizedProposition, option: NativeLiteralReviewOption, source_text: str
+) -> DecontextualizedProposition:
+    """Carry the human-confirmed complete literal; retain the existing reviewed scope."""
+    obj = proposition.object
+    if (
+        proposition.subject is None
+        or proposition.subject.exact_fragment != option.subject
+        or proposition.relation_range != option.predicate
+        or proposition.recipient is not None
+        or proposition.predicate_phrase is not None
+        or obj is None
+        or obj.exact_fragment != option.selected_object
+        or obj.object_value != option.selected_object.text
+        or obj.entity_ref is not None
+        or (proposition.adjunct_qualifier.exact_range if proposition.adjunct_qualifier else None)
+        != option.time
+        or any(
+            source_text[r.start : r.end] != r.text
+            for r in (option.subject, option.predicate_expression, option.object, option.statement)
+        )
+    ):
+        raise ValueError("Complete native literal differs from the exact reviewed statement scope.")
+    return DecontextualizedProposition.model_validate_json(
+        proposition.model_copy(
+            update={
+                "object": DecontextualizedRole(
+                    role=obj.role, exact_fragment=option.object, object_value=option.object.text
+                ),
+            }
+        ).model_dump_json()
     )
 
 

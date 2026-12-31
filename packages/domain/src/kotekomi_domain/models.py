@@ -2447,6 +2447,9 @@ class EventConstructionReview(DomainModel):
     reviewed_object_title_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_native_literal_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_subject_option_id: Annotated[str, Field(pattern=r"^sro_[a-f0-9]{24}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2496,6 +2499,19 @@ class EventConstructionReview(DomainModel):
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
+        if self.reviewed_native_literal_id is not None and (
+            title_or_reference is not None
+            or self.source_subject_option_id is not None
+            or self.token_artifact_sha256 is None
+            or self.subject_identity_id is None
+            or self.quoted_subject_value is not None
+            or self.additional_subjects
+            or self.recipient is not None
+            or self.predicate_phrase is not None
+            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        ):
+            raise ValueError("A reviewed native literal requires one exact direct statement.")
         if self.source_subject_option_id is not None and (
             title_or_reference is not None
             or self.token_artifact_sha256 is None

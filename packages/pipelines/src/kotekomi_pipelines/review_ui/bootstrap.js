@@ -204,6 +204,16 @@ function renderSource() {
         antecedent.end_char + "): " + antecedent.text + " · identity unverified","meta");
       details(pane,"Exact source reference proof",reference);
     }
+    if (h.native_literal_choice) {
+      const offer = h.native_literal_choice.option;
+      add(pane,"h3","Complete native source offer");
+      for (const [name,span] of [["Verb expression",offer.predicate_expression],
+        ["Complete literal",offer.object],["Outer time",offer.time]]) {
+        if (span) add(pane,"p",name+" ["+span.start+", "+span.end+"): "+span.text,"meta");
+      }
+      add(pane,"p","Exact statement: "+offer.statement.text,"meta");
+      details(pane,"Verified native role source",h.native_literal_choice);
+    }
     if (h.object_title_choice) {
       const offer = h.object_title_choice.evidence;
       add(pane,"p","Exact offered title [" + offer.quoted_title.start + ", " + offer.quoted_title.end + "): " + offer.quoted_title.text,"meta");
@@ -325,6 +335,8 @@ function heldDecision() {
     source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
     subject_reference_choice_id:h.subject_reference_choice?.choice_id,
     object_title_choice_id:h.object_title_choice?.choice_id,
+    native_literal_choice_id:h.native_literal_choice && $("held-native-literal")?.checked
+      ? h.native_literal_choice.choice_id : undefined,
   };
 }
 function heldForm(parent) {
@@ -334,7 +346,13 @@ function heldForm(parent) {
   const fields = add(parent,"div","","held-form");
   fields.id = "held-form";
   add(fields,"h3","Explicit manual source decision");
-  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. The Event and source Assertion are reviewed together.","meta");
+  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. The ordinary Event and Assertion can be reviewed together; a complete-source choice reviews the statement only.","meta");
+  if (h.native_literal_choice) {
+    const native = add(fields,"label","Review complete source statement only (Event remains pending)");
+    const check = add(native,"input"); check.type="checkbox"; check.id="held-native-literal";
+    check.checked=previous?.native_literal_choice_id===h.native_literal_choice.choice_id;
+    check.addEventListener("change",controls);
+  }
   function selectField(id,title,options,value="") {
     const field = add(fields,"label",title);
     const select = add(field,"select"); select.id=id;
@@ -394,7 +412,7 @@ function renderHeldGraph(target,view) {
   add(target,"h3","Human-prepared source Assertion");
   graphRelation(target,c.prepared_assertion.accepted_record,names);
   const pending = c.pending_subject_acceptance;
-  add(target,"h3","Required operations · "+(pending ? 4 : 3));
+  add(target,"h3","Required operations · "+(2+(pending ? 1 : 0)+(state.plan.prepared_event ? 1 : 0)));
   if (pending) {
     const sourceIdentity=add(target,"article","","operation");
     badge(sourceIdentity,"approve"); add(sourceIdentity,"strong"," Existing pending source identity · "+pending.accepted_record.name);
@@ -406,10 +424,12 @@ function renderHeldGraph(target,view) {
   const assertion=add(target,"article","","operation");
   badge(assertion,"approve"); add(assertion,"strong"," Source Assertion");
   details(assertion,"Exact prepared Assertion and evidence",c.prepared_assertion);
-  operationRow(target,member(view.patch.root_proposal_ids[0]),{
-    action:"edit", accepted_record:state.plan.prepared_event.accepted_record,
-    ...state.plan.prepared_event
-  },names);
+  if (state.plan.prepared_event) {
+    operationRow(target,member(view.patch.root_proposal_ids[0]),{
+      action:"edit", accepted_record:state.plan.prepared_event.accepted_record,
+      ...state.plan.prepared_event
+    },names);
+  } else add(target,"p","Optional source Event remains pending; the exact statement is reviewed independently.","meta");
   details(target,"Exact selected source, proposal and revision",state.plan);
 }
 function renderGraph() {

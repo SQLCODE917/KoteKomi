@@ -4419,6 +4419,251 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         )
 
 
+def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
+    from kotekomi_domain import (
+        AssertionType,
+        AttributionBasis,
+        IdentityOccurrenceKind,
+        SourceAuthority,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = (
+        "By March 2025, Northstar had already partnered with Atlas and Harbor, "
+        "organizations that funded Cedar."
+    )
+    rows = [
+        ("By", "ADP", "case", 2),
+        ("March", "PROPN", "obl", 8),
+        ("2025", "NUM", "nmod:unmarked", 2),
+        (",", "PUNCT", "punct", 2),
+        ("Northstar", "PROPN", "nsubj", 8),
+        ("had", "AUX", "aux", 8),
+        ("already", "ADV", "advmod", 8),
+        ("partnered", "VERB", "root", 0),
+        ("with", "ADP", "case", 10),
+        ("Atlas", "PROPN", "obl", 8),
+        ("and", "CCONJ", "cc", 12),
+        ("Harbor", "PROPN", "conj", 10),
+        (",", "PUNCT", "punct", 14),
+        ("organizations", "NOUN", "conj", 10),
+        ("that", "PRON", "nsubj", 16),
+        ("funded", "VERB", "acl:relcl", 14),
+        ("Cedar", "PROPN", "obj", 16),
+        (".", "PUNCT", "punct", 8),
+    ]
+    names = ("Northstar", "Atlas", "Harbor", "Cedar")
+    analyzer = AppositionAnalyzer(
+        source, rows, "partner", verb_lemmas={"funded": "fund", "had": "have"}
+    )
+    install_ingestion_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("partnered", "funded"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture source.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(reply, raw_output=b"outcome: ambiguous\nreason: Fixture held.")
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "partnered" not in window:
+            return ()
+        assert window == tuple(word for word, *_ in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in (
+                    ("ARGM-TMP", 0, 3),
+                    ("ARG0", 4, 5),
+                    ("ARGM-TMP", 6, 7),
+                    ("PRED", 7, 8),
+                    ("ARG1", 8, 17),
+                )
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/native-human-held",
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+    assert result.ingestion_code == 0 and result.ingestion_run_id is not None
+    db = tmp_path / "state" / "kotekomi.db"
+    archive_path = db.parent / "archive"
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (member,) = tuple(
+        member
+        for member in board.members
+        if member.record_type == "Event"
+        and member.disposition == "held"
+        and isinstance(body := member.proposed_body.get("record"), dict)
+        and body.get("name") == "partnered"
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None
+    assert choices.supported, (
+        choices.hold_reason,
+        choices.source_subject,
+        choices.source_object,
+        choices.subject_choices,
+    )
+    native = choices.native_literal_choice
+    assert native is not None
+    assert native.option.predicate_expression.text == "had already partnered"
+    assert native.option.object.text == "with Atlas and Harbor, organizations that funded Cedar"
+    assert native.option.time is not None and native.option.time.text == "By March 2025"
+    (subject,) = choices.subject_choices
+    decision = EventConstructionDecisionInput(
+        candidate_start=subject.start,
+        candidate_end=subject.end,
+        exact_text=subject.exact_text,
+        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+        identity_decision="new_identity",
+        identity_name="Northstar",
+        existing_identity_id=None,
+        predicate="partnered",
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        native_literal_choice_id=native.choice_id,
+    )
+    choice = choose_held_fixture_subject(choices, decision)
+    now = datetime.now(UTC)
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=member.proposal_id,
+        proof_proposal_id=member.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer="fixture",
+        reviewed_at=now,
+        canonical_predicate="partnered",
+        held_choice=choice,
+    )
+    before = db.read_bytes()
+    forged = choice.model_copy(
+        update={"decision": replace(choice.decision, native_literal_choice_id="0" * 64)}
+    )
+    with pytest.raises(ReviewPatchCommandError, match="exact offer"):
+        service.plan_held(request.model_copy(update={"held_choice": forged}))
+    assert db.read_bytes() == before
+    plan = service.plan_held(request)
+    assert plan.prepared_event is None
+    prepared = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(prepared, Assertion)
+    assert (
+        prepared.relation_text == "had already partnered"
+        and prepared.object_value == native.option.object.text
+    )
+    assert (
+        prepared.qualifiers["time"] == "By March 2025"
+        and prepared.qualifiers["modality"] == "actual"
+    )
+    assert plan.construction.statement_evidence.exact_text == native.option.statement.text
+    assert db.read_bytes() == before
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=member.proposal_id,
+            proof_proposal_id=member.proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve",
+        ),
+    )
+    original_save = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_after_statement(
+        repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+    ) -> None:
+        original_save(repository, receipt)
+        assert repository.list_assertions() and not repository.list_events()
+        raise RuntimeError("late source-only receipt fault")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_after_statement
+        )
+        with pytest.raises(RuntimeError, match="late source-only receipt fault"):
+            service.commit(command)
+    assert db.read_bytes() == before
+    receipt = service.commit(command)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved == prepared and not ledger.list_events()
+        root = ledger.get_proposed_change(member.proposal_id)
+        assert root is not None and root.review_status is ReviewStatus.PENDING
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(
+                member.proposal_id, "fixture", now, reason="Reject optional Event"
+            ),
+            ledger,
+        )
+    after = db.read_bytes()
+    validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
+    assert service.commit(command) == receipt and db.read_bytes() == after
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        assert (
+            ledger.list_assertions() == (saved,)
+            and not ledger.list_events()
+            and not ledger.list_relationships()
+        )
+
+
 @pytest.mark.parametrize("reject_context", (False, True))
 def test_ordinary_native_literal_participants_reach_one_statement(
     tmp_path: Path,

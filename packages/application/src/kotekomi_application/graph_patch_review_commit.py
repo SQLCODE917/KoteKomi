@@ -96,8 +96,19 @@ class ReviewPatchDecisionReceipt(BaseModel):
             != self.review_request.expected_revision_sha256
         ):
             raise ValueError("Review decision receipt differs from exact request.")
+        held_choice = self.review_request.held_choice
+        source_only = (
+            held_choice is not None
+            and held_choice.decision.native_literal_choice_id is not None
+            and self.commit_input.decision == "approve"
+        )
         ids = tuple(result.proposal_id for result in self.results)
-        if not ids or len(set(ids)) != len(ids) or ids[-1] != self.review_request.proof_proposal_id:
+        if (
+            not ids
+            or len(set(ids)) != len(ids)
+            or (not source_only and ids[-1] != self.review_request.proof_proposal_id)
+            or (source_only and self.review_request.proof_proposal_id in ids)
+        ):
             raise ValueError("Review decision receipt differs from selected proof.")
         if self.commit_input.decision == "reject":
             if len(self.results) != 1 or self.results[0].disposition != "rejected":
@@ -107,17 +118,17 @@ class ReviewPatchDecisionReceipt(BaseModel):
         ):
             raise ValueError("Approved patch requires the selected proof approval.")
         if self.commit_input.decision == "approve" and (
-            (self.review_request.edit is not None or self.review_request.held_choice is not None)
+            (self.review_request.edit is not None or (held_choice is not None and not source_only))
             != any(result.disposition == "edited" for result in self.results)
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
-        held_choice = self.review_request.held_choice
         if held_choice is not None and self.commit_input.decision == "approve":
-            expected = (
+            expected: tuple[tuple[str, str], ...] = (
                 ("IdentityOccurrence", "approved"),
                 ("Assertion", "approved"),
-                ("Event", "edited"),
             )
+            if not source_only:
+                expected = (*expected, ("Event", "edited"))
             if held_choice.pending_subject_proposal_id is not None:
                 first = self.results[0]
                 expected = (
@@ -336,7 +347,16 @@ def commit_held_review_patch(
         prepared = reprepare()
         staged = prepared.construction
         assertion = apply_prepared_proposed_change_acceptance(staged.prepared_assertion, ledger)
-        edited_event = apply_prepared_proposed_change_acceptance(prepared.prepared_event, ledger)
+        event_results = (
+            (
+                _result(
+                    apply_prepared_proposed_change_acceptance(prepared.prepared_event, ledger),
+                    "edited",
+                ),
+            )
+            if prepared.prepared_event is not None
+            else ()
+        )
         pending = staged.pending_subject_acceptance
         results = (
             *(
@@ -352,7 +372,7 @@ def commit_held_review_patch(
                 review_provenance_id=staged.occurrence_provenance.id,
             ),
             _result(assertion, "approved"),
-            _result(edited_event, "edited"),
+            *event_results,
         )
     receipt = ReviewPatchDecisionReceipt(
         id=_decision_receipt_id(request),

@@ -446,6 +446,37 @@ class NativeAddressedReportArguments:
     time_expression: SourceRange | None
 
 
+def native_literal_extent_owned(
+    selected: SourceRange,
+    complete: SourceRange,
+    predicate: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> bool:
+    """Require the extension to stay in the parser's selected literal complement subtree."""
+    if (
+        selected.start != complete.start
+        or selected.end > complete.end
+        or not complete.text.startswith(selected.text)
+    ):
+        return False
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None:
+        return False
+    roots = tuple(
+        token
+        for token in direct_dependents(head, tokens)
+        if token.dependency_relation in {"obj", "obl"}
+        and selected.start <= token.start < token.end <= selected.end
+    )
+    children = children_by_head(tokens)
+    owned = {token.token_id for root in roots for token in dependency_subtree(root, children)}
+    return bool(roots) and all(
+        token.token_id in owned and complete.start <= token.start < token.end <= complete.end
+        for token in tokens
+        if complete.start < token.end and token.start < complete.end
+    )
+
+
 def native_literal_object_participants(
     *,
     bound: DirectSourceEvent,
