@@ -4325,6 +4325,10 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         and reference.controller.text == "the company"
     )
     (subject,) = choices.subject_choices
+    (pending,) = choices.pending_subject_identities
+    assert pending.exact_text == reference.evidence.antecedent.text
+    assert pending.subject_reference_choice_id == reference.choice_id
+    assert pending.start < subject.start and pending.record_id.startswith("org_")
     now = datetime(2026, 12, 30, 3, 0, tzinfo=UTC)
     decision = EventConstructionDecisionInput(
         candidate_start=subject.start,
@@ -4342,6 +4346,8 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         subject_reference_choice_id=reference.choice_id,
     )
     choice = choose_held_fixture_subject(choices, decision)
+    assert choice.pending_subject_proposal_id == pending.proposal_id
+    assert choice.decision.existing_identity_id == pending.record_id
     decision = choice.decision
     request = ReviewPatchPlanInput(
         ingestion_run_id=result.ingestion_run_id,
@@ -4370,7 +4376,35 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
             )
         assert ledger_path.read_bytes() == before
+    for wrong in (
+        choice.model_copy(update={"pending_subject_proposal_id": held.proposal_id}),
+        choice.model_copy(
+            update={
+                "decision": replace(decision, existing_identity_id="org_foreign"),
+            }
+        ),
+    ):
+        with pytest.raises(ReviewPatchCommandError, match="exact displayed source choice"):
+            service.plan_held(request.model_copy(update={"held_choice": wrong}))
+        assert ledger_path.read_bytes() == before
+    duplicate = choice.model_copy(
+        update={
+            "pending_subject_proposal_id": None,
+            "decision": replace(
+                decision,
+                identity_decision="new_identity",
+                identity_name=pending.name,
+                existing_identity_id=None,
+            ),
+        }
+    )
+    with pytest.raises(ReviewPatchCommandError, match="creating a duplicate"):
+        service.plan_held(request.model_copy(update={"held_choice": duplicate}))
+    assert ledger_path.read_bytes() == before
     plan = service.plan_held(request)
+    assert plan.construction.pending_subject_acceptance is not None
+    assert plan.construction.identity.id == pending.record_id
+    assert plan.construction.identity_evidence.exact_text == subject.exact_text
     assert plan.construction.review.reviewed_subject_reference_id == reference.choice_id
     prepared_assertion = plan.construction.prepared_assertion.accepted_record
     assert isinstance(prepared_assertion, Assertion)
@@ -4420,7 +4454,8 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         (assertion,) = ledger.list_assertions()
         events = ledger.list_events()
         (identity,) = ledger.list_organizations()
-        assert assertion.subject_entity_id == identity.id and assertion.predicate == "threaten"
+        assert assertion.subject_entity_id == identity.id == pending.record_id
+        assert assertion.predicate == "threaten"
         assert (
             assertion.object_value == "to close the center"
             and assertion.qualifiers["modality"] == "actual"

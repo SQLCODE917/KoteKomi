@@ -324,9 +324,14 @@ function heldDecision() {
     choice.proposal_id === $("held-pending")?.value);
   const identity = mode === "pending_identity" ? pending?.record_id : $("held-existing")?.value;
   const authority = $("held-authority")?.value;
+  const reference = h.subject_reference_choice;
+  const anchor = pending?.subject_reference_choice_id ? reference?.controller : pending;
+  const pendingMatches = pending && candidate && anchor && pending.identity_kind === kind &&
+    anchor.start === candidate.start && anchor.end === candidate.end &&
+    (anchor.exact_text ?? anchor.text) === candidate.exact_text &&
+    (!pending.subject_reference_choice_id || pending.subject_reference_choice_id === reference?.choice_id);
   if (!candidate || !kind || !mode || !authority ||
-      (mode === "pending_identity" && (!pending || pending.start !== candidate.start ||
-        pending.end !== candidate.end || pending.identity_kind !== kind)) ||
+      (mode === "pending_identity" && !pendingMatches) ||
       (mode === "new_identity" ? !name : !identity) ||
       (h.subject_reference_choice && !$("held-reference")?.checked) ||
       (h.object_title_choice && !$("held-title")?.checked) ||
@@ -413,7 +418,7 @@ function heldForm(parent) {
   selectField("held-mode","Identity decision",modes,
     previousChoice?.pending_subject_proposal_id ? "pending_identity" : previous?.identity_decision || "");
   if (pendingChoices.length) selectField("held-pending","Exact pending source identity",
-    pendingChoices.map(i=>[i.proposal_id,i.name+" · "+label(i.identity_kind)]),
+    pendingChoices.map(i=>[i.proposal_id,i.name+" · "+label(i.identity_kind)+(i.subject_reference_choice_id ? " (exact antecedent: "+i.exact_text+")" : "")]),
     previousChoice?.pending_subject_proposal_id || "");
   const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";
   name.value=previous?.identity_name || ""; name.addEventListener("input",controls);

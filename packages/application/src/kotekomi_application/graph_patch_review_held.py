@@ -31,6 +31,7 @@ from kotekomi_application.event_construction_review import (
     NativeLiteralReviewOption,
     ReviewCandidateIdentity,
     exact_native_literal_participants,
+    subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
     EventEntityLinguisticToken,
@@ -596,22 +597,51 @@ def offered_held_subject_candidates(
 def _held_source_subject_identities(
     packet: EventReviewPacket, source: VerifiedHeldEventSource
 ) -> tuple[HeldPendingSubjectIdentity, ...]:
-    return tuple(
-        identity
-        for candidate in offered_held_subject_candidates(packet)
-        if (
-            identity := _held_source_identity(
-                packet,
-                source,
-                SourceRange(start=candidate.start, end=candidate.end, text=candidate.exact_text),
+    reference = packet.subject_reference
+    reference_choice = subject_reference_choice_id(packet)
+    choices: list[HeldPendingSubjectIdentity] = []
+    for candidate in offered_held_subject_candidates(packet):
+        # The validated packet has already bound the controller to its exact
+        # earlier named occurrence. Keep the two ranges distinct.
+        span = (
+            SourceRange(
+                start=reference.antecedent.start_char - packet.node_start_char,
+                end=reference.antecedent.end_char - packet.node_start_char,
+                text=reference.antecedent.text,
             )
+            if reference is not None
+            else SourceRange(start=candidate.start, end=candidate.end, text=candidate.exact_text)
         )
-        is not None
-    )
+        identity = _held_source_identity(packet, source, span)
+        if identity is not None:
+            choices.append(
+                HeldPendingSubjectIdentity.model_validate(
+                    {**identity.model_dump(), "subject_reference_choice_id": reference_choice}
+                )
+            )
+    return tuple(choices)
+
+
+def _matches_held_subject_identity(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    choice: HeldPendingSubjectIdentity,
+) -> bool:
+    selected = (decision.candidate_start, decision.candidate_end, decision.exact_text)
+    if choice.subject_reference_choice_id is None:
+        span_matches = selected == (choice.start, choice.end, choice.exact_text)
+    else:
+        span_matches = (
+            choice.subject_reference_choice_id
+            == decision.subject_reference_choice_id
+            == subject_reference_choice_id(packet)
+            and selected == (packet.subject_start, packet.subject_end, packet.subject_text)
+        )
+    return span_matches and decision.identity_kind == choice.identity_kind
 
 
 def _current_held_source_identity(
-    choice: HeldPendingSubjectIdentity, ledger: ReviewPatchPlanLedger
+    choice: ReviewedSourceIdentity, ledger: ReviewPatchPlanLedger
 ) -> Actor | Organization | None:
     return (
         ledger.get_actor(choice.record_id)
@@ -621,7 +651,7 @@ def _current_held_source_identity(
 
 
 def _pending_source_identity_available(
-    choice: HeldPendingSubjectIdentity,
+    choice: ReviewedSourceIdentity,
     source: VerifiedHeldEventSource,
     ledger: ReviewPatchPlanLedger,
 ) -> bool:
@@ -657,13 +687,7 @@ def stage_held_pending_subject_identity(
     exact = tuple(
         choice
         for choice in _held_source_subject_identities(packet, source)
-        if (choice.start, choice.end, choice.exact_text, choice.identity_kind)
-        == (
-            decision.candidate_start,
-            decision.candidate_end,
-            decision.exact_text,
-            decision.identity_kind,
-        )
+        if _matches_held_subject_identity(packet, decision, choice)
     )
     offers = tuple(
         choice for choice in exact if _pending_source_identity_available(choice, source, ledger)

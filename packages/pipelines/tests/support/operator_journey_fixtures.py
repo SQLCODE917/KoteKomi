@@ -396,12 +396,12 @@ def choose_held_fixture_subject(
     matches = tuple(
         choice
         for choice in choices.pending_subject_identities
-        if (choice.start, choice.end, choice.exact_text, choice.identity_kind)
-        == (
-            decision.candidate_start,
-            decision.candidate_end,
-            decision.exact_text,
-            decision.identity_kind,
+        if choice.identity_kind == decision.identity_kind
+        and (
+            choice.subject_reference_choice_id is not None
+            and choice.subject_reference_choice_id == decision.subject_reference_choice_id
+            or (choice.start, choice.end, choice.exact_text)
+            == (decision.candidate_start, decision.candidate_end, decision.exact_text)
         )
     )
     assert len(matches) <= 1

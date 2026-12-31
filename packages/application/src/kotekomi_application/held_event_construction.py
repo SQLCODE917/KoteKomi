@@ -107,7 +107,12 @@ class HeldAcceptedIdentity(BaseModel):
     identity_kind: IdentityOccurrenceKind
 
 
-HeldPendingSubjectIdentity = ReviewedSourceIdentity
+class HeldPendingSubjectIdentity(ReviewedSourceIdentity):
+    """An exact named identity anchor, optionally selected through a reviewed reference."""
+
+    subject_reference_choice_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HeldNativeLiteralParticipantChoice(BaseModel):
