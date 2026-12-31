@@ -57,16 +57,22 @@ from kotekomi_application.held_event_construction import (
     HeldNativeParticipantOperation,
     HeldPendingSubjectIdentity,
 )
-from kotekomi_application.hybrid_document_orchestration import HybridStageId
+from kotekomi_application.hybrid_document_orchestration import (
+    HybridStageId,
+    IngestionParagraphCheckpoint,
+    ValidatedHybridParagraphReceipt,
+    read_hybrid_paragraph_stage_outputs,
+)
 from kotekomi_application.hybrid_event_semantics import (
     HybridEventSemanticsPreview,
     source_grounded_event_record_id,
 )
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
-from kotekomi_application.ingestion_inspection import ParagraphInput
+from kotekomi_application.ingestion_inspection import InspectionContext, ParagraphInput
 from kotekomi_application.ingestion_inspection_reader import (
     InspectParagraphInput,
     load_inspection_paragraph,
+    paragraph_input_from_validated_receipt,
 )
 from kotekomi_application.local_identity_projection import (
     LocalIdentityAuthority,
@@ -126,9 +132,9 @@ class VerifiedHeldEventSource:
     def event_id(self) -> str:
         return held_event_id(self.member)
 
-    def load_paragraph(
-        self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
-    ) -> ParagraphInput:
+    def _selected_binding(
+        self, ledger: ReviewPatchLedger
+    ) -> tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt]:
         error = "Verified held Event source differs from its exact selected receipt."
         if (
             ledger is not self.source.ledger
@@ -144,20 +150,14 @@ class VerifiedHeldEventSource:
         )
         if len(bindings) != 1:
             raise ValueError(error)
-        ((checkpoint, validated),) = bindings
-        # Recheck the selected paragraph through the same cold source owner,
-        # including its lower source/model evidence. The preceding board read
-        # established the other paragraphs in this command, not across requests.
-        paragraph = load_inspection_paragraph(
-            InspectParagraphInput(
-                ingestion_run_id=self.source.run.id,
-                paragraph_node_id=checkpoint.paragraph_node_id,
-                state_root=state_root,
-                archive_root=archive_root,
-            ),
-            ledger,
-            self.source.archive,
-        )
+        return bindings[0]
+
+    def _require_paragraph_binding(
+        self,
+        paragraph: ParagraphInput,
+        checkpoint: IngestionParagraphCheckpoint,
+        validated: ValidatedHybridParagraphReceipt,
+    ) -> ParagraphInput:
         if (
             paragraph.context is None
             or paragraph.context.ingestion_run_id != self.source.run.id
@@ -170,8 +170,69 @@ class VerifiedHeldEventSource:
             or paragraph.representation_id != validated.receipt.representation_id
             or paragraph.text != validated.source_text
         ):
-            raise ValueError(error)
+            raise ValueError("Verified held Event source differs from its exact selected receipt.")
         return paragraph
+
+    def project_verified_paragraph(
+        self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
+    ) -> ParagraphInput:
+        """Initial staged preparation uses this command's fully verified board binding.
+
+        Fresh top-level stage bytes and the owned Ledger source snapshot isolate
+        the projection from mutable carried values. The acceptance owner will
+        independently replay selected lower source/model evidence after effects.
+        """
+        checkpoint, validated = self._selected_binding(ledger)
+        outputs = read_hybrid_paragraph_stage_outputs(validated.receipt, self.source.archive)
+        bundle = ledger.get_document_representation_bundle(validated.receipt.representation_id)
+        if outputs != validated.stage_outputs or bundle is None or bundle != validated.bundle:
+            raise ValueError("Verified held Event source differs from its exact selected receipt.")
+        node = next((n for n in bundle.nodes if n.id == checkpoint.paragraph_node_id), None)
+        view = (
+            next((v for v in bundle.text_views if v.id == node.text_view_id), None)
+            if node is not None
+            else None
+        )
+        if (
+            node is None
+            or node != validated.node
+            or view is None
+            or view.text[node.start_char : node.end_char] != validated.source_text
+        ):
+            raise ValueError("Verified held Event source differs from its exact selected receipt.")
+        context = InspectionContext(
+            self.source.run.id,
+            state_root,
+            checkpoint.receipt_id,
+            self.source.manifest_id,
+            self.source.coverage_id,
+            archive_root,
+        )
+        paragraph = paragraph_input_from_validated_receipt(
+            replace(validated, bundle=bundle, stage_outputs=outputs),
+            context,
+            checkpoint.ordinal,
+            self.source.archive,
+        )
+        return self._require_paragraph_binding(paragraph, checkpoint, validated)
+
+    def load_paragraph(
+        self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
+    ) -> ParagraphInput:
+        checkpoint, validated = self._selected_binding(ledger)
+        # A new read, and acceptance after staged effects, independently
+        # recheck the selected lower source/model evidence.
+        paragraph = load_inspection_paragraph(
+            InspectParagraphInput(
+                ingestion_run_id=self.source.run.id,
+                paragraph_node_id=checkpoint.paragraph_node_id,
+                state_root=state_root,
+                archive_root=archive_root,
+            ),
+            ledger,
+            self.source.archive,
+        )
+        return self._require_paragraph_binding(paragraph, checkpoint, validated)
 
 
 @dataclass(frozen=True)

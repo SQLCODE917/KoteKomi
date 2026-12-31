@@ -410,7 +410,9 @@ def _load_linked_checkpoint(
     context = InspectionContext(
         ingestion_run_id, state_root, receipt.id, manifest.id, archive_root=archive_root
     )
-    return _paragraph_input(validated, context, work.ordinal, archive), manifest
+    return paragraph_input_from_validated_receipt(
+        validated, context, work.ordinal, archive
+    ), manifest
 
 
 def _validate_linked_checkpoint(
@@ -563,15 +565,16 @@ def _load_covered_paragraph(
     context = InspectionContext(
         run.id, state_root, receipt.id, manifest.id, report.id, archive_root
     )
-    return _paragraph_input(validated, context, coverage.ordinal, archive)
+    return paragraph_input_from_validated_receipt(validated, context, coverage.ordinal, archive)
 
 
-def _paragraph_input(
+def paragraph_input_from_validated_receipt(
     validated: ValidatedHybridParagraphReceipt,
     context: InspectionContext,
     ordinal: int,
     archive: IngestionObservabilityArchive,
 ) -> ParagraphInput:
+    """Project an already verified paragraph without replaying its lower evidence."""
     receipt = validated.receipt
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:

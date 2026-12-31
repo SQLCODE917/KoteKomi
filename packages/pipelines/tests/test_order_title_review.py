@@ -249,6 +249,16 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         return full_reader(run, *args, **kwargs)
 
     monkeypatch.setattr(reader, "_load_covered_run_paragraphs", count_full_reader)
+    from kotekomi_application import graph_patch_review_held as held_reader
+
+    selected_cold_reads: list[str] = []
+    load_cold = reader.load_inspection_paragraph
+
+    def count_selected_cold(input: Any, *args: Any, **kwargs: Any):
+        selected_cold_reads.append(input.paragraph_node_id)
+        return load_cold(input, *args, **kwargs)
+
+    monkeypatch.setattr(held_reader, "load_inspection_paragraph", count_selected_cold)
     view = service.show(
         ReviewPatchShowInput(ingestion_run_id=journey.run_id, patch_id=held.proposal_id)
     )
@@ -315,7 +325,11 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         )
     assert journey.ledger.read_bytes() == before
     full_reads.clear()
+    selected_cold_reads.clear()
     plan = service.plan_held(request)
+    assert len(selected_cold_reads) == 1, (
+        "Only the independent post-staging selected cold revalidation should replay lower evidence."
+    )
     assert "pending_subject_proposal_id" not in choice.model_dump(mode="json")
     assert "pending_subject_acceptance" not in plan.model_dump(mode="json")["construction"]
     assert full_reads == [], (
@@ -357,10 +371,17 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
             stage["stage_id"], stage["output_id"]
         )
         load_selected = VerifiedHeldEventSource.load_paragraph
+        project_selected = VerifiedHeldEventSource.project_verified_paragraph
+        token_path = (
+            journey.ledger.parent
+            / "token-artifacts"
+            / (json.loads(receipt_bytes)["paragraph_node_id"] + ".json")
+        )
         for target, missing, after_effects in (
             (receipt_path, False, False),
             (receipt_path, True, False),
             (stage_path, False, True),
+            (token_path, False, True),
         ):
             original_bytes = target.read_bytes()
             selected_reads = 0
@@ -376,28 +397,42 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
             ):
                 nonlocal selected_reads
                 selected_reads += 1
-                if after_effects and selected_reads == 1:
-                    return load_selected(source, *args, **kwargs)
                 if after_effects:
-                    # The acceptance owner must recheck selected lower bytes even
-                    # after provisional identity/review effects have been written.
+                    # The independently cold acceptance owner still rechecks
+                    # selected lower bytes after provisional identity/review effects.
                     repository = args[0]
                     assert repository.list_identity_occurrences()
                     assert repository.list_event_construction_reviews()
                 if missing:
                     target.unlink()
+                elif target == token_path:
+                    token_artifact = json.loads(original_bytes)
+                    signed = next(t for t in token_artifact["tokens"] if t["text"] == "signed")
+                    signed["lemma"] = "altered"
+                    target.write_text(json.dumps(token_artifact))
                 else:
                     target.write_bytes(original_bytes + b"\n")
-                try:
-                    return load_selected(source, *args, **kwargs)
-                finally:
-                    target.write_bytes(original_bytes)
+                read = load_selected if after_effects else project_selected
+                return read(source, *args, **kwargs)
 
-            with monkeypatch.context() as fault:
-                fault.setattr(VerifiedHeldEventSource, "load_paragraph", changed_source)
-                with pytest.raises(ReviewPatchCommandError):
-                    service.plan_held(request)
-            assert selected_reads == (2 if after_effects else 1)
+            try:
+                with monkeypatch.context() as fault:
+                    fault.setattr(
+                        VerifiedHeldEventSource,
+                        "load_paragraph" if after_effects else "project_verified_paragraph",
+                        changed_source,
+                    )
+                    try:
+                        service.plan_held(request)
+                    except ReviewPatchCommandError:
+                        pass
+                    else:
+                        pytest.fail(f"Selected proof tamper was not refused: {target.name}")
+            finally:
+                # The token artifact is opened after the paragraph reader
+                # returns. Restore the fixture only after the command ends.
+                target.write_bytes(original_bytes)
+            assert selected_reads == 1
             assert journey.ledger.read_bytes() == before
             assert target.read_bytes() == original_bytes
 
@@ -406,10 +441,55 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
                 source,
                 member=source.member.model_copy(update={"source_receipt_ids": ("hpr_foreign",)}),
             )
-            return load_selected(foreign, *args, **kwargs)
+            return project_selected(foreign, *args, **kwargs)
 
         with monkeypatch.context() as fault:
-            fault.setattr(VerifiedHeldEventSource, "load_paragraph", foreign_source)
+            fault.setattr(VerifiedHeldEventSource, "project_verified_paragraph", foreign_source)
+            with pytest.raises(ReviewPatchCommandError, match="selected receipt"):
+                service.plan_held(request)
+        assert journey.ledger.read_bytes() == before
+
+        def mutated_projection(source: VerifiedHeldEventSource, *args: Any, **kwargs: Any):
+            bindings = tuple(
+                (
+                    checkpoint,
+                    replace(
+                        validated,
+                        stage_outputs={
+                            **validated.stage_outputs,
+                            HybridStageId.HP6_EVENT_SEMANTICS: None,
+                        },
+                    )
+                    if checkpoint.receipt_id == held.source_receipt_ids[0]
+                    else validated,
+                )
+                for checkpoint, validated in source.source.bindings
+            )
+            changed = replace(source, source=replace(source.source, bindings=bindings))
+            return project_selected(changed, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(VerifiedHeldEventSource, "project_verified_paragraph", mutated_projection)
+            with pytest.raises(ReviewPatchCommandError, match="selected receipt"):
+                service.plan_held(request)
+        assert journey.ledger.read_bytes() == before
+
+        def mutated_bundle(source: VerifiedHeldEventSource, *args: Any, **kwargs: Any):
+            validated = next(
+                item
+                for checkpoint, item in source.source.bindings
+                if checkpoint.receipt_id == held.source_receipt_ids[0]
+            )
+            metrics = validated.bundle.quality_report.metric_values
+            assert "review_projection_poison" not in metrics
+            metrics["review_projection_poison"] = True
+            try:
+                return project_selected(source, *args, **kwargs)
+            finally:
+                del metrics["review_projection_poison"]
+
+        with monkeypatch.context() as fault:
+            fault.setattr(VerifiedHeldEventSource, "project_verified_paragraph", mutated_bundle)
             with pytest.raises(ReviewPatchCommandError, match="selected receipt"):
                 service.plan_held(request)
         assert journey.ledger.read_bytes() == before

@@ -1631,6 +1631,27 @@ def verify_named_source_judgment_evidence(
             raise ValueError(error)
 
 
+def read_hybrid_paragraph_stage_outputs(
+    receipt: HybridParagraphReceipt, archive: HybridDocumentArchive
+) -> dict[HybridStageId, object]:
+    """Read the exact top-level stage bytes named by one verified receipt."""
+    outputs: dict[HybridStageId, object] = {}
+    for stage in receipt.stages:
+        if stage.disposition is HybridStageDisposition.NOT_RUN:
+            continue
+        assert stage.output_id is not None and stage.output_sha256 is not None
+        raw, parsed = read_hybrid_stage_output(stage.stage_id, stage.output_id, archive)
+        if hashlib.sha256(raw).hexdigest() != stage.output_sha256:
+            raise ValueError("Paragraph Receipt stage digest does not match Archive bytes.")
+        parsed_id = getattr(parsed, "id", None)
+        if parsed_id != stage.output_id:
+            raise ValueError("Paragraph Receipt stage identity does not match Archive bytes.")
+        if hybrid_stage_output_status(parsed) != stage.terminal_status:
+            raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
+        outputs[stage.stage_id] = parsed
+    return outputs
+
+
 def validate_hybrid_paragraph_receipt(
     receipt: HybridParagraphReceipt,
     manifest: HybridPipelinePolicyManifest,
@@ -1677,20 +1698,7 @@ def validate_hybrid_paragraph_receipt(
     source_text = text_view.text[node.start_char : node.end_char]
     if hashlib.sha256(source_text.encode()).hexdigest() != work.source_text_sha256:
         raise ValueError("Paragraph Receipt authoritative text digest changed.")
-    outputs: dict[HybridStageId, object] = {}
-    for stage in receipt.stages:
-        if stage.disposition is HybridStageDisposition.NOT_RUN:
-            continue
-        assert stage.output_id is not None and stage.output_sha256 is not None
-        raw, parsed = read_hybrid_stage_output(stage.stage_id, stage.output_id, archive)
-        if hashlib.sha256(raw).hexdigest() != stage.output_sha256:
-            raise ValueError("Paragraph Receipt stage digest does not match Archive bytes.")
-        parsed_id = getattr(parsed, "id", None)
-        if parsed_id != stage.output_id:
-            raise ValueError("Paragraph Receipt stage identity does not match Archive bytes.")
-        if hybrid_stage_output_status(parsed) != stage.terminal_status:
-            raise ValueError("Paragraph Receipt stage status does not match Archive bytes.")
-        outputs[stage.stage_id] = parsed
+    outputs = read_hybrid_paragraph_stage_outputs(receipt, archive)
     hp10 = outputs.get(HybridStageId.HP10_STANDING_FACTS)
     if isinstance(hp10, StandingFactPlan):
         validate_standing_fact_route_policy(manifest.pins, hp10)

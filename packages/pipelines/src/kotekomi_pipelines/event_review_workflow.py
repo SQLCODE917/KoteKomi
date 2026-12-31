@@ -354,6 +354,7 @@ def _load_event_review_evidence(
     event_id: str,
     ledger: SQLiteLedgerRepository | None = None,
     verified_source: VerifiedHeldEventSource | None = None,
+    initial_verified_binding: bool = False,
 ) -> _EventReviewEvidence:
     """Resolve the Event and Source without deriving any review recommendations."""
     try:
@@ -372,13 +373,18 @@ def _load_event_review_evidence(
                 or archive.archive_root.resolve() != archive_path.resolve()
             ):
                 raise ValueError("Verified held Event source belongs to another review command.")
-            paragraphs = (
-                verified_source.load_paragraph(
-                    ledger,
-                    state_root=str(ledger_path.parent),
-                    archive_root=inspection_archive_root(ledger_path, archive_path),
-                ),
+            state_root = str(ledger_path.parent)
+            archive_root = inspection_archive_root(ledger_path, archive_path)
+            paragraph = (
+                verified_source.project_verified_paragraph(
+                    ledger, state_root=state_root, archive_root=archive_root
+                )
+                if initial_verified_binding
+                else verified_source.load_paragraph(
+                    ledger, state_root=state_root, archive_root=archive_root
+                )
             )
+            paragraphs = (paragraph,)
     except (OSError, ValueError, sqlite3.Error) as error:
         raise EventConstructionReviewError(
             f"Ingestion run {ingestion_run_id} is not replayable: {error}"
@@ -1297,6 +1303,7 @@ def stage_held_event_construction(
         event_id=event_id,
         ledger=repository,
         verified_source=verified_source,
+        initial_verified_binding=verified_source is not None,
     )
     context = _build_event_review_context(evidence)
     packet = _build_event_review_packet(

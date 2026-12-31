@@ -524,24 +524,40 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         for node in held_tree.body
         if isinstance(node, ast.ClassDef) and node.name == "VerifiedHeldEventSource"
     ]
-    (load_paragraph,) = [
-        node
-        for node in source_class.body
-        if isinstance(node, ast.FunctionDef) and node.name == "load_paragraph"
-    ]
-    for callee in ("verify_retained_pins", "load_inspection_paragraph"):
-        assert any(
-            isinstance(node, ast.Call)
-            and (
-                node.func.id
-                if isinstance(node.func, ast.Name)
-                else node.func.attr
-                if isinstance(node.func, ast.Attribute)
-                else None
-            )
-            == callee
-            for node in ast.walk(load_paragraph)
-        ), f"Follow selected held Event source authority to {callee}."
+    held_methods = {
+        node.name: node for node in source_class.body if isinstance(node, ast.FunctionDef)
+    }
+    for method, callees in (
+        ("_selected_binding", ("verify_retained_pins",)),
+        (
+            "project_verified_paragraph",
+            (
+                "_selected_binding",
+                "read_hybrid_paragraph_stage_outputs",
+                "paragraph_input_from_validated_receipt",
+            ),
+        ),
+        ("load_paragraph", ("_selected_binding", "load_inspection_paragraph")),
+    ):
+        for callee in callees:
+            assert any(
+                isinstance(node, ast.Call)
+                and (
+                    node.func.id
+                    if isinstance(node.func, ast.Name)
+                    else node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else None
+                )
+                == callee
+                for node in ast.walk(held_methods[method])
+            ), f"Follow selected held Event source authority from {method} to {callee}."
+    calls("validate_hybrid_paragraph_receipt", "read_hybrid_paragraph_stage_outputs")
+    calls("read_hybrid_paragraph_stage_outputs", "read_hybrid_stage_output")
+    calls("_load_event_review_evidence", "project_verified_paragraph")
+    calls("_load_event_review_evidence", "load_paragraph")
+    calls("stage_held_event_construction", "_load_event_review_evidence")
+    calls("_event_proposal_scope_validator", "_load_event_review_evidence")
     ui_branches = [
         node
         for node in ast.walk(cli)
