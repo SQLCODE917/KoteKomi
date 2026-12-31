@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from typing import Annotated
 
 from kotekomi_domain import (
     Actor,
@@ -52,6 +53,9 @@ class HeldEventConstruction:
     composition: EventCompositionRecord
     assertion_proposal: ProposedChange
     prepared_assertion: PreparedProposedChangeAcceptance
+    pending_subject_acceptance: Annotated[
+        PreparedProposedChangeAcceptance | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def revision_sha256(self) -> str:
@@ -66,6 +70,9 @@ class HeldEventChoice(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     packet_sha256: str
     decision: EventConstructionDecisionInput
+    pending_subject_proposal_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HeldSubjectChoice(BaseModel):
@@ -81,6 +88,20 @@ class HeldAcceptedIdentity(BaseModel):
     id: str
     name: str
     identity_kind: IdentityOccurrenceKind
+
+
+class HeldPendingSubjectIdentity(BaseModel):
+    """One exact existing source proposal available for the same atomic review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    proposal_id: str
+    record_id: str
+    mention_id: str
+    identity_kind: IdentityOccurrenceKind
+    name: str
+    start: int
+    end: int
+    exact_text: str
 
 
 class HeldSubjectReferenceChoice(BaseModel):
@@ -108,6 +129,9 @@ class HeldEventChoices(BaseModel):
     supported: bool
     subject_choices: tuple[HeldSubjectChoice, ...]
     accepted_identities: tuple[HeldAcceptedIdentity, ...]
+    pending_subject_identities: tuple[HeldPendingSubjectIdentity, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     identity_kinds: tuple[IdentityOccurrenceKind, ...] = tuple(IdentityOccurrenceKind)
     source_authorities: tuple[SourceAuthority, ...] = tuple(SourceAuthority)
     assertion_type: AssertionType = AssertionType.REPORTED_OBSERVATION

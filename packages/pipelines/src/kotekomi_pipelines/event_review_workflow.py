@@ -86,7 +86,11 @@ from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     VerifiedAssertionPublication,
 )
-from kotekomi_application.graph_patch_review_held import VerifiedHeldEventSource
+from kotekomi_application.graph_patch_review_held import (
+    VerifiedHeldEventSource,
+    held_pending_subject_identities,
+    stage_held_pending_subject_identity,
+)
 from kotekomi_application.held_event_construction import (
     HeldAcceptedIdentity,
     HeldEventChoices,
@@ -1159,6 +1163,11 @@ def read_held_event_choices(
             if c.subject_role
         ),
         accepted_identities=identities,
+        pending_subject_identities=(
+            held_pending_subject_identities(packet, verified_source, repository)
+            if verified_source is not None
+            else ()
+        ),
         source_subject=packet.subject_text,
         source_relation=packet.relation_label,
         source_object=packet.object_text,
@@ -1179,6 +1188,7 @@ def stage_held_event_construction(
     repository: SQLiteLedgerRepository,
     now: datetime,
     verified_source: VerifiedHeldEventSource | None = None,
+    pending_subject_proposal_id: str | None = None,
 ) -> HeldEventConstruction:
     """Stage the existing effects in the caller-owned transaction.
 
@@ -1229,6 +1239,25 @@ def stage_held_event_construction(
         )
         if existing is not None:
             raise EventConstructionReviewError("Select the existing accepted identity explicitly.")
+    if pending_subject_proposal_id is not None and verified_source is None:
+        raise EventConstructionReviewError(
+            "Pending identity requires the exact verified graph patch."
+        )
+    pending_subject_acceptance = (
+        stage_held_pending_subject_identity(
+            packet,
+            decision,
+            pending_subject_proposal_id,
+            verified_source,
+            repository,
+            reviewed_at=now,
+            validate_acceptance=validate_event_proposal_acceptance(
+                ledger_path, archive_path, repository, verified_held_source=verified_source
+            ),
+        )
+        if verified_source is not None
+        else None
+    )
     review = _record_review_packet_decision(context, packet, decision, repository, now=now)
     current_packet = _build_event_review_packet(
         ledger_path=ledger_path,
@@ -1307,6 +1336,7 @@ def stage_held_event_construction(
         composition,
         assertion_proposal,
         prepared,
+        pending_subject_acceptance,
     )
 
 

@@ -31,6 +31,7 @@ from kotekomi_application.proposed_change_review import (
     ReviewProposedChangeInput,
     ReviewProposedChangeResult,
     apply_prepared_proposed_change_acceptance,
+    prepared_proposed_change_result,
     reject_proposed_change,
 )
 
@@ -110,12 +111,32 @@ class ReviewPatchDecisionReceipt(BaseModel):
             != any(result.disposition == "edited" for result in self.results)
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
-        if self.review_request.held_choice is not None and self.commit_input.decision == "approve":
-            if tuple((r.record_type, r.disposition) for r in self.results) != (
+        held_choice = self.review_request.held_choice
+        if held_choice is not None and self.commit_input.decision == "approve":
+            expected = (
                 ("IdentityOccurrence", "approved"),
                 ("Assertion", "approved"),
                 ("Event", "edited"),
-            ):
+            )
+            if held_choice.pending_subject_proposal_id is not None:
+                first = self.results[0]
+                expected = (
+                    (
+                        "Actor"
+                        if held_choice.decision.identity_kind.value == "actor"
+                        else "Organization",
+                        "approved",
+                    ),
+                    *expected,
+                )
+                if (
+                    first.proposal_id != held_choice.pending_subject_proposal_id
+                    or first.record_id != held_choice.decision.existing_identity_id
+                ):
+                    raise ValueError(
+                        "Held approval receipt differs from exact pending identity choice."
+                    )
+            if tuple((r.record_type, r.disposition) for r in self.results) != expected:
                 raise ValueError("Held approval receipt differs from exact construction effects.")
         if self.rebase is not None and (
             self.review_request.held_choice is not None
@@ -316,7 +337,13 @@ def commit_held_review_patch(
         staged = prepared.construction
         assertion = apply_prepared_proposed_change_acceptance(staged.prepared_assertion, ledger)
         edited_event = apply_prepared_proposed_change_acceptance(prepared.prepared_event, ledger)
+        pending = staged.pending_subject_acceptance
         results = (
+            *(
+                (_result(prepared_proposed_change_result(pending), "approved"),)
+                if pending is not None
+                else ()
+            ),
             ReviewPatchDecisionResult(
                 proposal_id=staged.identity_proposal.id,
                 disposition="approved",

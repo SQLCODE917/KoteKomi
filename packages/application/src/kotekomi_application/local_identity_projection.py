@@ -116,6 +116,29 @@ class LocalIdentityMention(BaseModel):
     hold_reason: str | None = None
 
 
+def exact_source_local_mention(
+    mentions: tuple[LocalIdentityMention, ...],
+    *,
+    source_id: str,
+    document_id: str,
+    representation_id: str,
+    text_view_id: str,
+    span: SourceRange,
+) -> LocalIdentityMention | None:
+    """A unique exact named occurrence, never a name-text or proximity guess."""
+    matches = tuple(
+        row
+        for row in mentions
+        if (selector := row.occurrence.evidence).source_id == source_id
+        and selector.document_id == document_id
+        and selector.location.representation_id == representation_id
+        and selector.location.text_view_id == text_view_id
+        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
+        == (span.start, span.end, span.text)
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 class LocalQualifiedRoleAliasWitness(BaseModel):
     """Exact two source-local Actor mentions of one already qualified titled role."""
 

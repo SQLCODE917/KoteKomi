@@ -26,6 +26,7 @@ from kotekomi_pipelines.hybrid_document_ingestion import _FixtureMentionProposer
 from packages.adapters.tests.fixtures.pdf.generate_project_fixtures import _serialize_pdf, _stream
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     ChosenAnalyzer,
+    choose_held_fixture_subject,
     dependency_analysis,
     install_ingestion_fixtures,
     named_mentions,
@@ -213,7 +214,6 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         held_event_id,
     )
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
-    from kotekomi_application.held_event_construction import HeldEventChoice
     from kotekomi_application.hybrid_document_orchestration import HybridStageId
     from kotekomi_domain import (
         Assertion,
@@ -280,6 +280,13 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         reviewer="fixture",
         object_title_choice_id=title.choice_id,
     )
+    # The fixture's native name classifier intentionally supplies an Organization.
+    # An explicit human Actor correction does not approve that wrong-kind proposal.
+    (wrong_kind,) = choices.pending_subject_identities
+    assert wrong_kind.identity_kind is IdentityOccurrenceKind.ORGANIZATION
+    choice = choose_held_fixture_subject(choices, decision)
+    assert choice.pending_subject_proposal_id is None
+    decision = choice.decision
     request = ReviewPatchPlanInput(
         ingestion_run_id=journey.run_id,
         patch_id=held.proposal_id,
@@ -288,7 +295,7 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         reviewer=decision.reviewer,
         reviewed_at=datetime(2026, 12, 30, 4, 0, tzinfo=UTC),
         canonical_predicate=decision.predicate,
-        held_choice=HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision),
+        held_choice=choice,
     )
     before = journey.ledger.read_bytes()
     for invalid in (None, "0" * 64):
@@ -296,23 +303,21 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
         with pytest.raises(ReviewPatchCommandError):
             service.plan_held(
                 request.model_copy(
-                    update={
-                        "held_choice": HeldEventChoice(
-                            packet_sha256=choices.packet_sha256, decision=changed
-                        )
-                    }
+                    update={"held_choice": choice.model_copy(update={"decision": changed})}
                 )
             )
         assert journey.ledger.read_bytes() == before
     with pytest.raises(ReviewPatchCommandError):
         service.plan_held(
             request.model_copy(
-                update={"held_choice": HeldEventChoice(packet_sha256="0" * 64, decision=decision)}
+                update={"held_choice": choice.model_copy(update={"packet_sha256": "0" * 64})}
             )
         )
     assert journey.ledger.read_bytes() == before
     full_reads.clear()
     plan = service.plan_held(request)
+    assert "pending_subject_proposal_id" not in choice.model_dump(mode="json")
+    assert "pending_subject_acceptance" not in plan.model_dump(mode="json")["construction"]
     assert full_reads == [], (
         "The held plan already verified the board; only its selected source needs revalidation."
     )
@@ -455,8 +460,15 @@ def test_fresh_held_title_patch_requires_exact_human_choice(
             assert assertion.subject_entity_id == actor.id and assertion.predicate == "signed"
             assert assertion.object_value == captured_signing.complete_object
             assert event.participant_actor_ids == (actor.id,)
+            assert not ledger.list_organizations()
+            wrong_proposal = ledger.get_proposed_change(wrong_kind.proposal_id)
+            assert (
+                wrong_proposal is not None and wrong_proposal.review_status is ReviewStatus.PENDING
+            )
             assert review.reviewed_object_title_id == title.choice_id
-            assert proposal.review_status is ReviewStatus.EDITED and len(receipt.results) == 3
+            assert proposal.review_status is ReviewStatus.EDITED and len(receipt.results) == (
+                4 if choice.pending_subject_proposal_id else 3
+            )
 
 
 @pytest.mark.parametrize("retained_proposal_id", [False, True], ids=["current", "retained-id"])

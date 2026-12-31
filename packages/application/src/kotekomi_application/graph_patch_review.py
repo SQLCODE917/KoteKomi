@@ -361,6 +361,7 @@ class VerifiedReviewSource:
     manifest_sha256: str
     coverage_id: str
     bindings: tuple[tuple[IngestionParagraphCheckpoint, ValidatedHybridParagraphReceipt], ...]
+    prefix: CommittedGraphPrefix
     ledger: ReviewPatchLedger
     archive: CommittedGraphArchive
 
@@ -383,6 +384,9 @@ class VerifiedReviewSource:
             or self.board.hp9_plan_id != self.retained.plan.id
             or self.board.hp9_plan_sha256 != self.retained.plan_sha256
             or self.board.pinned_base_sha256 != self.run.accepted_graph_base_sha256
+            or self.prefix.ingestion_run_id != self.run.id
+            or self.prefix.base_sha256 != self.board.pinned_base_sha256
+            or self.prefix.delta_sha256s != self.board.committed_delta_sha256s
         ):
             raise ValueError(error)
         analysis = require_ingestion_analysis(self.run, ledger)
@@ -672,6 +676,7 @@ def read_verified_review_source(
         report.policy_manifest_sha256,
         report_id,
         bindings,
+        prefix,
         ledger,
         archive,
     )

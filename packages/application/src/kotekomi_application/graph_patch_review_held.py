@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Self
 
-from kotekomi_domain import Actor, Assertion, Event, ReviewStatus
+from kotekomi_domain import (
+    Actor,
+    Assertion,
+    Event,
+    IdentityOccurrenceKind,
+    Organization,
+    ReviewStatus,
+)
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.event_construction_review import (
+    EventConstructionDecisionInput,
+    EventReviewPacket,
+)
 from kotekomi_application.graph_patch_review import (
     ReviewPatchAcceptanceValidator,
     ReviewPatchBoard,
@@ -24,22 +36,32 @@ from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlanLedger,
     require_review_plan_timestamp,
 )
-from kotekomi_application.held_event_construction import HeldEventConstruction
+from kotekomi_application.held_event_construction import (
+    HeldEventConstruction,
+    HeldPendingSubjectIdentity,
+)
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
 from kotekomi_application.ingestion_inspection import ParagraphInput
 from kotekomi_application.ingestion_inspection_reader import (
     InspectParagraphInput,
     load_inspection_paragraph,
 )
+from kotekomi_application.local_identity_projection import (
+    LocalIdentityAuthority,
+    exact_source_local_mention,
+)
 from kotekomi_application.proposed_change_review import (
     PreparedProposedChangeAcceptance,
     ReviewProposedChangeInput,
+    apply_prepared_proposed_change_acceptance,
     prepare_proposed_change_approval,
     prepare_proposed_change_edit,
     require_pending_record_absence,
     require_prepared_effect_absence,
 )
+from kotekomi_application.review_queue_packet import proposed_record_from_json
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
+from kotekomi_application.source_ranges import SourceRange
 
 
 def held_event_id(member: ReviewPatchMember) -> str:
@@ -124,6 +146,184 @@ class VerifiedHeldEventSource:
         return paragraph
 
 
+def _held_source_subject_identities(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource
+) -> tuple[HeldPendingSubjectIdentity, ...]:
+    """Map an offered exact occurrence to the verified current HP9 source proposal."""
+    if (
+        packet.event_id != source.event_id
+        or packet.ingestion_run_id != source.source.run.id
+        or packet.representation_id != source.source.run.representation_id
+    ):
+        raise ValueError("Pending subject choice belongs to another held source.")
+    result: list[HeldPendingSubjectIdentity] = []
+    for candidate in packet.candidates:
+        if not candidate.subject_role:
+            continue
+        span = SourceRange(
+            start=packet.node_start_char + candidate.start,
+            end=packet.node_start_char + candidate.end,
+            text=candidate.exact_text,
+        )
+        mention = exact_source_local_mention(
+            source.source.prefix.identities.mentions,
+            source_id=packet.source_id,
+            document_id=packet.document_id,
+            representation_id=packet.representation_id,
+            text_view_id=packet.text_view_id,
+            span=span,
+        )
+        if (
+            mention is None
+            or mention.authority is LocalIdentityAuthority.HELD
+            or mention.receipt_id not in source.member.source_receipt_ids
+            or packet.paragraph_node_id not in mention.occurrence.evidence.location.node_ids
+        ):
+            continue
+        matches = tuple(
+            member
+            for member in source.source.board.members
+            if mention.occurrence.proposed_change_id in member.parent_proposal_ids
+        )
+        if len(matches) != 1:
+            raise ValueError("Exact held source identity has ambiguous HP9 membership.")
+        (member,) = matches
+        body = member.proposed_body.get("record")
+        if not isinstance(body, dict):
+            raise ValueError("Exact held identity proposal has no record body.")
+        record = proposed_record_from_json(record_type=member.record_type, record_json=body)
+        if not isinstance(record, (Actor, Organization)) or record.id != member.record_id:
+            raise ValueError("Exact held identity proposal is not its verified named record.")
+        result.append(
+            HeldPendingSubjectIdentity(
+                proposal_id=member.proposal_id,
+                record_id=record.id,
+                mention_id=mention.mention_id,
+                identity_kind=(
+                    IdentityOccurrenceKind.ACTOR
+                    if isinstance(record, Actor)
+                    else IdentityOccurrenceKind.ORGANIZATION
+                ),
+                name=record.name,
+                start=candidate.start,
+                end=candidate.end,
+                exact_text=candidate.exact_text,
+            )
+        )
+    return tuple(result)
+
+
+def _current_held_subject_identity(
+    choice: HeldPendingSubjectIdentity, ledger: ReviewPatchPlanLedger
+) -> Actor | Organization | None:
+    return (
+        ledger.get_actor(choice.record_id)
+        if choice.identity_kind is IdentityOccurrenceKind.ACTOR
+        else ledger.get_organization(choice.record_id)
+    )
+
+
+def _pending_subject_identity_available(
+    choice: HeldPendingSubjectIdentity,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+) -> bool:
+    member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
+    return (
+        member.review_status is ReviewStatus.PENDING
+        and member.current_body_sha256 == member.proposed_body_sha256
+        and _current_held_subject_identity(choice, ledger) is None
+    )
+
+
+def held_pending_subject_identities(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> tuple[HeldPendingSubjectIdentity, ...]:
+    return tuple(
+        choice
+        for choice in _held_source_subject_identities(packet, source)
+        if _pending_subject_identity_available(choice, source, ledger)
+    )
+
+
+def stage_held_pending_subject_identity(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    pending_proposal_id: str | None,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+    *,
+    reviewed_at: datetime,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> PreparedProposedChangeAcceptance | None:
+    """Stage the explicitly reviewed existing source identity in the owning transaction."""
+    exact = tuple(
+        choice
+        for choice in _held_source_subject_identities(packet, source)
+        if (choice.start, choice.end, choice.exact_text, choice.identity_kind)
+        == (
+            decision.candidate_start,
+            decision.candidate_end,
+            decision.exact_text,
+            decision.identity_kind,
+        )
+    )
+    offers = tuple(
+        choice for choice in exact if _pending_subject_identity_available(choice, source, ledger)
+    )
+    if pending_proposal_id is None:
+        if decision.identity_decision == "new_identity" and any(
+            _current_held_subject_identity(choice, ledger) is not None for choice in exact
+        ):
+            raise ValueError("Select the existing accepted identity explicitly.")
+        if exact and decision.identity_decision == "new_identity":
+            if offers:
+                raise ValueError(
+                    "Choose the exact pending source identity instead of creating a duplicate."
+                )
+            raise ValueError(
+                "The exact source identity is changed or rejected; review that decision explicitly."
+            )
+        return None
+    matches = tuple(
+        choice
+        for choice in offers
+        if choice.proposal_id == pending_proposal_id
+        and choice.record_id == decision.existing_identity_id
+        and choice.identity_kind == decision.identity_kind
+        and decision.identity_decision == "existing_identity"
+    )
+    if len(matches) != 1:
+        raise ValueError("Pending subject identity differs from the exact displayed source choice.")
+    (choice,) = matches
+    member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
+    current = ledger.get_proposed_change(choice.proposal_id)
+    if (
+        current is None
+        or current.review_status is not ReviewStatus.PENDING
+        or current.proposed_json != member.current_body
+        or current.updated_at != member.current_updated_at
+    ):
+        raise ValueError("Pending subject identity changed after the displayed source choice.")
+    require_pending_record_absence(_current_held_subject_identity(choice, ledger))
+    prepared = prepare_proposed_change_approval(
+        ReviewProposedChangeInput(
+            choice.proposal_id,
+            decision.reviewer,
+            reviewed_at,
+            validate_acceptance=validate_acceptance,
+        ),
+        ledger,
+    )
+    if prepared.accepted_record.id != choice.record_id:
+        raise ValueError("Pending subject acceptance changed its selected canonical identity.")
+    require_prepared_effect_absence(
+        prepared, ledger.get_provenance_activity, ledger.get_assertion_evidence_link
+    )
+    apply_prepared_proposed_change_acceptance(prepared, ledger)
+    return prepared
+
+
 type HeldConstructionStage = Callable[
     [ReviewPatchPlanInput, VerifiedHeldEventSource], HeldEventConstruction
 ]
@@ -179,6 +379,16 @@ class HeldReviewPatchPlan(BaseModel):
             or not isinstance(self.construction.prepared_assertion.accepted_record, Assertion)
         ):
             raise ValueError("Held plan differs from the exact displayed human construction.")
+        pending = self.construction.pending_subject_acceptance
+        pending_id = choice.pending_subject_proposal_id
+        if (pending is None) != (pending_id is None) or (
+            pending is not None
+            and (
+                pending.reviewed_change.id != pending_id
+                or pending.accepted_record.id != self.construction.identity.id
+            )
+        ):
+            raise ValueError("Held plan differs from the exact pending source identity choice.")
         digest = _sha(self.model_dump(mode="json", exclude={"revision_sha256"}))
         if self.revision_sha256 and self.revision_sha256 != digest:
             raise ValueError("Held plan revision differs from exact content.")

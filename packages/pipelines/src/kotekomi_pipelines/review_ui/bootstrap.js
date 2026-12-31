@@ -306,16 +306,21 @@ function heldDecision() {
   const kind = $("held-kind")?.value;
   const mode = $("held-mode")?.value;
   const name = $("held-name")?.value.trim();
-  const identity = $("held-existing")?.value;
+  const pending = (h.pending_subject_identities || []).find(choice =>
+    choice.proposal_id === $("held-pending")?.value);
+  const identity = mode === "pending_identity" ? pending?.record_id : $("held-existing")?.value;
   const authority = $("held-authority")?.value;
   if (!candidate || !kind || !mode || !authority ||
+      (mode === "pending_identity" && (!pending || pending.start !== candidate.start ||
+        pending.end !== candidate.end || pending.identity_kind !== kind)) ||
       (mode === "new_identity" ? !name : !identity) ||
       (h.subject_reference_choice && !$("held-reference")?.checked) ||
       (h.object_title_choice && !$("held-title")?.checked)) return null;
   return {
     candidate_start:candidate.start, candidate_end:candidate.end, exact_text:candidate.exact_text,
-    identity_kind:kind, identity_decision:mode, identity_name:mode === "new_identity" ? name : null,
-    existing_identity_id:mode === "existing_identity" ? identity : null,
+    identity_kind:kind, identity_decision:mode === "pending_identity" ? "existing_identity" : mode,
+    identity_name:mode === "new_identity" ? name : null,
+    existing_identity_id:mode === "new_identity" ? null : identity,
     predicate:$("predicate").value.trim(), assertion_type:h.assertion_type,
     source_authority:authority, attribution_basis:h.attribution_basis, reviewer:state.reviewer,
     subject_reference_choice_id:h.subject_reference_choice?.choice_id,
@@ -324,7 +329,8 @@ function heldDecision() {
 }
 function heldForm(parent) {
   const h = held();
-  const previous = state.plan?.request.held_choice?.decision;
+  const previousChoice = state.plan?.request.held_choice;
+  const previous = previousChoice?.decision;
   const fields = add(parent,"div","","held-form");
   fields.id = "held-form";
   add(fields,"h3","Explicit manual source decision");
@@ -360,7 +366,14 @@ function heldForm(parent) {
     add(field,"span","Review the full source object: " + title.evidence.completed_range.text);
   }
   selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
-  selectField("held-mode","Identity decision",[["new_identity","Create new identity"],["existing_identity","Use accepted identity"]],previous?.identity_decision || "");
+  const pendingChoices = h.pending_subject_identities || [];
+  const modes = [["new_identity","Create new identity"],["existing_identity","Use accepted identity"]];
+  if (pendingChoices.length) modes.push(["pending_identity","Approve exact pending source identity"]);
+  selectField("held-mode","Identity decision",modes,
+    previousChoice?.pending_subject_proposal_id ? "pending_identity" : previous?.identity_decision || "");
+  if (pendingChoices.length) selectField("held-pending","Exact pending source identity",
+    pendingChoices.map(i=>[i.proposal_id,i.name+" · "+label(i.identity_kind)]),
+    previousChoice?.pending_subject_proposal_id || "");
   const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";
   name.value=previous?.identity_name || ""; name.addEventListener("input",controls);
   selectField("held-existing","Existing accepted identity",h.accepted_identities.map(i=>[i.id,i.name+" · "+label(i.identity_kind)]),previous?.existing_identity_id || "");
@@ -380,7 +393,13 @@ function renderHeldGraph(target,view) {
   const names=recordNames([c.identity]);
   add(target,"h3","Human-prepared source Assertion");
   graphRelation(target,c.prepared_assertion.accepted_record,names);
-  add(target,"h3","Required operations · 3");
+  const pending = c.pending_subject_acceptance;
+  add(target,"h3","Required operations · "+(pending ? 4 : 3));
+  if (pending) {
+    const sourceIdentity=add(target,"article","","operation");
+    badge(sourceIdentity,"approve"); add(sourceIdentity,"strong"," Existing pending source identity · "+pending.accepted_record.name);
+    details(sourceIdentity,"Exact pending proposal and prepared approval",pending);
+  }
   const identity=add(target,"article","","operation");
   badge(identity,"approve"); add(identity,"strong"," Exact identity occurrence · "+c.identity.name);
   details(identity,"Exact reviewed occurrence and source",{identity:c.identity,occurrence:c.occurrence,evidence:c.identity_evidence,review:c.review});
@@ -531,6 +550,8 @@ async function prepare() {
   if (held()?.supported) {
     const decision=heldDecision(); if (!decision) return;
     input.held_choice={packet_sha256:held().packet_sha256,decision};
+    if ($("held-mode").value === "pending_identity")
+      input.held_choice.pending_subject_proposal_id=$("held-pending").value;
   }
   busy(true);
   try {

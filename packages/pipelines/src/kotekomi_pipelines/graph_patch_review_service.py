@@ -52,6 +52,7 @@ def create_review_patch_command_service(config: PipelineConfig) -> ReviewPatchCo
                         repository=repository,
                         now=request.reviewed_at,
                         verified_source=source,
+                        pending_subject_proposal_id=choice.pending_subject_proposal_id,
                     )
 
                 yield ReviewPatchCommandSession(

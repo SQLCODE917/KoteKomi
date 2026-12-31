@@ -243,7 +243,13 @@ def _assert_held_durable(
             assert assertion.subject_entity_id == organization.id
         assert assertion.predicate == decision.predicate
         assert len(ledger.list_identity_occurrences()) == 1
-        assert [r.disposition for r in receipt.results] == ["approved", "approved", "edited"]
+        pending = receipt.review_request.held_choice.pending_subject_proposal_id
+        expected = ["approved", "approved", "edited"]
+        if pending is not None:
+            assert receipt.results[0].proposal_id == pending
+            assert receipt.results[0].record_id == assertion.subject_entity_id
+            expected.insert(0, "approved")
+        assert [r.disposition for r in receipt.results] == expected
 
 
 def main() -> None:

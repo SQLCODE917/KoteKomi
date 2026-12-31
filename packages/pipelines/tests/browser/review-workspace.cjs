@@ -388,8 +388,12 @@ async function heldReview(page, patchId, titleMode = false) {
   const offeredTitle = view.held_choices.object_title_choice;
   await page.locator("#held-subject").selectOption("0");
   await page.locator("#held-kind").selectOption(kind);
-  await page.locator("#held-mode").selectOption("new_identity");
-  await page.locator("#held-name").fill(identityName);
+  const pending = (view.held_choices.pending_subject_identities || []).find(i =>
+    i.start === view.held_choices.subject_choices[0].start &&
+    i.end === view.held_choices.subject_choices[0].end && i.identity_kind === kind);
+  await page.locator("#held-mode").selectOption(pending ? "pending_identity" : "new_identity");
+  if (pending) await page.locator("#held-pending").selectOption(pending.proposal_id);
+  else await page.locator("#held-name").fill(identityName);
   await page.locator("#held-authority").selectOption("secondary");
   await page.locator("#predicate").fill(firstPredicate);
   if (titleMode) {
@@ -399,14 +403,21 @@ async function heldReview(page, patchId, titleMode = false) {
     await page.locator("#held-title").check();
   }
   const first=await prepare(page);
-  assert.equal(first.request.held_choice.decision.identity_name,identityName);
+  if (pending) {
+    assert.equal(first.request.held_choice.pending_subject_proposal_id,pending.proposal_id);
+    assert.equal(first.construction.identity.id,pending.record_id);
+    assert.equal(first.construction.pending_subject_acceptance.accepted_record.id,pending.record_id);
+  } else assert.equal(first.request.held_choice.decision.identity_name,identityName);
   assert.equal(first.prepared_event.accepted_record[titleMode ? "participant_actor_ids" : "participant_organization_ids"][0],first.construction.identity.id);
   if (titleMode) {
     assert.equal(first.construction.review.reviewed_object_title_id,offeredTitle.choice_id);
     assert.equal(first.construction.prepared_assertion.accepted_record.object_value,offeredTitle.evidence.completed_range.text);
   }
   await clickVisible(page,"#edit-toggle");
-  assert.equal(await page.locator("#held-name").inputValue(),identityName);
+  if (pending) {
+    assert.equal(await page.locator("#held-mode").inputValue(),"pending_identity");
+    assert.equal(await page.locator("#held-pending").inputValue(),pending.proposal_id);
+  } else assert.equal(await page.locator("#held-name").inputValue(),identityName);
   assert.equal(await page.locator("#held-kind").inputValue(),kind);
   assert.equal(await page.locator("#held-authority").inputValue(),"secondary");
   if (titleMode) assert(await page.locator("#held-title").isChecked(),"Reopening preserves the exact title decision");

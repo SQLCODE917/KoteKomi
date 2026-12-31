@@ -65,6 +65,7 @@ from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
+    choose_held_fixture_subject,
     install_ingestion_fixtures,
     load_release_share_paragraph,
     write_fixture_ingestion_config,
@@ -1031,7 +1032,6 @@ def _held_patch_request(journey: Journey) -> tuple[ReviewPatchCommandService, Re
         ReviewPatchShowInput,
     )
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
-    from kotekomi_application.held_event_construction import HeldEventChoice
     from kotekomi_pipelines.config import load_config
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
@@ -1059,6 +1059,7 @@ def _held_patch_request(journey: Journey) -> tuple[ReviewPatchCommandService, Re
     assert view.patch.proofs == ()
     packet = journey.packet()
     decision = journey.decision(packet)
+    held_choice = choose_held_fixture_subject(view.held_choices, decision)
     request = ReviewPatchPlanInput(
         ingestion_run_id=journey.run_id,
         patch_id=member.proposal_id,
@@ -1067,9 +1068,7 @@ def _held_patch_request(journey: Journey) -> tuple[ReviewPatchCommandService, Re
         reviewer=decision.reviewer,
         reviewed_at=NOW,
         canonical_predicate=decision.predicate,
-        held_choice=HeldEventChoice(
-            packet_sha256=view.held_choices.packet_sha256, decision=decision
-        ),
+        held_choice=held_choice,
     )
     return service, request
 
@@ -1094,6 +1093,86 @@ def _held_commit_input(
     )
 
 
+def test_held_patch_offers_exact_pending_subject_identity(journey: Journey) -> None:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+
+    service, request = _held_patch_request(journey)
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=journey.run_id))
+    (source_identity,) = tuple(
+        member
+        for member in board.members
+        if member.record_type == "Organization"
+        and isinstance(body := member.proposed_body.get("record"), dict)
+        and body.get("name") == "HealthyJoCo"
+    )
+    assert source_identity.review_status.value == "pending"
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=journey.run_id, patch_id=request.patch_id)
+    )
+    assert view.held_choices is not None
+    offered = view.held_choices.model_dump(mode="json").get("pending_subject_identities", [])
+    assert len(offered) == 1
+    assert offered[0]["proposal_id"] == source_identity.proposal_id
+    assert offered[0]["record_id"] == source_identity.record_id
+    before = journey.ledger.read_bytes()
+    assert request.held_choice is not None
+    assert request.held_choice.pending_subject_proposal_id == source_identity.proposal_id
+    assert request.held_choice.decision.existing_identity_id == source_identity.record_id
+    preview = service.plan_held(request)
+    assert preview.construction.identity.id == source_identity.record_id
+    assert preview.construction.pending_subject_acceptance is not None
+    assert journey.ledger.read_bytes() == before
+    foreign = request.held_choice.model_copy(
+        update={"pending_subject_proposal_id": request.patch_id}
+    )
+    with pytest.raises(ReviewPatchCommandError, match="exact displayed source choice"):
+        service.plan_held(request.model_copy(update={"held_choice": foreign}))
+    duplicate = request.held_choice.model_copy(
+        update={
+            "pending_subject_proposal_id": None,
+            "decision": journey.decision(journey.packet()),
+        }
+    )
+    with pytest.raises(ReviewPatchCommandError, match="creating a duplicate"):
+        service.plan_held(request.model_copy(update={"held_choice": duplicate}))
+    assert journey.ledger.read_bytes() == before
+
+
+def test_held_patch_rejected_pending_source_identity_cannot_be_recreated(journey: Journey) -> None:
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+    from kotekomi_application.proposed_change_review import reject_proposed_change
+
+    service, request = _held_patch_request(journey)
+    assert request.held_choice is not None and request.held_choice.pending_subject_proposal_id
+    displayed = service.plan_held(request)
+    selected = request.held_choice.pending_subject_proposal_id
+    with sqlite_ledger_transaction(journey.ledger, immediate=True) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(selected, "other-reviewer", NOW, reason="Reject identity"),
+            ledger,
+        )
+    before = journey.ledger.read_bytes()
+    with pytest.raises(ReviewPatchCommandError):
+        service.commit(_held_commit_input(displayed, "approve"))
+    refreshed_service, refreshed = _held_patch_request(journey)
+    assert refreshed.held_choice is not None
+    assert refreshed.held_choice.pending_subject_proposal_id is None
+    with pytest.raises(
+        ReviewPatchCommandError, match="exact source identity is changed or rejected"
+    ):
+        refreshed_service.plan_held(refreshed)
+    assert journey.ledger.read_bytes() == before
+    with sqlite_ledger_transaction(journey.ledger) as ledger:
+        rejected = ledger.get_proposed_change(selected)
+        assert rejected is not None and rejected.review_status.value == "rejected"
+        assert not ledger.list_organizations() and not ledger.list_identity_occurrences()
+        assert not ledger.list_assertions()
+
+
 def test_held_patch_atomic_approval_edit_retry_and_late_failure(
     journey: Journey,
     monkeypatch: pytest.MonkeyPatch,
@@ -1110,6 +1189,13 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
     service, request = _held_patch_request(journey)
     original = service.plan_held(request)
     assert request.held_choice is not None
+    assert request.held_choice.pending_subject_proposal_id is not None
+    pending = original.construction.pending_subject_acceptance
+    assert (
+        pending is not None
+        and pending.reviewed_change.id == request.held_choice.pending_subject_proposal_id
+    )
+    assert original.construction.identity.id == pending.accepted_record.id
     from pydantic import ValidationError
 
     for invalid in (
@@ -1174,9 +1260,7 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
     revised_request = request.model_copy(
         update={
             "canonical_predicate": edited.predicate,
-            "held_choice": HeldEventChoice(
-                packet_sha256=request.held_choice.packet_sha256, decision=edited
-            ),
+            "held_choice": request.held_choice.model_copy(update={"decision": edited}),
         }
     )
     revised = service.plan_held(revised_request)
@@ -1199,6 +1283,9 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
             and repository.list_assertions()
         )
         assert repository.list_review_patch_decision_receipts()
+        staged = repository.get_proposed_change(pending.reviewed_change.id)
+        assert staged is not None and staged.review_status.value == "approved"
+        assert repository.get_organization(pending.accepted_record.id) is not None
         raise RuntimeError("held decision late failure")
 
     with monkeypatch.context() as scoped:
@@ -1236,6 +1323,11 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
     )
     assert cli_receipt == receipt
     assert journey.ledger.read_bytes() == durable
+    forged_receipt = receipt.model_dump(mode="json")
+    forged_receipt["receipt_sha256"] = ""
+    forged_receipt["results"][0]["proposal_id"] = "pcg_" + "0" * 24
+    with pytest.raises(ValidationError, match="exact pending identity choice"):
+        ReviewPatchDecisionReceipt.model_validate_json(json.dumps(forged_receipt))
     with pytest.raises(ReviewPatchCommandError):
         service.commit(_held_commit_input(original, "approve"))
     with sqlite_ledger_transaction(journey.ledger) as ledger:
@@ -1248,6 +1340,9 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
         )
         assert ledger.list_review_patch_decision_receipts() == (receipt,)
         assert len(ledger.list_identity_occurrences()) == 1
+        assert receipt.results[0].proposal_id == pending.reviewed_change.id
+        assert receipt.results[0].record_id == organization.id == pending.accepted_record.id
+        assert len(receipt.results) == 4
         assert receipt.results[-1].proposal_id == request.proof_proposal_id
         assert receipt.results[-1].disposition == "edited"
 
@@ -1263,6 +1358,9 @@ def test_held_patch_reject_selected_root_without_prerequisites(journey: Journey)
         assert not ledger.list_identity_occurrences() and not ledger.list_assertions()
         assert not ledger.list_events() and not ledger.list_organizations()
         assert not ledger.list_event_construction_reviews()
+        assert request.held_choice is not None and request.held_choice.pending_subject_proposal_id
+        pending = ledger.get_proposed_change(request.held_choice.pending_subject_proposal_id)
+        assert pending is not None and pending.review_status.value == "pending"
         root = ledger.get_proposed_change(request.proof_proposal_id)
         assert root is not None and root.review_status.value == "rejected"
 

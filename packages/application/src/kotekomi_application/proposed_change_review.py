@@ -709,13 +709,23 @@ def apply_prepared_proposed_change_acceptance(
         _save_accepted_record(accepted_record, ledger_repository)
         ledger_repository.save_proposed_change(reviewed_change)
 
+    return prepared_proposed_change_result(prepared)
+
+
+def prepared_proposed_change_result(
+    prepared: PreparedProposedChangeAcceptance,
+) -> ReviewProposedChangeResult:
+    """The exact result fields of an existing prepared acceptance, without a second write."""
+    accepted_record = prepared.accepted_record
+    reviewed_change = prepared.reviewed_change
+    superseded_assertion = prepared.superseded_assertion
     return ReviewProposedChangeResult(
         proposed_change_id=reviewed_change.id,
         review_status=reviewed_change.review_status,
-        provenance_activity_id=provenance_activity.id,
+        provenance_activity_id=prepared.provenance_activity.id,
         accepted_record_id=accepted_record.id,
         accepted_record_type=_proposal_record_type(reviewed_change),
-        assertion_evidence_link_ids=tuple(link.id for link in evidence_links),
+        assertion_evidence_link_ids=tuple(link.id for link in prepared.evidence_links),
         superseded_assertion_id=(
             superseded_assertion.id if superseded_assertion is not None else None
         ),

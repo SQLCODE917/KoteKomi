@@ -52,6 +52,7 @@ from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     ChosenAnalyzer,
+    choose_held_fixture_subject,
     dependency_analysis,
     install_ingestion_analysis_fixtures,
     install_ingestion_fixtures,
@@ -4190,7 +4191,6 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         ReviewPatchDecisionReceipt,
     )
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
-    from kotekomi_application.held_event_construction import HeldEventChoice
     from kotekomi_application.semantic_references import (
         CoreferenceExecution,
         CoreferenceInput,
@@ -4341,6 +4341,8 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         reviewer="fixture",
         subject_reference_choice_id=reference.choice_id,
     )
+    choice = choose_held_fixture_subject(choices, decision)
+    decision = choice.decision
     request = ReviewPatchPlanInput(
         ingestion_run_id=result.ingestion_run_id,
         patch_id=held.proposal_id,
@@ -4349,7 +4351,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         reviewer=decision.reviewer,
         reviewed_at=now,
         canonical_predicate=decision.predicate,
-        held_choice=HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision),
+        held_choice=choice,
     )
     ledger_path = tmp_path / "state/kotekomi.db"
     before = ledger_path.read_bytes()
@@ -4358,11 +4360,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         with pytest.raises(ReviewPatchCommandError):
             service.plan_held(
                 request.model_copy(
-                    update={
-                        "held_choice": HeldEventChoice(
-                            packet_sha256=choices.packet_sha256, decision=changed
-                        )
-                    }
+                    update={"held_choice": choice.model_copy(update={"decision": changed})}
                 )
             )
         assert ledger_path.read_bytes() == before
@@ -4416,7 +4414,9 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
             and assertion.qualifiers["modality"] == "actual"
         )
         assert event.participant_organization_ids == (identity.id,)
-        assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == 3
+        assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == (
+            4 if choice.pending_subject_proposal_id else 3
+        )
 
 
 @pytest.mark.parametrize("reject_context", (False, True))

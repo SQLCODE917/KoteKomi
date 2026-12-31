@@ -99,6 +99,7 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityMention,
     LocalIdentityProjection,
     apply_late_named_identity,
+    exact_source_local_mention,
 )
 from kotekomi_application.named_source_context import NamedSourceContextIndex
 from kotekomi_application.ports import ArchivePutOutcome
@@ -1085,17 +1086,14 @@ def _qualified_source_participant(
     identity: LocalIdentityAppend,
     role: str,
 ) -> QualifiedSourceParticipant:
-    matches = tuple(
-        row
-        for row in identity.mentions
-        if (selector := row.occurrence.evidence).source_id == support.source_id
-        and selector.document_id == support.document_id
-        and selector.location.representation_id == support.representation_id
-        and selector.location.text_view_id == support.text_view_id
-        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
-        == (span.start, span.end, span.text)
+    row = exact_source_local_mention(
+        identity.mentions,
+        source_id=support.source_id,
+        document_id=support.document_id,
+        representation_id=support.representation_id,
+        text_view_id=support.text_view_id,
+        span=span,
     )
-    row = matches[0] if len(matches) == 1 else None
     return QualifiedSourceParticipant(
         id=_qualified_edge_id(
             edge.event_mention_id,

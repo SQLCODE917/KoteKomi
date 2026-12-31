@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,8 @@ from kotekomi_application import (
     ModelTaskResponse,
     UniversalPartOfSpeech,
 )
+from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+from kotekomi_application.held_event_construction import HeldEventChoice, HeldEventChoices
 from kotekomi_application.hybrid_entity_grounding import (
     ContextualType,
     ExternalEntityClass,
@@ -385,3 +387,34 @@ def named_mentions(
             for n in names
         ),
     )
+
+
+def choose_held_fixture_subject(
+    choices: HeldEventChoices, decision: EventConstructionDecisionInput
+) -> HeldEventChoice:
+    """Simulate explicit operator selection of the exact offered pending source identity."""
+    matches = tuple(
+        choice
+        for choice in choices.pending_subject_identities
+        if (choice.start, choice.end, choice.exact_text, choice.identity_kind)
+        == (
+            decision.candidate_start,
+            decision.candidate_end,
+            decision.exact_text,
+            decision.identity_kind,
+        )
+    )
+    assert len(matches) <= 1
+    if matches:
+        (choice,) = matches
+        return HeldEventChoice(
+            packet_sha256=choices.packet_sha256,
+            decision=replace(
+                decision,
+                identity_decision="existing_identity",
+                identity_name=None,
+                existing_identity_id=choice.record_id,
+            ),
+            pending_subject_proposal_id=choice.proposal_id,
+        )
+    return HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision)
