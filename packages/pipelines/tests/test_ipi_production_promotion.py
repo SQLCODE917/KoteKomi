@@ -15,7 +15,7 @@ from threading import Event
 from typing import Any
 
 import pytest
-from kotekomi_adapters import SQLiteLedgerInitializer, sqlite_ledger_transaction
+from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerInitializer, sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
 from kotekomi_application import (
     EventCompositionStatus,
@@ -23,8 +23,21 @@ from kotekomi_application import (
     EventReviewPacket,
 )
 from kotekomi_application.composition_inspection import composition_inspection_records
+from kotekomi_application.document_entity_reconciliation import (
+    GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
+)
 from kotekomi_application.evidence_targets import validate_evidence_target_record
+from kotekomi_application.hybrid_document_orchestration import (
+    IngestionParagraphCheckpoint,
+    VerifiedInspectionCoverage,
+    hybrid_document_coverage_report_from_bytes,
+    hybrid_paragraph_receipt_from_bytes,
+    load_hybrid_pipeline_policy_manifest,
+    validate_hybrid_paragraph_receipt,
+)
+from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot, build_profile
+from kotekomi_application.ingestion_inspection_reader import load_run_inspection_paragraphs
 from kotekomi_domain import (
     AnalysisPlanArtifact,
     AnalysisRun,
@@ -181,6 +194,97 @@ def _seed_capture(journey: Journey, *, overlay: Path | None = None) -> None:
         assert ledger.list_assertions() == ()
     assert not (journey.state / "composition-outcomes").exists()
     journey.run_id = RUN
+
+
+@pytest.mark.parametrize(
+    "fault", ["orphan_raw", "current_run", "committed_checkpoint", "fabricated_scope"]
+)
+def test_legacy_reduced_capture_cannot_hide_partial_or_required_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    journey = Journey(tmp_path)
+    _seed_capture(journey)
+    archive = LocalArchiveStore(journey.archive)
+    paragraphs = load_paragraph_inputs(journey.ledger, journey.archive, ingestion_run_id=RUN)
+    paragraph = paragraphs[0]
+    preview = paragraph.stage_outputs["hp1_mentions"]
+    assert isinstance(preview, HybridExtractionPreview) and preview.model_run_ids
+    context = paragraph.context
+    assert context is not None and context.receipt_id is not None
+
+    with sqlite_ledger_transaction(journey.ledger, create=False) as ledger:
+        run = ledger.get_ingestion_run(RUN)
+        assert run is not None and run.document_reconciliation_policy_id is None
+        assert not ledger.list_ingestion_paragraph_checkpoints(RUN)
+        assert all(ledger.get_model_run(run_id) is None for run_id in preview.model_run_ids)
+        if fault == "orphan_raw":
+            # A reduced capture must never silently discard present execution evidence.
+            raw = b"unbound synthetic raw payload"
+            archive.put_model_run_output(
+                preview.model_run_ids[0], raw, hashlib.sha256(raw).hexdigest()
+            )
+        elif fault == "current_run":
+            # No checkpoint or execution assembly can be omitted by a current closure.
+            current = run.model_copy(
+                update={
+                    "document_reconciliation_policy_id": GRAPH_IDENTITY_RECONCILIATION_POLICY_ID
+                }
+            )
+
+            def current_run(record_id: str) -> IngestionRun | None:
+                return current if record_id == RUN else None
+
+            monkeypatch.setattr(ledger, "get_ingestion_run", current_run)
+        elif fault == "fabricated_scope":
+            # Direct typed callers cannot invent a legacy Run/ChangeSet authority.
+            assert run.ingestion_change_set_id is not None
+            change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+            assert change_set is not None
+            report_id = archive.find_hybrid_document_coverage_report_by_sha256(
+                change_set.coverage_report_digest
+            )
+            assert report_id is not None
+            report = hybrid_document_coverage_report_from_bytes(
+                archive.read_hybrid_document_coverage_report(report_id)
+            )
+            receipt = hybrid_paragraph_receipt_from_bytes(
+                archive.read_hybrid_paragraph_receipt(context.receipt_id)
+            )
+            manifest = load_hybrid_pipeline_policy_manifest(report.policy_manifest_id, archive)
+            work = next(
+                item
+                for item in manifest.work_items
+                if item.paragraph_node_id == paragraph.paragraph_node_id
+            )
+            forged_run = run.model_copy(update={"id": "igr_fabricated"})
+            forged_change = change_set.model_copy(update={"ingestion_run_id": forged_run.id})
+            with pytest.raises(ValueError, match="Static HP1 evidence differs"):
+                validate_hybrid_paragraph_receipt(
+                    receipt,
+                    manifest,
+                    work,
+                    ledger,
+                    archive,
+                    inspection_scope=VerifiedInspectionCoverage(forged_run, forged_change, report),
+                )
+            return
+        else:
+            # Scope-only inspection does not authorize a committed receipt with missing execution.
+            receipt = archive.read_hybrid_paragraph_receipt(context.receipt_id)
+            checkpoint = IngestionParagraphCheckpoint(
+                RUN,
+                paragraph.ordinal,
+                paragraph.paragraph_node_id,
+                context.receipt_id,
+                hashlib.sha256(receipt).hexdigest(),
+            )
+
+            def committed_prefix(run_id: str) -> tuple[IngestionParagraphCheckpoint, ...]:
+                return (checkpoint,) if run_id == RUN else ()
+
+            monkeypatch.setattr(ledger, "list_ingestion_paragraph_checkpoints", committed_prefix)
+        with pytest.raises(ValueError, match="Static HP1 evidence differs"):
+            load_run_inspection_paragraphs(RUN, str(journey.state), ledger, archive)
 
 
 @dataclass(frozen=True)

@@ -2026,15 +2026,15 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
     from kotekomi_application import hybrid_document_orchestration as orchestration
 
     checked: list[str] = []
-    verify = orchestration.verify_static_mention_execution
+    verify = orchestration.verify_hp1_raw_execution_custody
 
-    def count_verify(*args: Any, **kwargs: Any) -> None:
-        checked.append(args[2].receipt.id)
-        verify(*args, **kwargs)
+    def count_verify(*args: Any, **kwargs: Any) -> Any:
+        checked.append(args[1].id)
+        return verify(*args, **kwargs)
 
     with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
         with monkeypatch.context() as count:
-            count.setattr(orchestration, "verify_static_mention_execution", count_verify)
+            count.setattr(orchestration, "verify_hp1_raw_execution_custody", count_verify)
             original = read_static_mention_receipt(
                 manifest=manifest, work=work, ledger=ledger, archive=archive
             )

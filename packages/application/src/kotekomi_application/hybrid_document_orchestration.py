@@ -16,9 +16,11 @@ from kotekomi_domain import (
     AnalysisRunState,
     DocumentNode,
     DocumentRepresentationBundle,
+    ExtractionTask,
     IngestionChangeSet,
     IngestionChangeSetOrigin,
     IngestionRun,
+    ModelRun,
     ModelRunStatus,
     PlannedAnalysisItem,
 )
@@ -790,6 +792,17 @@ class ValidatedHybridParagraphReceipt:
     qualified_role_identity_enabled: bool = False
     late_named_identity_enabled: bool = False
     native_role_sources: tuple[VerifiedNativeRoleSource, ...] = ()
+    # None denotes a deliberately reduced historical inspection, not execution proof.
+    hp1_raw_executions: tuple[tuple[ExtractionTask, ModelRun], ...] | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedInspectionCoverage:
+    """Exact Run, ChangeSet and coverage already checked by the inspection reader."""
+
+    run: IngestionRun
+    change_set: IngestionChangeSet
+    report: HybridDocumentCoverageReport
 
 
 QUALIFIED_ROLE_IDENTITY_POLICY_ID = "qualified_role_identity_alias_v1"
@@ -1052,14 +1065,167 @@ def _static_mention_stage(validated: ValidatedHybridParagraphReceipt) -> HybridP
     return stage
 
 
+def _legacy_reduced_hp1_scope(
+    receipt: HybridParagraphReceipt,
+    manifest: HybridPipelinePolicyManifest,
+    ledger: HybridDocumentLedger,
+    scope: VerifiedInspectionCoverage | None,
+) -> bool:
+    if scope is None:
+        return False
+    run, change_set, report = scope.run, scope.change_set, scope.report
+    work_nodes = {work.paragraph_node_id: work.ordinal for work in manifest.work_items}
+    selected = tuple(work_nodes.get(item.paragraph_node_id, -1) for item in report.records)
+    return (
+        receipt.schema_version == "hybrid_paragraph_receipt_v1"
+        and run.document_reconciliation_policy_id is None
+        and ledger.get_ingestion_run(run.id) == run
+        and ledger.get_ingestion_change_set(change_set.id) == change_set
+        and run.ingestion_change_set_id == change_set.id
+        and change_set.ingestion_run_id == run.id
+        and change_set.coverage_report_digest
+        == hashlib.sha256(canonical_hybrid_document_coverage_report_bytes(report)).hexdigest()
+        and report.policy_manifest_id == manifest.id
+        and report.policy_manifest_sha256 == receipt.policy_manifest_sha256
+        and report.representation_id == receipt.representation_id
+        and len(report.records) < len(manifest.work_items)
+        and all(index >= 0 for index in selected)
+        and selected == tuple(sorted(set(selected)))
+        and not ledger.list_ingestion_paragraph_checkpoints(run.id)
+        and any(
+            item.receipt_id == receipt.id
+            and item.paragraph_node_id == receipt.paragraph_node_id
+            and item.receipt_sha256
+            == hashlib.sha256(canonical_hybrid_paragraph_receipt_bytes(receipt)).hexdigest()
+            for item in report.records
+        )
+    )
+
+
+def verify_hp1_raw_execution_custody(
+    preview: HybridExtractionPreview,
+    receipt: HybridParagraphReceipt,
+    manifest: HybridPipelinePolicyManifest,
+    ledger: HybridDocumentLedger,
+    archive: HybridDocumentArchive,
+    inspection_scope: VerifiedInspectionCoverage | None,
+) -> tuple[tuple[ExtractionTask, ModelRun], ...] | None:
+    """Verify raw custody once, without imposing current execution pins on scoped legacy data."""
+    error = "Static HP1 evidence differs from its exact source or execution policy."
+    if (
+        not preview.model_run_ids
+        and not preview.extraction_task_ids
+        and not any(
+            item.startswith("ext_")
+            for trace in preview.traces
+            for item in trace.execution_record_ids
+        )
+    ):
+        return ()
+    retained_runs = tuple(ledger.get_model_run(run_id) for run_id in preview.model_run_ids)
+    if not any(retained_runs) and _legacy_reduced_hp1_scope(
+        receipt, manifest, ledger, inspection_scope
+    ):
+        if ledger.get_context_manifest_artifact(preview.context_manifest_id) is not None or any(
+            ledger.get_extraction_task(task_id) is not None
+            for task_id in preview.extraction_task_ids
+        ):
+            raise ValueError(error)
+        for run_id in preview.model_run_ids:
+            try:
+                archive.read_model_run_output(run_id)
+            except FileNotFoundError:
+                continue
+            raise ValueError(error)
+        return None
+    execution_ids = {item for trace in preview.traces for item in trace.execution_record_ids}
+    if not set((*preview.extraction_task_ids, *preview.model_run_ids)).issubset(execution_ids):
+        raise ValueError(error)
+    traces_by_run: dict[str, list[ExtractionStageTrace]] = {}
+    trace_error = "Static HP1 output differs from its exact retained HP1 execution trace."
+    for trace in preview.traces:
+        if not any(item.startswith("ext_") for item in trace.execution_record_ids):
+            continue
+        if (
+            len(trace.execution_record_ids) != 2
+            or trace.execution_record_ids[0] not in preview.extraction_task_ids
+            or trace.execution_record_ids[1] not in preview.model_run_ids
+        ):
+            raise ValueError(trace_error)
+        traces_by_run.setdefault(trace.execution_record_ids[1], []).append(trace)
+    task_ids: set[str] = set()
+    executions: list[tuple[ExtractionTask, ModelRun]] = []
+    for run_id, run in zip(preview.model_run_ids, retained_runs, strict=True):
+        if run is None:
+            raise ValueError(error)
+        task = ledger.get_extraction_task(run.extraction_task_id)
+        if (
+            task is None
+            or run.id != run_id
+            or task.task_fingerprint != run.task_fingerprint
+            or task.execution_spec_digest != run.execution_spec_digest
+            or task.id not in preview.extraction_task_ids
+        ):
+            raise ValueError(error)
+        if ledger.get_context_manifest_artifact(task.context_manifest_id) is None:
+            raise ValueError(error)
+        task_ids.add(task.id)
+        executions.append((task, run))
+        traces = traces_by_run.get(run.id, [])
+        authoritative = {
+            trace.id
+            for trace in traces
+            if trace.stage_id
+            in {"mention_proposal", "mention_interpretation", "mention_boundary_adjudication"}
+        }
+        if not authoritative:
+            raise ValueError(trace_error)
+        for trace in traces:
+            if (
+                trace.execution_record_ids != (task.id, run.id)
+                or trace.output.get("model_run_status") != run.status.value
+                or trace.output.get("model_run_id", run.id) != run.id
+            ):
+                raise ValueError(trace_error)
+            if trace.stage_id == "mention_interpretation_reuse":
+                original_trace_id = trace.output.get("reused_from_trace_id")
+                if not isinstance(original_trace_id, str) or original_trace_id not in authoritative:
+                    raise ValueError(trace_error)
+                continue
+            if (
+                trace.id not in authoritative
+                or "raw_output_sha256" not in trace.output
+                or trace.output.get("raw_output_sha256") != run.output_digest
+            ):
+                raise ValueError(trace_error)
+            if run.execution_receipt is not None:
+                visible = trace.input.get("model_visible_input")
+                if not isinstance(visible, str) or hashlib.sha256(visible.encode()).hexdigest() != (
+                    run.execution_receipt.get("rendered_input_digest")
+                ):
+                    raise ValueError(trace_error)
+            elif run.output_digest is not None:
+                raise ValueError(trace_error)
+        if (
+            run.output_digest is not None
+            and hashlib.sha256(archive.read_model_run_output(run.id)).hexdigest()
+            != run.output_digest
+        ):
+            raise ValueError(error)
+    if task_ids != set(preview.extraction_task_ids):
+        raise ValueError(error)
+    if ledger.get_context_manifest_artifact(preview.context_manifest_id) is None:
+        raise ValueError(error)
+    return tuple(executions)
+
+
 def verify_static_mention_execution(
     manifest: HybridPipelinePolicyManifest,
     work: HybridParagraphWork,
     validated: ValidatedHybridParagraphReceipt,
     ledger: HybridDocumentLedger,
-    archive: HybridDocumentArchive,
 ) -> None:
-    """Verify retained HP1 execution and raw custody, including non-success outcomes."""
+    """Verify pinned execution semantics over the already checked raw custody."""
     preview = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
     if not isinstance(preview, HybridExtractionPreview):
         raise ValueError("Static mention receipt lacks its verified HP1 preview.")
@@ -1096,21 +1262,6 @@ def verify_static_mention_execution(
         for trace in preview.traces
     ):
         raise ValueError(error)
-    execution_ids = {item for trace in preview.traces for item in trace.execution_record_ids}
-    if not set((*preview.extraction_task_ids, *preview.model_run_ids)).issubset(execution_ids):
-        raise ValueError(error)
-    traces_by_run: dict[str, list[ExtractionStageTrace]] = {}
-    trace_error = "Static HP1 output differs from its exact retained HP1 execution trace."
-    for trace in preview.traces:
-        if not any(item.startswith("ext_") for item in trace.execution_record_ids):
-            continue
-        if (
-            len(trace.execution_record_ids) != 2
-            or trace.execution_record_ids[0] not in preview.extraction_task_ids
-            or trace.execution_record_ids[1] not in preview.model_run_ids
-        ):
-            raise ValueError(trace_error)
-        traces_by_run.setdefault(trace.execution_record_ids[1], []).append(trace)
     contexts: dict[str, ContextManifest] = {}
 
     def context_for(context_id: str) -> ContextManifest:
@@ -1132,57 +1283,10 @@ def verify_static_mention_execution(
             contexts[context_id] = context
         return contexts[context_id]
 
+    if validated.hp1_raw_executions is None:
+        raise ValueError(error)
     context_for(preview.context_manifest_id)
-    task_ids: set[str] = set()
-    for run_id in preview.model_run_ids:
-        run = ledger.get_model_run(run_id)
-        if run is None:
-            raise ValueError(error)
-        task = ledger.get_extraction_task(run.extraction_task_id)
-        if (
-            task is None
-            or run.id != run_id
-            or task.task_fingerprint != run.task_fingerprint
-            or task.execution_spec_digest != run.execution_spec_digest
-            or task.id not in preview.extraction_task_ids
-        ):
-            raise ValueError(error)
-        task_ids.add(task.id)
-        traces = traces_by_run.get(run.id, [])
-        authoritative = {
-            trace.id
-            for trace in traces
-            if trace.stage_id
-            in {"mention_proposal", "mention_interpretation", "mention_boundary_adjudication"}
-        }
-        if not authoritative:
-            raise ValueError(trace_error)
-        for trace in traces:
-            if (
-                trace.execution_record_ids != (task.id, run.id)
-                or trace.output.get("model_run_status") != run.status.value
-                or trace.output.get("model_run_id", run.id) != run.id
-            ):
-                raise ValueError(trace_error)
-            if trace.stage_id == "mention_interpretation_reuse":
-                original_trace_id = trace.output.get("reused_from_trace_id")
-                if not isinstance(original_trace_id, str) or original_trace_id not in authoritative:
-                    raise ValueError(trace_error)
-                continue
-            if (
-                trace.id not in authoritative
-                or "raw_output_sha256" not in trace.output
-                or trace.output.get("raw_output_sha256") != run.output_digest
-            ):
-                raise ValueError(trace_error)
-            if run.execution_receipt is not None:
-                visible = trace.input.get("model_visible_input")
-                if not isinstance(visible, str) or hashlib.sha256(visible.encode()).hexdigest() != (
-                    run.execution_receipt.get("rendered_input_digest")
-                ):
-                    raise ValueError(trace_error)
-            elif run.output_digest is not None:
-                raise ValueError(trace_error)
+    for task, run in validated.hp1_raw_executions:
         context = context_for(task.context_manifest_id)
         if task.context_manifest_digest != context.manifest_digest:
             raise ValueError(error)
@@ -1218,14 +1322,6 @@ def verify_static_mention_execution(
             or run.generation_parameters != manifest.generation_parameters
         ):
             raise ValueError(error)
-        if (
-            run.output_digest is not None
-            and hashlib.sha256(archive.read_model_run_output(run.id)).hexdigest()
-            != run.output_digest
-        ):
-            raise ValueError(error)
-    if task_ids != set(preview.extraction_task_ids):
-        raise ValueError(error)
 
 
 def read_static_mention_receipt(
@@ -1249,7 +1345,7 @@ def read_static_mention_receipt(
             else None
         )
         if loaded is not None:
-            _static_mention_stage(loaded[0])
+            verify_static_mention_execution(manifest, work, loaded[0], ledger)
         return loaded
     binding = static_mention_receipt_binding_from_bytes(raw)
     if binding.id != binding_id or binding.work_input_fingerprint != work.input_fingerprint:
@@ -1271,6 +1367,7 @@ def read_static_mention_receipt(
         binding.mention_preview_sha256,
     ):
         raise ValueError("Static mention binding differs from its verified HP1 stage.")
+    verify_static_mention_execution(manifest, work, validated, ledger)
     return validated, digest
 
 
@@ -1663,6 +1760,7 @@ def validate_hybrid_paragraph_receipt(
     *,
     source_bundle: DocumentRepresentationBundle | None = None,
     verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
+    inspection_scope: VerifiedInspectionCoverage | None = None,
 ) -> ValidatedHybridParagraphReceipt:
     """Validate one receipt, reusing only the ordered same-snapshot prior receipt proof."""
     manifest_payload = archive.read_hybrid_pipeline_policy_manifest(manifest.id)
@@ -1891,9 +1989,14 @@ def validate_hybrid_paragraph_receipt(
         qualified_role_identity_enabled(manifest),
         late_named_identity_enabled(manifest),
         replayed_parent.native_role_sources if replayed_parent else (),
+        verify_hp1_raw_execution_custody(hp1, receipt, manifest, ledger, archive, inspection_scope)
+        if isinstance(hp1, HybridExtractionPreview)
+        else None,
     )
-    if isinstance(hp1, HybridExtractionPreview):
-        verify_static_mention_execution(manifest, work, validated, ledger, archive)
+    if validated.hp1_raw_executions and _legacy_reduced_hp1_scope(
+        receipt, manifest, ledger, inspection_scope
+    ):
+        verify_static_mention_execution(manifest, work, validated, ledger)
     return validated
 
 

@@ -88,6 +88,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     publish_hybrid_paragraph_receipt,
     read_static_mention_receipt,
     read_validated_hybrid_paragraph_receipt,
+    verify_static_mention_execution,
 )
 from kotekomi_application.hybrid_document_references import (
     HYBRID_REFERENCE_POLICY_ID,
@@ -342,6 +343,15 @@ class _FixtureMentionProposer:
     producer_id = "fixture:1"
     model_id = "fixture-empty-mention-proposer"
     model_revision = "1"
+
+    @classmethod
+    def policy_identity(cls) -> dict[str, JsonValue]:
+        return {
+            "producer_id": cls.producer_id,
+            "model_id": cls.model_id,
+            "model_revision": cls.model_revision,
+            "requested_kinds": cast(JsonValue, list(PROPOSER_CONTEXTUAL_KINDS)),
+        }
 
     @classmethod
     def batch(cls, proposals: tuple[MentionProposal, ...] = ()) -> MentionProposalBatch:
@@ -842,6 +852,8 @@ def run_hybrid_document_ingestion(
                 validated, receipt_digest = checked
                 receipt = validated.receipt
                 if not reused and context_packet is not None:
+                    if static_mention_receipt is None:
+                        verify_static_mention_execution(plan.manifest, work, validated, ledger)
                     bind_static_mention_receipt(validated, receipt_digest, archive)
                 checkpoint = IngestionParagraphCheckpoint(
                     input.ingestion_run_id,
@@ -1595,12 +1607,7 @@ def _policy_input(
     }
     proposer_identity: dict[str, JsonValue]
     if config.model_execution.adapter == "fixture":
-        proposer_identity = {
-            "producer_id": _FixtureMentionProposer.producer_id,
-            "model_id": _FixtureMentionProposer.model_id,
-            "model_revision": _FixtureMentionProposer.model_revision,
-            "requested_kinds": cast(JsonValue, list(PROPOSER_CONTEXTUAL_KINDS)),
-        }
+        proposer_identity = _FixtureMentionProposer.policy_identity()
     else:
         proposer_identity = {
             "producer_id": f"gliner:{GLINER_PACKAGE_VERSION}",

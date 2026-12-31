@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from traceback import format_exception
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -27,6 +28,8 @@ from kotekomi_application.hybrid_document_orchestration import IngestionParagrap
 from kotekomi_pipelines import cli, hybrid_document_ingestion, ingestion_workflow, model_runtime
 from kotekomi_pipelines.config import PipelineConfig, load_config
 from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
+    _policy_input,  # pyright: ignore[reportPrivateUsage]
     _RuntimeResources,  # pyright: ignore[reportPrivateUsage]
 )
 from kotekomi_pipelines.model_runtime import (
@@ -518,6 +521,14 @@ def test_ingest_saves_provider_failure_after_the_budget_stops(
         partial(OpenAIModelRuntime, budget=budget, transport=httpx.MockTransport(respond)),
     )
     monkeypatch.setattr(hybrid_document_ingestion, "_RuntimeResources", local_resources)
+
+    def fixture_policy(*args: Any, **kwargs: Any) -> Any:
+        return replace(
+            _policy_input(*args, **kwargs),
+            mention_proposer_identity=_FixtureMentionProposer.policy_identity(),
+        )
+
+    monkeypatch.setattr(hybrid_document_ingestion, "_policy_input", fixture_policy)
 
     def ready(_config: PipelineConfig) -> SimpleNamespace:
         return SimpleNamespace(ready=True)
