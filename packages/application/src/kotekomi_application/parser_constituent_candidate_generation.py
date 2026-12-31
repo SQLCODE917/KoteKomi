@@ -39,6 +39,7 @@ from kotekomi_application.trigger_containment_candidate_split import CorrectedAt
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
+    native_literal_extent_owned,
     trigger_head_token,
 )
 
@@ -125,15 +126,13 @@ def with_verified_native_literal_roles(
     """Carry verified exact native roles into the existing constituent selector.
 
     This is an explicit human source-choice preparation, not another extractor.
-    No new constituent or source scope is invented.
+    The retained native argument may supply an exact omitted constituent.
     """
     if (
         inventory.unrepresented_governed_quotation
         or inventory.exact_arguments is not None
-        or any(
-            not any(c.constituent_range == span for c in inventory.constituents)
-            for span in (subject, literal)
-        )
+        or not any(c.constituent_range == subject for c in inventory.constituents)
+        or not native_literal_extent_owned(literal, literal, predicate, tokens)
     ):
         return None
     if inventory.source_text_sha256 != hashlib.sha256(source_text.encode()).hexdigest():
@@ -164,8 +163,44 @@ def with_verified_native_literal_roles(
     validate_exact_argument_interpretation(
         interpretation=exact, source_text=source_text, tokens=tokens
     )
+    constituents = inventory.constituents
+    if not any(c.constituent_range == literal for c in constituents):
+        constituents = tuple(
+            sorted(
+                (
+                    *constituents,
+                    _source_constituent(
+                        inventory.event_id, inventory.source_text_sha256, literal, tokens
+                    ),
+                ),
+                key=lambda c: (c.constituent_range.start, c.constituent_range.end),
+            )
+        )
     return ConstituentCandidateInventory.model_validate_json(
-        inventory.model_copy(update={"exact_arguments": exact}).model_dump_json()
+        inventory.model_copy(
+            update={"exact_arguments": exact, "constituents": constituents}
+        ).model_dump_json()
+    )
+
+
+def _source_constituent(
+    event_id: str,
+    source_text_sha256: str,
+    source_range: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> ParserConstituent:
+    return ParserConstituent(
+        constituent_id=parser_constituent_id(
+            source_text_sha256, source_range.start, source_range.end
+        ),
+        event_id=event_id,
+        source_text_sha256=source_text_sha256,
+        constituent_range=source_range,
+        token_ids=tuple(
+            token.token_id
+            for token in tokens
+            if source_range.start <= token.start < token.end <= source_range.end
+        ),
     )
 
 
@@ -448,16 +483,12 @@ def build_constituent_candidate_inventory(
         text = source_text[start:end]
         if not text.strip():
             continue
-        token_ids = tuple(
-            item.token_id for item in tokens if item.start >= start and item.end <= end
-        )
         constituents.append(
-            ParserConstituent(
-                constituent_id=parser_constituent_id(source_text_sha256, start, end),
-                event_id=event_id,
-                source_text_sha256=source_text_sha256,
-                constituent_range=SourceRange(start=start, end=end, text=text),
-                token_ids=token_ids,
+            _source_constituent(
+                event_id,
+                source_text_sha256,
+                SourceRange(start=start, end=end, text=text),
+                tokens,
             )
         )
     return ConstituentCandidateInventory(

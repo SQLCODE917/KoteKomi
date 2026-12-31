@@ -7,16 +7,18 @@ import hashlib
 import pytest
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
-    complete_owned_native_literal,
     derive_direct_source_event,
     native_addressed_report_arguments,
     native_auxiliary_presentation_policy,
-    native_literal_extent_owned,
     native_literal_object_participants,
 )
 from kotekomi_application.event_entity_connections import (
     EventEntityLinguisticEvidence,
     EventEntityLinguisticToken,
+)
+from kotekomi_application.parser_constituent_candidate_generation import (
+    build_constituent_candidate_inventory,
+    with_verified_native_literal_roles,
 )
 from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentFrame,
@@ -28,6 +30,10 @@ from kotekomi_application.predicate_argument_receipt import (
 from kotekomi_application.semantic_proposition import DirectSourceEvent
 from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
 from kotekomi_application.source_token_windows import source_token_windows
+from kotekomi_application.trigger_dependencies import (
+    complete_owned_native_literal,
+    native_literal_extent_owned,
+)
 
 
 def _sentence(
@@ -1054,3 +1060,22 @@ def test_native_literal_extent_uses_existing_complement_not_unrelated_clause(
     assert complete_owned_native_literal(text, span(2, 3), span(1, 1), tokens) == (
         span(2, 3) if unrelated else span(2, len(tokens) - 1)
     )
+    full_literal = span(2, len(tokens) - 1)
+    inventory = build_constituent_candidate_inventory(
+        source_text=text,
+        event_id="sge_native_review",
+        tokens=tokens,
+        event_expression_start=span(1, 1).start,
+        event_expression_end=span(1, 1).end,
+    )
+    # The initial parser excludes a relative/appositive clause from a constituent.
+    assert not any(c.constituent_range == full_literal for c in inventory.constituents)
+    carried = with_verified_native_literal_roles(
+        inventory, text, tokens, span(1, 1), span(0, 0), full_literal
+    )
+    if unrelated:
+        assert carried is None
+    else:
+        assert carried is not None and carried.exact_arguments is not None
+        assert carried.exact_arguments.object == full_literal
+        assert sum(c.constituent_range == full_literal for c in carried.constituents) == 1

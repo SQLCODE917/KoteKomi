@@ -49,6 +49,7 @@ from kotekomi_application.subject_names import (
 )
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
+    complete_owned_native_literal,
     dependency_subtree,
     direct_dependents,
     source_exact_range,
@@ -446,73 +447,6 @@ class NativeAddressedReportArguments:
     content_predicate: SourceRange
     modality_expression: SourceRange | None
     time_expression: SourceRange | None
-
-
-def _native_literal_owned_tokens(
-    selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
-) -> tuple[tuple[EventEntityLinguisticToken, ...], set[str]]:
-    head = trigger_head_token(predicate.start, predicate.end, tokens)
-    if head is None:
-        return (), set()
-    roots = tuple(
-        token
-        for token in direct_dependents(head, tokens)
-        if token.dependency_relation in {"obj", "obl"}
-        and selected.start <= token.start < token.end <= selected.end
-    )
-    children = children_by_head(tokens)
-    return roots, {token.token_id for root in roots for token in dependency_subtree(root, children)}
-
-
-def _literal_extent_has_owned_tokens(
-    complete: SourceRange, owned: set[str], tokens: tuple[EventEntityLinguisticToken, ...]
-) -> bool:
-    return all(
-        token.token_id in owned and complete.start <= token.start < token.end <= complete.end
-        for token in tokens
-        if complete.start < token.end and token.start < complete.end
-    )
-
-
-def native_literal_extent_owned(
-    selected: SourceRange,
-    complete: SourceRange,
-    predicate: SourceRange,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> bool:
-    """Require the extension to stay in the parser's selected literal complement subtree."""
-    if (
-        selected.start != complete.start
-        or selected.end > complete.end
-        or not complete.text.startswith(selected.text)
-    ):
-        return False
-    roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
-    return bool(roots) and _literal_extent_has_owned_tokens(complete, owned, tokens)
-
-
-def complete_owned_native_literal(
-    source_text: str,
-    selected: SourceRange,
-    predicate: SourceRange,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-) -> SourceRange:
-    """Carry a clipped single direct object only across its exact parser-owned subtree."""
-    roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
-    if len(roots) != 1 or roots[0].dependency_relation != "obj":
-        return selected
-    own_tokens = tuple(t for t in tokens if t.token_id in owned)
-    if not own_tokens or own_tokens[0].start != selected.start:
-        return selected
-    end = max(t.end for t in own_tokens)
-    if end <= selected.end:
-        return selected
-    complete = SourceRange(start=selected.start, end=end, text=source_text[selected.start : end])
-    if complete.text.startswith(selected.text) and _literal_extent_has_owned_tokens(
-        complete, owned, tokens
-    ):
-        return complete
-    return selected
 
 
 def native_literal_object_participants(

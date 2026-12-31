@@ -23,7 +23,6 @@ from kotekomi_application.committed_graph_delta import CommittedGraphArchive
 from kotekomi_application.coordinated_subjects import SubjectMember
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
-    native_literal_extent_owned,
     native_literal_object_participants,
 )
 from kotekomi_application.event_construction_review import (
@@ -90,6 +89,7 @@ from kotekomi_application.proposed_change_review import (
 from kotekomi_application.review_queue_packet import proposed_record_from_json
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 from kotekomi_application.source_ranges import SourceRange
+from kotekomi_application.trigger_dependencies import native_literal_extent_owned
 
 
 def held_event_id(member: ReviewPatchMember) -> str:
@@ -400,19 +400,19 @@ def native_held_literal_packet(
     if offer is None:
         return packet
     option = offer.option
+    if (
+        with_verified_native_literal_roles(
+            inventory,
+            packet.source_text,
+            tokens,
+            option.predicate,
+            option.subject,
+            option.object,
+        )
+        is None
+    ):
+        return packet
     if option.native_inventory_required:
-        if (
-            with_verified_native_literal_roles(
-                inventory,
-                packet.source_text,
-                tokens,
-                option.predicate,
-                option.subject,
-                option.object,
-            )
-            is None
-        ):
-            return packet
         subject = SubjectMember(option.subject, option.subject_name.start)
         candidates = tuple(
             sorted(
