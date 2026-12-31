@@ -264,11 +264,8 @@ def test_pdf_ingestion_releases_owned_parser_before_semantic_work(
         AuthoritativePdfCaptureRequest,
         commit_authoritative_pdf_capture,
     )
-    from kotekomi_application.pdf_ingest import (
-        PdfDocumentParser,
-        ProcessingAttemptIdFactory,
-        ProcessingClock,
-    )
+    from kotekomi_application.pdf_ingest import PdfDocumentParser
+    from kotekomi_application.processing import ProcessingAttemptIdFactory, ProcessingClock
     from kotekomi_application.source_file_ingest import PdfSourceFileArchive, PdfSourceFileLedger
     from kotekomi_domain import IngestionRun
     from kotekomi_pipelines import ingestion_workflow
