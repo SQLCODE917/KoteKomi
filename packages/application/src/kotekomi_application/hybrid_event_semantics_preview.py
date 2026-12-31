@@ -96,6 +96,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
     SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+    SOURCE_NESTED_SUBJECT_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     AuthoredQuoteAttributionAssessment,
     AuthoredQuoteContextPacket,
@@ -132,6 +133,7 @@ from kotekomi_application.hybrid_event_semantics import (
     canonical_hybrid_event_semantics_preview_bytes,
     event_subject_draft_id,
     hybrid_event_semantics_preview_sha256,
+    native_literal_binding_matches_route,
     resolve_unique_source_literal,
 )
 from kotekomi_application.hybrid_event_semantics_model_output import (
@@ -195,6 +197,7 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     CompleteProposition,
     DirectSourceEvent,
     NativeAuxiliaryPresentationPolicy,
@@ -215,6 +218,7 @@ from kotekomi_application.source_grounded_events import (
     validate_source_grounded_event,
 )
 from kotekomi_application.source_name_admission import (
+    InterpretedSourceMention,
     evaluate_source_name_admission,
     interpreted_source_mentions,
 )
@@ -1730,8 +1734,9 @@ def load_hybrid_event_semantics_with_trigger(
             raise ValueError(f"Specialist {route} route policy differs from retained trace.")
     if any(
         item.specialist_binding_policy is not None
-        and (item.specialist_binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID)
-        != (preview.route_policy_id == SOURCE_PREDICATE_CONTEXT_POLICY_ID)
+        and not native_literal_binding_matches_route(
+            item.specialist_binding_policy, preview.route_policy_id
+        )
         for item in preview.direct_assessments
     ):
         raise ValueError("Native predicate-context binding and Event route policy disagree.")
@@ -3713,6 +3718,13 @@ def _specialist_literal_candidate(
         if names is not None
         else None
     )
+    compatible_nested_names = (
+        _compatible_native_subject_names(context, trigger, segment, names)
+        if names is not None
+        and binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
+        and route_policy_id == SOURCE_NESTED_SUBJECT_POLICY_ID
+        else ()
+    )
     matches: list[_SpecialistLiteralBinding] = []
     for trace, receipt in candidates:
         if receipt.source_segment_id != segment.segment_id:
@@ -3728,12 +3740,14 @@ def _specialist_literal_candidate(
             tokens=tokens,
             trigger_span=(trigger.head_start, trigger.head_end),
             named_subjects=named_subjects,
+            compatible_nested_names=compatible_nested_names,
             missing_object_candidate=missing_object_candidate,
             carry_source_context=binding_policy
             in ("native_literal_roles_v3", *NATIVE_AUXILIARY_ROLE_POLICIES),
             carry_source_bound_time=route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
-            carry_predicate_context=binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
-            and route_policy_id == SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+            carry_predicate_context=binding_policy in NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES
+            and route_policy_id
+            in (SOURCE_PREDICATE_CONTEXT_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
             citation_markers=segment.source_citations
             if binding_policy in NATIVE_AUXILIARY_ROLE_POLICIES
             else (),
@@ -4151,6 +4165,114 @@ def _direct_name_candidates(
     )
 
 
+def _interpreted_direct_names(
+    context: _SourceContext,
+    trigger: EventTriggerDraft,
+) -> tuple[InterpretedSourceMention, ...]:
+    return tuple(
+        item
+        for item in interpreted_source_mentions(
+            context.mentions.candidates, context.mentions.interpretations
+        )
+        if item.source_segment_id == trigger.source_segment_id
+    )
+
+
+def _direct_source_name_admitted(
+    text: str,
+    candidate: MentionCandidate,
+    kind: ContextualKind,
+    names: tuple[InterpretedSourceMention, ...],
+    *,
+    allow_unclear_geometry_competitor: bool = False,
+) -> bool:
+    named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
+    hints = set(candidate.type_hints) & named_kinds
+    if allow_unclear_geometry_competitor:
+        if not set(candidate.type_hints) <= {kind, ContextualKind.UNCLEAR}:
+            return False
+    elif hints != {kind}:
+        return False
+    named = next((item for item in names if item.candidate_id == candidate.id), None)
+    return (
+        named is not None
+        and evaluate_source_name_admission(
+            source_text=text, candidate=named, mentions=names
+        ).admitted
+    )
+
+
+def _compatible_native_subject_names(
+    context: _SourceContext,
+    trigger: EventTriggerDraft,
+    segment: _SegmentContext,
+    names: tuple[tuple[MentionCandidate, ContextualKind], ...],
+) -> tuple[tuple[SourceRange, ...], ...]:
+    """Only unadjudicated, same-kind, source-exact geometry competitors.
+
+    An unclear proposer hint is not named identity authority; selecting a
+    candidate still requires the unchanged strict direct-name admission.
+    Existing HP2 reference/alias/context authorities must not be overridden by
+    a choice of surface geometry. Keep those cases held instead of choosing
+    between current identity judgments.
+    """
+    overlapping = tuple(
+        (candidate, kind)
+        for candidate, kind in names
+        if any(
+            other.id != candidate.id and candidate.start < other.end and other.start < candidate.end
+            for other, _ in names
+        )
+    )
+    if not overlapping:
+        return ()
+    interpreted = _interpreted_direct_names(context, trigger)
+    references = context.references
+    support = segment.support_target
+    packet = references.named_source_context
+    adjudicated = (
+        {record.candidate_id for record in references.reference_decisions}
+        | {decision.target_mention_id for decision in references.named_source_decisions}
+        | set(references.named_source_overflow_mention_ids)
+    )
+    if packet is not None:
+        adjudicated.update(
+            target.mention_id
+            for target in packet.targets
+            if target.status != "empty" or target.candidate_count != 0
+        )
+    by_kind: dict[ContextualKind, list[SourceRange]] = {}
+    for candidate, kind in overlapping:
+        if not _direct_source_name_admitted(
+            support.exact_text, candidate, kind, interpreted, allow_unclear_geometry_competitor=True
+        ):
+            continue
+        if candidate.id in adjudicated:
+            continue
+        start = support.start_char + candidate.start
+        end = support.start_char + candidate.end
+
+        def overlaps(span: ReferenceSpan, start: int = start, end: int = end) -> bool:
+            return (
+                span.representation_id == support.representation_id
+                and span.node_id in support.node_ids
+                and span.text_view_id == support.text_view_id
+                and start < span.end_char
+                and span.start_char < end
+            )
+
+        if any(
+            overlaps(span)
+            for alias in references.alias_declarations
+            for span in (alias.expanded_span, alias.alias_span)
+        ):
+            continue
+        by_kind.setdefault(kind, []).append(
+            SourceRange(start=candidate.start, end=candidate.end, text=candidate.text)
+        )
+    return tuple(tuple(group) for group in by_kind.values() if len(group) > 1)
+
+
 def _admit_direct_source_candidate(
     context: _SourceContext,
     source_event: SourceGroundedEventDraft,
@@ -4177,22 +4299,8 @@ def _admit_direct_source_candidate(
     if len(matches) != 1:
         return None
     candidate, kind = matches[0]
-    named_kinds = {ContextualKind.PERSON, ContextualKind.ORGANIZATION, ContextualKind.GOVERNMENT}
-    if set(candidate.type_hints) & named_kinds != {kind}:
-        return None
-    names = tuple(
-        item
-        for item in interpreted_source_mentions(
-            context.mentions.candidates, context.mentions.interpretations
-        )
-        if item.source_segment_id == trigger.source_segment_id
-    )
-    named = next((item for item in names if item.candidate_id == candidate.id), None)
-    if (
-        named is None
-        or not evaluate_source_name_admission(
-            source_text=text, candidate=named, mentions=names
-        ).admitted
+    if not _direct_source_name_admitted(
+        text, candidate, kind, _interpreted_direct_names(context, trigger)
     ):
         return None
     return bound, candidate.id, trace_id

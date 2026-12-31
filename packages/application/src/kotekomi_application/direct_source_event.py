@@ -42,7 +42,11 @@ from kotekomi_application.source_grounded_selection import (
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
-from kotekomi_application.subject_names import exact_named_occurrence, name_after_subject_title
+from kotekomi_application.subject_names import (
+    exact_named_occurrence,
+    exact_nested_subject_name,
+    name_after_subject_title,
+)
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
@@ -666,6 +670,7 @@ def bind_complete_predicate_arguments(
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
     named_subjects: tuple[SourceRange, ...] | None = None,
+    compatible_nested_names: tuple[tuple[SourceRange, ...], ...] = (),
     missing_object_candidate: bool = False,
     carry_source_context: bool = False,
     carry_source_bound_time: bool = False,
@@ -737,9 +742,20 @@ def bind_complete_predicate_arguments(
             <= subject.end
             and source_text[name.start : name.end] == name.text
         )
-        if len(exact_names) != 1:
+        if len(exact_names) == 1:
+            (subject_name,) = exact_names
+        elif (
+            exact_names
+            and sum(set(exact_names) <= set(group) for group in compatible_nested_names) == 1
+        ):
+            selected_name = exact_nested_subject_name(
+                source_text, exact_names, subject_head, sentence
+            )
+            if selected_name is None:
+                return None
+            subject_name = selected_name
+        else:
             return None
-        (subject_name,) = exact_names
     # The literal complement preserves every original role separately in the
     # receipt. It is not a decision that distinct role labels mean the same thing.
     objects = tuple(

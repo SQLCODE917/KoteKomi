@@ -29,6 +29,8 @@ from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
+    NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
     NativeAuxiliaryPresentationPolicy,
@@ -42,11 +44,26 @@ from kotekomi_application.source_ranges import SourceRange
 NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID = "hybrid_event_semantics_v20"
 SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID = "hybrid_event_semantics_v21"
 SOURCE_PREDICATE_CONTEXT_POLICY_ID = "hybrid_event_semantics_v22"
-HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_PREDICATE_CONTEXT_POLICY_ID
+SOURCE_NESTED_SUBJECT_POLICY_ID = "hybrid_event_semantics_v23"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_NESTED_SUBJECT_POLICY_ID
 SOURCE_BOUND_TIME_PRESENTATION_POLICIES = (
     SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+    SOURCE_NESTED_SUBJECT_POLICY_ID,
 )
+
+
+def native_literal_binding_matches_route(binding: str, route: str | None) -> bool:
+    """Retain exact pairs for every semantic change in native role admission."""
+    pairs = {
+        NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID: SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+        NATIVE_LITERAL_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
+    }
+    if binding in pairs or route in pairs.values():
+        return pairs.get(binding) == route
+    return True
+
+
 EXPLICIT_EVENT_SEMANTICS_ROUTE_POLICIES = (
     NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
     *SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
@@ -560,6 +577,7 @@ class DirectEventAssessment(BaseModel):
             "native_literal_roles_v3",
             "native_literal_roles_v4",
             "native_literal_roles_v5",
+            "native_literal_roles_v6",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -580,7 +598,7 @@ class DirectEventAssessment(BaseModel):
     def validate_assessment(self) -> Self:
         if (
             self.bound.predicate_context_roles
-            and self.specialist_binding_policy != NATIVE_LITERAL_ROLE_POLICY_ID
+            and self.specialist_binding_policy not in NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES
         ):
             raise ValueError("Predicate-local context requires its current native binding policy.")
         if (
@@ -808,7 +826,10 @@ class HybridEventSemanticsPreview(BaseModel):
     paragraph_node_id: Annotated[str, Field(min_length=1)]
     route_policy_id: (
         Literal[
-            "hybrid_event_semantics_v20", "hybrid_event_semantics_v21", "hybrid_event_semantics_v22"
+            "hybrid_event_semantics_v20",
+            "hybrid_event_semantics_v21",
+            "hybrid_event_semantics_v22",
+            "hybrid_event_semantics_v23",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)

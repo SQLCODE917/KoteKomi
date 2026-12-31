@@ -936,3 +936,69 @@ def test_native_literal_object_participants_inspect_entire_coordinate_component(
             named_occurrences=(span(1), span(4), span(6), span(8)),
         )
     ) == (("Atlas", "Harbor", "Cedar") if second_connector == "and" else ())
+
+
+@pytest.mark.parametrize(
+    "prefix,pos,dependency",
+    (("The", "DET", "det"), ("Captain", "PROPN", "nmod:desc")),
+)
+def test_native_subject_uses_independently_admitted_complete_nested_name(
+    prefix: str,
+    pos: str,
+    dependency: str,
+) -> None:
+    source, tokens = _sentence(
+        (
+            (prefix, prefix, pos, dependency, 2),
+            ("Mira", "Mira", "PROPN", "nsubj", 4),
+            ("Vale", "Vale", "PROPN", "flat", 2),
+            ("established", "establish", "VERB", "root", None),
+            ("a", "a", "DET", "det", 6),
+            ("plan", "plan", "NOUN", "obj", 4),
+            (".", ".", "PUNCT", "punct", 4),
+        )
+    )
+
+    def span(first: int, last: int) -> SourceRange:
+        start, end = tokens[first - 1].start, tokens[last - 1].end
+        return SourceRange(start=start, end=end, text=source[start:end])
+
+    receipt = _native_receipt(source, tokens, (("ARG0", 0, 3), ("PRED", 3, 4), ("ARG1", 4, 6)))
+    whole, name = span(1, 3), span(2, 3)
+
+    def bind(groups: tuple[tuple[SourceRange, ...], ...] = ()):
+        return bind_complete_predicate_arguments(
+            receipt=receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(tokens[3].start, tokens[3].end),
+            named_subjects=(whole, name),
+            carry_source_context=True,
+            compatible_nested_names=groups,
+        )
+
+    assert bind() is None
+    assert bind(((whole,), (name,))) is None
+    bound = bind(((whole, name),))
+    assert bound is not None
+    assert bound.subject == whole
+    assert bound.subject_name == name
+    assert bound.object.text == "a plan"
+    # A lexical name component or a foreign dependency is not a removable descriptor.
+    for changed_prefix in (
+        tokens[0].model_copy(update={"part_of_speech": "PROPN", "dependency_relation": "compound"}),
+        tokens[0].model_copy(update={"head_token_id": tokens[3].token_id}),
+    ):
+        changed = (changed_prefix, *tokens[1:])
+        assert (
+            bind_complete_predicate_arguments(
+                receipt=receipt,
+                source_text=source,
+                tokens=changed,
+                trigger_span=(tokens[3].start, tokens[3].end),
+                named_subjects=(whole, name),
+                compatible_nested_names=((whole, name),),
+                carry_source_context=True,
+            )
+            is None
+        )

@@ -2599,6 +2599,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         "competing_org",
         "prefix_overlap",
         "prefix_overlap_neutral",
+        "prefix_overlap_legacy",
     ),
 )
 def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
@@ -2617,6 +2618,18 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         install_predicate_argument_fixture,
     )
+
+    legacy_overlap = case == "prefix_overlap_legacy"
+    if legacy_overlap:
+        from kotekomi_application import hybrid_event_semantics_preview as event_owner
+        from kotekomi_pipelines import hybrid_document_ingestion as ingestion_owner
+
+        case = "prefix_overlap"
+        for owner in (event_owner, ingestion_owner):
+            monkeypatch.setattr(
+                owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v22"
+            )
+            monkeypatch.setattr(owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v5")
 
     if case in ("postposed", "non_role"):
         source = (
@@ -2744,6 +2757,19 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                             "discourse_role: participant\nsupport: s1\n"
                         ).encode(),
                     )
+        if case in ("prefix_overlap", "prefix_overlap_neutral") and not legacy_overlap:
+            if task.task_type == "hybrid_event_presentation":
+                return replace(
+                    reply,
+                    raw_output=(
+                        b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                        b"reason: Fixture exact outer statement.\n"
+                    ),
+                )
+            if task.task_type == "hybrid_semantic_source_support":
+                return replace(
+                    reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+                )
         if task.task_type == "hybrid_standing_fact_proposal":
             return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
         if task.task_type == "hybrid_standing_fact_qualification":
@@ -2884,6 +2910,137 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
 
         graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
         if case in ("prefix_overlap", "prefix_overlap_neutral"):
+            from kotekomi_application.hybrid_event_semantics_preview import (
+                load_hybrid_event_semantics_preview,
+            )
+
+            hp6 = next(
+                stage
+                for stage in receipt.stages
+                if stage.stage_id == HybridStageId.HP6_EVENT_SEMANTICS
+            )
+            assert hp6.output_id is not None
+            event_preview = load_hybrid_event_semantics_preview(hp6.output_id, ledger, archive)
+            assert event_preview.route_policy_id == (
+                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v23"
+            )
+            assert len(event_preview.direct_assessments) == int(not legacy_overlap)
+            assert len(graph.qualified_event_neighborhoods) == int(not legacy_overlap)
+            if not legacy_overlap:
+                (assessment,) = event_preview.direct_assessments
+                assert assessment.bound.subject.text == "Northstar director Mira"
+                assert assessment.bound.subject_name.text == "Mira"
+                assert assessment.bound.object.text == "a plan"
+                (claim,) = tuple(
+                    ProposedAssertion.model_validate_json(
+                        json.dumps(change.proposed_json["record"])
+                    )
+                    for change in ledger.list_proposed_changes()
+                    if change.proposed_json.get("record_type") == "Assertion"
+                    and isinstance(value := change.proposed_json.get("record"), dict)
+                    and value.get("relation_label") == "announce"
+                )
+                assert claim.object_value == "a plan"
+                assert not ledger.list_assertions()
+                if case == "prefix_overlap":
+                    from kotekomi_application.hybrid_event_semantics import (
+                        build_hybrid_event_semantics_preview,
+                        canonical_hybrid_event_semantics_preview_bytes,
+                        native_literal_binding_matches_route,
+                    )
+                    from kotekomi_application.hybrid_event_semantics_preview import (
+                        _admit_direct_source_candidate,  # pyright: ignore[reportPrivateUsage]
+                        _compatible_native_subject_names,  # pyright: ignore[reportPrivateUsage]
+                        _direct_name_candidates,  # pyright: ignore[reportPrivateUsage]
+                        _load_context,  # pyright: ignore[reportPrivateUsage]
+                    )
+                    from kotekomi_application.hybrid_mention_interpretation import ContextualKind
+
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v5", "hybrid_event_semantics_v22"
+                    )
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v6", "hybrid_event_semantics_v23"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v5", "hybrid_event_semantics_v23"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v6", "hybrid_event_semantics_v22"
+                    )
+                    fields = {
+                        field: getattr(event_preview, field)
+                        for field in type(event_preview).model_fields
+                    }
+                    forged = build_hybrid_event_semantics_preview(
+                        **{**fields, "route_policy_id": "hybrid_event_semantics_v22"}
+                    )
+                    payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+                    archive.put_hybrid_event_semantics_preview(
+                        forged, payload, sha256(payload).hexdigest()
+                    )
+                    with pytest.raises(
+                        ValueError, match="Specialist literal presentation route policy differs"
+                    ):
+                        load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+                    context = _load_context(event_preview.parent_preview_id, ledger, archive)
+                    source_event = next(
+                        item
+                        for item in event_preview.source_grounded_events
+                        if item.id == assessment.source_grounded_event_id
+                    )
+                    trigger = context.triggers[source_event.trigger_id]
+                    segment = context.segments[trigger.source_segment_id]
+                    admitted = _direct_name_candidates(context, source_event, trigger)
+                    groups = _compatible_native_subject_names(context, trigger, segment, admitted)
+                    assert tuple({span.text for span in group} for group in groups) == (
+                        {"Mira", "Northstar director Mira"},
+                    )
+                    plain = next(candidate for candidate, _ in admitted if candidate.text == "Mira")
+                    # Pure input adverse only: no forged HP2 preview is persisted.
+                    conflict = tuple(
+                        (
+                            candidate,
+                            ContextualKind.ORGANIZATION if candidate.id == plain.id else kind,
+                        )
+                        for candidate, kind in admitted
+                    )
+                    assert not _compatible_native_subject_names(context, trigger, segment, conflict)
+                    held_context = replace(
+                        context,
+                        references=context.references.model_copy(
+                            update={"named_source_overflow_mention_ids": (plain.id,)}
+                        ),
+                    )
+                    assert not _compatible_native_subject_names(
+                        held_context, trigger, segment, admitted
+                    )
+                    unclear = tuple(
+                        (
+                            candidate.model_copy(update={"type_hints": (ContextualKind.UNCLEAR,)})
+                            if candidate.id == plain.id
+                            else candidate,
+                            kind,
+                        )
+                        for candidate, kind in admitted
+                    )
+                    assert (
+                        _compatible_native_subject_names(context, trigger, segment, unclear)
+                        == groups
+                    )
+                    assert (
+                        _admit_direct_source_candidate(
+                            context,
+                            source_event,
+                            trigger,
+                            segment.support_target.exact_text,
+                            assessment.bound,
+                            assessment.linguistic_trace_id,
+                            name_candidates=unclear,
+                        )
+                        is None
+                    )
+
             actors = {
                 m.occurrence.observed_name: m
                 for m in graph.identities.mentions

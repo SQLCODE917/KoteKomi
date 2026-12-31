@@ -90,8 +90,16 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v5"
-NATIVE_AUXILIARY_ROLE_POLICIES = ("native_literal_roles_v4", NATIVE_LITERAL_ROLE_POLICY_ID)
+NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID = "native_literal_roles_v5"
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v6"
+NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES = (
+    NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
+    NATIVE_LITERAL_ROLE_POLICY_ID,
+)
+NATIVE_AUXILIARY_ROLE_POLICIES = (
+    "native_literal_roles_v4",
+    *NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
+)
 NativeAuxiliaryPresentationPolicy = Literal["native_finite_perfect_presentation_v1"]
 NATIVE_AUXILIARY_PRESENTATION_POLICY_ID: NativeAuxiliaryPresentationPolicy = (
     "native_finite_perfect_presentation_v1"
