@@ -40,7 +40,7 @@ from kotekomi_domain import (
     TextViewKind,
 )
 
-from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_page_accounting_assertions import assert_retained_pdf_accounting
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
@@ -175,8 +175,9 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     assert second_bundle == first_bundle
     assert first_accounting is not None
     assert second_accounting is not None
-    assert first.preflight_report_id != second.preflight_report_id
-    assert_equivalent_pdf_page_accounting(first_accounting, second_accounting)
+    assert first.preflight_report_id == second.preflight_report_id
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        assert_retained_pdf_accounting(first_accounting, second_accounting, repository)
     assert reopened_archive.read_raw_source(capture.raw_blob.id) == RAW_PDF
 
     statuses = first_accounting.page_extraction_statuses
@@ -215,9 +216,9 @@ def test_generated_mixed_pdf_selectively_ocrs_one_page_and_replays_after_restart
     assert sidecar["engine"]["model_digest"] == artifacts[1].model_digest
 
     if page_header_label:
-        assert len(source_labels) == 2
+        assert len(source_labels) == 1
         assert set(source_labels) <= {"section_header", "title", "page_header"}
-        print(f"Page 3 heading labels on the two conversions: {source_labels}")
+        print(f"Page 3 heading label on the single conversion: {source_labels}")
     logical_view = next(
         view for view in first_bundle.text_views if view.kind is TextViewKind.LOGICAL
     )
@@ -378,8 +379,8 @@ def test_duplicate_pdf_scan_pages_keep_occurrences_and_share_render_blob(
             accountings.append(accounting)
     first, retry = accountings
     assert outcomes[0].representation_id == outcomes[1].representation_id
-    assert first.preflight_report.id != retry.preflight_report.id
-    assert_equivalent_pdf_page_accounting(first, retry)
+    with sqlite_ledger_transaction(ledger_path) as ledger:
+        assert_retained_pdf_accounting(first, retry, ledger)
     renders = tuple(
         a for a in first.transformation_artifacts if a.activity_type is PdfTransformationType.RENDER
     )

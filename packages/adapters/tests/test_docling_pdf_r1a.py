@@ -84,7 +84,10 @@ from kotekomi_domain import (
     TextViewKind,
 )
 
-from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_page_accounting_assertions import (
+    assert_equivalent_pdf_page_accounting,
+    assert_retained_pdf_accounting,
+)
 from .pdf_press_release_capture import press_release_capture
 
 FIXTURE_PATH = (
@@ -275,6 +278,12 @@ def test_docling_r1a_ingests_the_press_release_as_an_analyzeable_representation(
     with sqlite_ledger_transaction(ledger_path) as repository:
         capture = capture_source(request, repository, identity_policy)
 
+    independent_path = tmp_path / "independent.db"
+    SQLiteLedgerInitializer(independent_path).initialize()
+    with sqlite_ledger_transaction(independent_path) as repository:
+        independent_capture = capture_source(request, repository, identity_policy)
+    assert independent_capture == capture
+
     parser = RecordingDoclingParser()
     with sqlite_ledger_transaction(ledger_path) as repository:
         first = ingest_pdf(
@@ -288,7 +297,7 @@ def test_docling_r1a_ingests_the_press_release_as_an_analyzeable_representation(
         stored_bundle = repository.get_document_representation_bundle(first.representation_id)
         first_accounting = repository.get_pdf_page_accounting_bundle(first.preflight_report_id)
 
-    with sqlite_ledger_transaction(ledger_path) as repository:
+    with sqlite_ledger_transaction(independent_path) as repository:
         second = ingest_pdf(
             _ingest_input(capture.document.id, capture.raw_blob.id),
             repository,
@@ -303,7 +312,7 @@ def test_docling_r1a_ingests_the_press_release_as_an_analyzeable_representation(
     assert archive.read_raw_source(capture.raw_blob.id) == RAW_PDF
     assert first.representation_id == second.representation_id
     assert first.provenance_activity_id is not None
-    assert second.provenance_activity_id is None
+    assert second.provenance_activity_id == first.provenance_activity_id
     assert len(parser.results) == 2
     first_result, second_result = parser.results
     assert first_result.preflight == second_result.preflight
@@ -315,6 +324,21 @@ def test_docling_r1a_ingests_the_press_release_as_an_analyzeable_representation(
     assert second_accounting is not None
     assert first.preflight_report_id != second.preflight_report_id
     assert_equivalent_pdf_page_accounting(first_accounting, second_accounting)
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        retry = ingest_pdf(
+            _ingest_input(capture.document.id, capture.raw_blob.id),
+            repository,
+            parser,
+            Uuid4ProcessingAttemptIdFactory(),
+            FixtureProcessingClock(),
+        )
+        assert retry.representation_id == first.representation_id
+        assert retry.preflight_report_id == first.preflight_report_id
+        assert retry.provenance_activity_id is None
+        retry_accounting = repository.get_pdf_page_accounting_bundle(retry.preflight_report_id)
+        assert retry_accounting is not None
+        assert_retained_pdf_accounting(first_accounting, retry_accounting, repository)
+    assert len(parser.results) == 2
     assert first_accounting.preflight_report.pdf_version == "1.7"
     assert first_accounting.preflight_report.page_count == 1
     assert len(first_accounting.page_inventory) == 1
