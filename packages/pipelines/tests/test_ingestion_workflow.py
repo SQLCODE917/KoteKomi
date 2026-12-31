@@ -589,6 +589,159 @@ def test_ordinary_ingestion_uses_one_model_runtime_and_retains_manual_tokens(
     assert len(constructions) == 1
 
 
+def test_exact_whole_paragraph_hp4_replay_carries_the_same_review_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
+    from kotekomi_application.ingestion_token_artifact import replay_whole_paragraph_analysis
+    from kotekomi_application.linguistic_analysis import (
+        LinguisticAnalysisInput,
+        LinguisticAnalyzerIdentity,
+    )
+    from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
+
+    from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
+
+    _install_fixtures(monkeypatch)
+    source = "HealthyJoCo share Plan."
+    from kotekomi_adapters import DoclingPdfParserConfig
+
+    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
+        return QuotationPdfParser(source)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    assert _run_cli(tmp_path) == 0
+    state = tmp_path / "state"
+    ledger_path, archive = state / "kotekomi.db", state / "archive"
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+    paragraphs = load_paragraph_inputs(ledger_path, archive)
+    (paragraph,) = tuple(item for item in paragraphs if _profile(item).events)
+    event_inputs = ingestion_event_inputs(
+        source_text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    (artifact_path,) = tuple((state / "token-artifacts").glob("*.json"))
+    retained_bytes = artifact_path.read_bytes()
+    before = _composition_outcomes(tmp_path)
+    original_ledger = ledger_path.read_bytes()
+
+    class CountedAnalyzer(_ChosenAnalyzer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        @property
+        def configured_identity(self) -> LinguisticAnalyzerIdentity:
+            return LinguisticAnalyzerIdentity(
+                self.producer_id, self.model_id, "1", self.resource_identity
+            )
+
+        def analyze(self, request: LinguisticAnalysisInput):
+            self.calls.append(request.source_text)
+            return super().analyze(request)
+
+    from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+
+    hp4 = paragraph.stage_outputs["hp4_event_triggers"]
+    assert isinstance(hp4, HybridEventTriggerPreview)
+    (trace,) = tuple(t for t in hp4.traces if t.stage_id == "linguistic_analysis")
+    assert trace.input["source_copy_text"] == paragraph.text == source
+    assert trace.source_text_sha256 == hashlib.sha256(source.encode()).hexdigest()
+    analyzer = CountedAnalyzer()
+    compose_ingested_run(
+        ledger_path=ledger_path,
+        archive_path=archive,
+        analyzer=analyzer,
+        ingestion_run_id=run_id,
+    )
+    assert not analyzer.calls, "The exact whole paragraph already ran the same analyzer in HP4."
+    assert artifact_path.read_bytes() == retained_bytes
+    assert _composition_outcomes(tmp_path) == before
+    assert ledger_path.read_bytes() == original_ledger
+
+    segments = frozenset(e.source_segment_id for e in event_inputs)
+    expected = analyzer.configured_identity
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(trace,),
+            event_segment_ids=segments,
+            expected_identity=replace(expected, resource_identity="d" * 64),
+        )
+        is None
+    )
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text + " New sentence.",
+            traces=(trace,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+        is None
+    )
+    normalized = paragraph.text + " "
+    normalized_trace = trace.model_copy(
+        update={"source_text_sha256": hashlib.sha256(normalized.encode()).hexdigest()}
+    )
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=normalized,
+            traces=(normalized_trace,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="competing whole-source"):
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(trace, trace),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+    wrong = trace.model_copy(update={"input": {**trace.input, "source_copy_text": "tampered"}})
+    with pytest.raises(ValueError, match="linguistic input"):
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(wrong,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+
+    analyzer.resource_identity = "d" * 64
+    compose_ingested_run(
+        ledger_path=ledger_path,
+        archive_path=archive,
+        analyzer=analyzer,
+        ingestion_run_id=run_id,
+    )
+    assert analyzer.calls == [paragraph.text]
+    # Changed analyzer identity is visible rather than silently reusing a prior parse.
+    assert artifact_path.read_bytes() != retained_bytes
+    assert _composition_outcomes(tmp_path) == before
+    assert ledger_path.read_bytes() == original_ledger
+
+    # The same command on a fresh source uses the exact HP4 call once, not
+    # one call in HP4 and a second identical call after capture.
+    fresh_analyzer = CountedAnalyzer()
+    with monkeypatch.context() as local:
+        install_ingestion_analysis_fixtures(local, analyzer=fresh_analyzer)
+        assert _run_cli(tmp_path / "fresh") == 0
+    assert fresh_analyzer.calls == [source]
+    (fresh_artifact,) = tuple((tmp_path / "fresh/state/token-artifacts").glob("*.json"))
+    assert fresh_artifact.read_bytes() == retained_bytes
+    assert _composition_outcomes(tmp_path / "fresh") == before
+
+
 def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
     fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:

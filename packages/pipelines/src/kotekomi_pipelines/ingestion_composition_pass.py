@@ -19,20 +19,15 @@ from kotekomi_application import (
     LinguisticAnalysisInput,
     LinguisticAnalyzer,
 )
+from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
 from kotekomi_application.ingestion_inspection import ParagraphInput
+from kotekomi_application.ingestion_token_artifact import replay_whole_paragraph_analysis
+from kotekomi_application.linguistic_analysis import IdentifiedLinguisticAnalyzer
 
 from kotekomi_pipelines.ingestion_composition_stage import record_initial_paragraph_holds
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
 from kotekomi_pipelines.ingestion_token_artifact import LocalTokenArtifactWriter
-
-
-def analyzer_identity(analysis: LinguisticAnalysis) -> str:
-    """Return the analyzer's actual identity for the token artifact binding."""
-    return (
-        f"{analysis.producer_id}:{analysis.model_id}:"
-        f"{analysis.model_version}:{analysis.resource_identity}"
-    )
 
 
 def event_entity_tokens(
@@ -86,19 +81,32 @@ def compose_ingested_run(
             (event.event_id, event.trigger_span.start, event.trigger_span.end)
             for event in event_inputs
         )
-        try:
-            analysis = analyzer.analyze(LinguisticAnalysisInput(paragraph.text))
-        except (ValueError, RuntimeError):
-            # A recoverable analyzer failure stays visible as a typed hold.
-            records.extend(
-                _paragraph_holds(
-                    paragraph=paragraph,
-                    events=events,
-                    store=store,
-                    hold_reason="inventory_unavailable",
-                )
+        hp4 = paragraph.stage_outputs.get("hp4_event_triggers")
+        analysis = (
+            replay_whole_paragraph_analysis(
+                source_text=paragraph.text,
+                traces=hp4.traces,
+                event_segment_ids=frozenset(event.source_segment_id for event in event_inputs),
+                expected_identity=analyzer.configured_identity,
             )
-            continue
+            if isinstance(analyzer, IdentifiedLinguisticAnalyzer)
+            and isinstance(hp4, HybridEventTriggerPreview)
+            else None
+        )
+        if analysis is None:
+            try:
+                analysis = analyzer.analyze(LinguisticAnalysisInput(paragraph.text))
+            except (ValueError, RuntimeError):
+                # A recoverable analyzer failure stays visible as a typed hold.
+                records.extend(
+                    _paragraph_holds(
+                        paragraph=paragraph,
+                        events=events,
+                        store=store,
+                        hold_reason="inventory_unavailable",
+                    )
+                )
+                continue
         # An invalid deterministic binding is a defect, not a recoverable hold.
         artifact = IngestionTokenArtifact(
             representation_id=paragraph.representation_id,
@@ -107,7 +115,7 @@ def compose_ingested_run(
             node_start_char=paragraph.node_start_char,
             node_end_char=paragraph.node_start_char + len(paragraph.text),
             source_text_sha256=hashlib.sha256(paragraph.text.encode()).hexdigest(),
-            analyzer_identity=analyzer_identity(analysis),
+            analyzer_identity=analysis.identity.artifact_identity,
             tokens=event_entity_tokens(analysis),
         )
         try:

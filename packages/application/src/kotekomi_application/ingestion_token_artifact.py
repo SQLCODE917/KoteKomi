@@ -15,7 +15,17 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticToken,
+    event_entity_linguistic_evidence_from_trace,
+)
+from kotekomi_application.extraction_stage_trace import ExtractionStageStatus, ExtractionStageTrace
+from kotekomi_application.linguistic_analysis import (
+    LinguisticAnalysis,
+    LinguisticAnalyzerIdentity,
+    LinguisticToken,
+    UniversalPartOfSpeech,
+)
 
 _SHA256 = r"^[a-f0-9]{64}$"
 
@@ -79,3 +89,69 @@ def ingestion_token_artifact_digest(artifact: IngestionTokenArtifact) -> str:
     return hashlib.sha256(
         json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def replay_whole_paragraph_analysis(
+    *,
+    source_text: str,
+    traces: tuple[ExtractionStageTrace, ...],
+    event_segment_ids: frozenset[str],
+    expected_identity: LinguisticAnalyzerIdentity,
+) -> LinguisticAnalysis | None:
+    """Carry the exact already-executed whole-source input, never join segment parses.
+
+    The caller supplies validated HP4 traces for this paragraph. A legitimate
+    input/profile difference is a cache miss. A corrupt matching trace is an
+    authority failure rather than an excuse to silently run the model again.
+    """
+    digest = hashlib.sha256(source_text.encode()).hexdigest()
+    exact = tuple(
+        trace
+        for trace in traces
+        if trace.stage_id == "linguistic_analysis"
+        and trace.status is ExtractionStageStatus.COMPLETED
+        and trace.source_text_sha256 == digest
+    )
+    if not exact:
+        return None
+    if len(exact) != 1:
+        raise ValueError("Paragraph has competing whole-source linguistic traces.")
+    (trace,) = exact
+    evidence = event_entity_linguistic_evidence_from_trace(trace, source_text=source_text)
+    identity = LinguisticAnalyzerIdentity(
+        evidence.producer_id,
+        evidence.model_id,
+        evidence.model_version,
+        evidence.resource_identity,
+        evidence.native_metadata_policy,
+    )
+    if (
+        trace.input.get("source_copy_text") != source_text
+        or event_segment_ids != frozenset((evidence.source_segment_id,))
+        or identity != expected_identity
+    ):
+        return None
+    return LinguisticAnalysis(
+        source_text_sha256=digest,
+        producer_id=identity.producer_id,
+        model_id=identity.model_id,
+        model_version=identity.model_version,
+        resource_identity=identity.resource_identity,
+        native_metadata_policy=identity.native_metadata_policy,
+        tokens=tuple(
+            LinguisticToken(
+                token_id=token.token_id,
+                sentence_id=token.sentence_id,
+                text=token.text,
+                start=token.start,
+                end=token.end,
+                lemma=token.lemma,
+                part_of_speech=UniversalPartOfSpeech(token.part_of_speech),
+                dependency_relation=token.dependency_relation,
+                head_token_id=token.head_token_id,
+                xpos=token.xpos,
+                ud_features=token.ud_features,
+            )
+            for token in evidence.tokens
+        ),
+    )

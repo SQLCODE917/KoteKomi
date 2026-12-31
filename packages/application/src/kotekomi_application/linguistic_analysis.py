@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _LOCAL_TOKEN = re.compile(r"^t[1-9][0-9]*$")
@@ -91,6 +91,29 @@ class LinguisticToken:
 
 
 @dataclass(frozen=True)
+class LinguisticAnalyzerIdentity:
+    """Exact configured source analyzer without running or loading the model."""
+
+    producer_id: str
+    model_id: str
+    model_version: str
+    resource_identity: str
+    native_metadata_policy: str | None = None
+
+    def __post_init__(self) -> None:
+        if any(not value for value in (self.producer_id, self.model_id, self.model_version)):
+            raise ValueError("LinguisticAnalysis model identity must be complete.")
+        if _SHA256.fullmatch(self.resource_identity) is None:
+            raise ValueError("LinguisticAnalysis requires one Resource Installation identity.")
+        if self.native_metadata_policy not in (None, NATIVE_TOKEN_METADATA_POLICY_ID):
+            raise ValueError("Linguistic analyzer native metadata policy is unknown.")
+
+    @property
+    def artifact_identity(self) -> str:
+        return f"{self.producer_id}:{self.model_id}:{self.model_version}:{self.resource_identity}"
+
+
+@dataclass(frozen=True)
 class LinguisticAnalysis:
     """One complete Adapter result bound to source text and model identity."""
 
@@ -110,10 +133,7 @@ class LinguisticAnalysis:
             raise ValueError("Linguistic native metadata requires its explicit evidence policy.")
         if _SHA256.fullmatch(self.source_text_sha256) is None:
             raise ValueError("LinguisticAnalysis requires one source SHA-256 digest.")
-        if any(not value for value in (self.producer_id, self.model_id, self.model_version)):
-            raise ValueError("LinguisticAnalysis model identity must be complete.")
-        if _SHA256.fullmatch(self.resource_identity) is None:
-            raise ValueError("LinguisticAnalysis requires one Resource Installation identity.")
+        _ = self.identity
         expected_ids = tuple(f"t{ordinal}" for ordinal in range(1, len(self.tokens) + 1))
         if tuple(item.token_id for item in self.tokens) != expected_ids:
             raise ValueError("LinguisticToken IDs must be complete and ordered.")
@@ -147,8 +167,26 @@ class LinguisticAnalysis:
             if len(roots) != 1:
                 raise ValueError("Each linguistic sentence requires exactly one dependency root.")
 
+    @property
+    def identity(self) -> LinguisticAnalyzerIdentity:
+        return LinguisticAnalyzerIdentity(
+            self.producer_id,
+            self.model_id,
+            self.model_version,
+            self.resource_identity,
+            self.native_metadata_policy,
+        )
+
 
 class LinguisticAnalyzer(Protocol):
     """Port for fallible linguistic annotations over exact source text."""
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis: ...
+
+
+@runtime_checkable
+class IdentifiedLinguisticAnalyzer(LinguisticAnalyzer, Protocol):
+    """Optional capability: exact identity available without a speculative call."""
+
+    @property
+    def configured_identity(self) -> LinguisticAnalyzerIdentity: ...

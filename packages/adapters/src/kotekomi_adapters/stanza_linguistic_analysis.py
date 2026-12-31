@@ -13,7 +13,10 @@ from kotekomi_application import (
     LinguisticToken,
     UniversalPartOfSpeech,
 )
-from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+from kotekomi_application.linguistic_analysis import (
+    NATIVE_TOKEN_METADATA_POLICY_ID,
+    LinguisticAnalyzerIdentity,
+)
 
 STANZA_PACKAGE_VERSION = "1.14.0"
 STANZA_MODEL_ID = "en_ewt"
@@ -63,6 +66,16 @@ class StanzaLinguisticAnalyzer:
         self._resource_identity = resource_identity
         self._pipeline = pipeline
 
+    @property
+    def configured_identity(self) -> LinguisticAnalyzerIdentity:
+        return LinguisticAnalyzerIdentity(
+            f"stanza:{STANZA_PACKAGE_VERSION}",
+            STANZA_MODEL_ID,
+            STANZA_MODEL_VERSION,
+            self._resource_identity,
+            self.native_metadata_policy,
+        )
+
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         pipeline = self._pipeline or _load_stanza_pipeline(self._model_directory)
         self._pipeline = pipeline
@@ -108,12 +121,13 @@ class StanzaLinguisticAnalyzer:
                     ud_features=word.feats,
                 )
             )
+        identity = self.configured_identity
         return LinguisticAnalysis(
             source_text_sha256=hashlib.sha256(request.source_text.encode()).hexdigest(),
-            producer_id=f"stanza:{STANZA_PACKAGE_VERSION}",
-            model_id=STANZA_MODEL_ID,
-            model_version=STANZA_MODEL_VERSION,
-            resource_identity=self._resource_identity,
+            producer_id=identity.producer_id,
+            model_id=identity.model_id,
+            model_version=identity.model_version,
+            resource_identity=identity.resource_identity,
             tokens=tuple(tokens),
             native_metadata_policy=self.native_metadata_policy,
         )
