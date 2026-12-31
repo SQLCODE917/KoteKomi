@@ -320,6 +320,7 @@ class NativeLiteralReviewOption(BaseModel):
     object: SourceRange
     time: SourceRange | None
     statement: SourceRange
+    native_inventory_required: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 @dataclass(frozen=True)

@@ -98,6 +98,10 @@ from kotekomi_application.graph_patch_review_held import (
     held_native_literal_participant_choices,
     held_pending_subject_identities,
     native_held_literal_packet,
+    native_review_subject_choice_available,
+    native_review_subject_identity,
+    offered_held_subject_candidates,
+    require_native_review_subject_choice,
     stage_held_pending_subject_identity,
     stage_native_literal_participant_operations,
 )
@@ -321,8 +325,9 @@ def _packet_from_evidence(
     include_saved_hold: bool,
     include_source_review_evidence: bool = False,
     ledger: SQLiteLedgerRepository | None = None,
+    context: _EventReviewContext | None = None,
 ) -> EventReviewPacket:
-    context = _build_event_review_context(evidence)
+    context = context or _build_event_review_context(evidence)
     saved_hold = (
         _read_saved_hold(
             ledger_path,
@@ -1117,6 +1122,7 @@ def read_held_event_choices(
         ledger=repository,
         verified_source=verified_source,
     )
+    context = _build_event_review_context(evidence)
     packet = _packet_from_evidence(
         ledger_path,
         ingestion_run_id,
@@ -1124,9 +1130,12 @@ def read_held_event_choices(
         include_saved_hold=True,
         include_source_review_evidence=True,
         ledger=repository,
+        context=context,
     )
     if verified_source is not None:
-        packet = native_held_literal_packet(packet, verified_source)
+        packet = native_held_literal_packet(
+            packet, verified_source, context.inventory, context.artifact.tokens
+        )
     native_choice_id = native_literal_choice_id(packet)
     native_choice = (
         HeldNativeLiteralChoice(
@@ -1142,6 +1151,14 @@ def read_held_event_choices(
         else None
     )
     blocker = held_event_scope_blocker(packet)
+    if (
+        blocker is None
+        and packet.native_literal_option is not None
+        and packet.native_literal_option.native_inventory_required
+        and verified_source is not None
+        and not native_review_subject_choice_available(packet, verified_source, repository)
+    ):
+        blocker = "Complete native source requires its exact retained subject identity."
     reference_choice = subject_reference_choice_id(packet)
     subject_reference = None
     if reference_choice is not None:
@@ -1188,8 +1205,7 @@ def read_held_event_choices(
             HeldSubjectChoice(
                 start=c.start, end=c.end, exact_text=c.exact_text, identity_name=c.identity_name
             )
-            for c in packet.candidates
-            if c.subject_role
+            for c in offered_held_subject_candidates(packet)
         ),
         accepted_identities=identities,
         pending_subject_identities=(
@@ -1294,7 +1310,9 @@ def stage_held_event_construction(
         ),
     )
     if verified_source is not None:
-        packet = native_held_literal_packet(packet, verified_source)
+        packet = native_held_literal_packet(
+            packet, verified_source, context.inventory, context.artifact.tokens
+        )
     if held_event_packet_sha256(packet) != expected_packet_sha256:
         raise EventConstructionReviewError("The displayed Event review packet has changed.")
     packet.require_resolved_scope()
@@ -1309,6 +1327,23 @@ def stage_held_event_construction(
         or decision.source_subject_option_id is not None
     ):
         raise EventConstructionReviewError("Choose the exact direct single subject.")
+    if (
+        packet.native_literal_option is not None
+        and packet.native_literal_option.native_inventory_required
+    ):
+        if decision.native_literal_choice_id is None:
+            raise EventConstructionReviewError(
+                "Confirm the complete native source statement explicitly."
+            )
+        if verified_source is None or decision.native_literal_choice_id != native_literal_choice_id(
+            packet
+        ):
+            raise EventConstructionReviewError(
+                "The selected native literal differs from its exact offer."
+            )
+        require_native_review_subject_choice(
+            packet, decision, pending_subject_proposal_id, verified_source, repository
+        )
     if packet.object_title_option is not None and decision.object_title_choice_id is None:
         raise EventConstructionReviewError("Confirm the exact offered object title explicitly.")
     if decision.identity_decision == "new_identity" and decision.identity_name is not None:
@@ -1364,11 +1399,22 @@ def stage_held_event_construction(
         ledger=repository,
     )
     if review.reviewed_native_literal_id is not None:
-        current_packet = replace(
-            current_packet,
-            native_literal_option=packet.native_literal_option,
-            native_literal_participants=packet.native_literal_participants,
-        )
+        if (
+            packet.native_literal_option is not None
+            and packet.native_literal_option.native_inventory_required
+        ):
+            current_packet = replace(
+                packet,
+                existing_review_id=current_packet.existing_review_id,
+                evidence_target_id=current_packet.evidence_target_id,
+                accepted_identity_ids=current_packet.accepted_identity_ids,
+            )
+        else:
+            current_packet = replace(
+                current_packet,
+                native_literal_option=packet.native_literal_option,
+                native_literal_participants=packet.native_literal_participants,
+            )
     composition = _recompose_review_packet(context, current_packet, repository, now=now).record
     if composition.assertion is None:
         raise EventConstructionReviewError(f"Event remains held: {composition.hold_reason}")
@@ -1571,6 +1617,7 @@ def _attach_reviewed_native_option(
     review: EventConstructionReview,
     repository: SQLiteLedgerRepository,
     archive_path: Path,
+    context: _EventReviewContext,
     verified_held_source: VerifiedHeldEventSource | None = None,
 ) -> tuple[EventReviewPacket, VerifiedHeldEventSource | None]:
     if review.reviewed_native_literal_id is None:
@@ -1592,7 +1639,9 @@ def _attach_reviewed_native_option(
                 "Reviewed native statement lacks its exact retained source Event."
             )
         source = VerifiedHeldEventSource(verified, members[0])
-    return native_held_literal_packet(packet, source), source
+    return native_held_literal_packet(
+        packet, source, context.inventory, context.artifact.tokens
+    ), source
 
 
 def recompose_reviewed_event(
@@ -1621,7 +1670,9 @@ def recompose_reviewed_event(
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
         if review is not None:
-            packet, _ = _attach_reviewed_native_option(packet, review, repository, archive_path)
+            packet, _ = _attach_reviewed_native_option(
+                packet, review, repository, archive_path, context
+            )
         recomposed = _recompose_review_packet(context, packet, repository, now=now)
     # The transaction commits the canonical proposal before any eligible derived outcome.
     if recomposed.publish_derived_outcome:
@@ -2125,7 +2176,7 @@ def _event_proposal_scope_validator(
                 ledger=repository,
             )
             packet, native_source = _attach_reviewed_native_option(
-                packet, review, repository, archive_path, verified_held_source
+                packet, review, repository, archive_path, context, verified_held_source
             )
             packet = apply_reviewed_native_literal(packet, review.reviewed_native_literal_id)
             _require_reviewed_statement(packet, review, repository)
@@ -2140,7 +2191,10 @@ def _event_proposal_scope_validator(
                     "Reviewed native statement lost its exact connection."
                 )
             if proposal.accepted_json is not None:
-                if review.reviewed_native_literal_participants:
+                if review.reviewed_native_literal_participants or (
+                    packet.native_literal_option is not None
+                    and packet.native_literal_option.native_inventory_required
+                ):
                     if native_source is None:
                         raise EventConstructionReviewError(
                             "Reviewed native participant source is missing."
@@ -2150,11 +2204,24 @@ def _event_proposal_scope_validator(
                         review_patch_decision_receipt_id(review.ingestion_run_id, root, root)
                     )
                     choice = receipt.review_request.held_choice if receipt is not None else None
+                    subject = native_review_subject_identity(packet, native_source)
+                    native_first = (
+                        packet.native_literal_option is not None
+                        and packet.native_literal_option.native_inventory_required
+                    )
                     if (
                         receipt is None
                         or receipt.commit_input.decision != "approve"
                         or receipt.results[-1].proposal_id != proposal.id
                         or choice is None
+                        or (
+                            native_first
+                            and (
+                                subject is None
+                                or subject.record_id != review.subject_identity_id
+                                or choice.decision.existing_identity_id != subject.record_id
+                            )
+                        )
                         or choice.decision.native_literal_participants
                         != review.reviewed_native_literal_participants
                         or review_decision_binding_sha256(
@@ -2194,6 +2261,28 @@ def _event_proposal_scope_validator(
                 raise EventConstructionReviewError(
                     "Proposed native literal differs from the exact human-reviewed statement."
                 )
+            if (
+                proposal.accepted_json is not None
+                and packet.native_literal_option is not None
+                and packet.native_literal_option.native_inventory_required
+            ):
+                replayed = replay.assertion.model_dump(mode="json")
+                if any(
+                    proposal.accepted_json.get(field) != replayed.get(field)
+                    for field in (
+                        "subject_entity_id",
+                        "object_entity_id",
+                        "object_value",
+                        "qualifiers",
+                        "assertion_type",
+                        "epistemic_scope",
+                        "source_authority",
+                        "attribution_basis",
+                    )
+                ):
+                    raise EventConstructionReviewError(
+                        "Accepted native literal differs from the exact human-reviewed statement."
+                    )
         if (
             review.source_subject_option_id is not None
             or review.reviewed_subject_reference_id is not None

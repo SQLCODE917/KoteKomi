@@ -39,6 +39,7 @@ class ExactArgumentRule(StrEnum):
     COPULAR_ABOUT_GERUND = "copular_about_gerund"
     COPULAR_EXCITED_XCOMP = "copular_excited_xcomp"
     COMMUNITY_INVITATION = "community_invitation"
+    NATIVE_REVIEW_LITERAL = "native_review_literal"
 
 
 class ExactArgumentInterpretation(BaseModel):

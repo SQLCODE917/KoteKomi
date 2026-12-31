@@ -28,13 +28,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.exact_argument_interpretation import (
     ExactArgumentInterpretation,
+    ExactArgumentRule,
     interpret_exact_arguments,
+    validate_exact_argument_interpretation,
 )
 from kotekomi_application.quoted_reporting import has_unrepresented_governed_quotation
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
-from kotekomi_application.trigger_dependencies import children_by_head, trigger_head_token
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    direct_dependents,
+    trigger_head_token,
+)
 
 _SHA256 = r"^[a-f0-9]{64}$"
 type _EventId = Annotated[
@@ -106,6 +112,61 @@ class ConstituentCandidateInventory(BaseModel):
             if not expected <= available:
                 raise ValueError("Inventory omits an exact interpreted role.")
         return self
+
+
+def with_verified_native_literal_roles(
+    inventory: ConstituentCandidateInventory,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    predicate: SourceRange,
+    subject: SourceRange,
+    literal: SourceRange,
+) -> ConstituentCandidateInventory | None:
+    """Carry verified exact native roles into the existing constituent selector.
+
+    This is an explicit human source-choice preparation, not another extractor.
+    No new constituent or source scope is invented.
+    """
+    if (
+        inventory.unrepresented_governed_quotation
+        or inventory.exact_arguments is not None
+        or any(
+            not any(c.constituent_range == span for c in inventory.constituents)
+            for span in (subject, literal)
+        )
+    ):
+        return None
+    if inventory.source_text_sha256 != hashlib.sha256(source_text.encode()).hexdigest():
+        raise ValueError("Native review inventory differs from its exact source.")
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None or (head.part_of_speech, head.dependency_relation) != ("VERB", "root"):
+        return None
+    dependents = direct_dependents(head, tokens)
+    subjects = tuple(t for t in dependents if t.dependency_relation == "nsubj")
+    objects = tuple(
+        t
+        for t in dependents
+        if t.dependency_relation in {"obj", "obl"}
+        and literal.start <= t.start < t.end <= literal.end
+    )
+    if len(subjects) != 1 or len(objects) != 1:
+        return None
+    exact = ExactArgumentInterpretation(
+        rule=ExactArgumentRule.NATIVE_REVIEW_LITERAL,
+        predicate_head_token_id=head.token_id,
+        relation_label=head.lemma.casefold(),
+        relation_range=predicate,
+        subject=subject,
+        subject_head_token_id=subjects[0].token_id,
+        object=literal,
+        object_head_token_id=objects[0].token_id,
+    )
+    validate_exact_argument_interpretation(
+        interpretation=exact, source_text=source_text, tokens=tokens
+    )
+    return ConstituentCandidateInventory.model_validate_json(
+        inventory.model_copy(update={"exact_arguments": exact}).model_dump_json()
+    )
 
 
 class ConstituentSelectionStatus(StrEnum):

@@ -301,6 +301,7 @@ def _assemble_literal_event(
     time_attachment_token_id: str | None = None,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
     single_line: bool = False,
+    native_object_prefix: SourceRange | None = None,
 ) -> DirectSourceEvent | None:
     """One exact coverage/order invariant for both parser and specialist role sources."""
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
@@ -340,6 +341,7 @@ def _assemble_literal_event(
         predicate=predicate,
         predicate_label=head.lemma.casefold(),
         object=object_range,
+        native_object_prefix=native_object_prefix,
         time=time,
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
@@ -446,6 +448,32 @@ class NativeAddressedReportArguments:
     time_expression: SourceRange | None
 
 
+def _native_literal_owned_tokens(
+    selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[tuple[EventEntityLinguisticToken, ...], set[str]]:
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None:
+        return (), set()
+    roots = tuple(
+        token
+        for token in direct_dependents(head, tokens)
+        if token.dependency_relation in {"obj", "obl"}
+        and selected.start <= token.start < token.end <= selected.end
+    )
+    children = children_by_head(tokens)
+    return roots, {token.token_id for root in roots for token in dependency_subtree(root, children)}
+
+
+def _literal_extent_has_owned_tokens(
+    complete: SourceRange, owned: set[str], tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    return all(
+        token.token_id in owned and complete.start <= token.start < token.end <= complete.end
+        for token in tokens
+        if complete.start < token.end and token.start < complete.end
+    )
+
+
 def native_literal_extent_owned(
     selected: SourceRange,
     complete: SourceRange,
@@ -459,22 +487,32 @@ def native_literal_extent_owned(
         or not complete.text.startswith(selected.text)
     ):
         return False
-    head = trigger_head_token(predicate.start, predicate.end, tokens)
-    if head is None:
-        return False
-    roots = tuple(
-        token
-        for token in direct_dependents(head, tokens)
-        if token.dependency_relation in {"obj", "obl"}
-        and selected.start <= token.start < token.end <= selected.end
-    )
-    children = children_by_head(tokens)
-    owned = {token.token_id for root in roots for token in dependency_subtree(root, children)}
-    return bool(roots) and all(
-        token.token_id in owned and complete.start <= token.start < token.end <= complete.end
-        for token in tokens
-        if complete.start < token.end and token.start < complete.end
-    )
+    roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
+    return bool(roots) and _literal_extent_has_owned_tokens(complete, owned, tokens)
+
+
+def complete_owned_native_literal(
+    source_text: str,
+    selected: SourceRange,
+    predicate: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> SourceRange:
+    """Carry a clipped single direct object only across its exact parser-owned subtree."""
+    roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
+    if len(roots) != 1 or roots[0].dependency_relation != "obj":
+        return selected
+    own_tokens = tuple(t for t in tokens if t.token_id in owned)
+    if not own_tokens or own_tokens[0].start != selected.start:
+        return selected
+    end = max(t.end for t in own_tokens)
+    if end <= selected.end:
+        return selected
+    complete = SourceRange(start=selected.start, end=end, text=source_text[selected.start : end])
+    if complete.text.startswith(selected.text) and _literal_extent_has_owned_tokens(
+        complete, owned, tokens
+    ):
+        return complete
+    return selected
 
 
 def native_literal_object_participants(
@@ -706,6 +744,7 @@ def bind_complete_predicate_arguments(
     carry_source_context: bool = False,
     carry_source_bound_time: bool = False,
     carry_predicate_context: bool = False,
+    complete_owned_object_extent: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
@@ -852,10 +891,29 @@ def bind_complete_predicate_arguments(
     object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
     if object_range is None:
         return None
+    native_object_prefix = None
     if current:
         object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
+    if current and complete_owned_object_extent:
+        known = (
+            subject,
+            predicate,
+            *predicate_auxiliaries,
+            *(role.source_range for role in predicate_context_roles),
+            object_range,
+            *((time,) if time else ()),
+            *((manner,) if manner else ()),
+        )
+        uncovered, _ = literal_source_coverage(source_text, sentence, known, citation_markers)
+        if uncovered:
+            complete = complete_owned_native_literal(source_text, object_range, predicate, sentence)
+            if complete != object_range:
+                native_object_prefix = object_range
+                object_range = close_literal_object_quotation(source_text, complete, tokens)
+                if object_range is None:
+                    return None
     # A projected native singleton supplies the same exact retained head.
     if (predicate.start, predicate.end) != (head.start, head.end):
         return None
@@ -873,4 +931,5 @@ def bind_complete_predicate_arguments(
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=citation_markers,
         single_line=True,
+        native_object_prefix=native_object_prefix,
     )

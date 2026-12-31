@@ -20,6 +20,7 @@ from kotekomi_domain.models import ReviewedSourceIdentity
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.committed_graph_delta import CommittedGraphArchive
+from kotekomi_application.coordinated_subjects import SubjectMember
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
     native_literal_extent_owned,
@@ -29,9 +30,11 @@ from kotekomi_application.event_construction_review import (
     EventConstructionDecisionInput,
     EventReviewPacket,
     NativeLiteralReviewOption,
+    ReviewCandidateIdentity,
     exact_native_literal_participants,
 )
 from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticToken,
     event_entity_linguistic_evidence_from_trace,
 )
 from kotekomi_application.graph_patch_review import (
@@ -70,6 +73,10 @@ from kotekomi_application.local_identity_projection import (
     LocalIdentityAuthority,
     exact_source_local_mention,
     source_local_named_ranges,
+)
+from kotekomi_application.parser_constituent_candidate_generation import (
+    ConstituentCandidateInventory,
+    with_verified_native_literal_roles,
 )
 from kotekomi_application.proposed_change_review import (
     PreparedProposedChangeAcceptance,
@@ -176,26 +183,32 @@ class NativeHeldLiteralOffer:
 def native_held_literal_option(
     packet: EventReviewPacket, source: VerifiedHeldEventSource
 ) -> NativeHeldLiteralOffer | None:
-    """Offer the full verified native literal only when the existing human scope agrees."""
+    """Offer one exact retained native statement, independent of absent legacy roles."""
     if (
         packet.event_id != source.event_id
         or packet.ingestion_run_id != source.source.run.id
         or packet.scope_prerequisite is not None
         or packet.reporting_carrier is not None
+        or packet.continued_quote is not None
         or packet.subject_members
+        or packet.unsupported_coordination
         or packet.recipient_candidate is not None
-        or packet.subject_start is None
-        or packet.subject_end is None
-        or packet.subject_text is None
-        or packet.object_start is None
-        or packet.object_end is None
-        or packet.object_text is None
+        or packet.source_subject_option is not None
+        or packet.subject_reference is not None
+        or packet.object_title_option is not None
+        or packet.governed_action_evidence
     ):
         return None
     selected_names = tuple(c for c in packet.candidates if c.subject_role)
-    if len(selected_names) != 1:
-        return None
-    (named,) = selected_names
+    legacy_roles = (
+        len(selected_names) == 1
+        and packet.subject_start is not None
+        and packet.subject_end is not None
+        and packet.subject_text is not None
+        and packet.object_start is not None
+        and packet.object_end is not None
+        and packet.object_text is not None
+    )
     bindings = tuple(
         v
         for checkpoint, v in source.source.bindings
@@ -241,7 +254,21 @@ def native_held_literal_option(
             or packet.source_text[offset : offset + len(support.exact_text)] != support.exact_text
         ):
             raise ValueError("Native held role support differs from the exact review source.")
-        if not offset <= named.start < named.end <= offset + len(support.exact_text):
+        names = selected_names if legacy_roles else packet.candidates
+        exact_names: list[SourceRange] = []
+        compatible: dict[str, list[SourceRange]] = {}
+        for candidate in names:
+            if not offset <= candidate.start < candidate.end <= offset + len(support.exact_text):
+                continue
+            span = SourceRange(start=candidate.start, end=candidate.end, text=candidate.exact_text)
+            relative = SourceRange(start=span.start - offset, end=span.end - offset, text=span.text)
+            if not legacy_roles:
+                identity = _held_source_identity(packet, source, span)
+                if identity is None:
+                    continue
+                compatible.setdefault(identity.record_id, []).append(relative)
+            exact_names.append(relative)
+        if not exact_names:
             continue
         linguistic = tuple(t for t in triggers.traces if t.id == receipt.linguistic_trace_id)
         if len(linguistic) != 1:
@@ -254,14 +281,14 @@ def native_held_literal_option(
             source_text=support.exact_text,
             tokens=tokens,
             trigger_span=(trigger.head_start, trigger.head_end),
-            named_subjects=(
-                SourceRange(
-                    start=named.start - offset, end=named.end - offset, text=named.exact_text
-                ),
+            named_subjects=tuple(exact_names),
+            compatible_nested_names=tuple(
+                tuple(values) for values in compatible.values() if len(values) > 1
             ),
             carry_source_context=True,
             carry_source_bound_time=True,
             carry_predicate_context=True,
+            complete_owned_object_extent=True,
             citation_markers=evidence.citation_markers,
         )
         if bound is None or bound.manner is not None:
@@ -277,16 +304,36 @@ def native_held_literal_option(
         literal = paragraph_span(bound.object)
         time = paragraph_span(bound.time) if bound.time is not None else None
         statement = paragraph_span(bound.statement)
-        selected = SourceRange(
-            start=packet.object_start, end=packet.object_end, text=packet.object_text
-        )
-        if (
-            (subject.start, subject.end, subject.text)
-            != (packet.subject_start, packet.subject_end, packet.subject_text)
-            or (subject_name.start, subject_name.end, subject_name.text)
-            != (named.start, named.end, named.exact_text)
-            or not packet.trigger_start <= predicate.start < predicate.end <= packet.trigger_end
-        ):
+        native_inventory_required = not legacy_roles or bound.native_object_prefix is not None
+        if native_inventory_required:
+            if _held_source_identity(packet, source, subject_name) is None:
+                continue
+            selected = (
+                paragraph_span(bound.native_object_prefix)
+                if bound.native_object_prefix
+                else literal
+            )
+        else:
+            assert (
+                packet.object_start is not None
+                and packet.object_end is not None
+                and packet.object_text is not None
+            )
+            (named,) = selected_names
+            selected = SourceRange(
+                start=packet.object_start, end=packet.object_end, text=packet.object_text
+            )
+            if (subject.start, subject.end, subject.text) != (
+                packet.subject_start,
+                packet.subject_end,
+                packet.subject_text,
+            ) or (subject_name.start, subject_name.end, subject_name.text) != (
+                named.start,
+                named.end,
+                named.exact_text,
+            ):
+                continue
+        if not packet.trigger_start <= predicate.start < predicate.end <= packet.trigger_end:
             continue
         expected_time = (
             (packet.time_qualifier_start, packet.time_qualifier_end, packet.time_qualifier_text)
@@ -309,7 +356,7 @@ def native_held_literal_option(
                 bound.predicate,
                 tokens,
             )
-            or (literal == selected and expression == predicate)
+            or (not native_inventory_required and literal == selected and expression == predicate)
         ):
             continue
         option = NativeLiteralReviewOption(
@@ -324,6 +371,7 @@ def native_held_literal_option(
             object=literal,
             time=time,
             statement=statement,
+            native_inventory_required=native_inventory_required,
         )
         names = source_local_named_ranges(source.source.prefix.identities.mentions, support)
         spans = native_literal_object_participants(
@@ -343,13 +391,59 @@ def native_held_literal_option(
 
 
 def native_held_literal_packet(
-    packet: EventReviewPacket, source: VerifiedHeldEventSource
+    packet: EventReviewPacket,
+    source: VerifiedHeldEventSource,
+    inventory: ConstituentCandidateInventory,
+    tokens: tuple[EventEntityLinguisticToken, ...],
 ) -> EventReviewPacket:
     offer = native_held_literal_option(packet, source)
+    if offer is None:
+        return packet
+    option = offer.option
+    if option.native_inventory_required:
+        if (
+            with_verified_native_literal_roles(
+                inventory,
+                packet.source_text,
+                tokens,
+                option.predicate,
+                option.subject,
+                option.object,
+            )
+            is None
+        ):
+            return packet
+        subject = SubjectMember(option.subject, option.subject_name.start)
+        candidates = tuple(
+            sorted(
+                (
+                    candidate.model_copy(
+                        update={"subject_role": subject.matches(candidate.start, candidate.end)}
+                    )
+                    for candidate in packet.candidates
+                ),
+                key=lambda item: (not item.subject_role, item.start),
+            )
+        )
+        packet = replace(
+            packet,
+            subject_start=option.subject.start,
+            subject_end=option.subject.end,
+            subject_text=option.subject.text,
+            subject_name_start=(
+                option.subject_name.start
+                if option.subject_name.start > option.subject.start
+                else None
+            ),
+            object_start=option.object.start,
+            object_end=option.object.end,
+            object_text=option.object.text,
+            statement_start=option.statement.start,
+            statement_end=option.statement.end,
+            candidates=candidates,
+        )
     return replace(
-        packet,
-        native_literal_option=offer.option if offer is not None else None,
-        native_literal_participants=offer.participants if offer is not None else (),
+        packet, native_literal_option=option, native_literal_participants=offer.participants
     )
 
 
@@ -411,14 +505,31 @@ def _held_source_identity(
     )
 
 
+def offered_held_subject_candidates(
+    packet: EventReviewPacket,
+) -> tuple[ReviewCandidateIdentity, ...]:
+    """Native exact identity choice is narrower than titled-subject geometric eligibility."""
+    option = packet.native_literal_option
+    return tuple(
+        candidate
+        for candidate in packet.candidates
+        if candidate.subject_role
+        and (
+            option is None
+            or not option.native_inventory_required
+            or (candidate.start, candidate.end, candidate.exact_text)
+            == (option.subject_name.start, option.subject_name.end, option.subject_name.text)
+        )
+    )
+
+
 def _held_source_subject_identities(
     packet: EventReviewPacket, source: VerifiedHeldEventSource
 ) -> tuple[HeldPendingSubjectIdentity, ...]:
     return tuple(
         identity
-        for candidate in packet.candidates
-        if candidate.subject_role
-        and (
+        for candidate in offered_held_subject_candidates(packet)
+        if (
             identity := _held_source_identity(
                 packet,
                 source,
@@ -575,6 +686,59 @@ def _accepted_held_identity_provenance(
     return reuse_approved_dependency(
         member, current, accepted, ledger.list_provenance_activities_for_input(current.id)
     )
+
+
+def native_review_subject_identity(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource
+) -> ReviewedSourceIdentity | None:
+    """Exact source identity proof, independent of later approval status."""
+    choices = _held_source_subject_identities(packet, source)
+    return choices[0] if len(choices) == 1 else None
+
+
+def _native_review_subject_offer(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> tuple[ReviewedSourceIdentity, bool] | None:
+    choice = native_review_subject_identity(packet, source)
+    if choice is None:
+        return None
+    if _pending_source_identity_available(choice, source, ledger):
+        return choice, True
+    try:
+        _accepted_held_identity_provenance(choice, source, ledger)
+    except ValueError:
+        return None
+    return choice, False
+
+
+def native_review_subject_choice_available(
+    packet: EventReviewPacket, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> bool:
+    return _native_review_subject_offer(packet, source, ledger) is not None
+
+
+def require_native_review_subject_choice(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    pending_proposal_id: str | None,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+) -> None:
+    offer = _native_review_subject_offer(packet, source, ledger)
+    if offer is None:
+        raise ValueError("Complete native source requires its exact retained subject identity.")
+    choice, pending = offer
+    if (
+        decision.identity_decision != "existing_identity"
+        or decision.existing_identity_id != choice.record_id
+        or decision.identity_kind != choice.identity_kind
+        or (decision.candidate_start, decision.candidate_end, decision.exact_text)
+        != (choice.start, choice.end, choice.exact_text)
+        or pending_proposal_id != (choice.proposal_id if pending else None)
+    ):
+        raise ValueError(
+            "Complete native source requires explicit selection of its exact retained identity."
+        )
 
 
 def held_native_literal_participant_choices(

@@ -121,6 +121,7 @@ class DirectSourceEvent(BaseModel):
     predicate: SourceRange
     predicate_label: Annotated[str, Field(min_length=1)]
     object: SourceRange
+    native_object_prefix: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     time: SourceRange | None = None
     manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
@@ -158,6 +159,14 @@ class DirectSourceEvent(BaseModel):
                 and outer.text[inner.start - outer.start : inner.end - outer.start] == inner.text
             )
 
+        if self.native_object_prefix is not None and (
+            self.native_object_prefix.start != self.object.start
+            or self.native_object_prefix.end >= self.object.end
+            or not contains(self.object, self.native_object_prefix)
+        ):
+            raise ValueError(
+                "Native object completion must retain its exact shorter source prefix."
+            )
         parts = sorted(
             (
                 self.subject,

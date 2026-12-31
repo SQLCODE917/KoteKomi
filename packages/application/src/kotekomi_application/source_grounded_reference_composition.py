@@ -35,6 +35,7 @@ from kotekomi_application.event_entity_reference_provider import EventEntityRefe
 from kotekomi_application.ingestion_inspection import CompositionAnnotation, Span
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
+    with_verified_native_literal_roles,
 )
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
@@ -156,6 +157,18 @@ def compose_event_from_resolution(
         )
     ):
         return EventCompositionRecord.held(event_id, source_text_sha256, "attribution_ambiguous")
+    if reviewed_native_literal is not None and reviewed_native_literal.native_inventory_required:
+        native_inventory = with_verified_native_literal_roles(
+            inventory,
+            source_text,
+            tokens,
+            reviewed_native_literal.predicate,
+            reviewed_native_literal.subject,
+            reviewed_native_literal.object,
+        )
+        if native_inventory is None:
+            return EventCompositionRecord.held(event_id, source_text_sha256, "selection_gap")
+        inventory = native_inventory
     selection = select_source_grounded_constituents(
         review_recipient=assertion_inputs.recipient_review is not None,
         event_id=event_id,
@@ -236,6 +249,7 @@ def _carry_reviewed_native_literal(
 ) -> DecontextualizedProposition:
     """Carry the human-confirmed complete literal; retain the existing reviewed scope."""
     obj = proposition.object
+    expected_object = option.object if option.native_inventory_required else option.selected_object
     if (
         proposition.subject is None
         or proposition.subject.exact_fragment != option.subject
@@ -243,8 +257,8 @@ def _carry_reviewed_native_literal(
         or proposition.recipient is not None
         or proposition.predicate_phrase is not None
         or obj is None
-        or obj.exact_fragment != option.selected_object
-        or obj.object_value != option.selected_object.text
+        or obj.exact_fragment != expected_object
+        or obj.object_value != expected_object.text
         or obj.entity_ref is not None
         or (proposition.adjunct_qualifier.exact_range if proposition.adjunct_qualifier else None)
         != option.time
@@ -254,6 +268,8 @@ def _carry_reviewed_native_literal(
         )
     ):
         raise ValueError("Complete native literal differs from the exact reviewed statement scope.")
+    if option.native_inventory_required:
+        return proposition
     return DecontextualizedProposition.model_validate_json(
         proposition.model_copy(
             update={

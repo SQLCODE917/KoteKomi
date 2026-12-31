@@ -329,7 +329,8 @@ function heldDecision() {
         pending.end !== candidate.end || pending.identity_kind !== kind)) ||
       (mode === "new_identity" ? !name : !identity) ||
       (h.subject_reference_choice && !$("held-reference")?.checked) ||
-      (h.object_title_choice && !$("held-title")?.checked)) return null;
+      (h.object_title_choice && !$("held-title")?.checked) ||
+      (h.native_literal_choice?.option.native_inventory_required && !$("held-native-literal")?.checked)) return null;
   return {
     candidate_start:candidate.start, candidate_end:candidate.end, exact_text:candidate.exact_text,
     identity_kind:kind, identity_decision:mode === "pending_identity" ? "existing_identity" : mode,
@@ -356,7 +357,7 @@ function heldForm(parent) {
   add(fields,"h3","Explicit manual source decision");
   add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. The ordinary Event and Assertion can be reviewed together; a complete-source choice reviews the statement only.","meta");
   if (h.native_literal_choice) {
-    const native = add(fields,"label","Review complete source statement only (Event remains pending)");
+    const native = add(fields,"label",h.native_literal_choice.option.native_inventory_required ? "Confirm required complete native source statement (Event remains pending)" : "Review complete source statement only (Event remains pending)");
     const check = add(native,"input"); check.type="checkbox"; check.id="held-native-literal";
     check.checked=previous?.native_literal_choice_id===h.native_literal_choice.choice_id;
     check.addEventListener("change",controls);

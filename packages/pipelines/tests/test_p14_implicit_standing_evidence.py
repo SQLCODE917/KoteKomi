@@ -4420,7 +4420,16 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
 
 
 @pytest.mark.parametrize(
-    "participant_mode", ("none", "both", "one_rejected", "one_approved", "reject_patch")
+    "participant_mode",
+    (
+        "none",
+        "both",
+        "one_rejected",
+        "one_approved",
+        "reject_patch",
+        "native_required",
+        "native_unrelated_tail",
+    ),
 )
 def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     tmp_path: Path,
@@ -4462,36 +4471,91 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         install_predicate_argument_fixture,
     )
 
-    source = (
-        "By March 2025, Northstar had already partnered with Atlas and Harbor, "
-        "organizations that funded Cedar."
-    )
-    rows = [
-        ("By", "ADP", "case", 2),
-        ("March", "PROPN", "obl", 8),
-        ("2025", "NUM", "nmod:unmarked", 2),
-        (",", "PUNCT", "punct", 2),
-        ("Northstar", "PROPN", "nsubj", 8),
-        ("had", "AUX", "aux", 8),
-        ("already", "ADV", "advmod", 8),
-        ("partnered", "VERB", "root", 0),
-        ("with", "ADP", "case", 10),
-        ("Atlas", "PROPN", "obl", 8),
-        ("and", "CCONJ", "cc", 12),
-        ("Harbor", "PROPN", "conj", 10),
-        (",", "PUNCT", "punct", 14),
-        ("organizations", "NOUN", "conj", 10),
-        ("that", "PRON", "nsubj", 16),
-        ("funded", "VERB", "acl:relcl", 14),
-        ("Cedar", "PROPN", "obj", 16),
-        (".", "PUNCT", "punct", 8),
-    ]
-    names = ("Northstar", "Atlas", "Harbor", "Cedar")
-    analyzer = AppositionAnalyzer(
-        source, rows, "partner", verb_lemmas={"funded": "fund", "had": "have"}
-    )
+    native_required = participant_mode in {"native_required", "native_unrelated_tail"}
+    if native_required:
+        unrelated_tail = participant_mode == "native_unrelated_tail"
+        source = "In May 2025, Northstar adopted a policy" + (
+            " and Harbor funded clinics." if unrelated_tail else " for regional clinics."
+        )
+        rows = [
+            ("In", "ADP", "case", 2),
+            ("May", "PROPN", "obl", 6),
+            ("2025", "NUM", "nmod:unmarked", 2),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 6),
+            ("adopted", "VERB", "root", 0),
+            ("a", "DET", "det", 8),
+            ("policy", "NOUN", "obj", 6),
+        ]
+        if unrelated_tail:
+            rows += [
+                ("and", "CCONJ", "cc", 11),
+                ("Harbor", "PROPN", "nsubj", 11),
+                ("funded", "VERB", "conj", 6),
+                ("clinics", "NOUN", "obj", 11),
+                (".", "PUNCT", "punct", 6),
+            ]
+        else:
+            rows += [
+                ("for", "ADP", "case", 11),
+                ("regional", "ADJ", "amod", 11),
+                ("clinics", "NOUN", "nmod", 8),
+                (".", "PUNCT", "punct", 6),
+            ]
+        names = ("Northstar", "Harbor") if unrelated_tail else ("Northstar",)
+        verb = "adopted"
+        analyzer = AppositionAnalyzer(source, rows, "adopt", verb_lemmas={"funded": "fund"})
+        role_intervals = (
+            ("ARGM-TMP", 0, 3),
+            ("ARG0", 4, 5),
+            ("PRED", 5, 6),
+            ("ARG1", 6, 8),
+        )
+        expected_expression = "adopted"
+        expected_object = "a policy for regional clinics"
+        expected_time = "In May 2025"
+    else:
+        source = (
+            "By March 2025, Northstar had already partnered with Atlas and Harbor, "
+            "organizations that funded Cedar."
+        )
+        rows = [
+            ("By", "ADP", "case", 2),
+            ("March", "PROPN", "obl", 8),
+            ("2025", "NUM", "nmod:unmarked", 2),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 8),
+            ("had", "AUX", "aux", 8),
+            ("already", "ADV", "advmod", 8),
+            ("partnered", "VERB", "root", 0),
+            ("with", "ADP", "case", 10),
+            ("Atlas", "PROPN", "obl", 8),
+            ("and", "CCONJ", "cc", 12),
+            ("Harbor", "PROPN", "conj", 10),
+            (",", "PUNCT", "punct", 14),
+            ("organizations", "NOUN", "conj", 10),
+            ("that", "PRON", "nsubj", 16),
+            ("funded", "VERB", "acl:relcl", 14),
+            ("Cedar", "PROPN", "obj", 16),
+            (".", "PUNCT", "punct", 8),
+        ]
+        names = ("Northstar", "Atlas", "Harbor", "Cedar")
+        analyzer = AppositionAnalyzer(
+            source, rows, "partner", verb_lemmas={"funded": "fund", "had": "have"}
+        )
+        verb = "partnered"
+        role_intervals = (
+            ("ARGM-TMP", 0, 3),
+            ("ARG0", 4, 5),
+            ("ARGM-TMP", 6, 7),
+            ("PRED", 7, 8),
+            ("ARG1", 8, 17),
+        )
+        expected_expression = "had already partnered"
+        expected_object = "with Atlas and Harbor, organizations that funded Cedar"
+        expected_time = "By March 2025"
     install_ingestion_fixtures(
-        monkeypatch, analyzer=analyzer, event_verb=("partnered", "funded"), subjects=names
+        monkeypatch, analyzer=analyzer, event_verb=(verb, "funded"), subjects=names
     )
     _install_apposition_source(monkeypatch, source, names)
     previous = FixtureModelTaskRuntime.run_model_task
@@ -4515,19 +4579,13 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
 
     def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
-        if "partnered" not in window:
+        if verb not in window:
             return ()
         assert window == tuple(word for word, *_ in rows)
         return (
             tuple(
                 PredicateRoleInterval(label=label, start=start, end=end)
-                for label, start, end in (
-                    ("ARGM-TMP", 0, 3),
-                    ("ARG0", 4, 5),
-                    ("ARGM-TMP", 6, 7),
-                    ("PRED", 7, 8),
-                    ("ARG1", 8, 17),
-                )
+                for label, start, end in role_intervals
             ),
         )
 
@@ -4554,13 +4612,16 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         if member.record_type == "Event"
         and member.disposition == "held"
         and isinstance(body := member.proposed_body.get("record"), dict)
-        and body.get("name") == "partnered"
+        and body.get("name") == verb
     )
     view = service.show(
         ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
     )
     choices = view.held_choices
     assert choices is not None
+    if participant_mode == "native_unrelated_tail":
+        assert choices.native_literal_choice is None
+        return
     assert choices.supported, (
         choices.hold_reason,
         choices.source_subject,
@@ -4569,10 +4630,16 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     )
     native = choices.native_literal_choice
     assert native is not None
-    assert native.option.predicate_expression.text == "had already partnered"
-    assert native.option.object.text == "with Atlas and Harbor, organizations that funded Cedar"
-    assert native.option.time is not None and native.option.time.text == "By March 2025"
-    assert tuple(offer.identity.exact_text for offer in native.participants) == ("Atlas", "Harbor")
+    assert native.option.predicate_expression.text == expected_expression
+    assert native.option.object.text == expected_object
+    assert native.option.time is not None and native.option.time.text == expected_time
+    if native_required:
+        assert native.option.native_inventory_required and not native.participants
+    else:
+        assert tuple(offer.identity.exact_text for offer in native.participants) == (
+            "Atlas",
+            "Harbor",
+        )
     assert all(offer.disposition == "pending" for offer in native.participants)
     if participant_mode in {"one_rejected", "one_approved"}:
         harbor = native.participants[1].identity
@@ -4613,7 +4680,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         identity_decision="new_identity",
         identity_name="Northstar",
         existing_identity_id=None,
-        predicate="partnered",
+        predicate=verb,
         assertion_type=AssertionType.REPORTED_OBSERVATION,
         source_authority=SourceAuthority.SECONDARY,
         attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
@@ -4630,7 +4697,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         expected_revision_sha256=view.revision_sha256,
         reviewer="fixture",
         reviewed_at=now,
-        canonical_predicate="partnered",
+        canonical_predicate=verb,
         held_choice=choice,
     )
     before = db.read_bytes()
@@ -4640,6 +4707,19 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     with pytest.raises(ReviewPatchCommandError, match="exact offer"):
         service.plan_held(request.model_copy(update={"held_choice": forged}))
     assert db.read_bytes() == before
+    if native_required:
+        omitted_native = choice.model_copy(
+            update={"decision": replace(choice.decision, native_literal_choice_id=None)}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="complete native source"):
+            service.plan_held(request.model_copy(update={"held_choice": omitted_native}))
+        assert db.read_bytes() == before
+        forged_identity = choice.model_copy(
+            update={"decision": replace(choice.decision, existing_identity_id="org_foreign")}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact retained identity"):
+            service.plan_held(request.model_copy(update={"held_choice": forged_identity}))
+        assert db.read_bytes() == before
     if selected_participants:
         wrong = selected_participants[0].model_copy(update={"exact_text": "Cedar"})
         forged_role = choice.model_copy(
@@ -4667,12 +4747,11 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     prepared = plan.construction.prepared_assertion.accepted_record
     assert isinstance(prepared, Assertion)
     assert (
-        prepared.relation_text == "had already partnered"
+        prepared.relation_text == expected_expression
         and prepared.object_value == native.option.object.text
     )
     assert (
-        prepared.qualifiers["time"] == "By March 2025"
-        and prepared.qualifiers["modality"] == "actual"
+        prepared.qualifiers["time"] == expected_time and prepared.qualifiers["modality"] == "actual"
     )
     assert tuple(p.exact_text for p in prepared.object_participants) == (
         tuple(item.exact_text for item in selected_participants)
@@ -4751,7 +4830,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         )
     after = db.read_bytes()
     validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
-    if participant_mode == "both":
+    if participant_mode in {"both", "native_required"}:
         import shutil
         import sqlite3
 
@@ -4761,12 +4840,17 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         shutil.copytree(db.parent, tampered_state)
         tampered_db = tampered_state / db.name
         altered = receipt.model_dump(mode="json")
-        removed = altered["review_request"]["held_choice"]["decision"][
-            "native_literal_participants"
-        ].pop()
-        altered["results"] = [
-            r for r in altered["results"] if r["proposal_id"] != removed["proposal_id"]
-        ]
+        if native_required:
+            altered["review_request"]["held_choice"]["decision"]["native_literal_choice_id"] = (
+                "0" * 64
+            )
+        else:
+            removed = altered["review_request"]["held_choice"]["decision"][
+                "native_literal_participants"
+            ].pop()
+            altered["results"] = [
+                r for r in altered["results"] if r["proposal_id"] != removed["proposal_id"]
+            ]
         altered["receipt_sha256"] = ""
         rehashed = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
         assert rehashed.receipt_sha256 != receipt.receipt_sha256

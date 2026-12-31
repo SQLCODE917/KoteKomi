@@ -7,6 +7,7 @@ import hashlib
 import pytest
 from kotekomi_application.direct_source_event import (
     bind_complete_predicate_arguments,
+    complete_owned_native_literal,
     derive_direct_source_event,
     native_addressed_report_arguments,
     native_auxiliary_presentation_policy,
@@ -1050,3 +1051,6 @@ def test_native_literal_extent_uses_existing_complement_not_unrelated_clause(
     )
     wrong = span(3, len(tokens) - 1)
     assert not native_literal_extent_owned(span(2, 3), wrong, span(1, 1), tokens)
+    assert complete_owned_native_literal(text, span(2, 3), span(1, 1), tokens) == (
+        span(2, 3) if unrelated else span(2, len(tokens) - 1)
+    )
