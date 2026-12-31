@@ -83,6 +83,14 @@ uv run pytest packages/application/tests/test_ingestion_runs.py packages/applica
 uv run pytest packages/pipelines/tests/test_replay_cancellation.py -k unexpected_worker_failure
 ```
 
+For PDF processing task/restart or retained-result changes, distinguish true independent parser
+consistency from same-task immutable report and artifact reuse, including blocked and repaired-source retries.
+Use the existing offline Docling assets with the affected adapter consumers:
+
+```sh
+uv run pytest packages/adapters/tests/test_docling_pdf_layout.py packages/adapters/tests/test_docling_pdf_ocr.py packages/adapters/tests/test_docling_pdf_r1a.py packages/adapters/tests/test_pdf_integrated_gold_matrix.py
+```
+
 These are examples of consumer selection for those owners, not required checks for unrelated changes.
 The full gate remains unchanged.
 
