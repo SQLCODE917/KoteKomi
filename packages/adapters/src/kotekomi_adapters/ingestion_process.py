@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import re
 import signal
+import stat
 import sys
 from collections.abc import Callable
 from io import StringIO
@@ -42,11 +43,30 @@ _SHUTDOWN_FRAME_LIMIT = 4096
 _EVENT_ADAPTER: TypeAdapter[ProcessEvent] = TypeAdapter(ProcessEvent)
 
 
+def _terminal_milestone(name: str) -> None:
+    """Opt-in fixed metadata on inherited stderr, never on the progress pipe."""
+    if os.environ.get("KOTEKOMI_POST_TERMINAL_MILESTONES") != "1":
+        return
+    try:
+        # The private diagnostic run redirects stderr to a file. Never fill
+        # an unconsumed pipe or write the optional trace into a terminal UI.
+        if not stat.S_ISREG(os.fstat(2).st_mode):
+            return
+        os.write(2, f"INGESTION_TERMINAL {os.getpid()} {int(monotonic() * 1000)} {name}\n".encode())
+    except OSError:
+        pass
+
+
 def send_event(connection: Connection, event: ProcessEvent) -> None:
+    terminal = isinstance(event, FinishedEvent)
+    if terminal:
+        _terminal_milestone("worker_finished_send_attempt")
     payload = _EVENT_ADAPTER.dump_json(event)
     if len(payload) > _FRAME_LIMIT:
         raise ValueError("Ingestion progress frame exceeds its size limit.")
     connection.send_bytes(payload)
+    if terminal:
+        _terminal_milestone("worker_finished_send_returned")
 
 
 def arm_post_terminal_diagnostic(
@@ -62,6 +82,7 @@ def arm_post_terminal_diagnostic(
     reports it after reaping an abnormally exited child. A native GIL stall
     or interpreter finalization may prevent this optional sample entirely.
     """
+    _terminal_milestone("worker_arm_attempt")
     terminal_time = monotonic()
 
     def safe_name(value: object) -> str:
@@ -70,6 +91,7 @@ def arm_post_terminal_diagnostic(
         return "unknown"
 
     def sample() -> None:
+        _terminal_milestone("worker_callback_entered")
         try:
             # Documented CPython deadlock/debugging API; no frame locals are read.
             frames = sys._current_frames()  # pyright: ignore[reportPrivateUsage]
@@ -99,28 +121,39 @@ def arm_post_terminal_diagnostic(
             )
             payload = _EVENT_ADAPTER.dump_json(event)
             if len(payload) + 4 <= _SHUTDOWN_FRAME_LIMIT:
+                _terminal_milestone("worker_sample_send_attempt")
                 connection.send_bytes(payload)
+                _terminal_milestone("worker_sample_send_returned")
+            else:
+                _terminal_milestone("worker_sample_over_limit")
         except (OSError, RuntimeError, ValueError):
             # Diagnostics never replace the actual observed worker exit.
-            pass
+            _terminal_milestone("worker_sample_error")
 
     timer = Timer(_SHUTDOWN_SAMPLE_SECONDS, sample)
     timer.daemon = True
+    _terminal_milestone("worker_timer_start_attempt")
     try:
         timer.start()
+        _terminal_milestone("worker_timer_started")
     except (OSError, RuntimeError):
         # A constrained worker need not be able to start a diagnostic thread.
-        pass
+        _terminal_milestone("worker_timer_start_error")
 
 
 def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> bool:
     """Read at most one bounded diagnostic after the owned child is reaped."""
+    _terminal_milestone("parent_diagnostic_poll_attempt")
     try:
         if not connection.poll(0):
+            _terminal_milestone("parent_diagnostic_poll_empty")
             return False
+        _terminal_milestone("parent_diagnostic_poll_ready")
         event = _EVENT_ADAPTER.validate_json(connection.recv_bytes(_SHUTDOWN_FRAME_LIMIT - 4))
         if not isinstance(event, ShutdownDiagnosticEvent):
+            _terminal_milestone("parent_diagnostic_read_other")
             return False
+        _terminal_milestone("parent_diagnostic_read_sample")
         err.write(
             "Post-terminal worker diagnostic: "
             f"workflow_ms={event.workflow_elapsed_ms}; "
@@ -129,8 +162,15 @@ def _report_post_terminal_diagnostic(connection: Connection, err: TextIO) -> boo
             f"post_terminal_ms={event.post_terminal_ms}; " + "; ".join(event.stacks) + "\n"
         )
         return bool(event.stacks)
-    except (EOFError, OSError, ValueError):
+    except EOFError:
+        _terminal_milestone("parent_diagnostic_read_eof")
+        return False
+    except OSError:
+        _terminal_milestone("parent_diagnostic_os_error")
+        return False
+    except ValueError:
         # Optional diagnostic parsing/output cannot replace reaping or finalization.
+        _terminal_milestone("parent_diagnostic_invalid")
         return False
 
 
@@ -324,6 +364,8 @@ class IngestionProcess:
                 return None, None
             wait_state = None
             if terminal_or_eof:
+                if terminal_observed:
+                    _terminal_milestone("parent_wait_entered")
                 deadline = monotonic() + _EXIT_GRACE_SECONDS
                 while process.is_alive() and not self._interrupted() and monotonic() < deadline:
                     process.join(timeout=0.05)
@@ -345,6 +387,8 @@ class IngestionProcess:
             )
             self.process = None
             process.close()
+            if terminal_observed:
+                _terminal_milestone("parent_reaped")
             return outcome, wait_state
 
     def run(
@@ -396,6 +440,7 @@ class IngestionProcess:
                             "Ingestion worker Composition failure belongs to another IngestionRun."
                         )
                     terminal = event
+                    _terminal_milestone("parent_terminal_received")
                     break
         except KeyboardInterrupt:
             self.cancel()

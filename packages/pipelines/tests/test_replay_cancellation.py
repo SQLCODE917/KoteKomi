@@ -717,6 +717,7 @@ def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
     fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     root = fresh_process_root
+    monkeypatch.delenv("KOTEKOMI_POST_TERMINAL_MILESTONES", raising=False)
     monkeypatch.setattr(
         ingestion_workflow, "run_ingestion_worker", worker_with_failed_docling_cleanup
     )
@@ -731,13 +732,22 @@ def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
         )
         == 1
     )
-    assert "Ingestion worker resource cleanup failed (OSError)." in capfd.readouterr().err
+    child_stderr = capfd.readouterr().err
+    assert "Ingestion worker resource cleanup failed (OSError)." in child_stderr
+    assert not terminal_milestones(child_stderr)
     assert "signal" not in err.getvalue()
     # This is a controlled cleanup failure, not a fabricated child signal.
     with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
         (run,) = ledger.list_ingestion_runs()
         assert run.status is IngestionRunStatus.CAPTURED
         assert run.safe_failure_message is None
+
+
+def terminal_milestones(stderr: str) -> list[str]:
+    """Only fixed metadata is allowed on the inherited private diagnostic stream."""
+    rows = [line.split() for line in stderr.splitlines() if line.startswith("INGESTION_TERMINAL ")]
+    assert all(len(row) == 4 and row[1].isdigit() and row[2].isdigit() for row in rows)
+    return [row[3] for row in rows]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
@@ -769,6 +779,7 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     root = fresh_process_root
+    monkeypatch.setenv("KOTEKOMI_POST_TERMINAL_MILESTONES", "1")
     monkeypatch.setattr(ingestion_workflow, "run_ingestion_worker", worker)
     err = io.StringIO()
     assert (
@@ -785,8 +796,22 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
     assert ("after supervisor cleanup" in err.getvalue()) == (
         worker in (stuck_worker_after_terminal, native_gil_worker_after_terminal)
     )
+    child_stderr = capfd.readouterr().err
+    milestones = terminal_milestones(child_stderr)
+    if admitted:
+        worker_path = [
+            "worker_finished_send_attempt",
+            "worker_finished_send_returned",
+            "worker_arm_attempt",
+            "worker_timer_start_attempt",
+            "worker_timer_started",
+        ]
+        parent_path = ["parent_terminal_received", "parent_wait_entered", "parent_reaped"]
+        assert [name for name in milestones if name in worker_path] == worker_path
+        assert [name for name in milestones if name in parent_path] == parent_path
+    else:
+        assert not milestones
     if worker is fatal_worker_after_terminal:
-        child_stderr = capfd.readouterr().err
         assert "Fatal Python error: Segmentation fault" in child_stderr
         assert "fatal_worker_after_terminal" in child_stderr
         assert "Fatal Python error" not in err.getvalue()
@@ -795,12 +820,18 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
         assert "threading._shutdown" in err.getvalue()
         assert "threading.wait" in err.getvalue()
         assert "docling_cleanup_succeeded=true" in err.getvalue()
+        assert "worker_callback_entered" in milestones
+        assert "worker_sample_send_returned" in milestones
+        assert "parent_diagnostic_read_sample" in milestones
         assert str(root) not in err.getvalue()
     else:
         assert "Post-terminal worker diagnostic:" not in err.getvalue()
     if worker is native_gil_worker_after_terminal:
         assert err.getvalue().count("Post-terminal worker OS wait state:") == 1
         assert "leader:S/" in err.getvalue()
+        assert "worker_callback_entered" not in milestones
+        assert "worker_sample_send_attempt" not in milestones
+        assert "parent_diagnostic_read_eof" in milestones
         assert str(root) not in err.getvalue()
     else:
         assert "Post-terminal worker OS wait state:" not in err.getvalue()
@@ -816,9 +847,10 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
 
 
 def test_clean_slow_worker_shutdown_does_not_report_a_failure_diagnostic(
-    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     root = fresh_process_root
+    monkeypatch.setenv("KOTEKOMI_POST_TERMINAL_MILESTONES", "1")
     monkeypatch.setattr(
         ingestion_workflow, "run_ingestion_worker", slow_clean_worker_after_terminal
     )
@@ -834,6 +866,10 @@ def test_clean_slow_worker_shutdown_does_not_report_a_failure_diagnostic(
         == 0
     )
     assert err.getvalue() == ""
+    milestones = terminal_milestones(capfd.readouterr().err)
+    assert "worker_sample_send_returned" in milestones
+    assert "parent_reaped" in milestones
+    assert not any(name.startswith("parent_diagnostic_") for name in milestones)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
@@ -941,9 +977,17 @@ def test_installed_cli_supervises_named_context_and_reuses_exact_receipts(
 
         manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
         assert any(pin.identity == "named_source_context_v2" for pin in manifest.pins)
-    second = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
+    second = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+        env={**os.environ, "KOTEKOMI_POST_TERMINAL_MILESTONES": "1"},
+    )
     assert second.returncode == 0, second.stderr
     assert "(reused)" in second.stdout
+    assert not terminal_milestones(second.stderr)  # Pipe is not a private regular-file sink.
     with sqlite_ledger_transaction(path, create=False) as ledger:
         (retry,) = tuple(item for item in ledger.list_ingestion_runs() if item.id != run.id)
         assert retry.id in second.stdout and retry.status is IngestionRunStatus.CAPTURED
