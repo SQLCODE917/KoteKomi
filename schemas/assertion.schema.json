@@ -2,7 +2,7 @@
   "$defs": {
     "AssertionObjectParticipant": {
       "additionalProperties": false,
-      "description": "An independently resolved named participant inside one literal object.",
+      "description": "An independently resolved source role within a literal complement.\n\nA recipient is not the literal object or an independently asserted claim.",
       "properties": {
         "end_char": {
           "exclusiveMinimum": 0,
@@ -30,6 +30,15 @@
         "exact_text": {
           "minLength": 1,
           "title": "Exact Text",
+          "type": "string"
+        },
+        "role": {
+          "default": "object",
+          "enum": [
+            "object",
+            "recipient"
+          ],
+          "title": "Role",
           "type": "string"
         },
         "start_char": {

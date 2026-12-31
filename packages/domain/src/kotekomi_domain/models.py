@@ -2886,9 +2886,15 @@ class AssertionRelationSource(DomainModel):
 
 
 class AssertionObjectParticipant(AssertionRelationSource):
-    """An independently resolved named participant inside one literal object."""
+    """An independently resolved source role within a literal complement.
+
+    A recipient is not the literal object or an independently asserted claim.
+    """
 
     entity_id: ActorId | OrganizationId
+    role: Literal["object", "recipient"] = Field(
+        default="object", exclude_if=lambda value: value == "object"
+    )
 
 
 class Assertion(DomainModel):
@@ -2977,6 +2983,15 @@ class Assertion(DomainModel):
             raise ValueError("A role assignment must retain its typed role title.")
         literal = self.literal_object_source
         if self.object_participants:
+            recipients = tuple(p for p in self.object_participants if p.role == "recipient")
+            if recipients and (
+                len(recipients) != 1
+                or self.subject_entity_id is None
+                or not self.subject_entity_id.startswith(("act_", "org_"))
+                or "recipient_id" in self.qualifiers
+                or "subject_ids" in self.qualifiers
+            ):
+                raise ValueError("A source recipient requires one explicit named subject and role.")
             if (
                 literal is None
                 or self.source_relation is None

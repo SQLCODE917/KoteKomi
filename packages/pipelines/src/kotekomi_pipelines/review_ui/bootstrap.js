@@ -442,11 +442,14 @@ function renderGraph() {
   }
   if (p.neighborhood.addressed_report) {
     const report = p.neighborhood.addressed_report;
-    const context = add(target, "article", "", "operation held");
-    add(context, "strong", "Retained report roles · not acceptance operations");
-    graphNode(context, "Recipient", report.recipient.span.text, true);
-    add(context, "p", "Identity: " + label(report.recipient.identity_authority || report.recipient.binding_status) +
-      " · not approved by this patch.", "meta");
+    const included = (p.object_participants || []).some(candidate =>
+      candidate.role === "recipient" && candidate.start_char === report.recipient.span.start &&
+      candidate.end_char === report.recipient.span.end);
+    const context = add(target, "article", "", included ? "operation" : "operation held");
+    add(context, "strong", "Addressed report · same source statement");
+    graphNode(context, included ? "Recipient included in review" : "Recipient identity held or unavailable",
+      report.recipient.span.text, true);
+    add(context, "p", "Identity: " + label(report.recipient.identity_authority || report.recipient.binding_status), "meta");
     graphNode(context, "Reported content (not independently asserted)", report.content.span.text, true);
     if (report.content.modality_expression) add(context, "p", "Reported modality: " + report.content.modality_expression.text, "meta");
     if (report.content.time_expression) add(context, "p", "Reported time: " + report.content.time_expression.text, "meta");

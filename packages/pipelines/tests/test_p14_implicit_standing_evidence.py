@@ -18,6 +18,8 @@ from kotekomi_application import (
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
+from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan
 from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
@@ -34,7 +36,7 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import Actor, ProposedAssertion, ProposedChange, ReviewStatus
+from kotekomi_domain import Actor, Assertion, ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import (
@@ -3718,15 +3720,102 @@ def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
         validate_event_proposals_acceptance(state / "kotekomi.db", state / "archive", (claim.id,))
 
 
+def _commit_literal_review_fixture(
+    preview: ReviewPatchPlan,
+    config: Path,
+    db: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = preview.request
+    plan_path = tmp_path / "review-plan.json"
+    plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
+    decision = ReviewPatchCommitInput(
+        patch_id=request.patch_id,
+        proof_proposal_id=request.proof_proposal_id,
+        expected_board_revision_sha256=request.expected_revision_sha256,
+        expected_plan_revision_sha256=preview.revision_sha256,
+        decision="approve",
+    )
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "commit",
+                "--plan",
+                str(plan_path),
+                "--patch",
+                decision.patch_id,
+                "--proof",
+                decision.proof_proposal_id,
+                "--revision",
+                decision.expected_board_revision_sha256,
+                "--plan-revision",
+                decision.expected_plan_revision_sha256,
+                "--decision",
+                "approve",
+                "--ledger-path",
+                str(db),
+                "--archive-path",
+                str(db.parent / "archive"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+
+def _assert_literal_statement_reachability(
+    db: Path,
+    saved: Assertion,
+    subject_name: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    graph_args = ["--ledger-path", str(db), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    for seed, entity_id in (
+        (subject_name, saved.subject_entity_id),
+        *((p.exact_text, p.entity_id) for p in saved.object_participants),
+    ):
+        assert (
+            cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    *graph_args,
+                    "--seed",
+                    seed,
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            == 0
+        )
+        output = json.loads(capsys.readouterr().out)
+        assert output["selected_record_ids"] == [saved.id]
+        (hit,) = output["hits"]
+        assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
+        assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
+
+
 @pytest.mark.parametrize(
     "swapped_roles,legacy_identity_policy", ((False, False), (True, False), (False, True))
 )
 def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     swapped_roles: bool,
     legacy_identity_policy: bool,
 ) -> None:
+    from datetime import UTC, datetime
     from unittest.mock import patch
 
     from kotekomi_application.committed_graph_delta import (
@@ -3736,8 +3825,14 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         read_committed_graph_prefix,
     )
     from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
     from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+    from kotekomi_application.knowledge_graph_retrieval import build_knowledge_graph_retrieval_state
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
     from kotekomi_application.source_ranges import SourceRange
 
     from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -3880,7 +3975,11 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
         (review_patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
         assert review_patch.proofs[0].neighborhood == neighborhood
-        assert len(review_patch.dependency_proposal_ids) == 2
+        assert len(review_patch.dependency_proposal_ids) == (2 if swapped_roles else 3)
+        proof = review_patch.proofs[0]
+        assert tuple((p.exact_text, p.role) for p in proof.object_participants) == (
+            () if swapped_roles else (("Harbor", "recipient"),)
+        )
         assert not ledger.list_assertions() and not ledger.list_events()
         assert tuple(ledger.list_proposed_changes()) == original
     report = neighborhood.addressed_report
@@ -3997,6 +4096,79 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         assert archive.read_committed_graph_delta(digest) == payload
         assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
         assert not ledger.list_assertions() and not ledger.list_events()
+
+    # A recipient is an exact optional context role, not the literal object's
+    # semantic identity or an independently asserted prospective action.
+    db = state / "kotekomi.db"
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        board = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+        (review_patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = review_patch.proofs
+        (recipient,) = proof.object_participants
+        recipient_proposal = next(m for m in board.members if m.record_id == recipient.entity_id)
+        assert proof.event_attachment_proposal_id is not None
+        reject_ids = (proof.event_attachment_proposal_id,)
+        if legacy_identity_policy:
+            reject_ids = (*reject_ids, recipient_proposal.proposal_id)
+        for proposal_id in reject_ids:
+            reject_proposed_change(
+                ReviewProposedChangeInput(
+                    proposal_id, "fixture-review", datetime.now(UTC), reason="Exclude context"
+                ),
+                ledger,
+            )
+        board = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+        review_patch = next(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = review_patch.proofs
+        assert review_patch.status == "ready" and proof.event_attachment_proposal_id is None
+        assert proof.object_participants == (() if legacy_identity_policy else (recipient,))
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=repeated.ingestion_run_id,
+            patch_id=review_patch.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture-review",
+            reviewed_at=datetime.now(UTC),
+        )
+        preview = plan_review_patch(
+            request,
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, state / "archive", ledger),
+        )
+        assert not ledger.list_assertions()
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.relation_text == "told"
+        assert saved.object_value == "Harbor that it might open a clinic in May"
+        assert saved.object_entity_id is None and saved.qualified_event_id is None
+        assert saved.qualifiers["modality"] == "actual"
+        assert saved.object_participants == (() if legacy_identity_policy else (recipient,))
+        if legacy_identity_policy:
+            assert all(row.id != recipient.entity_id for row in ledger.list_organizations())
+        else:
+            assert saved.object_participants[0].model_dump(mode="json")["role"] == "recipient"
+            target = ledger.get_evidence_target(recipient.evidence_target_id)
+            assert target is not None and recipient.matches(target)
+            with pytest.raises(ValueError, match="explicit named subject and role"):
+                Assertion.model_validate_json(
+                    saved.model_copy(
+                        update={
+                            "qualifiers": {**saved.qualifiers, "recipient_id": recipient.entity_id}
+                        }
+                    ).model_dump_json()
+                )
+        assert not ledger.list_events() and not ledger.list_relationships()
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+        units, _, edges, _ = build_knowledge_graph_retrieval_state(ledger)
+        assert len(units) == 1
+        expected = {(saved.id, "assertion_subject", saved.subject_entity_id)}
+        if not legacy_identity_policy:
+            expected.add((saved.id, "assertion_recipient", recipient.entity_id))
+        assert {(e.source_node_id, e.edge_type, e.target_node_id) for e in edges} == expected
+    _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
 
 
 @pytest.mark.parametrize("resolved", (True, False))
@@ -4258,7 +4430,6 @@ def test_ordinary_native_literal_participants_reach_one_statement(
 
     from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
     from kotekomi_application.graph_patch_review import build_review_patch_board
-    from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
     from kotekomi_application.proposed_change_review import (
@@ -4387,43 +4558,7 @@ def test_ordinary_native_literal_participants_reach_one_statement(
             validate_event_proposal_acceptance(db, state / "archive", ledger),
         )
         assert not ledger.list_assertions()
-    plan_path = tmp_path / "review-plan.json"
-    plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
-    decision = ReviewPatchCommitInput(
-        patch_id=request.patch_id,
-        proof_proposal_id=request.proof_proposal_id,
-        expected_board_revision_sha256=request.expected_revision_sha256,
-        expected_plan_revision_sha256=preview.revision_sha256,
-        decision="approve",
-    )
-    assert (
-        cli.main(
-            [
-                "--config",
-                str(config),
-                "review",
-                "commit",
-                "--plan",
-                str(plan_path),
-                "--patch",
-                decision.patch_id,
-                "--proof",
-                decision.proof_proposal_id,
-                "--revision",
-                decision.expected_board_revision_sha256,
-                "--plan-revision",
-                decision.expected_plan_revision_sha256,
-                "--decision",
-                "approve",
-                "--ledger-path",
-                str(db),
-                "--archive-path",
-                str(state / "archive"),
-            ]
-        )
-        == 0
-    )
-    capsys.readouterr()
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
     with sqlite_ledger_transaction(db, create=False) as ledger:
         (saved,) = ledger.list_assertions()
         assert saved.relation_text == "collaborated"
@@ -4431,6 +4566,10 @@ def test_ordinary_native_literal_participants_reach_one_statement(
         assert saved.object_entity_id is None
         assert tuple(p.exact_text for p in saved.object_participants) == (
             ("Atlas",) if reject_context else ("Atlas", "Harbor")
+        )
+        assert all(
+            "role" not in participant.model_dump(mode="json")
+            for participant in saved.object_participants
         )
         assert (saved.qualified_event_id is None) == reject_context
         assert not any(
@@ -4456,33 +4595,4 @@ def test_ordinary_native_literal_participants_reach_one_statement(
         assert not ledger.list_relationships()
         assert len(ledger.list_review_patch_decision_receipts()) == 1
         assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == cold
-    graph_args = ["--ledger-path", str(db), "--format", "json"]
-    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
-    capsys.readouterr()
-    for seed, entity_id in (
-        ("Mira", saved.subject_entity_id),
-        *((p.exact_text, p.entity_id) for p in saved.object_participants),
-    ):
-        assert (
-            cli.main(
-                [
-                    "retrieval",
-                    "query-graph",
-                    *graph_args,
-                    "--seed",
-                    seed,
-                    "--maximum-hops",
-                    "1",
-                    "--maximum-hits",
-                    "5",
-                    "--context-profile",
-                    "retrieval-validation-v1",
-                ]
-            )
-            == 0
-        )
-        output = json.loads(capsys.readouterr().out)
-        assert output["selected_record_ids"] == [saved.id]
-        (hit,) = output["hits"]
-        assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
-        assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
+    _assert_literal_statement_reachability(db, saved, "Mira", capsys)

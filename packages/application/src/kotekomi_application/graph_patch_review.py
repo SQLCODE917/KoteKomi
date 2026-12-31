@@ -762,11 +762,11 @@ def _project_board(
                 proof is not None
                 and isinstance(proof.neighborhood, QualifiedEventNeighborhood)
                 and proof.source_relation is not None
-                and proof.neighborhood.object_participants
+                and proof.neighborhood.literal_participant_roles
             ):
                 literal = proof.neighborhood.literal_object
                 claim = records[change.id]
-                for participant in proof.neighborhood.object_participants:
+                for participant, role in proof.neighborhood.literal_participant_roles:
                     final_id = parent_to_final.get(participant.proposal_id or "")
                     member = records.get(final_id) if final_id is not None else None
                     if (
@@ -797,6 +797,7 @@ def _project_board(
                             end_char=participant.span.end,
                             exact_text=participant.span.text,
                             entity_id=member.id,
+                            role=role,
                         )
                     )
                 if object_participants:

@@ -58,10 +58,14 @@ def assertion_participants(
     q = assertion.qualifiers
     subject = assertion.subject_entity_id
     if "subject_ids" not in q and "recipient_id" not in q:
+        recipient = next(
+            (p.entity_id for p in assertion.object_participants if p.role == "recipient"), None
+        )
         return AssertionParticipants(
             (subject,) if subject else (),
+            recipient_id=recipient,
             object_participant_ids=tuple(
-                sorted({p.entity_id for p in assertion.object_participants})
+                sorted({p.entity_id for p in assertion.object_participants if p.role == "object"})
             ),
         )
 

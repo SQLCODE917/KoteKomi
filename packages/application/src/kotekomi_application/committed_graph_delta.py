@@ -218,6 +218,18 @@ class QualifiedEventNeighborhood(BaseModel):
     modality: Literal["actual"] = "actual"
     status: Literal["qualified_pending"] = "qualified_pending"
 
+    @property
+    def literal_participant_roles(
+        self,
+    ) -> tuple[tuple[QualifiedSourceParticipant, Literal["object", "recipient"]], ...]:
+        """Keep the exact addressed role distinct from other named literal participants."""
+        participants: tuple[
+            tuple[QualifiedSourceParticipant, Literal["object", "recipient"]], ...
+        ] = tuple((participant, "object") for participant in self.object_participants)
+        if self.addressed_report is not None:
+            return (*participants, (self.addressed_report.recipient, "recipient"))
+        return participants
+
 
 class QualifiedQuoteEvidence(BaseModel):
     """One separately verified source role of a cross-paragraph report."""
