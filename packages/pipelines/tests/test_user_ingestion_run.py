@@ -5,6 +5,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -36,6 +37,7 @@ from kotekomi_application import (
     ModelTaskRequest,
     ModelTaskResponse,
     PdfParseInput,
+    PdfParseResult,
     PdfProcessingError,
     UniversalPartOfSpeech,
     canonical_hybrid_paragraph_receipt_bytes,
@@ -233,6 +235,184 @@ def test_ingest_reports_the_first_safe_pdf_parser_failure(
         (run,) = repository.list_ingestion_runs()
     assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
     assert run.ingestion_change_set_id is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child process.")
+@pytest.mark.parametrize(
+    ("capture_failure", "cleanup_failure"),
+    [
+        (None, False),
+        ("parser", False),
+        (None, True),
+        ("parser", True),
+        ("after_capture", False),
+        ("after_capture", True),
+    ],
+)
+def test_pdf_ingestion_releases_owned_parser_before_semantic_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capture_failure: str | None,
+    cleanup_failure: bool,
+) -> None:
+    from kotekomi_adapters.docling_pdf_parser import (
+        _DOCLING_WORKER_CLIENTS,  # pyright: ignore[reportPrivateUsage]
+        close_docling_workers,
+    )
+    from kotekomi_application import (
+        AuthoritativePdfCaptureOutcome,
+        AuthoritativePdfCaptureRequest,
+        commit_authoritative_pdf_capture,
+    )
+    from kotekomi_application.pdf_ingest import (
+        PdfDocumentParser,
+        ProcessingAttemptIdFactory,
+        ProcessingClock,
+    )
+    from kotekomi_application.source_file_ingest import PdfSourceFileArchive, PdfSourceFileLedger
+    from kotekomi_domain import IngestionRun
+    from kotekomi_pipelines import ingestion_workflow
+
+    from packages.adapters.tests.test_pdf_production_path import FixturePdfParser
+
+    # Use the actual idle native worker/client, but only a malformed envelope:
+    # no PDF conversion, model load or inference is needed for lifetime proof.
+    close_docling_workers()
+    client = _DOCLING_WORKER_CLIENTS["embedded"]
+    child: subprocess.Popen[bytes] | None = None
+    semantic_started = False
+
+    class RegisteredParser(FixturePdfParser):
+        def __init__(self, _config: object) -> None:
+            super().__init__()
+
+        def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
+            nonlocal child
+            response = json.loads(client.request(b"{}", 10))
+            assert response["error"]["failure_type"] == "KeyError"
+            child = client._process  # pyright: ignore[reportPrivateUsage]
+            assert child is not None and child.poll() is None
+            if cleanup_failure:
+
+                def fail_terminate() -> None:
+                    raise OSError("controlled parser termination failure")
+
+                cleanup_patch.setattr(child, "terminate", fail_terminate)
+            if capture_failure == "parser":
+                raise PdfProcessingError(
+                    code="pdf_parser_failure",
+                    failure_type="ValueError",
+                    retryable=True,
+                    safe_message="controlled parser failure",
+                )
+            return super().parse(parse_input)
+
+    def inspect_stage(_progress: HybridParagraphStageProgress) -> None:
+        nonlocal semantic_started
+        semantic_started = True
+        assert child is not None and child.poll() is not None, (
+            "PDF process is still resident during semantic ingestion"
+        )
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", RegisteredParser)
+    if capture_failure == "after_capture":
+        commit_capture = commit_authoritative_pdf_capture
+
+        def fail_after_parse(
+            ingest_input: AuthoritativePdfCaptureRequest,
+            archive_store: PdfSourceFileArchive,
+            ledger_repository: PdfSourceFileLedger,
+            parser: PdfDocumentParser,
+            attempt_id_factory: ProcessingAttemptIdFactory | None = None,
+            clock: ProcessingClock | None = None,
+            *,
+            ingestion_run: IngestionRun | None = None,
+        ) -> AuthoritativePdfCaptureOutcome:
+            commit_capture(
+                ingest_input,
+                archive_store,
+                ledger_repository,
+                parser,
+                attempt_id_factory,
+                clock,
+                ingestion_run=ingestion_run,
+            )
+            raise RuntimeError("controlled failure after durable capture")
+
+        monkeypatch.setattr(
+            ingestion_workflow, "commit_authoritative_pdf_capture", fail_after_parse
+        )
+    config = write_fixture_ingestion_config(tmp_path)
+    stderr = StringIO()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # Fault at the real teardown owner. The subprocess is intentionally still
+    # alive then; the final cleanup must retain its original responsibility.
+    try:
+        with monkeypatch.context() as cleanup_patch:
+            result = ingest_user_file(
+                config_path=config,
+                source_file_path=PDF_FIXTURE_PATH,
+                source_url=PDF_SOURCE_URL,
+                stage_progress=inspect_stage,
+                stdout=StringIO(),
+                stderr=stderr,
+            )
+            failed = capture_failure is not None or cleanup_failure
+            assert result == int(failed), stderr.getvalue()
+            assert child is not None and (child.poll() is None) == cleanup_failure
+            assert semantic_started is not failed
+            assert other.poll() is None, "Unowned process must not be stopped"
+            with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as ledger:
+                (run,) = ledger.list_ingestion_runs()
+                assert run.status is (
+                    IngestionRunStatus.ERROR if failed else IngestionRunStatus.CAPTURED
+                )
+                if capture_failure == "parser":
+                    assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
+                    assert run.ingestion_change_set_id is None
+                    assert "failure_type=ValueError" in stderr.getvalue().splitlines()[0]
+                elif capture_failure == "after_capture":
+                    assert run.failure_code is IngestionFailureCode.SOURCE_CAPTURE_FAILED
+                    assert run.ingestion_change_set_id is None
+                    # The capture use case commits durable source work before
+                    # reporting the result. Preserve it; no semantic closure.
+                    (representation,) = ledger.list_document_representations()
+                    assert ledger.get_document_representation_bundle(representation.id) is not None
+                    assert not ledger.list_ingestion_paragraph_checkpoints(run.id)
+                    assert (
+                        stderr.getvalue().splitlines()[0]
+                        == "The deposited source could not be captured."
+                    )
+                else:
+                    assert run.representation_id is not None
+                    bundle = ledger.get_document_representation_bundle(run.representation_id)
+                    assert bundle is not None
+                    assert any(
+                        "PDF production-path text" in view.text for view in bundle.text_views
+                    )
+                    if cleanup_failure:
+                        assert run.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+                        assert run.ingestion_change_set_id is None
+                        assert not ledger.list_ingestion_paragraph_checkpoints(run.id)
+                    else:
+                        assert run.ingestion_change_set_id is not None
+                        assert ledger.list_ingestion_paragraph_checkpoints(run.id)
+                        assert child.stdout is None or child.stdout.closed
+                if cleanup_failure:
+                    assert (
+                        stderr.getvalue().splitlines()[-1]
+                        == "PDF parser resource cleanup failed (OSError)."
+                    )
+    finally:
+        other.terminate()
+        other.wait(timeout=5)
+        close_docling_workers()
+        if child is not None and child.poll() is None:
+            # Test teardown must never leak the process even on a RED result.
+            child.terminate()
+            child.wait(timeout=5)
+            pytest.fail("Fallback cleanup lost the exact still-owned parser child.")
+    assert child is not None and child.poll() is not None
 
 
 def test_pdf_ingest_closes_valid_processing_attempt_after_wall_clock_rollback(

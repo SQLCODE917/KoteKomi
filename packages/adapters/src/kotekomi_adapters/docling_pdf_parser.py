@@ -685,6 +685,7 @@ class _DoclingWorkerClient:
 
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
+        self._retiring = False
         self._lock = threading.Lock()
 
     def request(self, request_bytes: bytes, timeout_seconds: float) -> bytes:
@@ -721,7 +722,7 @@ class _DoclingWorkerClient:
             self._discard_process()
 
     def _require_process(self) -> subprocess.Popen[bytes]:
-        if self._process is not None and self._process.poll() is None:
+        if self._process is not None and not self._retiring and self._process.poll() is None:
             return self._process
         self._discard_process()
         environment = {
@@ -753,9 +754,11 @@ class _DoclingWorkerClient:
 
     def _discard_process(self) -> None:
         process = self._process
-        self._process = None
         if process is None:
             return
+        # Until reaped, this is still our child even when terminate/wait
+        # fails. Keep its handle for cleanup, never for another request.
+        self._retiring = True
         if process.poll() is None:
             process.terminate()
             try:
@@ -766,6 +769,8 @@ class _DoclingWorkerClient:
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 stream.close()
+        self._process = None
+        self._retiring = False
 
 
 def _worker_exit_error(return_code: int | None) -> PdfProcessingError:

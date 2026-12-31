@@ -284,6 +284,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_document_planned_change", "document_proposed_change_id")
     calls("run_user_ingestion", "pin_accepted_graph_base")
     calls("run_user_ingestion", "commit_authoritative_pdf_capture")
+    calls("run_user_ingestion", "close_docling_workers")
     source_branches = [
         node
         for node in ast.walk(cli)

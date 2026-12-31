@@ -24,6 +24,7 @@ from kotekomi_adapters import (
     SQLiteLedgerInitializer,
     sqlite_ledger_transaction,
 )
+from kotekomi_adapters.docling_pdf_parser import close_docling_workers
 from kotekomi_adapters.ingestion_process import IngestionProcess, IngestionWorkerStopped
 from kotekomi_application import (
     AuthoritativeCaptureOutcome,
@@ -416,6 +417,8 @@ def run_user_ingestion(
 
     text_capture_result: AuthoritativeCaptureOutcome | None = None
     pdf_capture_result: AuthoritativePdfCaptureOutcome | None = None
+    capture_failed = False
+    pdf_cleanup_failure: str | None = None
     try:
         with sqlite_ledger_transaction(config.ledger_path) as repository:
             if source_file_path.suffix.lower() == ".pdf":
@@ -450,7 +453,22 @@ def run_user_ingestion(
                     ingestion_run=run,
                 )
     except Exception:
-        return _record_user_ingestion_error(
+        capture_failed = True
+    finally:
+        # PDF capture owns the native parser, not the subsequent semantic
+        # analysis. Release its cached children after the capture transaction
+        # has exited, even on failure. The worker's terminal cleanup is a
+        # fallback; source add-file and adapter batch reuse stay unchanged.
+        if source_file_path.suffix.lower() == ".pdf":
+            try:
+                close_docling_workers()
+            except Exception as error:
+                pdf_cleanup_failure = (
+                    f"PDF parser resource cleanup failed ({type(error).__name__})."
+                )
+
+    if capture_failed:
+        failure = _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
@@ -460,6 +478,9 @@ def run_user_ingestion(
             safe_failure_message="The deposited source could not be captured.",
             normalized_source_url=normalized_source_url,
         )
+        if pdf_cleanup_failure is not None:
+            print(pdf_cleanup_failure, file=err)
+        return failure
 
     if pdf_capture_result is not None and (
         pdf_capture_result.failed or pdf_capture_result.blocking_reasons
@@ -475,7 +496,7 @@ def run_user_ingestion(
                 f"{' '.join(cached_docling_model_snapshots())}",
                 file=err,
             )
-        return _record_user_ingestion_error(
+        failure = _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
@@ -497,6 +518,9 @@ def run_user_ingestion(
             representation_id=pdf_capture_result.representation_id,
             provenance_activity_id=pdf_capture_result.provenance_activity_id,
         )
+        if pdf_cleanup_failure is not None:
+            print(pdf_cleanup_failure, file=err)
+        return failure
 
     if pdf_capture_result is not None:
         if (
@@ -534,6 +558,24 @@ def run_user_ingestion(
             failure_code=IngestionFailureCode.SOURCE_CAPTURE_FAILED,
             safe_failure_message="The deposited source did not produce a capture result.",
             normalized_source_url=normalized_source_url,
+        )
+
+    if pdf_cleanup_failure is not None:
+        # The representation is already committed. Do not start model work
+        # while the previous resource may still be resident.
+        return _record_user_ingestion_error(
+            ledger_path=config.ledger_path,
+            stderr=err,
+            run=run,
+            clock=clock,
+            failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
+            failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
+            safe_failure_message=pdf_cleanup_failure,
+            normalized_source_url=normalized_source_url,
+            source_id=source_id,
+            document_id=document_id,
+            representation_id=representation_id,
+            provenance_activity_id=provenance_activity_id,
         )
 
     try:
