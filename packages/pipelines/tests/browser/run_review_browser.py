@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import compileall
 import json
 import os
 import select
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from importlib.util import find_spec
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -259,6 +261,13 @@ def main() -> None:
     assert version.stdout.strip() == NODE_VERSION, f"Browser gate requires Node {NODE_VERSION}"
     os.environ["PYTHONPATH"] = _child_environment()["PYTHONPATH"]
     os.environ.pop("NODE_PATH", None)
+    # Compile the locked sentence-boundary dependency during test setup.
+    # A cold install emits its upstream SyntaxWarnings; leave those visible here,
+    # rather than relaxing the child server's strict runtime stderr assertion.
+    pysbd = find_spec("pysbd")
+    assert pysbd is not None and pysbd.submodule_search_locations is not None
+    (dependency,) = pysbd.submodule_search_locations
+    assert compileall.compile_dir(dependency, quiet=1)
     with TemporaryDirectory(prefix="kotekomi-browser-") as directory:
         for quote, scenario in ((False, "responsive-ci"), (True, "quote-ci")):
             fixture = _fixture(Path(directory) / scenario, quote=quote)
