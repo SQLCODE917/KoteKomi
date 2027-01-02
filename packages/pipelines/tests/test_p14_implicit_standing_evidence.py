@@ -3927,6 +3927,10 @@ def _assert_literal_statement_reachability(
         if saved.source_locators:
             (evidence,) = hit["source_evidence"]
             assert evidence["evidence_assertion_id"] == saved.id
+            assert evidence["status"] == saved.status.value
+            assert evidence["source_authority"] == saved.source_authority.value
+            assert evidence.get("attributed_to_id") == saved.attributed_to_id
+            assert evidence["qualifiers"] == saved.qualifiers
             assert evidence.get("subject_entity_id") == saved.subject_entity_id
             assert evidence.get("source_relation") == (
                 saved.source_relation.model_dump(mode="json") if saved.source_relation else None
@@ -4991,6 +4995,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
             (4 if choice.pending_subject_proposal_id else 3) - int(source_only)
         )
     if source_only:
+        _assert_literal_statement_reachability(ledger_path, assertion, identity.name, capsys)
         import shutil
         import sqlite3
 

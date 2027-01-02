@@ -36,9 +36,10 @@ from kotekomi_domain import (
     Relationship,
     RetrievalChannel,
     RetrievalChannelObservation,
+    SourceAuthority,
 )
 from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from kotekomi_application.assertion_participants import (
     assertion_participants,
@@ -151,6 +152,10 @@ class KnowledgeGraphSourceAssertionEvidence(BaseModel):
     object_participants: tuple[AssertionObjectParticipant, ...]
     epistemic_scope: str
     attribution_basis: str
+    status: AssertionStatus
+    source_authority: SourceAuthority
+    attributed_to_id: str | None
+    qualifiers: dict[str, JsonValue]
 
 
 @dataclass(frozen=True)
@@ -862,6 +867,10 @@ def _terminal_source_evidence(
                         object_participants=assertion.object_participants,
                         epistemic_scope=assertion.epistemic_scope.value,
                         attribution_basis=assertion.attribution_basis.value,
+                        status=assertion.status,
+                        source_authority=assertion.source_authority,
+                        attributed_to_id=assertion.attributed_to_id,
+                        qualifiers=assertion.qualifiers,
                     )
                 )
     if not evidence_ids:
