@@ -841,6 +841,26 @@ def bind_complete_predicate_arguments(
         object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
+    if (
+        current
+        and complete_owned_object_extent
+        and time is not None
+        and time_attachment_token_id is None
+        and object_range.end <= time.start
+    ):
+        # The independent parser may attach the native temporal words inside
+        # the single action complement, not to the outer predicate. Carry them
+        # as literal content only when both native ranges cover its whole subtree.
+        combined = _literal_role_span(
+            source_text, (object_range, time), sentence, allow_punctuation=current
+        )
+        complete = complete_owned_native_literal(
+            source_text, object_range, predicate, sentence, root_relation="xcomp"
+        )
+        if combined is not None and complete == combined:
+            native_object_prefix = object_range
+            object_range = complete
+            time = None
     if current and complete_owned_object_extent:
         known = (
             subject,

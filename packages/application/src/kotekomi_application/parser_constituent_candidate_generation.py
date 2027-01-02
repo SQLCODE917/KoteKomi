@@ -40,6 +40,7 @@ from kotekomi_application.trigger_dependencies import (
     children_by_head,
     direct_dependents,
     exact_temporal_attachment,
+    native_literal_complement_roots,
     native_literal_extent_owned,
     trigger_head_token,
 )
@@ -145,12 +146,7 @@ def with_verified_native_literal_roles(
         return None
     dependents = direct_dependents(head, tokens)
     subjects = tuple(t for t in dependents if t.dependency_relation == "nsubj")
-    objects = tuple(
-        t
-        for t in dependents
-        if t.dependency_relation in {"obj", "obl", "ccomp"}
-        and literal.start <= t.start < t.end <= literal.end
-    )
+    objects = native_literal_complement_roots(literal, predicate, tokens)
     if (
         len(subjects) != 1
         or len(objects) != 1

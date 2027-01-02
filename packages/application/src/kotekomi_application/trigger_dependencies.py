@@ -149,18 +149,25 @@ def source_exact_range(
     return SourceRange(start=start, end=end, text=source_text[start:end])
 
 
+def native_literal_complement_roots(
+    selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[EventEntityLinguisticToken, ...]:
+    """Direct literal complement authority for the existing human native review."""
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None:
+        return ()
+    return tuple(
+        token
+        for token in direct_dependents(head, tokens)
+        if token.dependency_relation in {"obj", "obl", "ccomp", "xcomp"}
+        and selected.start <= token.start < token.end <= selected.end
+    )
+
+
 def _native_literal_owned_tokens(
     selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
 ) -> tuple[tuple[EventEntityLinguisticToken, ...], set[str]]:
-    head = trigger_head_token(predicate.start, predicate.end, tokens)
-    if head is None:
-        return (), set()
-    roots = tuple(
-        token
-        for token in direct_dependents(head, tokens)
-        if token.dependency_relation in {"obj", "obl", "ccomp"}
-        and selected.start <= token.start < token.end <= selected.end
-    )
+    roots = native_literal_complement_roots(selected, predicate, tokens)
     children = children_by_head(tokens)
     return roots, {token.token_id for root in roots for token in dependency_subtree(root, children)}
 
@@ -197,10 +204,12 @@ def complete_owned_native_literal(
     selected: SourceRange,
     predicate: SourceRange,
     tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    root_relation: str = "obj",
 ) -> SourceRange:
-    """Carry a clipped single direct object only across its exact parser-owned subtree."""
+    """Carry a clipped single complement only across its exact parser-owned subtree."""
     roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
-    if len(roots) != 1 or roots[0].dependency_relation != "obj":
+    if len(roots) != 1 or roots[0].dependency_relation != root_relation:
         return selected
     own_tokens = tuple(t for t in tokens if t.token_id in owned)
     if not own_tokens or own_tokens[0].start != selected.start:

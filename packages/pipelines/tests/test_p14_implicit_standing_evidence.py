@@ -5044,6 +5044,12 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         "native_report_partial_object",
         "native_manner",
         "native_manner_detached",
+        "native_action_embedded",
+        "native_action_outer",
+        "native_action_detached",
+        "native_action_omitted",
+        "native_action_negated",
+        "native_action_hypothetical",
     ),
 )
 def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
@@ -5088,15 +5094,21 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
 
     native_report = participant_mode.startswith("native_report")
     native_manner = participant_mode.startswith("native_manner")
+    native_action = participant_mode.startswith("native_action")
     unsupported_native = participant_mode in {
         "native_unrelated_tail",
         "native_report_embedded_time",
         "native_report_detached",
         "native_report_partial_object",
         "native_manner_detached",
+        "native_action_detached",
+        "native_action_omitted",
+        "native_action_negated",
+        "native_action_hypothetical",
     }
     native_required = (
-        native_manner
+        native_action
+        or native_manner
         or native_report
         or participant_mode
         in {
@@ -5104,7 +5116,66 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
             "native_unrelated_tail",
         }
     )
-    if native_manner:
+    if native_action:
+        outer = participant_mode == "native_action_outer"
+        negated = participant_mode == "native_action_negated"
+        hypothetical = participant_mode == "native_action_hypothetical"
+        prefix = "did not " if negated else "might " if hypothetical else ""
+        verb = "begin" if prefix else "began"
+        source = (
+            f"In May 2025, Northstar {verb} adopting a policy."
+            if outer
+            else f"Northstar {prefix}{verb} adopting a policy in May 2025."
+        )
+        subject = 5 if outer else 1
+        head = subject + (3 if negated else 2 if hypothetical else 1)
+        rows: list[tuple[str, str, str, int]] = []
+        if outer:
+            rows += [
+                ("In", "ADP", "case", 2),
+                ("May", "PROPN", "obl", head),
+                ("2025", "NUM", "nmod:unmarked", 2),
+                (",", "PUNCT", "punct", 2),
+            ]
+        rows += [("Northstar", "PROPN", "nsubj", head)]
+        if negated:
+            rows += [("did", "AUX", "aux", head), ("not", "PART", "advmod", head)]
+        elif hypothetical:
+            rows += [("might", "AUX", "aux", head)]
+        rows += [
+            (verb, "VERB", "root", 0),
+            (
+                "adopting",
+                "VERB",
+                "parataxis" if participant_mode == "native_action_detached" else "xcomp",
+                head,
+            ),
+            ("a", "DET", "det", head + 3),
+            ("policy", "NOUN", "obj", head + 1),
+        ]
+        if not outer:
+            rows += [
+                ("in", "ADP", "case", head + 5),
+                ("May", "PROPN", "obl", head + 1),
+                ("2025", "NUM", "nmod:unmarked", head + 5),
+            ]
+        rows += [(".", "PUNCT", "punct", head)]
+        role_intervals = (
+            ("ARG0", subject - 1, subject),
+            ("PRED", head - 1, head),
+            ("ARG1", head, head + (1 if participant_mode == "native_action_omitted" else 3)),
+            ("ARGM-TMP", 0, 3) if outer else ("ARGM-TMP", head + 3, head + 6),
+        )
+        if negated:
+            role_intervals += (("ARGM-NEG", 2, 3),)
+        elif hypothetical:
+            role_intervals += (("ARGM-MOD", 1, 2),)
+        expected_time = "In May 2025" if outer else None
+        expected_object = "adopting a policy" if outer else "adopting a policy in May 2025"
+        names = ("Northstar",)
+        analyzer = AppositionAnalyzer(source, rows, "begin", verb_lemmas={"adopting": "adopt"})
+        expected_expression = verb
+    elif native_manner:
         source = "In May 2025, Northstar publicly adopted a policy for regional clinics."
         rows = [
             ("In", "ADP", "case", 2),
@@ -5333,7 +5404,10 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert native is not None
     assert native.option.predicate_expression.text == expected_expression
     assert native.option.object.text == expected_object
-    assert native.option.time is not None and native.option.time.text == expected_time
+    if expected_time is None:
+        assert native.option.time is None
+    else:
+        assert native.option.time is not None and native.option.time.text == expected_time
     if native_manner:
         assert native.option.manner is not None and native.option.manner.text == "publicly"
     else:
@@ -5455,9 +5529,8 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         prepared.relation_text == expected_expression
         and prepared.object_value == native.option.object.text
     )
-    assert (
-        prepared.qualifiers["time"] == expected_time and prepared.qualifiers["modality"] == "actual"
-    )
+    assert prepared.qualifiers.get("time") == expected_time
+    assert prepared.qualifiers["modality"] == "actual"
     if native_manner:
         assert prepared.qualifiers["manner"] == "publicly"
     else:
