@@ -465,6 +465,14 @@ function renderHeldGraph(target,view) {
     ? "This exact source statement can be reviewed without creating an identity or Event. No source meaning is accepted yet."
     : "This exact held Event can be manually constructed. No source meaning is accepted yet.") :
     h.hold_reason || "Manual construction unavailable.", "meta");
+  const origin=h.reporting_origin_evidence;
+  if (origin) {
+    const section=add(target,"article","","operation");
+    add(section,"h3","Reporting origin · identity unverified");
+    add(section,"p",origin.origin.text,"source-text");
+    add(section,"p",origin.carrier.text+" · attribution remains unresolved","meta");
+    details(section,"Exact reporting carrier, governed clause and evidence",origin);
+  }
   if (h.supported && (!state.plan || state.editing)) heldForm(target);
   if (!state.plan?.construction) {
     operationRow(target,member(view.patch.root_proposal_ids[0]),null,new Map());

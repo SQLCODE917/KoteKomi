@@ -29,6 +29,7 @@ from kotekomi_application.event_construction_review import (
     EventConstructionDecisionInput,
     EventReviewPacket,
     NativeLiteralReviewOption,
+    ReportingOriginEvidence,
 )
 from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
 from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
@@ -177,6 +178,9 @@ class HeldEventChoices(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     native_literal_choice: HeldNativeLiteralChoice | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reporting_origin_evidence: ReportingOriginEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

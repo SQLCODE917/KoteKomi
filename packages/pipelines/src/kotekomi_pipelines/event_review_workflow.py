@@ -1323,6 +1323,7 @@ def _held_event_choices_from_evidence(
         subject_reference_choice=subject_reference,
         object_title_choice=title_choice,
         native_literal_choice=native_choice,
+        reporting_origin_evidence=packet.reporting_origin_evidence,
     )
 
 

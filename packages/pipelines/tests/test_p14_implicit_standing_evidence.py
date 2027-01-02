@@ -5028,6 +5028,107 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
 
 
+@pytest.mark.parametrize("origin_role", ("origin", "actor"))
+def test_ordinary_held_reporting_origin_stays_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin_role: str,
+) -> None:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.event_review_workflow import build_event_review_packet
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    source = "According to Gazette, Northstar adopted a policy."
+    rows = [
+        ("According", "ADP", "case", 3),
+        ("to", "ADP", "fixed", 1),
+        ("Gazette", "PROPN", "obl", 6),
+        (",", "PUNCT", "punct", 3),
+        ("Northstar", "PROPN", "nsubj", 6),
+        ("adopted", "VERB", "root", 0),
+        ("a", "DET", "det", 8),
+        ("policy", "NOUN", "obj", 6),
+        (".", "PUNCT", "punct", 6),
+    ]
+    names = ("Gazette", "Northstar")
+    analyzer = AppositionAnalyzer(source, rows, "adopt")
+    install_ingestion_fixtures(monkeypatch, analyzer=analyzer, event_verb="adopted", subjects=names)
+    _install_apposition_source(monkeypatch, source, names)
+    original = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = original(runtime, task)
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3" and (
+            b"candidate_text: Gazette" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    "referentiality: specific_entity\ncontextual_kind: organization\n"
+                    f"discourse_role: {origin_role}\nsupport: s1\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/held-origin",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    db = tmp_path / "state" / "kotekomi.db"
+    archive = db.parent / "archive"
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    before = db.read_bytes()
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (member,) = tuple(
+        m for m in board.members if m.record_type == "Event" and m.disposition == "held"
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None and not choices.supported
+    assert choices.hold_reason == "Independent source scope or reporting attribution is unresolved."
+    packet = build_event_review_packet(
+        ledger_path=db,
+        archive_path=archive,
+        ingestion_run_id=result.ingestion_run_id,
+        event_id=choices.event_id,
+    )
+    assert choices.reporting_origin_evidence == packet.reporting_origin_evidence
+    origin = choices.reporting_origin_evidence
+    if origin_role == "origin":
+        assert origin is not None and origin.identity_status == "unverified"
+        assert origin.origin.text == "Gazette"
+        assert origin.carrier.text == "According to Gazette"
+        assert origin.governed_clause.text == "Northstar adopted a policy."
+        assert origin.support_evidence_target_id
+        assert origin.mention_candidate_id and origin.mention_interpretation_id
+    else:
+        assert origin is None
+        assert "reporting_origin_evidence" not in choices.model_dump(mode="json")
+    assert db.read_bytes() == before
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        assert not ledger.list_assertions() and not ledger.list_organizations()
+        assert not ledger.list_review_patch_decision_receipts()
+
+
 @pytest.mark.parametrize(
     "participant_mode",
     (

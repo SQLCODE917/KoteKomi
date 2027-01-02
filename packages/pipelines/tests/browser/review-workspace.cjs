@@ -581,7 +581,10 @@ async function literalSubjectReview(page, patchId, approve, previewOnly = false)
 async function main() {
   const [url, quote, label, screenshot, scenario = "all"] = process.argv.slice(2);
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: scenario === "reporting-origin-preview" ? ["--disable-gpu"] : [],
+  });
   try {
     const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
     const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
@@ -605,6 +608,22 @@ async function main() {
       page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace"), page.goto(url),
     ]);
     const initialWorkspace = await initial.json();
+    if (scenario === "reporting-origin-preview") {
+      await page.locator("#show-held").check();
+      const selected=await selectPatch(page,quote);
+      const held=selected.held_choices;
+      const origin=held.reporting_origin_evidence;
+      assert(origin && origin.identity_status==="unverified" && !held.supported);
+      assert.equal(await page.locator("#graph-diff h3").filter({hasText:"Reporting origin · identity unverified"}).count(),1);
+      assert.equal(await page.locator("#graph-diff .source-text").textContent(),origin.origin.text);
+      assert((await page.locator("#graph-diff").textContent()).includes(origin.carrier.text+" · attribution remains unresolved"));
+      assert(!await page.locator("#prepare-controls").isVisible());
+      assert(!await page.locator("#decision-controls").isVisible());
+      assert(!requests.some(r=>r.path==="/api/plan" || r.path==="/api/commit"));
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({receipts,origin,requests,runtime}));
+      return;
+    }
     if (scenario === "literal-preview") {
       const plan=await literalSubjectReview(page,quote,false,true);
       assert.deepEqual(errors,[]);
