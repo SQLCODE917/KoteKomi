@@ -317,7 +317,12 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == predicate
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
-                        or (self.literal_nominal and item.text in ("Delays", "negotiations"))
+                        or (
+                            self.literal_nominal
+                            and item.text in ("Delays", "negotiations", "exchange")
+                        )
+                        else UniversalPartOfSpeech.DETERMINER
+                        if self.literal_nominal and item.text == "The"
                         else UniversalPartOfSpeech.ADVERB
                         if item.text in ("publicly", "already")
                         else UniversalPartOfSpeech.AUXILIARY
@@ -333,6 +338,10 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == predicate
                         else "obj"
                         if item.text in ("regulation", "negotiations")
+                        else "compound"
+                        if self.literal_nominal and item.text == "ISO"
+                        else "det"
+                        if self.literal_nominal and item.text == "The"
                         else "advmod"
                         if item.text in ("publicly", "already")
                         else "aux"
@@ -365,6 +374,10 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     head_token_id=(
                         None
                         if item.text == predicate
+                        else token_ids["negotiations"]
+                        if self.literal_nominal and item.text == "ISO"
+                        else token_ids["exchange"]
+                        if self.literal_nominal and item.text == "The"
                         else token_ids["April"]
                         if item.text in ("In", "2026")
                         else token_ids["regulation"]
@@ -515,6 +528,7 @@ class _Runtime:
         route_outputs: dict[tuple[str, str], bytes] | None = None,
         frame_fit_output: bytes = b"fit: yes\nreason: The selected frame fits this event.\n",
         mention_interpretations: dict[str, tuple[str, str, str]] | None = None,
+        support_output: bytes | None = None,
     ) -> None:
         self.mentions = mentions
         self.trigger_output = trigger_output
@@ -523,6 +537,7 @@ class _Runtime:
         self.route_outputs = route_outputs or {}
         self.frame_fit_output = frame_fit_output
         self.mention_interpretations = mention_interpretations or {}
+        self.support_output = support_output
         self.requests: list[ModelTaskRequest] = []
         self._identity = ModelIdentitySnapshot(
             "qwen2.5-fixture",
@@ -600,7 +615,7 @@ class _Runtime:
         elif b"task: classify_one_event_presentation" in rendered:
             output = self._presentation_output(rendered)
         elif b'"task":"judge_one_semantic_statement"' in rendered:
-            output = (
+            output = self.support_output or (
                 b"outcome: directly_supported\n"
                 b"reason: The exact source segment directly states this component.\n"
             )
@@ -3345,27 +3360,47 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
             load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
 
 
-@pytest.mark.parametrize("mode", ("legacy", "supported", "negated", "missing_object"))
+@pytest.mark.parametrize(
+    "mode", ("legacy", "prior_literal", "supported", "negated", "missing_object")
+)
 def test_ordinary_native_literal_subject_qualification_has_no_identity(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from kotekomi_application import hybrid_event_semantics_preview as owner
-    from kotekomi_application.hybrid_event_semantics import SOURCE_LITERAL_SUBJECT_POLICY_ID
+    from kotekomi_application.hybrid_event_semantics import (
+        SOURCE_LITERAL_SCOPE_POLICY_ID,
+        SOURCE_LITERAL_SUBJECT_POLICY_ID,
+    )
     from kotekomi_application.predicate_argument_receipt import (
         PredicateArgumentOutput,
         PredicateRoleInterval,
     )
-    from kotekomi_application.semantic_proposition import NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID
+    from kotekomi_application.semantic_proposition import (
+        NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
+        NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    )
 
     monkeypatch.setattr(
         owner,
         "HYBRID_EVENT_SEMANTICS_POLICY_ID",
-        "hybrid_event_semantics_v23" if mode == "legacy" else SOURCE_LITERAL_SUBJECT_POLICY_ID,
+        "hybrid_event_semantics_v23"
+        if mode == "legacy"
+        else (
+            SOURCE_LITERAL_SUBJECT_POLICY_ID
+            if mode == "prior_literal"
+            else SOURCE_LITERAL_SCOPE_POLICY_ID
+        ),
     )
     monkeypatch.setattr(
         owner,
         "NATIVE_LITERAL_ROLE_POLICY_ID",
-        "native_literal_roles_v6" if mode == "legacy" else NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+        "native_literal_roles_v6"
+        if mode == "legacy"
+        else (
+            NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID
+            if mode == "prior_literal"
+            else NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID
+        ),
     )
     source = "Delays ended negotiations"
     runtime = _Runtime(
@@ -3404,23 +3439,171 @@ def test_ordinary_native_literal_subject_qualification_has_no_identity(
     result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
     requests = runtime.requests[before:]
     assert sum(r.task_type == "hybrid_event_presentation" for r in requests) == int(
-        mode in ("supported", "negated")
+        mode in ("supported", "prior_literal", "negated")
     )
     assert sum(r.task_type == "hybrid_semantic_source_support" for r in requests) == int(
-        mode == "supported"
+        mode in ("supported", "prior_literal")
     )
-    assert len(result.preview.direct_assessments) == int(mode == "supported")
+    assert len(result.preview.direct_assessments) == int(mode in ("supported", "prior_literal"))
     assert (
         owner.load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
         == result.preview
     )
-    if mode == "supported":
+    if mode in ("supported", "prior_literal"):
         (assessment,) = result.preview.direct_assessments
         assert assessment.subject_candidate_id is None
         assert assessment.bound.subject_name is None
         assert assessment.bound.subject.text == "Delays"
         assert assessment.bound.object.text == "negotiations"
         assert assessment.proposition.text == source
+        (support_request,) = tuple(
+            r for r in requests if r.task_type == "hybrid_semantic_source_support"
+        )
+        assert (b'"literal_source_scope"' in support_request.rendered_input) == (
+            mode == "supported"
+        )
+        assert (b"independently intelligible" in support_request.rendered_input) == (
+            mode == "supported"
+        )
+
+
+@pytest.mark.parametrize("mode", ("legacy_hold", "nested_literal", "essential_reference"))
+def test_literal_support_requires_self_contained_meaning_not_all_identity_edges(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from kotekomi_application import hybrid_event_semantics_preview as owner
+    from kotekomi_application.hybrid_event_semantics import (
+        SOURCE_LITERAL_SCOPE_POLICY_ID,
+        SOURCE_LITERAL_SUBJECT_POLICY_ID,
+    )
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+    )
+    from kotekomi_application.semantic_proposition import (
+        NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
+        NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+        PropositionDisposition,
+    )
+    from kotekomi_domain import ProposedAssertion
+
+    essential = mode == "essential_reference"
+    legacy = mode == "legacy_hold"
+    source = "The exchange ended negotiations" if essential else "Delays ended ISO negotiations"
+    mentions = (("The exchange", "event"),) if essential else (("ISO", "organization"),)
+    interpretations = (
+        {"The exchange": ("anaphoric", "event", "actor")}
+        if essential
+        else {"ISO": ("specific_entity", "other", "modifier")}
+    )
+    runtime = _Runtime(
+        mentions=mentions,
+        mention_interpretations=interpretations,
+        trigger_output=b"event: o3 | end\n" if essential else b"event: o2 | end\n",
+        semantic_output=b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n",
+        support_output=(
+            b"outcome: ambiguous\nreason: Essential subject referent is unspecified.\n"
+            if essential
+            else b"outcome: directly_supported\nreason: Exact literal source meaning.\n"
+        ),
+    )
+    monkeypatch.setattr(
+        owner,
+        "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+        SOURCE_LITERAL_SUBJECT_POLICY_ID if legacy else SOURCE_LITERAL_SCOPE_POLICY_ID,
+    )
+    monkeypatch.setattr(
+        owner,
+        "NATIVE_LITERAL_ROLE_POLICY_ID",
+        NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID if legacy else NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            (window,) = windows
+            predicate = window.index("ended")
+            roles = (
+                PredicateRoleInterval(label="ARG1", start=0, end=predicate),
+                PredicateRoleInterval(label="PRED", start=predicate, end=predicate + 1),
+                PredicateRoleInterval(label="ARG2", start=predicate + 1, end=len(window)),
+            )
+            return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
+
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        mentions,
+        runtime,
+        linguistic_analyzer=_EvaluationDependencyLinguisticAnalyzer(literal_nominal=True),
+        predicate_argument_proposer=Provider(),
+    )
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    requests = runtime.requests[before:]
+    support = tuple(r for r in requests if r.task_type == "hybrid_semantic_source_support")
+    assert len(support) == int(not legacy)
+    assert sum(r.task_type == "hybrid_event_presentation" for r in requests) == int(not legacy)
+    assert not any(r.task_type == "hybrid_event_role_selection" for r in requests)
+    if legacy:
+        assert not result.preview.direct_assessments
+        return
+    (assessment,) = result.preview.direct_assessments
+    assert assessment.subject_candidate_id is None
+    assert assessment.decision.disposition == (
+        PropositionDisposition.HELD if essential else PropositionDisposition.SUPPORTED
+    )
+    assert assessment.proposition.text == source
+    assert len(assessment.role_reference_decision_ids) == 1
+    (request,) = support
+    packet = json.loads(request.rendered_input.decode().splitlines()[-1])
+    scope = packet["literal_source_scope"]
+    assert len(scope["roles"]) == 2
+    (reference,) = scope["references"]
+    assert reference["decision_id"] == assessment.role_reference_decision_ids[0]
+    assert reference["status"] == "unresolved"
+    assert reference["role"] == ("subject" if essential else "object")
+    assert reference["text"] == source[reference["start"] : reference["end"]] == mentions[0][0]
+    assert reference["kind"] == ("anaphoric" if essential else "explicit_alias")
+    assert (
+        owner.load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+        == result.preview
+    )
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    assertions = tuple(
+        c for c in plan.proposed_changes if c.proposed_json.get("record_type") == "Assertion"
+    )
+    assert len(assertions) == int(not essential)
+    if not essential:
+        (assertion,) = assertions
+        claim = ProposedAssertion.model_validate_json(json.dumps(assertion.proposed_json["record"]))
+        assert claim.subject_entity_id is None and claim.object_entity_id is None
+        assert claim.subject_value == "Delays" and claim.object_value == "ISO negotiations"
+        # Even with the same verdict and proposition ID, stripping the exact
+        # literal scope packet from the retained task cannot authorize a cold claim.
+        task = ledger.extraction_tasks[assessment.extraction_task_id]
+        stripped = {key: value for key, value in packet.items() if key != "literal_source_scope"}
+        ledger.extraction_tasks[task.id] = task.model_copy(
+            update={
+                "context_manifest_payload": {
+                    **task.context_manifest_payload,
+                    "task_local_input_digest": hashlib.sha256(
+                        json.dumps(
+                            stripped, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        ).encode()
+                    ).hexdigest(),
+                }
+            }
+        )
+        with pytest.raises(ValueError, match="retained exact execution"):
+            owner.load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+        ledger.extraction_tasks[task.id] = task
+        assert (
+            owner.load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+            == result.preview
+        )
 
 
 @pytest.mark.parametrize(

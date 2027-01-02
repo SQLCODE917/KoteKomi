@@ -1286,3 +1286,70 @@ def test_literal_reporting_review_requires_exact_native_carrier(case: str) -> No
     assert bound.subject == span(3, 4)
     assert bound.object == span(5, 7)
     assert bound.statement == span(0, 7)
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "complete",
+        "split",
+        "clipped",
+        "foreign_attachment",
+        "overlap",
+        "unknown_role",
+        "conditional",
+        "competing_frame",
+    ),
+)
+def test_exact_native_purpose_retains_intent_without_outcome(case: str) -> None:
+    source, tokens = _sentence(
+        (
+            ("Mira", "Mira", "PROPN", "nsubj", 2),
+            ("opened", "open", "VERB", "root", None),
+            ("depot", "depot", "NOUN", "obj", 2),
+            ("for", "for", "ADP", "case", 5),
+            ("relief", "relief", "NOUN", "obl", 3 if case == "foreign_attachment" else 2),
+            *(
+                (("if", "if", "SCONJ", "mark", 7), ("needed", "need", "VERB", "advcl", 2))
+                if case == "conditional"
+                else ()
+            ),
+            (".", ".", "PUNCT", "punct", 2),
+        )
+    )
+    roles = (
+        ("ARG0", 0, 1),
+        ("PRED", 1, 2),
+        ("ARG1", 2, 3),
+        (
+            "ARGM-ADV" if case == "unknown_role" else "ARGM-PRP",
+            2 if case == "overlap" else 3,
+            4 if case == "clipped" else 5,
+        ),
+    )
+    if case == "split":
+        roles = (*roles[:-1], ("ARGM-PRP", 3, 4), ("ARGM-PRP", 4, 5))
+    receipt = _native_receipt(
+        source, tokens, roles, *((roles,) if case == "competing_frame" else ())
+    )
+
+    def bind(carry: bool) -> DirectSourceEvent | None:
+        return bind_complete_predicate_arguments(
+            receipt=receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(tokens[1].start, tokens[1].end),
+            named_subjects=(SourceRange(start=0, end=4, text="Mira"),),
+            carry_source_purpose=carry,
+        )
+
+    assert bind(False) is None
+    bound = bind(True)
+    if case not in ("complete", "split"):
+        assert bound is None
+        return
+    assert bound is not None and bound.purpose is not None
+    assert bound.purpose.text == "for relief"
+    assert bound.object.text == "depot" and bound.manner is None
+    assert bound.statement.text == "Mira opened depot for relief"
+    assert DirectSourceEvent.model_validate_json(bound.model_dump_json()) == bound

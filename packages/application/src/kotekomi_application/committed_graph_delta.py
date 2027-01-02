@@ -220,6 +220,7 @@ class QualifiedEventNeighborhood(BaseModel):
     literal_object: SourceRange
     time: SourceRange | None
     manner: SourceRange | None
+    purpose: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
     addressed_report: QualifiedAddressedReport | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1079,6 +1080,7 @@ def _project_qualified_event_neighborhood(
         or claim.object_value != bound.object.text
         or claim.qualifiers.get("time") != (bound.time.text if bound.time else None)
         or claim.qualifiers.get("manner") != (bound.manner.text if bound.manner else None)
+        or claim.qualifiers.get("purpose") != (bound.purpose.text if bound.purpose else None)
         or claim.qualifiers.get("predicate_expression")
         != (bound.predicate_expression.text if assessment.auxiliary_presentation_policy else None)
     ):
@@ -1109,6 +1111,7 @@ def _project_qualified_event_neighborhood(
         literal_object=_absolute_source_range(support, bound.object),
         time=_absolute_source_range(support, bound.time) if bound.time else None,
         manner=_absolute_source_range(support, bound.manner) if bound.manner else None,
+        purpose=_absolute_source_range(support, bound.purpose) if bound.purpose else None,
         addressed_report=report,
         object_participants=(
             _project_qualified_object_participants(

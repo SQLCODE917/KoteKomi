@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import select
 import shutil
 import signal
@@ -743,11 +744,95 @@ def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
         assert run.safe_failure_message is None
 
 
+_TERMINAL_MARKER = re.compile(r"INGESTION_TERMINAL ([1-9][0-9]*) ([0-9]+) ([a-z_]+)\n")
+_TERMINAL_NAMES = frozenset(
+    {
+        "parent_diagnostic_invalid",
+        "parent_diagnostic_os_error",
+        "parent_diagnostic_poll_attempt",
+        "parent_diagnostic_poll_empty",
+        "parent_diagnostic_poll_ready",
+        "parent_diagnostic_read_eof",
+        "parent_diagnostic_read_other",
+        "parent_diagnostic_read_sample",
+        "parent_reaped",
+        "parent_terminal_received",
+        "parent_wait_entered",
+        "worker_arm_attempt",
+        "worker_callback_entered",
+        "worker_finished_send_attempt",
+        "worker_finished_send_returned",
+        "worker_sample_error",
+        "worker_sample_over_limit",
+        "worker_sample_send_attempt",
+        "worker_sample_send_returned",
+        "worker_timer_start_attempt",
+        "worker_timer_start_error",
+        "worker_timer_started",
+    }
+)
+
+
 def terminal_milestones(stderr: str) -> list[str]:
-    """Only fixed metadata is allowed on the inherited private diagnostic stream."""
-    rows = [line.split() for line in stderr.splitlines() if line.startswith("INGESTION_TERMINAL ")]
-    assert all(len(row) == 4 and row[1].isdigit() and row[2].isdigit() for row in rows)
-    return [row[3] for row in rows]
+    """Recover complete fixed records even inside a concurrent diagnostic fragment."""
+    names: list[str] = []
+    for prefix in re.finditer("INGESTION_TERMINAL", stderr):
+        record = _TERMINAL_MARKER.match(stderr, prefix.start())
+        assert record is not None, f"Malformed terminal record at offset {prefix.start()}"
+        name = record[3]
+        assert name in _TERMINAL_NAMES, f"Unknown terminal record at offset {prefix.start()}"
+        assert name not in names, f"Duplicate terminal record: {name}"
+        names.append(name)
+    return names
+
+
+def assert_terminal_path(milestones: list[str], expected: list[str]) -> None:
+    # Names are validated fixed metadata, never emit captured frame or source text.
+    assert [name for name in milestones if name in expected] == expected, milestones
+
+
+def test_terminal_milestones_retain_complete_record_after_fragmented_stderr() -> None:
+    stderr = (
+        "INGESTION_TERMINAL 123 100 parent_terminal_received\n"
+        "Fatal Python error: Segmentation fault\n"
+        "  File INGESTION_TERMINAL 123 101 parent_wait_entered\n"
+        '"test_replay_cancellation.py", line 258 in fatal_worker_after_terminal\n'
+        "INGESTION_TERMINAL 123 102 parent_reaped\n"
+    )
+    assert terminal_milestones(stderr) == [
+        "parent_terminal_received",
+        "parent_wait_entered",
+        "parent_reaped",
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "INGESTION_TERMINAL 0 101 parent_wait_entered\n",
+        "INGESTION_TERMINAL pid 101 parent_wait_entered\n",
+        "INGESTION_TERMINAL 123 -1 parent_wait_entered\n",
+        "INGESTION_TERMINAL 123 101 unrecognized_milestone\n",
+        "INGESTION_TERMINAL 123 101 parent_wait_entered extra\n",
+        "INGESTION_TERMINAL 123 101 parent_wait_entered",
+        "INGESTION_TERMINAL",
+    ],
+)
+def test_terminal_milestones_reject_malformed_embedded_record(record: str) -> None:
+    with pytest.raises(AssertionError, match="(?:Malformed|Unknown) terminal record"):
+        terminal_milestones("  File " + record)
+
+
+def test_terminal_milestones_reject_duplicate_or_out_of_order_path() -> None:
+    first = "INGESTION_TERMINAL 123 100 parent_terminal_received\n"
+    middle = "INGESTION_TERMINAL 123 101 parent_wait_entered\n"
+    last = "INGESTION_TERMINAL 123 102 parent_reaped\n"
+    expected = ["parent_terminal_received", "parent_wait_entered", "parent_reaped"]
+    with pytest.raises(AssertionError, match="Duplicate terminal record"):
+        terminal_milestones(first + middle + middle + last)
+    for stderr in (first + last + middle, first + last):
+        with pytest.raises(AssertionError):
+            assert_terminal_path(terminal_milestones(stderr), expected)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
@@ -807,8 +892,8 @@ def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
             "worker_timer_started",
         ]
         parent_path = ["parent_terminal_received", "parent_wait_entered", "parent_reaped"]
-        assert [name for name in milestones if name in worker_path] == worker_path
-        assert [name for name in milestones if name in parent_path] == parent_path
+        assert_terminal_path(milestones, worker_path)
+        assert_terminal_path(milestones, parent_path)
     else:
         assert not milestones
     if worker is fatal_worker_after_terminal:

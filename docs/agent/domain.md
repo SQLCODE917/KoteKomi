@@ -90,6 +90,8 @@ The graph displays that source wording without replacing the original label or o
 An exact subject occurrence and a literal object may also retain their own bound source locators, independent of canonical entity identity.
 Every present locator matches its exact EvidenceTarget; a literal endpoint does not create an entity or participant. Historical Assertions without these locators remain valid.
 A complete native literal-subject proposition can qualify through the same presentation, source support and NLI route as a named proposition when exact subject, predicate and object are supported without unresolved scope or inferred role extent. Its graph patch requires no named subject or accepted Event; the exact sibling Event remains a candidate, not a second source-statement review.
+The literal support task carries exact nested reference statuses without asserting identity; the complete source-worded proposition must be independently intelligible without selecting or inventing an essential unresolved referent.
+An exact native outer-purpose role may qualify with the complete source statement when its entire interval belongs to one independently verified syntactic adjunct; preserve its stated aim separately from the literal object, manner and completed outcome, without asserting additional participants.
 The verified graph query exposes supporting Assertion evidence and stored qualifiers, status and source authority, not newly inferred locator semantics; a stable accepted Assertion ID can select that evidence directly.
 A verified Event and subject participant may be attached in the same approval.
 A rejected, changed or incompatible Event draft does not block an independently qualified Assertion.

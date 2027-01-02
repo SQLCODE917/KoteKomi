@@ -3020,7 +3020,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             assert hp6.output_id is not None
             event_preview = load_hybrid_event_semantics_preview(hp6.output_id, ledger, archive)
             assert event_preview.route_policy_id == (
-                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v24"
+                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v26"
             )
             assert len(event_preview.direct_assessments) == int(not legacy_overlap)
             assert len(graph.qualified_event_neighborhoods) == int(not legacy_overlap)
@@ -3078,6 +3078,15 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     )
                     assert not native_literal_binding_matches_route(
                         "native_literal_roles_v6", "hybrid_event_semantics_v24"
+                    )
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v8", "hybrid_event_semantics_v25"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v8", "hybrid_event_semantics_v24"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v7", "hybrid_event_semantics_v25"
                     )
                     fields = {
                         field: getattr(event_preview, field)
@@ -6516,6 +6525,7 @@ def seed_literal_subject_review_fixture(
     monkeypatch: pytest.MonkeyPatch,
     *,
     unasserted_prefix: bool = True,
+    nested_unresolved: bool = False,
 ) -> tuple[Path, str, str]:
     """One real ordinary disposable literal source review, shared by CLI/browser tests."""
     from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
@@ -6527,9 +6537,8 @@ def seed_literal_subject_review_fixture(
         install_predicate_argument_fixture,
     )
 
-    source = (
-        "[7] " if unasserted_prefix else ""
-    ) + "The agreement between Mira and Harbor caused delays."
+    source = ("[7] " if unasserted_prefix else "") + "The agreement between Mira and Harbor caused "
+    source += "ISO certification delays." if nested_unresolved else "delays."
     rows = [
         ("The", "DET", "det", 2),
         ("agreement", "NOUN", "nsubj", 7),
@@ -6541,6 +6550,14 @@ def seed_literal_subject_review_fixture(
         ("delays", "NOUN", "obj", 7),
         (".", "PUNCT", "punct", 7),
     ]
+    if nested_unresolved:
+        assert not unasserted_prefix
+        rows[-2:] = [
+            ("ISO", "PROPN", "compound", 9),
+            ("certification", "NOUN", "compound", 10),
+            ("delays", "NOUN", "obj", 7),
+            (".", "PUNCT", "punct", 7),
+        ]
     offset = 3 if unasserted_prefix else 0
     if unasserted_prefix:
         rows = [
@@ -6553,7 +6570,7 @@ def seed_literal_subject_review_fixture(
             ),
         ]
     analyzer = AppositionAnalyzer(source, rows, "cause")
-    names = ("Mira", "Harbor")
+    names = ("Mira", "Harbor", "ISO") if nested_unresolved else ("Mira", "Harbor")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb="caused", subjects=names
     )
@@ -6562,6 +6579,18 @@ def seed_literal_subject_review_fixture(
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
+        if (
+            nested_unresolved
+            and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: ISO" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: specific_entity\ncontextual_kind: other\n"
+                    b"discourse_role: modifier\nsupport: s1\n"
+                ),
+            )
         if task.task_type == "hybrid_event_presentation":
             return replace(
                 reply,
@@ -6571,6 +6600,11 @@ def seed_literal_subject_review_fixture(
                 ),
             )
         if task.task_type == "hybrid_semantic_source_support":
+            if nested_unresolved:
+                packet = json.loads(task.rendered_input.decode().splitlines()[-1])
+                (reference,) = packet["literal_source_scope"]["references"]
+                assert reference["status"] == "unresolved" and reference["role"] == "object"
+                assert source[reference["start"] : reference["end"]] == "ISO"
             return replace(
                 reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
             )
@@ -6591,7 +6625,7 @@ def seed_literal_subject_review_fixture(
                 for label, start, end in (
                     ("ARG0", offset, offset + 6),
                     ("PRED", offset + 6, offset + 7),
-                    ("ARG1", offset + 7, offset + 8),
+                    ("ARG1", offset + 7, offset + (10 if nested_unresolved else 8)),
                 )
             ),
         )
@@ -6638,7 +6672,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
 
     config, run_id, patch_id = seed_literal_subject_review_fixture(
-        tmp_path, monkeypatch, unasserted_prefix=False
+        tmp_path, monkeypatch, unasserted_prefix=False, nested_unresolved=True
     )
     db = tmp_path / "state/kotekomi.db"
     archive = LocalArchiveStore(db.parent / "archive")
@@ -6651,7 +6685,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
         assert neighborhood.subject_expression is not None
         assert neighborhood.subject_expression.text == "The agreement between Mira and Harbor"
         assert neighborhood.predicate_expression.text == "caused"
-        assert neighborhood.literal_object.text == "delays"
+        assert neighborhood.literal_object.text == "ISO certification delays"
         board = build_review_patch_board(run_id, ledger, archive)
         patch = next(patch for patch in board.patches if patch.id == patch_id)
         (proof,) = patch.proofs
@@ -6683,7 +6717,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
         (saved,) = ledger.list_assertions()
         assert saved.subject_value == "The agreement between Mira and Harbor"
         assert saved.subject_entity_id is None and saved.object_entity_id is None
-        assert saved.relation_text == "caused" and saved.object_value == "delays"
+        assert saved.relation_text == "caused" and saved.object_value == "ISO certification delays"
         assert saved.subject_source and saved.source_relation and saved.literal_object_source
         assert not saved.object_participants
         assert (
@@ -6842,3 +6876,278 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
             validate_event_proposal_acceptance(db, db.parent / "archive", ledger)(proposal)
         else:
             assert len(receipt.results) == 1 and receipt.results[0].disposition == "rejected"
+
+
+@pytest.mark.parametrize(
+    "case", ("supported", "legacy", "wrong_attachment", "negated", "conditional", "nli_neutral")
+)
+def test_ordinary_exact_native_purpose_is_source_qualifier_not_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
+    from kotekomi_application.hybrid_document_orchestration import HybridStageId
+    from kotekomi_application.hybrid_event_semantics import (
+        HybridEventSemanticsPreview,
+        build_hybrid_event_semantics_preview,
+        canonical_hybrid_event_semantics_preview_bytes,
+        native_literal_binding_matches_route,
+    )
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        load_hybrid_event_semantics_preview,
+    )
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
+    from kotekomi_application.semantic_proposition import (
+        NaturalLanguageInferenceExecution,
+        NaturalLanguageInferenceInput,
+    )
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureNli,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    if case == "legacy":
+        from kotekomi_application import hybrid_event_semantics_preview as event_owner
+        from kotekomi_pipelines import hybrid_document_ingestion as ingestion_owner
+
+        for owner in (event_owner, ingestion_owner):
+            monkeypatch.setattr(
+                owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v25"
+            )
+            monkeypatch.setattr(owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v8")
+    source = "Mira opened depot for relief."
+    rows = [
+        ("Mira", "PROPN", "nsubj", 2),
+        ("opened", "VERB", "root", 0),
+        ("depot", "NOUN", "obj", 2),
+        ("for", "ADP", "case", 5),
+        ("relief", "NOUN", "obl", 3 if case == "wrong_attachment" else 2),
+        (".", "PUNCT", "punct", 2),
+    ]
+    analyzer = AppositionAnalyzer(source, rows, "open")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb="opened", subjects=("Mira",)
+    )
+    _install_apposition_source(monkeypatch, source, ("Mira",), kinds={"Mira": "person"})
+    previous = FixtureModelTaskRuntime.run_model_task
+    presentations: list[bytes] = []
+    supports: list[bytes] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_mention_interpretation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: specific_entity\ncontextual_kind: person\n"
+                    b"discourse_role: actor\nsupport: s1\n"
+                ),
+            )
+        if task.task_type == "hybrid_event_presentation":
+            presentations.append(task.rendered_input)
+            polarity = "negated" if case == "negated" else "affirmed"
+            modality = "hypothetical" if case == "conditional" else "actual"
+            return replace(
+                reply,
+                raw_output=(
+                    f"polarity: {polarity}\nmodality: {modality}\n"
+                    "attribution: source_narrator\nreason: Fixture presentation.\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            supports.append(task.rendered_input)
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    original_nli = _FixtureNli.classify
+
+    def nli(
+        runtime: _FixtureNli, request: NaturalLanguageInferenceInput
+    ) -> NaturalLanguageInferenceExecution:
+        result = original_nli(runtime, request)
+        return (
+            replace(result, entailment_score=0.01, neutral_score=0.98)
+            if case == "nli_neutral"
+            else result
+        )
+
+    monkeypatch.setattr(_FixtureNli, "classify", nli)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        assert window == tuple(word for word, *_ in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in (
+                    ("ARG0", 0, 1),
+                    ("PRED", 1, 2),
+                    ("ARG1", 2, 3),
+                    ("ARGM-PRP", 3, 5),
+                )
+            ),
+        )
+
+    config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+    state = tmp_path / "state"
+    db = state / "kotekomi.db"
+    archive = LocalArchiveStore(state / "archive")
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/source-purpose",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    run_id = result.ingestion_run_id
+    assert run_id is not None
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        (receipt,) = load_committed_paragraph_receipts(run_id, ledger, archive)
+        hp6 = receipt.stage_outputs[HybridStageId.HP6_EVENT_SEMANTICS]
+        assert isinstance(hp6, HybridEventSemanticsPreview)
+        prefix = read_committed_graph_prefix(run_id, ledger, archive)
+        pending = tuple(
+            p
+            for p in ledger.list_proposed_changes()
+            if p.proposed_json.get("record_type") == "Assertion"
+        )
+        assert not ledger.list_assertions()
+        if case in ("legacy", "wrong_attachment"):
+            assert (
+                not presentations
+                and not supports
+                and not pending
+                and not prefix.qualified_event_neighborhoods
+            )
+            return
+        assert len(presentations) == 1 and b"fixed source purpose | for relief" in presentations[0]
+        if case in ("negated", "conditional"):
+            assert not supports and not pending and not prefix.qualified_event_neighborhoods
+            return
+        assert len(supports) == 1 and b"Mira opened depot for relief" in supports[0]
+        assert b"source_purpose" in supports[0] and b"not a separate realized action" in supports[0]
+        if case == "nli_neutral":
+            assert not pending and not prefix.qualified_event_neighborhoods
+            return
+        (claim_change,) = pending
+        claim = ProposedAssertion.model_validate_json(
+            json.dumps(claim_change.proposed_json["record"])
+        )
+        assert claim.object_value == "depot" and claim.qualifiers["purpose"] == "for relief"
+        assert claim.qualifiers.get("manner") is None
+        (neighborhood,) = prefix.qualified_event_neighborhoods
+        assert neighborhood.purpose is not None and neighborhood.purpose.text == "for relief"
+        assert neighborhood.literal_object.text == "depot" and neighborhood.modality == "actual"
+        assert native_literal_binding_matches_route(
+            "native_literal_roles_v9", "hybrid_event_semantics_v26"
+        )
+        assert not native_literal_binding_matches_route(
+            "native_literal_roles_v9", "hybrid_event_semantics_v25"
+        )
+        (assessment,) = hp6.direct_assessments
+        assert assessment.bound.purpose is not None
+        altered = assessment.model_copy(
+            update={
+                "bound": assessment.bound.model_copy(
+                    update={
+                        "purpose": assessment.bound.purpose.model_copy(
+                            update={"start": assessment.bound.purpose.start + 4, "text": "relief"}
+                        )
+                    }
+                )
+            }
+        )
+        fields = {name: getattr(hp6, name) for name in type(hp6).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(forged, payload, sha256(payload).hexdigest())
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+        assert load_hybrid_event_semantics_preview(hp6.id, ledger, archive) == hp6
+        board = build_review_patch_board(run_id, ledger, archive)
+        patch = next(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = patch.proofs
+        if proof.event_attachment_proposal_id is not None:
+            reject_proposed_change(
+                ReviewProposedChangeInput(
+                    proof.event_attachment_proposal_id,
+                    "fixture-review",
+                    datetime.now(UTC),
+                    reason="No optional event",
+                ),
+                ledger,
+            )
+            board = build_review_patch_board(run_id, ledger, archive)
+            patch = next(p for p in board.patches if p.source_kind == "direct_event")
+            (proof,) = patch.proofs
+        preview = plan_review_patch(
+            ReviewPatchPlanInput(
+                ingestion_run_id=run_id,
+                patch_id=patch.id,
+                proof_proposal_id=proof.proposal_id,
+                expected_revision_sha256=board.revision_sha256,
+                reviewer="fixture-review",
+                reviewed_at=datetime.now(UTC),
+            ),
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, state / "archive", ledger),
+        )
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.relation_text == "opened" and saved.object_value == "depot"
+        assert (
+            saved.qualifiers["purpose"] == "for relief" and saved.qualifiers.get("manner") is None
+        )
+        assert not ledger.list_events() and not ledger.list_relationships()
+        assert read_committed_graph_prefix(run_id, ledger, archive) == prefix
+
+    graph_args = ["--ledger-path", str(db), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "retrieval",
+                "query-graph",
+                "--seed-assertion",
+                saved.id,
+                "--maximum-hops",
+                "1",
+                "--maximum-hits",
+                "5",
+                "--context-profile",
+                "retrieval-validation-v1",
+                *graph_args,
+            ]
+        )
+        == 0
+    )
+    (hit,) = json.loads(capsys.readouterr().out)["hits"]
+    (evidence,) = hit["source_evidence"]
+    assert evidence["qualifiers"] == saved.qualifiers
+    assert saved.source_relation is not None
+    assert evidence["source_relation"] == saved.source_relation.model_dump(mode="json")

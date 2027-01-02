@@ -94,9 +94,11 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
     SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+    SOURCE_LITERAL_SCOPE_POLICY_ID,
     SOURCE_LITERAL_SUBJECT_POLICY_ID,
     SOURCE_NESTED_SUBJECT_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+    SOURCE_PURPOSE_POLICY_ID,
     AuthoredQuoteAttributionAssessment,
     AuthoredQuoteContextPacket,
     DirectEventAssessment,
@@ -196,9 +198,11 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
     NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
     NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
+    NATIVE_PURPOSE_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
     NativeAuxiliaryPresentationPolicy,
@@ -229,7 +233,11 @@ from kotekomi_application.source_ranges import (
     SourceRange,
     citation_markers_for_evidence,
 )
-from kotekomi_application.source_token_windows import ProjectedSourceRole, bind_role_references
+from kotekomi_application.source_token_windows import (
+    ProjectedSourceRole,
+    RoleReferenceBinding,
+    bind_role_references,
+)
 from kotekomi_application.staged_model_extraction import (
     BoundedExtractionInput,
     BoundedExtractionOutcome,
@@ -693,6 +701,7 @@ def run_hybrid_event_semantics_preview(
                 missing_object = False
                 auxiliary_policy: NativeAuxiliaryPresentationPolicy | None = None
                 reference_ids: tuple[str, ...] = ()
+                literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None
                 if direct is None:
                     specialist = _specialist_literal_candidate(
                         context,
@@ -720,6 +729,7 @@ def run_hybrid_event_semantics_preview(
                     direct = specialist.direct
                     receipt_trace = specialist.trace
                     reference_ids = specialist.reference_ids
+                    literal_role_bindings = specialist.literal_role_bindings
                     auxiliary_policy = specialist.auxiliary_policy
                 bound, candidate_id, linguistic_trace_id = direct
                 if bound.predicate_auxiliaries and auxiliary_policy is None:
@@ -920,6 +930,8 @@ def run_hybrid_event_semantics_preview(
                     registry=registry,
                     support_prompt_bytes=support_prompt_bytes,
                     support_schema=support_schema,
+                    literal_role_bindings=literal_role_bindings,
+                    purpose=bound.purpose,
                 )
                 task_id, run_id = outcome.extraction_task.id, outcome.model_run.id
                 task_ids.append(task_id)
@@ -1855,6 +1867,7 @@ def load_hybrid_event_semantics_with_trigger(
     native_direct_sources: list[VerifiedNativeDirectSource] = []
     for assessment in preview.direct_assessments:
         native_source: VerifiedNativeDirectSource | None = None
+        literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None
         source_event = source_events_by_id[assessment.source_grounded_event_id]
         trigger = trigger_by_id[source_event.trigger_id]
         text = evidence_by_id[assessment.proposition.evidence_target_id].exact_text
@@ -1877,6 +1890,7 @@ def load_hybrid_event_semantics_with_trigger(
             direct = specialist.direct
             receipt_trace = specialist.trace
             reference_ids = specialist.reference_ids
+            literal_role_bindings = specialist.literal_role_bindings
             auxiliary_policy = specialist.auxiliary_policy
             if (
                 direct
@@ -1938,7 +1952,14 @@ def load_hybrid_event_semantics_with_trigger(
             or not verify_evidence_target(target, attempt, ledger).valid
         ):
             raise ValueError("Direct Event requires its exact HP-6 evidence validation attempt.")
-        _verify_direct_support_execution(assessment, text, preview, ledger, archive)
+        _verify_direct_support_execution(
+            assessment,
+            target,
+            preview,
+            ledger,
+            archive,
+            literal_role_bindings=literal_role_bindings,
+        )
         if (
             native_source is not None
             and assessment.decision.disposition is PropositionDisposition.SUPPORTED
@@ -1965,17 +1986,25 @@ def load_hybrid_event_semantics_with_trigger(
 
 def _verify_direct_support_execution(
     assessment: DirectEventAssessment,
-    text: str,
+    target: EvidenceTarget,
     preview: HybridEventSemanticsPreview,
     ledger: EvidenceTargetReplayLedger,
     archive: HybridEventSemanticsArchive,
+    *,
+    literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None,
 ) -> None:
     """Reopen the actual admission/runtime receipt before a positive direct claim can publish."""
     if assessment.decision.disposition is not PropositionDisposition.SUPPORTED:
         return
     _verify_semantic_support_execution(
         assessment,
-        _support_task_input(text, assessment.proposition),
+        _support_task_input(
+            target.exact_text,
+            assessment.proposition,
+            support_target=target,
+            literal_role_bindings=literal_role_bindings,
+            purpose=assessment.bound.purpose,
+        ),
         preview,
         ledger,
         archive,
@@ -3569,6 +3598,9 @@ def _event_presentation_task_input(
                 lines.append(f"time | {literal.time.text}")
         if literal.manner is not None:
             lines.append(f"manner | {literal.manner.text}")
+        if literal.purpose is not None:
+            lines.append(f"fixed source purpose | {literal.purpose.text}")
+            lines.append("Classify the outer event only; purpose is not a completed outcome.")
     else:
         raise ValueError("Event presentation requires fixed source-bound roles.")
     lines.extend(_role_source_catalog(local_inputs, include_mentions=True))
@@ -3716,6 +3748,7 @@ class _SpecialistLiteralBinding:
     auxiliary_policy: NativeAuxiliaryPresentationPolicy | None
     receipt: PredicateArgumentReceipt
     tokens: tuple[EventEntityLinguisticToken, ...]
+    literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None
 
 
 def _specialist_literal_candidate(
@@ -3747,6 +3780,8 @@ def _specialist_literal_candidate(
         in (
             (NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
             (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID),
+            (NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID, SOURCE_LITERAL_SCOPE_POLICY_ID),
+            (NATIVE_PURPOSE_ROLE_POLICY_ID, SOURCE_PURPOSE_POLICY_ID),
         )
         else ()
     )
@@ -3776,12 +3811,20 @@ def _specialist_literal_candidate(
                 SOURCE_PREDICATE_CONTEXT_POLICY_ID,
                 SOURCE_NESTED_SUBJECT_POLICY_ID,
                 SOURCE_LITERAL_SUBJECT_POLICY_ID,
+                SOURCE_LITERAL_SCOPE_POLICY_ID,
+                SOURCE_PURPOSE_POLICY_ID,
             ),
             review_literal_subject=(
                 (binding_policy, route_policy_id)
-                == (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID)
+                in (
+                    (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID),
+                    (NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID, SOURCE_LITERAL_SCOPE_POLICY_ID),
+                    (NATIVE_PURPOSE_ROLE_POLICY_ID, SOURCE_PURPOSE_POLICY_ID),
+                )
                 and not missing_object_candidate
             ),
+            carry_source_purpose=(binding_policy, route_policy_id)
+            == (NATIVE_PURPOSE_ROLE_POLICY_ID, SOURCE_PURPOSE_POLICY_ID),
             citation_markers=segment.source_citations
             if binding_policy in NATIVE_AUXILIARY_ROLE_POLICIES
             else (),
@@ -3809,12 +3852,19 @@ def _specialist_literal_candidate(
         if direct is None:
             continue
         references: list[str] = []
+        bindings: list[RoleReferenceBinding] = []
+        literal_scope = bound.subject_name is None and (binding_policy, route_policy_id) in (
+            (NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID, SOURCE_LITERAL_SCOPE_POLICY_ID),
+            (NATIVE_PURPOSE_ROLE_POLICY_ID, SOURCE_PURPOSE_POLICY_ID),
+        )
         try:
             roles = (("subject", bound.subject), ("object", bound.object))
             if bound.time is not None:
                 roles += (("time", bound.time),)
             if bound.manner is not None:
                 roles += (("manner", bound.manner),)
+            if bound.purpose is not None:
+                roles += (("purpose", bound.purpose),)
             roles += tuple(
                 ("predicate_context", role.source_range) for role in bound.predicate_context_roles
             )
@@ -3835,14 +3885,20 @@ def _specialist_literal_candidate(
                     support_target_id=segment.support_target.id,
                     reference_preview_id=context.parent.reference_preview_id,
                 )
-                if bound.subject_name is None and any(
-                    decision.status is not ReferenceStatus.RESOLVED
-                    for decision in binding.decisions
+                if (
+                    bound.subject_name is None
+                    and not literal_scope
+                    and any(
+                        decision.status is not ReferenceStatus.RESOLVED
+                        for decision in binding.decisions
+                    )
                 ):
                     raise ValueError(
                         "Literal source claim contains an unresolved source reference."
                     )
                 references.extend(d.id for d in binding.decisions)
+                if literal_scope:
+                    bindings.append(binding)
         except ValueError:
             continue
         auxiliary_policy = (
@@ -3852,7 +3908,13 @@ def _specialist_literal_candidate(
         )
         matches.append(
             _SpecialistLiteralBinding(
-                direct, trace, tuple(sorted(set(references))), auxiliary_policy, receipt, tokens
+                direct,
+                trace,
+                tuple(sorted(set(references))),
+                auxiliary_policy,
+                receipt,
+                tokens,
+                tuple(bindings) if literal_scope else None,
             )
         )
     return matches[0] if len(matches) == 1 else None
@@ -4111,9 +4173,16 @@ def _execute_source_support(
     registry: TaskSchemaRegistry,
     support_prompt_bytes: bytes,
     support_schema: PinnedTaskSchema,
+    literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None,
+    purpose: SourceRange | None = None,
 ) -> tuple[bytes, BoundedExtractionOutcome]:
     task_input = _support_task_input(
-        evidence_target.exact_text, statement, authored_quote.exact_text if authored_quote else None
+        evidence_target.exact_text,
+        statement,
+        authored_quote.exact_text if authored_quote else None,
+        support_target=evidence_target,
+        literal_role_bindings=literal_role_bindings,
+        purpose=purpose,
     )
     outcome = run_bounded_extraction(
         BoundedExtractionInput(
@@ -4385,6 +4454,10 @@ def _support_task_input(
     evidence_text: str,
     statement: SemanticStatement | CompleteProposition,
     authored_quote_text: str | None = None,
+    *,
+    support_target: EvidenceTarget | None = None,
+    literal_role_bindings: tuple[RoleReferenceBinding, ...] | None = None,
+    purpose: SourceRange | None = None,
 ) -> bytes:
     composite = (
         isinstance(statement, CompleteProposition)
@@ -4405,22 +4478,85 @@ def _support_task_input(
             "and explicit time; judge the Source report, not external truth."
         )
     )
-    return _canonical_json(
-        cast(
+    packet: dict[str, JsonValue] = {
+        "task": "judge_one_semantic_statement",
+        "evidence_target": {
+            "reporting_carrier": evidence_text,
+            "authored_quote": authored_quote_text,
+        }
+        if composite
+        else evidence_text,
+        "semantic_statement": statement.text,
+        "governed_definition": definition,
+    }
+    if literal_role_bindings is not None:
+        if (
+            not isinstance(statement, CompleteProposition)
+            or composite
+            or support_target is None
+            or support_target.id != statement.evidence_target_id
+            or support_target.exact_text != evidence_text
+            or tuple(b.role.label for b in literal_role_bindings) != ("subject", "object")
+            or any(b.support_target_id != support_target.id for b in literal_role_bindings)
+        ):
+            raise ValueError("Literal support scope requires its exact two bound source roles.")
+        packet["governed_definition"] = (
+            "An exact source-worded literal proposition, not an assertion of entity identity. "
+            "Choose directly_supported only when the complete subject, predicate and object "
+            "meaning "
+            "is independently intelligible from this EvidenceTarget without selecting or inventing "
+            "an essential unresolved referent. The source-local role and reference intervals below "
+            "refer to this evidence text, with exact reference wording. Preserving nested wording "
+            "does not require resolving "
+            "every annotation when no identity assertion is needed for the meaning. If a required "
+            "referent or the scope is uncertain, choose ambiguous or partially_supported, even "
+            "when the words are copied. Judge what the source reports, not external truth."
+        )
+        packet["literal_source_scope"] = cast(
             JsonValue,
             {
-                "task": "judge_one_semantic_statement",
-                "evidence_target": {
-                    "reporting_carrier": evidence_text,
-                    "authored_quote": authored_quote_text,
-                }
-                if composite
-                else evidence_text,
-                "semantic_statement": statement.text,
-                "governed_definition": definition,
+                "roles": [
+                    {
+                        "role": b.role.label,
+                        "start": b.role.source_range.start,
+                        "end": b.role.source_range.end,
+                    }
+                    for b in literal_role_bindings
+                ],
+                "references": [
+                    {
+                        "role": b.role.label,
+                        "decision_id": d.id,
+                        "status": d.status.value,
+                        "kind": d.reference_kind.value,
+                        "text": d.reference_span.text,
+                        "start": d.reference_span.start_char - support_target.start_char,
+                        "end": d.reference_span.end_char - support_target.start_char,
+                    }
+                    for b in literal_role_bindings
+                    for d in b.decisions
+                ],
             },
         )
-    ).encode()
+    if purpose is not None:
+        if (
+            not isinstance(statement, CompleteProposition)
+            or composite
+            or literal_role_bindings is not None
+            or support_target is None
+            or support_target.id != statement.evidence_target_id
+            or support_target.exact_text != evidence_text
+            or evidence_text[purpose.start : purpose.end] != purpose.text
+            or purpose.text not in statement.text
+        ):
+            raise ValueError("Source purpose differs from retained direct support.")
+        packet["source_purpose"] = {"start": purpose.start, "end": purpose.end}
+        packet["governed_definition"] = (
+            f"{definition} The exact purpose interval expresses the stated aim of the outer "
+            "action, not a separate realized action or completed outcome. Judge whether the "
+            "source supports both the outer event and this stated purpose."
+        )
+    return _canonical_json(packet).encode()
 
 
 def _frame_selection_trace(
