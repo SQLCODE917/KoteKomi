@@ -1197,6 +1197,7 @@ def test_literal_subject_review_requires_complete_exact_nominal_source(case: str
     assert bound.subject.text == "The outage"
     assert bound.predicate.text == "caused" and bound.object.text == "delays"
     assert (bound.unasserted_prefix is not None) == (case == "presentation")
+    assert bound.complete_native_literal_subject is (case != "presentation")
     if bound.unasserted_prefix is not None:
         assert bound.unasserted_prefix.text == source[: bound.statement.start]
 

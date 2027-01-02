@@ -1188,6 +1188,8 @@ def _direct_event_assertion_change(
     if assessment.decision.disposition is not PropositionDisposition.SUPPORTED:
         return None
     candidate_id = assessment.subject_candidate_id
+    if candidate_id is None:
+        raise ValueError("Literal source subject requires its current publication authority.")
     candidate = source_names.candidates_by_id.get(candidate_id)
     bound = assessment.bound
     event = next(
