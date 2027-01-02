@@ -805,6 +805,37 @@ def _project_board(
     changed_ids = {
         change.id for change in changes if actual[change.id].proposed_json != change.proposed_json
     }
+    # One exact current-approval proof per shared prerequisite in this board snapshot.
+    # Plan preparation independently verifies it again and records the read set.
+    reusable_dependencies: set[str] = set()
+    if ledger is not None:
+        for proposal_id, member in records.items():
+            if (
+                proposal_id in changed_ids
+                or actual[proposal_id].review_status != ReviewStatus.APPROVED
+                or not isinstance(member, (Actor, Organization, Event))
+                or member.id in base_ids
+            ):
+                continue
+            accepted = (
+                ledger.get_actor(member.id)
+                if isinstance(member, Actor)
+                else ledger.get_organization(member.id)
+                if isinstance(member, Organization)
+                else ledger.get_event(member.id)
+            )
+            try:
+                reuse_approved_dependency(
+                    changes_by_id[proposal_id].proposed_json,
+                    str(changes_by_id[proposal_id].proposed_json["record_type"]),
+                    member.id,
+                    actual[proposal_id],
+                    accepted,
+                    ledger.list_provenance_activities_for_input(proposal_id),
+                )
+            except ValueError:
+                continue
+            reusable_dependencies.add(proposal_id)
     for root_id, group in root_groups.items():
         root_ids = {change.id for change, _ in group}
         dependency_ids: set[str] = set()
@@ -831,7 +862,6 @@ def _project_board(
                         variant_blocked.add(f"missing_committed_dependency:{parent_id}")
                     else:
                         queue.append(final_id)
-            verified_approved_participants: set[str] = set()
             object_participants: list[AssertionObjectParticipant] = []
             participant_omissions: list[str] = []
             literal_object_source: AssertionRelationSource | None = None
@@ -856,8 +886,8 @@ def _project_board(
                         or final_id in changed_ids
                         or (
                             member.id not in base_ids
-                            and actual[final_id].review_status
-                            not in {ReviewStatus.PENDING, ReviewStatus.APPROVED}
+                            and actual[final_id].review_status != ReviewStatus.PENDING
+                            and final_id not in reusable_dependencies
                         )
                         or any(
                             kind not in {"Source", "Document", "EvidenceTarget"}
@@ -867,35 +897,6 @@ def _project_board(
                     ):
                         participant_omissions.append(f"participant_unavailable:{participant.id}")
                         continue
-                    if (
-                        member.id not in base_ids
-                        and actual[final_id].review_status == ReviewStatus.APPROVED
-                    ):
-                        if ledger is None:
-                            participant_omissions.append(
-                                f"participant_unavailable:{participant.id}"
-                            )
-                            continue
-                        accepted = (
-                            ledger.get_actor(member.id)
-                            if isinstance(member, Actor)
-                            else ledger.get_organization(member.id)
-                        )
-                        try:
-                            reuse_approved_dependency(
-                                changes_by_id[final_id].proposed_json,
-                                "Actor" if isinstance(member, Actor) else "Organization",
-                                member.id,
-                                actual[final_id],
-                                accepted,
-                                ledger.list_provenance_activities_for_input(final_id),
-                            )
-                        except ValueError:
-                            participant_omissions.append(
-                                f"participant_unavailable:{participant.id}"
-                            )
-                            continue
-                        verified_approved_participants.add(final_id)
                     queue.append(final_id)
                     object_participants.append(
                         AssertionObjectParticipant(
@@ -930,7 +931,7 @@ def _project_board(
                     variant_dependencies.add(proposal_id)
                     if (
                         actual[proposal_id].review_status != ReviewStatus.PENDING
-                        and proposal_id not in verified_approved_participants
+                        and proposal_id not in reusable_dependencies
                     ):
                         variant_blocked.add(
                             f"dependency_{actual[proposal_id].review_status.value}:{proposal_id}"
@@ -978,33 +979,21 @@ def _project_board(
                     if state.review_status == ReviewStatus.PENDING and existing is None:
                         attachment_id = final_id
                     elif state.review_status == ReviewStatus.APPROVED and existing is not None:
-                        original = _object(state.proposed_json.get("record"), "Event record")
-                        for field in ("created_at", "updated_at"):
-                            if (
-                                field not in original
-                                and state.accepted_json is not None
-                                and field in state.accepted_json
-                            ):
-                                original = {**original, field: state.accepted_json[field]}
-                        expected = reviewed_event_subject_body(
-                            original,
-                            "Actor"
-                            if claim.subject_entity_id.startswith("act_")
-                            else "Organization",
-                            claim.subject_entity_id,
-                            present=True,
-                        )
-                        typed_expected = Event.model_validate_json(json.dumps(expected)).model_dump(
-                            mode="json"
-                        )
-                        if (
-                            typed_expected
-                            == state.accepted_json
-                            == existing.model_dump(mode="json")
-                        ):
-                            attachment_id = final_id
-                        else:
+                        assert ledger is not None
+                        try:
+                            reuse_approved_dependency(
+                                changes_by_id[final_id].proposed_json,
+                                "Event",
+                                event.id,
+                                state,
+                                existing,
+                                ledger.list_provenance_activities_for_input(final_id),
+                                claim.subject_entity_id,
+                            )
+                        except ValueError:
                             attachment_omission = "event_accepted_body_differs"
+                        else:
+                            attachment_id = final_id
                     else:
                         attachment_omission = "event_unavailable_for_attachment"
                     if attachment_id is not None:

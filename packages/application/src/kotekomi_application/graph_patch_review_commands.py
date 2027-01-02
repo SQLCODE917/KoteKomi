@@ -184,7 +184,6 @@ def _preflight_eligible(
     return board.current_head_sha256 is not None and not review_proof_preflight_blockers(
         proof,
         members[proof.proposal_id],
-        tuple(members[pid] for pid in proof.dependency_proposal_ids),
     )
 
 

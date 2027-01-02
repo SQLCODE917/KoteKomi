@@ -896,6 +896,9 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             state / "kotekomi.db", state / "archive", ledger
         )
         reused_board = build_review_patch_board(ingestion.id, ledger, archive)
+        (reusable_patch,) = [p for p in reused_board.patches if p.id == request.patch_id]
+        assert reusable_patch.status == "ready"
+        assert reusable_patch.proofs[0].blocked_reasons == ()
         request2 = request.model_copy(
             update={"expected_revision_sha256": reused_board.revision_sha256}
         )
@@ -916,7 +919,10 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         assert record is not None
         ledger.save_organization(record.model_copy(update={"name": "Different organization"}))
         changed = build_review_patch_board(ingestion.id, ledger, archive)
-        with pytest.raises(ValueError, match="original typed record"):
+        (changed_patch,) = [p for p in changed.patches if p.id == request.patch_id]
+        assert changed_patch.status == "held"
+        assert changed_patch.proofs[0].blocked_reasons == (f"dependency_approved:{shared}",)
+        with pytest.raises(ValueError, match="Selected proof is held"):
             plan_review_patch(
                 request2.model_copy(update={"expected_revision_sha256": changed.revision_sha256}),
                 ledger,
