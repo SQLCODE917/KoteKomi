@@ -46,8 +46,8 @@
 # tests that need no PDF tooling.
 #
 # The CI workflow provisions the platform tooling *before* invoking this script:
-#   * Ubuntu: `sudo apt-get install --yes poppler-utils qpdf`, only for shards
-#     whose plan entry declares `needs_pdf_tools=true`
+#   * Ubuntu: shared PDF tools for the browser job and shards whose plan
+#     entry declares `needs_pdf_tools=true`; verified pinned Docling snapshots
 #   * Python 3.12 via `astral-sh/setup-uv`
 #   * `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`
 #   * Node 24.22.0 and the browser package npm ci + pinned Chromium for browser/full

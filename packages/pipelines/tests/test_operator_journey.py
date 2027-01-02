@@ -15,6 +15,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
 from typing import Any, Literal
 
@@ -99,13 +100,17 @@ class Journey:
         return copy
 
     def ingest(self, *, source_file_path: Path = PDF_FIXTURE) -> Any:
-        return run_ingestion_workflow(
+        output, errors = StringIO(), StringIO()
+        result = run_ingestion_workflow(
             config_path=self.config,
             source_file_path=source_file_path,
             source_url=SOURCE_URL,
-            stdout=__import__("io").StringIO(),
-            stderr=__import__("io").StringIO(),
+            stdout=output,
+            stderr=errors,
         )
+        if result.ingestion_code != 0 or result.composition_error is not None:
+            print(output.getvalue(), errors.getvalue(), file=sys.stderr)
+        return result
 
     def packet(self) -> EventReviewPacket:
         return build_event_review_packet(

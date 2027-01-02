@@ -22,7 +22,8 @@ PDF tooling and no live inference, so it returns the first useful CI signal.
 Provision it with Node 24.22.0, `npm ci --prefix packages/pipelines/tests/browser --include=dev --ignore-scripts --no-audit --no-fund`
 and `packages/pipelines/tests/browser/node_modules/.bin/playwright install chromium` (on Ubuntu CI,
 `install --with-deps chromium`). Playwright 1.63.0 and its Chromium revision are pinned by the test package lock.
-No browser runtime dependency, private source, live inference or external network is needed during verification.
+The held and title fixtures perform ordinary PDF capture; use the same pinned PDF tools and Docling snapshots as the PDF shards.
+No production browser runtime dependency, private source, live extraction inference or external network is needed during verification.
 `./scripts/verify.sh shard <name>` runs one full-suite shard.
 `./scripts/verify.sh shard-plan` prints the shard plan and smoke selection as JSON.
 `./scripts/verify.sh shard-needs-pdf-tools <name>` prints the plan's PDF tooling requirement.
@@ -45,20 +46,20 @@ and repository types** step. It runs schema checks, Ruff and the smoke selection
 `fast-smoke`. Together these run the same checks as the local `fast` command.
 `shard` runs the matrix `[core, pipelines, journeys]` through `./scripts/verify.sh shard`.
 The `pipelines` shard exercises the installed terminal Viewer and its live evidence.
-The separate `browser` job provisions the locked browser tools and runs the deterministic review
+The separate `browser` job provisions the locked browser and shared PDF tools and snapshots, then runs the deterministic review
 source, exact approval/edit/rejection, responsive geometry and lost-response contracts with loopback only.
 `verify`
 is the single stable aggregate result: it runs with `if: always()`, needs every
 other job, and fails when a required job is red, cancelled, skipped, missing, or
 unknown to the gate.
 
-CI provisions platform tooling before each shard whose plan entry declares `needs_pdf_tools=true` and before a local full gate (Ubuntu `poppler-utils` + `qpdf`, Python 3.12, `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`). The `fast` job installs no platform tooling.
-CI installs PDF tools using explicit Ubuntu Noble archive and security sources with the Ubuntu archive signing key.
+CI provisions platform tooling before each shard whose plan entry declares `needs_pdf_tools=true`, the browser job, and a local full gate (Ubuntu `poppler-utils` + `qpdf`, Python 3.12, `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`). The `fast` job installs no platform tooling.
+The shared `scripts/ci_pdf_tools.sh` installs PDF tools using explicit Ubuntu Noble archive and security sources with the Ubuntu archive signing key.
 Fresh package indexes and an empty additional-source directory keep the runner's Azure mirror configuration out of this installation.
-Each PDF shard provisions fresh Heron and TableFormer snapshots at the commits in
+Each PDF shard and the browser job provision fresh Heron and TableFormer snapshots at the commits in
 [`scripts/ci_docling_snapshots.json`](../scripts/ci_docling_snapshots.json).
 The setup verifies the full file inventory and SHA-256 values, keeps Docling's revision aliases local,
-and checks the assets again before pytest. The shard runs with Hugging Face offline and a network namespace
+and checks the assets again before verification. The PDF shards and browser run with Hugging Face offline and a network namespace
 with loopback only. A snapshot mismatch stops the job before conversion. Update the inventory together with
 any model revision change and verify both the Johnson County release and the NIST table checks.
 The fast smoke selection and local CLI continue to use their existing setup.

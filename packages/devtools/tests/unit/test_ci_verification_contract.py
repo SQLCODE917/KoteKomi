@@ -308,6 +308,7 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     )
     assert "run: ./scripts/verify.sh fast-smoke" in fast_job
     assert "apt-get" not in fast_job, "the fast job must not install PDF tools"
+    assert "ci_pdf_tools.sh" not in fast_job
     assert "ci_docling_assets.py" not in fast_job, "the fast job needs no model snapshots"
 
     shard_job = _job_block(workflow, "shard")
@@ -315,6 +316,7 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     assert "steps.shard_plan.outputs.needs_pdf_tools == 'true'" in shard_job, (
         "the workflow installs PDF tools only when the shard plan declares them"
     )
+    assert "./scripts/ci_pdf_tools.sh" in shard_job
     assert "ci_docling_assets.py" in shard_job
     assert "unshare --net" in shard_job
     assert (
@@ -328,6 +330,11 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     assert 'node-version: "24.22.0"' in browser_job
     assert "npm ci --prefix packages/pipelines/tests/browser" in browser_job
     assert "node_modules/.bin/playwright install --with-deps chromium" in browser_job
+    assert "./scripts/ci_pdf_tools.sh" in browser_job
+    assert 'scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" provision' in browser_job
+    assert 'scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" run' in browser_job
+    assert 'KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE"' in browser_job
+    assert "UV_NO_SYNC=1 UV_OFFLINE=1" in browser_job
     assert "unshare --net" in browser_job
     assert "./scripts/verify.sh browser" in browser_job
 
