@@ -259,7 +259,6 @@ def _literal_source_selector(
     """Carry an exact qualified literal independently of any resolved participant."""
     if (
         proof is None
-        or proof.source_relation is None
         or not isinstance(claim, ProposedAssertion)
         or claim.object_entity_id is not None
     ):
@@ -268,8 +267,12 @@ def _literal_source_selector(
     if isinstance(neighborhood, QualifiedAuthoredQuoteNeighborhood):
         span, target_id = neighborhood.literal_object, neighborhood.quote.evidence_target_id
     elif isinstance(neighborhood, QualifiedEventNeighborhood):
+        if proof.source_relation is None:
+            raise ValueError("Qualified Event lacks its exact source relation.")
         span, target_id = neighborhood.literal_object, proof.source_relation.evidence_target_id
     else:
+        if neighborhood.object.binding_status != "literal":
+            return None
         span, target_id = neighborhood.object.span, neighborhood.evidence_target_id
     if claim.object_value != span.text:
         return None

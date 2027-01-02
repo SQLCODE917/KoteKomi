@@ -569,6 +569,7 @@ def _prepare_selected_review_patch(
     operations: list[ReviewPlanOperation] = []
     acceptances: list[PreparedProposedChangeAcceptance] = []
     source_relation = proof.source_relation
+    has_source_connection = source_relation is not None or proof.literal_object_source is not None
     event_attachment = next(
         (m for m in dependencies if m.proposal_id == proof.event_attachment_proposal_id), None
     )
@@ -576,7 +577,7 @@ def _prepare_selected_review_patch(
         raise ValueError("Optional Event attachment differs from the exact selected proof.")
     subject_id: str | None = None
     ordering = dict(edits.additional_order_dependencies) if edits else {}
-    if source_relation is not None:
+    if has_source_connection:
         body = root.proposed_body.get("record")
         if not isinstance(body, dict):
             raise ValueError("Qualified source relation lacks its exact proposed Assertion.")
@@ -596,7 +597,7 @@ def _prepare_selected_review_patch(
             proof.literal_object_source,
             proof.object_participants,
         )
-        if source_relation is not None
+        if has_source_connection
         else None
     )
     for member in _ordered_members(root, dependencies, ordering):

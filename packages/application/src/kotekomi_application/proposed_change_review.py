@@ -156,11 +156,21 @@ type ProposalAcceptanceValidator = Callable[[ProposedChange], None]
 class QualifiedSourceConnection:
     """Exact selected graph proof, prepared only by the graph-patch owner."""
 
-    relation: AssertionRelationSource
+    relation: AssertionRelationSource | None
     subject_id: str | None
     event_id: str | None
     literal_object_source: AssertionRelationSource | None = None
     object_participants: tuple[AssertionObjectParticipant, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.relation is None and (
+            self.literal_object_source is None
+            or self.event_id is not None
+            or self.object_participants
+        ):
+            raise ValueError(
+                "An implicit relation can carry only its exact literal source locator."
+            )
 
 
 @dataclass(frozen=True)
@@ -865,7 +875,9 @@ def prepare_proposed_change_edit(
         given_relation = record_json.pop("source_relation", None)
         connection = review_input.qualified_connection
         if given_relation is not None and (
-            connection is None or given_relation != connection.relation.model_dump(mode="json")
+            connection is None
+            or connection.relation is None
+            or given_relation != connection.relation.model_dump(mode="json")
         ):
             raise ValueError("Source relation requires its exact qualified review proof.")
         for field in ("literal_object_source", "object_participants"):
@@ -1035,7 +1047,8 @@ def _carry_qualified_source_connection(
         if subject != record.subject_entity_id:
             raise ValueError("Qualified relation differs from its retained subject.")
         body = record.model_dump(mode="json")
-        body["source_relation"] = relation.model_dump(mode="json")
+        if relation is not None:
+            body["source_relation"] = relation.model_dump(mode="json")
         if connection.literal_object_source is not None:
             body["literal_object_source"] = connection.literal_object_source.model_dump(mode="json")
             body["object_participants"] = [

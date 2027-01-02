@@ -3037,8 +3037,7 @@ class Assertion(DomainModel):
             raise ValueError("A role assignment must retain its typed role title.")
         literal = self.literal_object_source
         if literal is not None and (
-            self.source_relation is None
-            or self.object_entity_id is not None
+            self.object_entity_id is not None
             or self.object_value != literal.exact_text
             or literal.evidence_target_id not in self.evidence_target_ids
         ):

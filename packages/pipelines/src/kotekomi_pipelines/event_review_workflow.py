@@ -2403,6 +2403,10 @@ def _event_proposal_scope_validator(
                         raise EventConstructionReviewError(
                             "Accepted source statement lacks its exact human decision receipt."
                         )
+                if connection.relation is None:
+                    raise EventConstructionReviewError(
+                        "Reviewed source statement lacks its exact relation."
+                    )
                 expected = {
                     "source_relation": connection.relation.model_dump(mode="json"),
                     "literal_object_source": connection.literal_object_source.model_dump(

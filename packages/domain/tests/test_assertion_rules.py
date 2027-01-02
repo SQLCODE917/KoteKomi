@@ -121,6 +121,22 @@ def test_exact_source_relation_owns_wording_and_optional_event_without_reclassif
     literal_kwargs["evidence_target_ids"] = (target.id, literal.evidence_target_id)
     exact = Assertion(**literal_kwargs)
     assert exact.literal_object_source == literal and not exact.object_participants
+    implicit = Assertion.model_validate(
+        {**literal_kwargs, "source_relation": None, "relation_label": "classification"}
+    )
+    assert implicit.literal_object_source == literal and implicit.source_relation is None
+    assert implicit.relation_text == "classification"
+    with pytest.raises(ValidationError, match="Object participants require"):
+        Assertion.model_validate(
+            {
+                **literal_kwargs,
+                "source_relation": None,
+                "relation_label": "classification",
+                "object_participants": (
+                    {**literal.model_dump(mode="json"), "entity_id": "org_named"},
+                ),
+            }
+        )
     with pytest.raises(ValidationError, match="exact literal source object"):
         Assertion.model_validate({**literal_kwargs, "object_value": "different"})
     with pytest.raises(ValidationError, match="exact literal source object"):

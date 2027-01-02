@@ -486,15 +486,15 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             association_proof.source_relation.end_char,
             association_proof.source_relation.exact_text,
         ) == (expression.start, expression.end, expression.text)
-        assert (
-            next(
-                proof
-                for patch in patches
-                for proof in patch.proofs
-                if proof.parent_proposal_id == standing["classification"].assertion_proposal_id
-            ).source_relation
-            is None
+        implicit_proof = next(
+            proof
+            for patch in patches
+            for proof in patch.proofs
+            if proof.parent_proposal_id == standing["classification"].assertion_proposal_id
         )
+        assert implicit_proof.source_relation is None
+        assert implicit_proof.literal_object_source is not None
+        assert implicit_proof.literal_object_source.exact_text == "a rail operator"
         assert all(len(patch.root_proposal_ids) == 1 for patch in patches)
         assert set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids)
         assert len({member.proposal_id for member in board.members}) == len(board.members)
@@ -521,6 +521,25 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             state / "kotekomi.db", state / "archive", ledger
         )
         preview = plan_review_patch(request, ledger, archive, plan_validator)
+        implicit_patch = next(p for p in patches if implicit_proof in p.proofs)
+        implicit_preview = plan_review_patch(
+            request.model_copy(
+                update={
+                    "patch_id": implicit_patch.id,
+                    "proof_proposal_id": implicit_proof.proposal_id,
+                    "canonical_predicate": None,
+                }
+            ),
+            ledger,
+            archive,
+            plan_validator,
+        )
+        implicit_record = Assertion.model_validate_json(
+            json.dumps(implicit_preview.operations[-1].accepted_record)
+        )
+        assert implicit_record.source_relation is None
+        assert implicit_record.literal_object_source == implicit_proof.literal_object_source
+        assert implicit_record.predicate is None
         assert preview == plan_review_patch(request, ledger, archive, plan_validator)
         assert preview.operations[-1].proposal_id == proof.proposal_id
         assert {op.proposal_id for op in preview.operations} == {
