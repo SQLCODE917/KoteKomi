@@ -216,6 +216,34 @@ def complete_owned_native_literal(
     return selected
 
 
+def exact_outer_adjunct_attachment(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    span: SourceRange,
+    *,
+    allowed_relations: frozenset[str] = frozenset({"obl", "advmod"}),
+    allow_ud_subtypes: bool = False,
+) -> str | None:
+    """Confirm that a supplied source role covers one exact outer parser attachment."""
+    children = children_by_head(tokens)
+    matches: list[str] = []
+    for dependent in direct_dependents(head, tokens):
+        relation = dependent.dependency_relation
+        if allow_ud_subtypes:
+            relation = relation.split(":", maxsplit=1)[0]
+        if relation not in allowed_relations:
+            continue
+        subtree = tuple(
+            t
+            for t in dependency_subtree(dependent, children)
+            if t.part_of_speech != "PUNCT" or span.start <= t.start < t.end <= span.end
+        )
+        if source_exact_range(source_text, subtree, tokens) == span:
+            matches.append(dependent.token_id)
+    return matches[0] if len(matches) == 1 else None
+
+
 def exact_temporal_attachment(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -225,22 +253,14 @@ def exact_temporal_attachment(
     allow_ud_subtypes: bool = False,
 ) -> str | None:
     """Confirm one native temporal role with the parser's exact outer attachment."""
-    children = children_by_head(tokens)
-    matches: list[str] = []
-    for dependent in direct_dependents(head, tokens):
-        relation = dependent.dependency_relation
-        if allow_ud_subtypes:
-            relation = relation.split(":", maxsplit=1)[0]
-        if relation not in {"obl", "advmod", "obl:tmod"}:
-            continue
-        subtree = tuple(
-            t
-            for t in dependency_subtree(dependent, children)
-            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
-        )
-        if source_exact_range(source_text, subtree, tokens) == time:
-            matches.append(dependent.token_id)
-    return matches[0] if len(matches) == 1 else None
+    return exact_outer_adjunct_attachment(
+        source_text,
+        tokens,
+        head,
+        time,
+        allowed_relations=frozenset({"obl", "advmod", "obl:tmod"}),
+        allow_ud_subtypes=allow_ud_subtypes,
+    )
 
 
 def is_leading_source_review_presentation(token: EventEntityLinguisticToken) -> bool:

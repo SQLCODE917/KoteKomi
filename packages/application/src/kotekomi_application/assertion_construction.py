@@ -33,6 +33,7 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizedProposition,
 )
 from kotekomi_application.hybrid_event_semantics import source_grounded_event_record_id
+from kotekomi_application.source_ranges import SourceRange
 
 _EventId = Annotated[
     str, Field(pattern=r"^(?:(?:TGE|AHE)-[0-9]{3}|sge_[A-Za-z0-9][A-Za-z0-9_-]*)$")
@@ -99,6 +100,8 @@ class AssertionConstructionInputs:
 def construct_inspectable_assertion(
     proposition: DecontextualizedProposition,
     inputs: AssertionConstructionInputs,
+    *,
+    reviewed_manner: SourceRange | None = None,
 ) -> AssertionConstructionOutcome:
     """Build one proposed source-report Assertion or one typed block.
 
@@ -277,6 +280,8 @@ def construct_inspectable_assertion(
         qualifiers["modality"] = proposition.modality.value
     if proposition.adjunct_qualifier is not None:
         qualifiers["time"] = proposition.adjunct_qualifier.exact_range.text
+    if reviewed_manner is not None:
+        qualifiers["manner"] = reviewed_manner.text
 
     assertion = Assertion(
         id=_deterministic_assertion_id(proposition, inputs.source_id),

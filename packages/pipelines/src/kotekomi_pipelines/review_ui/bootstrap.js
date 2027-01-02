@@ -225,7 +225,7 @@ function renderSource() {
       add(pane,"h3","Complete native source offer");
       for (const [name,span] of [["Literal subject",offer.subject_name === null ? offer.subject : null],
         ["Verb expression",offer.predicate_expression],
-        ["Complete literal",offer.object],["Outer time",offer.time],
+        ["Complete literal",offer.object],["Outer time",offer.time],["Manner",offer.manner],
         ["Unasserted preceding source",offer.unasserted_prefix]]) {
         if (span) add(pane,"p",name+" ["+span.start+", "+span.end+"): "+span.text,"meta");
       }

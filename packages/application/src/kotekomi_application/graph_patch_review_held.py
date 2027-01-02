@@ -98,7 +98,9 @@ from kotekomi_application.review_queue_packet import proposed_record_from_json
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
+    exact_outer_adjunct_attachment,
     native_literal_extent_owned,
+    trigger_head_token,
 )
 
 
@@ -355,10 +357,22 @@ def native_held_literal_option(
             citation_markers=evidence.citation_markers,
             review_literal_subject=True,
         )
-        if bound is None or bound.manner is not None:
+        if bound is None:
             continue
+        if bound.manner is not None:
+            head = trigger_head_token(bound.predicate.start, bound.predicate.end, tokens)
+            if (
+                head is None
+                or exact_outer_adjunct_attachment(support.exact_text, tokens, head, bound.manner)
+                is None
+            ):
+                # The native frame's manner label alone is not an independently
+                # scoped direct adjunct; disagreeing subject/inner attachment stays held.
+                continue
         literal_subject = bound.subject_name is None
-        if literal_subject and (bound.predicate_auxiliaries or bound.time is not None):
+        if literal_subject and (
+            bound.predicate_auxiliaries or bound.time is not None or bound.manner is not None
+        ):
             continue
 
         def paragraph_span(span: SourceRange, offset: int = offset) -> SourceRange:
@@ -372,9 +386,13 @@ def native_held_literal_option(
         expression = paragraph_span(bound.predicate_expression)
         literal = paragraph_span(bound.object)
         time = paragraph_span(bound.time) if bound.time is not None else None
+        manner = paragraph_span(bound.manner) if bound.manner is not None else None
         statement = paragraph_span(bound.statement)
         native_inventory_required = (
-            literal_subject or not legacy_roles or bound.native_object_prefix is not None
+            literal_subject
+            or not legacy_roles
+            or bound.native_object_prefix is not None
+            or manner is not None
         )
         if native_inventory_required:
             if (
@@ -450,6 +468,7 @@ def native_held_literal_option(
             selected_object=selected,
             object=literal,
             time=time,
+            manner=manner,
             statement=statement,
             native_inventory_required=native_inventory_required,
             unasserted_prefix=paragraph_span(bound.unasserted_prefix)

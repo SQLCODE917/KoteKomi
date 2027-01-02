@@ -5042,6 +5042,8 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         "native_report_embedded_time",
         "native_report_detached",
         "native_report_partial_object",
+        "native_manner",
+        "native_manner_detached",
     ),
 )
 def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
@@ -5085,17 +5087,54 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     )
 
     native_report = participant_mode.startswith("native_report")
+    native_manner = participant_mode.startswith("native_manner")
     unsupported_native = participant_mode in {
         "native_unrelated_tail",
         "native_report_embedded_time",
         "native_report_detached",
         "native_report_partial_object",
+        "native_manner_detached",
     }
-    native_required = native_report or participant_mode in {
-        "native_required",
-        "native_unrelated_tail",
-    }
-    if native_report:
+    native_required = (
+        native_manner
+        or native_report
+        or participant_mode
+        in {
+            "native_required",
+            "native_unrelated_tail",
+        }
+    )
+    if native_manner:
+        source = "In May 2025, Northstar publicly adopted a policy for regional clinics."
+        rows = [
+            ("In", "ADP", "case", 2),
+            ("May", "PROPN", "obl", 7),
+            ("2025", "NUM", "nmod:unmarked", 2),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 7),
+            ("publicly", "ADV", "advmod", 5 if participant_mode == "native_manner_detached" else 7),
+            ("adopted", "VERB", "root", 0),
+            ("a", "DET", "det", 9),
+            ("policy", "NOUN", "obj", 7),
+            ("for", "ADP", "case", 12),
+            ("regional", "ADJ", "amod", 12),
+            ("clinics", "NOUN", "nmod", 9),
+            (".", "PUNCT", "punct", 7),
+        ]
+        names = ("Northstar",)
+        verb = "adopted"
+        analyzer = AppositionAnalyzer(source, rows, "adopt")
+        role_intervals = (
+            ("ARGM-TMP", 0, 3),
+            ("ARG0", 4, 5),
+            ("ARGM-MNR", 5, 6),
+            ("PRED", 6, 7),
+            ("ARG1", 7, 12),
+        )
+        expected_expression = "adopted"
+        expected_object = "a policy for regional clinics"
+        expected_time = "In May 2025"
+    elif native_report:
         source = "That month, Northstar reported that Cedar had funded clinics."
         rows = [
             ("That", "DET", "det", 2),
@@ -5295,6 +5334,10 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert native.option.predicate_expression.text == expected_expression
     assert native.option.object.text == expected_object
     assert native.option.time is not None and native.option.time.text == expected_time
+    if native_manner:
+        assert native.option.manner is not None and native.option.manner.text == "publicly"
+    else:
+        assert native.option.manner is None
     if native_required:
         assert native.option.native_inventory_required and not native.participants
     else:
@@ -5415,6 +5458,10 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert (
         prepared.qualifiers["time"] == expected_time and prepared.qualifiers["modality"] == "actual"
     )
+    if native_manner:
+        assert prepared.qualifiers["manner"] == "publicly"
+    else:
+        assert "manner" not in prepared.qualifiers
     assert tuple(p.exact_text for p in prepared.object_participants) == (
         tuple(item.exact_text for item in selected_participants)
     )
@@ -5498,6 +5545,24 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         )
     after = db.read_bytes()
     validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
+    if native_manner:
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            proposal = ledger.get_proposed_change(receipt.results[-1].proposal_id)
+            assert proposal is not None and proposal.accepted_json is not None
+            for altered_qualifiers in (
+                {**prepared.qualifiers, "manner": "privately"},
+                {key: value for key, value in prepared.qualifiers.items() if key != "manner"},
+            ):
+                altered = proposal.model_copy(
+                    update={
+                        "accepted_json": {
+                            **proposal.accepted_json,
+                            "qualifiers": altered_qualifiers,
+                        }
+                    }
+                )
+                with pytest.raises(ValueError, match="Accepted literal differs"):
+                    validate_event_proposal_acceptance(db, archive_path, ledger)(altered)
     if participant_mode == "both" or native_required:
         import shutil
         import sqlite3

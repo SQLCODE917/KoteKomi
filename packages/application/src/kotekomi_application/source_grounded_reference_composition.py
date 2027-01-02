@@ -211,7 +211,13 @@ def compose_event_from_resolution(
     if proposition.status is DecontextualizationStatus.PROPOSITION:
         if reviewed_native_literal is not None:
             _require_reviewed_native_literal(proposition, reviewed_native_literal, source_text)
-        construction = construct_inspectable_assertion(proposition, assertion_inputs)
+        construction = construct_inspectable_assertion(
+            proposition,
+            assertion_inputs,
+            reviewed_manner=reviewed_native_literal.manner
+            if reviewed_native_literal is not None
+            else None,
+        )
         if construction.status is AssertionConstructionStatus.CONSTRUCTED:
             return EventCompositionRecord(
                 event_id=event_id,
@@ -278,7 +284,13 @@ def _require_reviewed_native_literal(
         != option.time
         or any(
             source_text[r.start : r.end] != r.text
-            for r in (option.subject, option.predicate_expression, option.object, option.statement)
+            for r in (
+                option.subject,
+                option.predicate_expression,
+                option.object,
+                option.statement,
+                *((option.manner,) if option.manner is not None else ()),
+            )
         )
     ):
         raise ValueError("Complete native literal differs from the exact reviewed statement scope.")

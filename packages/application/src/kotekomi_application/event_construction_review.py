@@ -321,6 +321,7 @@ class NativeLiteralReviewOption(BaseModel):
     selected_object: SourceRange
     object: SourceRange
     time: SourceRange | None
+    manner: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
     statement: SourceRange
     native_inventory_required: bool = Field(default=False, exclude_if=lambda value: not value)
     unasserted_prefix: SourceRange | None = Field(
@@ -899,6 +900,17 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
     for candidate in packet.candidates:
         _check_span(packet, candidate.start, candidate.end, candidate.exact_text)
     native = packet.native_literal_option
+    if native is not None and native.manner is not None:
+        manner = native.manner
+        _check_span(packet, manner.start, manner.end, manner.text)
+        covered = (native.subject, native.predicate_expression, native.object, native.time)
+        if not native.statement.start <= manner.start < manner.end <= native.statement.end or any(
+            span is not None and span.start < manner.end and manner.start < span.end
+            for span in covered
+        ):
+            raise EventConstructionReviewError(
+                "Reviewed manner differs from the complete source roles."
+            )
     if native is not None and native.subject_name is None:
         for span in (native.subject, native.predicate_expression, native.object, native.statement):
             _check_span(packet, span.start, span.end, span.text)
