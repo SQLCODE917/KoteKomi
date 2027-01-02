@@ -38,7 +38,7 @@ BIBLIOGRAPHY_LINES = (
 )
 
 
-def _citation_pdf() -> bytes:
+def _citation_pdf(name_prefix: str = "") -> bytes:
     lines = SOURCE_LINES
     bibliography = BIBLIOGRAPHY_LINES
 
@@ -62,7 +62,7 @@ def _citation_pdf() -> bytes:
         rect = f"[{start:.2f} {baseline - 1} {start + len(marker) * 7.2 - 0.15:.2f} {baseline + 8}]"
         annotation = (
             f"<< /Type /Annot /Subtype /Link /Rect {rect} "
-            f"/Dest /cite_note-{number} /StructParent {ordinal} >>"
+            f"/Dest /cite_note-{name_prefix}{number} /StructParent {ordinal} >>"
         ).encode()
         annotations.append(annotation)
         if ordinal == 5:
@@ -115,9 +115,13 @@ def _citation_pdf() -> bytes:
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
             stream(lines),
             stream(bibliography),
-            b"<< /cite_note-1 [4 0 R /XYZ 72 670 0] /cite_note-2 [3 0 R /XYZ 72 615 0] "
-            b"/cite_note-3 [4 0 R /XYZ 72 560 0] /cite_note-4 [4 0 R /XYZ 72 450 0] "
-            b"/cite_note-5 [4 0 R /XYZ 72 395 0] >>",
+            (
+                f"<< /cite_note-{name_prefix}1 [4 0 R /XYZ 72 670 0] "
+                f"/cite_note-{name_prefix}2 [3 0 R /XYZ 72 615 0] "
+                f"/cite_note-{name_prefix}3 [4 0 R /XYZ 72 560 0] "
+                f"/cite_note-{name_prefix}4 [4 0 R /XYZ 72 450 0] "
+                f"/cite_note-{name_prefix}5 [4 0 R /XYZ 72 395 0] >>"
+            ).encode(),
             *annotations,
             *uri_annotations,
         )
@@ -155,7 +159,10 @@ def test_actual_untyped_pdf_named_citations_are_held() -> None:
     assert "Ordinary count [9]" in view.text
 
 
-def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> None:
+@pytest.mark.parametrize("name_prefix", ("", "record_name-2021-", ":7-"))
+def test_native_pdf_citation_canonical_source_binding_and_adverse_controls(
+    name_prefix: str,
+) -> None:
     """Real native annotations + the fixture's authored canonical source layout."""
     from kotekomi_adapters import docling_pdf_parser as parser
     from kotekomi_adapters.pdf_named_references import (
@@ -163,7 +170,7 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
         resolve_pdf_named_references,
     )
 
-    raw = _citation_pdf()
+    raw = _citation_pdf(name_prefix)
     document = Document(
         id="doc_native_citation_fixture",
         source_id="src_native_citation_fixture",
@@ -229,7 +236,9 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
         and native.destination_page_number == 2
     )
     assert native.annotation_object == "9 0 R" and native.struct_parent == 0
-    assert native.target_label_text == "1." and native.destination_name == "/cite_note-1"
+    assert (
+        native.target_label_text == "1." and native.destination_name == f"/cite_note-{name_prefix}1"
+    )
     assert [(x.visible_text, x.uri) for x in native.target_uri_links] == [
         ("Published", "https://example.invalid/original"),
         ("source", "https://example.invalid/archive"),
@@ -401,6 +410,10 @@ def test_native_pdf_citation_canonical_source_binding_and_adverse_controls() -> 
         ("source_sha256", "f" * 64),
         ("destination_page_number", 1),
         ("destination_name", "/cite_note-2"),
+        ("destination_name", "/cite_note-ref-2"),
+        ("destination_name", "/arbitrary-ref-1"),
+        ("destination_name", "/cite_note-7-1"),
+        ("destination_name", "/cite_note-unnormalized__ref-1"),
         (
             "marker_region_id",
             next(n.source_region_ids[0] for n in baseline.nodes if n.id == ref.target_node_id),

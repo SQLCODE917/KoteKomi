@@ -1649,10 +1649,21 @@ def bind_pdf_named_citation(
     views: dict[str, str],
 ) -> tuple[PdfCitationBinding | None, str]:
     """Corroborate the supported named reference format with its printed target."""
-    number = re.fullmatch(r"/cite_note-([1-9][0-9]*)", destination_name)
-    if number is None or marker_text != f"[{number.group(1)}]":
+    # MediaWiki Cite AnchorFormatter emits an optional normalized reference
+    # name followed by the *global* ID, not necessarily the displayed ordinal.
+    # Support a conservative ASCII name subset; keep numeric name and
+    # underscore normalization rules, and require independent printed evidence.
+    # https://github.com/wikimedia/mediawiki-extensions-Cite/blob/master/src/AnchorFormatter.php
+    anchor = re.fullmatch(
+        r"/cite_note-(?:(?P<name>[A-Za-z0-9_.:-]+)-)?(?P<global_id>[1-9][0-9]*)",
+        destination_name,
+    )
+    if anchor is None:
         return None, "named_destination_visible_marker_disagree"
-    label = f"{number.group(1)}."
+    name, global_id = anchor.group("name", "global_id")
+    if (name is not None and (name.isdecimal() or "__" in name)) or marker_text != f"[{global_id}]":
+        return None, "named_destination_visible_marker_disagree"
+    label = f"{global_id}."
     marker, region, start = marker_binding
     targets = [
         node
