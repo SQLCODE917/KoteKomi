@@ -5541,7 +5541,37 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     assert tuple(p.entity_id for p in prepared.object_participants) == tuple(
         item.record_id for item in selected_participants
     )
-    assert plan.construction.statement_evidence.exact_text == native.option.statement.text
+    statement = plan.construction.statement_evidence
+    assert statement.exact_text == native.option.statement.text
+    assert prepared.subject_source and prepared.subject_source.matches(statement)
+    assert prepared.subject_source.exact_text == native.option.subject.text
+    assert prepared.literal_object_source and prepared.literal_object_source.matches(statement)
+    assert prepared.literal_object_source.exact_text == native.option.object.text
+    review = plan.construction.review
+    legacy_choice_id = sha256(
+        json.dumps(
+            (
+                review.event_id,
+                review.ingestion_run_id,
+                review.source_id,
+                review.representation_id,
+                review.text_view_id,
+                statement.text_view_digest,
+                review.source_text_sha256,
+                review.token_artifact_sha256,
+                native.option.model_dump(mode="json"),
+            ),
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    assert native.choice_id != legacy_choice_id
+    if participant_mode == "native_action_embedded":
+        legacy_choice = choice.model_copy(
+            update={"decision": replace(choice.decision, native_literal_choice_id=legacy_choice_id)}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact offer"):
+            service.plan_held(request.model_copy(update={"held_choice": legacy_choice}))
+        assert db.read_bytes() == before
     if native_report:
         assert prepared.epistemic_scope.value == "source_report"
         assert prepared.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
@@ -5618,13 +5648,15 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
         )
     after = db.read_bytes()
     validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
-    if native_manner:
+    if native_manner or participant_mode == "none":
         with sqlite_ledger_transaction(db, create=False) as ledger:
             proposal = ledger.get_proposed_change(receipt.results[-1].proposal_id)
             assert proposal is not None and proposal.accepted_json is not None
+            qualifier = "manner" if native_manner else "time"
+            wrong = "privately" if native_manner else "By April 2025"
             for altered_qualifiers in (
-                {**prepared.qualifiers, "manner": "privately"},
-                {key: value for key, value in prepared.qualifiers.items() if key != "manner"},
+                {**prepared.qualifiers, qualifier: wrong},
+                {key: value for key, value in prepared.qualifiers.items() if key != qualifier},
             ):
                 altered = proposal.model_copy(
                     update={
@@ -5679,6 +5711,52 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
                 validate_event_proposal_acceptance(tampered_db, tampered_state / "archive", ledger)(
                     proposal
                 )
+        if participant_mode == "native_action_embedded":
+            # An exact old choice ID is legitimate only for its own historical
+            # decision. Stripping the two new locators must not downgrade v2.
+            old_review = review.model_dump(mode="json")
+            old_review["reviewed_native_literal_id"] = legacy_choice_id
+            with sqlite3.connect(tampered_db) as connection:
+                assert (
+                    connection.execute(
+                        "UPDATE event_construction_reviews SET payload_json = ? WHERE id = ?",
+                        (json.dumps(old_review), review.id),
+                    ).rowcount
+                    == 1
+                )
+                assert (
+                    connection.execute(
+                        "UPDATE review_patch_decision_receipts SET payload_json = ? WHERE id = ?",
+                        (receipt.model_dump_json(), receipt.id),
+                    ).rowcount
+                    == 1
+                )
+            for downgrade_receipt in (False, True):
+                if downgrade_receipt:
+                    altered["review_request"]["held_choice"]["decision"][
+                        "native_literal_choice_id"
+                    ] = legacy_choice_id
+                    altered["receipt_sha256"] = ""
+                    downgrade = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
+                    with sqlite3.connect(tampered_db) as connection:
+                        assert (
+                            connection.execute(
+                                "UPDATE review_patch_decision_receipts "
+                                "SET payload_json = ? WHERE id = ?",
+                                (downgrade.model_dump_json(), receipt.id),
+                            ).rowcount
+                            == 1
+                        )
+                with sqlite_ledger_transaction(tampered_db, create=False) as ledger:
+                    proposal = ledger.get_proposed_change(receipt.results[-1].proposal_id)
+                    assert proposal is not None and proposal.accepted_json is not None
+                    body = dict(proposal.accepted_json)
+                    del body["subject_source"], body["literal_object_source"]
+                    stripped = proposal.model_copy(update={"accepted_json": body})
+                    with pytest.raises(ValueError, match="exact human decision receipt"):
+                        validate_event_proposal_acceptance(
+                            tampered_db, tampered_state / "archive", ledger
+                        )(stripped)
     assert service.commit(command) == receipt and db.read_bytes() == after
     with sqlite_ledger_transaction(db, create=False) as ledger:
         assert (

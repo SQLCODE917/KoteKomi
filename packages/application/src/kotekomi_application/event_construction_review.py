@@ -597,16 +597,32 @@ def apply_reviewed_object_title(
     )
 
 
-def native_literal_choice_id(packet: EventReviewPacket) -> str | None:
-    """Bind the explicit complete native source option to the original reviewed packet."""
+def native_literal_choice_id(packet: EventReviewPacket, *, historical: bool = False) -> str | None:
+    """Bind the exact native choice and its current source endpoint proof contract."""
     option = packet.native_literal_option
     if option is None:
         return None
     payload = (
         *_review_choice_source_binding(packet),
         option.model_dump(mode="json"),
+        *(
+            ("named_source_endpoints_v2",)
+            if option.subject_name is not None and not historical
+            else ()
+        ),
     )
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def reviewed_native_choice_has_endpoints(packet: EventReviewPacket, choice_id: str) -> bool:
+    """Rebind an exact historical or current choice; only current named choices add endpoints."""
+    option = packet.native_literal_option
+    if option is not None:
+        if choice_id == native_literal_choice_id(packet):
+            return option.subject_name is not None
+        if choice_id == native_literal_choice_id(packet, historical=True):
+            return False
+    raise EventConstructionReviewError("The selected native literal differs from its exact offer.")
 
 
 def exact_native_literal_participants(
@@ -621,12 +637,14 @@ def exact_native_literal_participants(
 
 
 def apply_reviewed_native_literal(
-    packet: EventReviewPacket, choice_id: str | None
+    packet: EventReviewPacket, choice_id: str | None, *, historical: bool = False
 ) -> EventReviewPacket:
     if choice_id is None:
         return packet
+    if historical:
+        reviewed_native_choice_has_endpoints(packet, choice_id)
     option = packet.native_literal_option
-    if option is None or choice_id != native_literal_choice_id(packet):
+    if option is None or (not historical and choice_id != native_literal_choice_id(packet)):
         raise EventConstructionReviewError(
             "The selected native literal differs from its exact offer."
         )
