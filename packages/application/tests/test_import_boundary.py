@@ -699,6 +699,8 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("stage_native_literal_participant_operations", "_stage_pending_source_identity")
     calls("native_held_literal_option", "native_literal_object_participants")
     calls("_accepted_held_identity_provenance", "reuse_approved_dependency")
+    calls("_project_board", "reuse_approved_dependency")
+    calls("_prepare_selected_review_patch", "reuse_approved_dependency")
     calls("bind_review_decision", "review_decision_binding_sha256")
     calls("_event_proposal_scope_validator", "review_decision_binding_sha256")
     calls("_event_proposal_scope_validator", "review_patch_decision_receipt_id")

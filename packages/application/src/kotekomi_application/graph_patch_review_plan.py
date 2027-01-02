@@ -31,6 +31,7 @@ from kotekomi_application.graph_patch_review import (
     VerifiedReviewSource,
     _sha,  # pyright: ignore[reportPrivateUsage]
     read_verified_review_source,
+    reuse_approved_dependency,
 )
 from kotekomi_application.graph_patch_review_edits import (
     ResolvedReviewPatchEdits,
@@ -39,13 +40,11 @@ from kotekomi_application.graph_patch_review_edits import (
 )
 from kotekomi_application.held_event_construction import HeldEventChoice
 from kotekomi_application.proposed_change_review import (
-    APPROVED_ACTIVITY_TYPE,
     PreparedProposedChangeAcceptance,
     ProposalAcceptanceValidator,
     ProposedChangeReviewLedger,
     QualifiedSourceConnection,
     ReviewProposedChangeInput,
-    deterministic_review_provenance_activity_id,
     prepare_proposed_change_approval,
     prepare_proposed_change_edit,
     require_pending_record_absence,
@@ -55,13 +54,9 @@ from kotekomi_application.review_queue_packet import (
     proposed_record_from_json,
     review_record_references,
 )
-from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 
 
 class ReviewPatchPlanLedger(ReviewPatchLedger, ProposedChangeReviewLedger, Protocol):
-    def list_provenance_activities_for_input(
-        self, record_id: str
-    ) -> tuple[ProvenanceActivity, ...]: ...
     def get_assertion_evidence_link(self, record_id: str) -> AssertionEvidenceLink | None: ...
 
 
@@ -309,65 +304,6 @@ def _ordered_members(
         visit(member)
     visit(root)
     return tuple(ordered)
-
-
-def reuse_approved_dependency(
-    member: ReviewPatchMember,
-    current: ProposedChange,
-    accepted: object,
-    activities: tuple[ProvenanceActivity, ...],
-    qualified_subject_id: str | None = None,
-) -> ProvenanceActivity:
-    original = member.proposed_body.get("record")
-    if (
-        member.record_type not in {"Actor", "Organization", "Event"}
-        or not isinstance(original, dict)
-        or not isinstance(accepted, BaseModel)
-        or current.review_status != ReviewStatus.APPROVED
-        or current.proposed_json != member.proposed_body
-    ):
-        raise ValueError("Selected prerequisite does not have exact approved reuse authority.")
-    # Legacy approval could generate absent bookkeeping timestamps during
-    # typed parse. Compare every supplied source field and the exact accepted
-    # metadata, never substitute a timestamp that the original actually supplied.
-    if current.accepted_json is None:
-        raise ValueError("Approved prerequisite lacks an accepted transition.")
-    retained = dict(original)
-    for field in ("created_at", "updated_at"):
-        if field not in retained and field in current.accepted_json:
-            retained[field] = current.accepted_json[field]
-    if qualified_subject_id is not None:
-        retained = reviewed_event_subject_body(
-            retained,
-            "Actor" if qualified_subject_id.startswith("act_") else "Organization",
-            qualified_subject_id,
-            present=True,
-        )
-    typed = proposed_record_from_json(record_type=member.record_type, record_json=retained)
-    if (
-        current.accepted_json != _record_body(typed)
-        or _record_body(accepted) != current.accepted_json
-    ):
-        raise ValueError("Approved prerequisite does not match its original typed record.")
-    # Prior approval reviewer is not recorded directly on ProposedChange.
-    # Match the exact existing approval activity; never infer from accepted ID.
-    matching = [
-        activity
-        for activity in activities
-        if activity.activity_type == APPROVED_ACTIVITY_TYPE
-        and activity.input_ids == (current.id,)
-        and activity.output_ids == (member.record_id,)
-        and activity.occurred_at == current.updated_at
-        and activity.id
-        == deterministic_review_provenance_activity_id(
-            proposed_change_id=current.id,
-            activity_type=APPROVED_ACTIVITY_TYPE,
-            reviewer=activity.agent or "",
-        )
-    ]
-    if len(matching) != 1:
-        raise ValueError("Approved prerequisite lacks its exact approval provenance.")
-    return matching[0]
 
 
 def review_request_intent(request: ReviewPatchPlanInput) -> dict[str, JsonValue]:
@@ -693,7 +629,9 @@ def _prepare_selected_review_patch(
             validate_acceptance(current)
         if current.review_status == ReviewStatus.APPROVED and member != root:
             provenance = reuse_approved_dependency(
-                member,
+                member.proposed_body,
+                member.record_type,
+                member.record_id,
                 current,
                 before,
                 cast(

@@ -45,12 +45,12 @@ from kotekomi_application.graph_patch_review import (
     VerifiedReviewSource,
     _sha,  # pyright: ignore[reportPrivateUsage]
     read_verified_review_source,
+    reuse_approved_dependency,
 )
 from kotekomi_application.graph_patch_review_plan import (
     ReviewPatchPlanInput,
     ReviewPatchPlanLedger,
     require_review_plan_timestamp,
-    reuse_approved_dependency,
 )
 from kotekomi_application.held_event_construction import (
     HeldEventConstruction,
@@ -778,7 +778,12 @@ def _accepted_held_identity_provenance(
     ):
         raise ValueError("Source participant identity changed after the displayed choice.")
     return reuse_approved_dependency(
-        member, current, accepted, ledger.list_provenance_activities_for_input(current.id)
+        member.proposed_body,
+        member.record_type,
+        member.record_id,
+        current,
+        accepted,
+        ledger.list_provenance_activities_for_input(current.id),
     )
 
 

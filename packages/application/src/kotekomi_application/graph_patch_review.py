@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
@@ -18,6 +17,7 @@ from kotekomi_domain import (
     Organization,
     ProposedAssertion,
     ProposedChange,
+    ProvenanceActivity,
     ReviewStatus,
 )
 from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource, JsonValue
@@ -67,6 +67,10 @@ from kotekomi_application.ingestion_observability import (
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
+from kotekomi_application.proposed_change_review import (
+    APPROVED_ACTIVITY_TYPE,
+    deterministic_review_provenance_activity_id,
+)
 from kotekomi_application.review_queue_packet import (
     ReviewPacketRecord,
     proposed_record_from_json,
@@ -79,6 +83,10 @@ class ReviewPatchLedger(
     CommittedGraphLedger, HybridProposalLedger, AcceptedGraphHeadReader, Protocol
 ):
     """Read ports from existing committed graph and HP9 replay owners."""
+
+    def list_provenance_activities_for_input(
+        self, record_id: str
+    ) -> tuple[ProvenanceActivity, ...]: ...
 
 
 class ReviewPatchMember(BaseModel):
@@ -644,7 +652,7 @@ def read_verified_review_source(
         ):
             raise ValueError("Review board proposal differs from exact HP9 publication.")
         actual[change.id] = current
-    members, patches = _project_board(plan.proposed_changes, actual, prefix, ledger.get_event)
+    members, patches = _project_board(plan.proposed_changes, actual, prefix, ledger=ledger)
     context_ids = {
         record_id for patch in patches for record_id in patch.accepted_context_record_ids
     }
@@ -682,11 +690,73 @@ def read_verified_review_source(
     )
 
 
+def reuse_approved_dependency(
+    expected_body: dict[str, JsonValue],
+    record_type: str,
+    record_id: str,
+    current: ProposedChange,
+    accepted: object,
+    activities: tuple[ProvenanceActivity, ...],
+    qualified_subject_id: str | None = None,
+) -> ProvenanceActivity:
+    original = expected_body.get("record")
+    if (
+        record_type not in {"Actor", "Organization", "Event"}
+        or not isinstance(original, dict)
+        or not isinstance(accepted, BaseModel)
+        or current.review_status != ReviewStatus.APPROVED
+        or current.proposed_json != expected_body
+    ):
+        raise ValueError("Selected prerequisite does not have exact approved reuse authority.")
+    # Legacy approval could generate absent bookkeeping timestamps during
+    # typed parse. Compare every supplied source field and the exact accepted
+    # metadata, never substitute a timestamp that the original actually supplied.
+    if current.accepted_json is None:
+        raise ValueError("Approved prerequisite lacks an accepted transition.")
+    retained = dict(original)
+    for field in ("created_at", "updated_at"):
+        if field not in retained and field in current.accepted_json:
+            retained[field] = current.accepted_json[field]
+    if qualified_subject_id is not None:
+        retained = reviewed_event_subject_body(
+            retained,
+            "Actor" if qualified_subject_id.startswith("act_") else "Organization",
+            qualified_subject_id,
+            present=True,
+        )
+    typed = proposed_record_from_json(record_type=record_type, record_json=retained)
+    if (
+        current.accepted_json != typed.model_dump(mode="json")
+        or accepted.model_dump(mode="json") != current.accepted_json
+    ):
+        raise ValueError("Approved prerequisite does not match its original typed record.")
+    # Prior approval reviewer is not recorded directly on ProposedChange.
+    # Match the exact existing approval activity; never infer from accepted ID.
+    matching = [
+        activity
+        for activity in activities
+        if activity.activity_type == APPROVED_ACTIVITY_TYPE
+        and activity.input_ids == (current.id,)
+        and activity.output_ids == (record_id,)
+        and activity.occurred_at == current.updated_at
+        and activity.id
+        == deterministic_review_provenance_activity_id(
+            proposed_change_id=current.id,
+            activity_type=APPROVED_ACTIVITY_TYPE,
+            reviewer=activity.agent or "",
+        )
+    ]
+    if len(matching) != 1:
+        raise ValueError("Approved prerequisite lacks its exact approval provenance.")
+    return matching[0]
+
+
 def _project_board(
     changes: tuple[PlannedProposedChange, ...],
     actual: dict[str, ProposedChange],
     prefix: CommittedGraphPrefix,
-    get_event: Callable[[str], Event | None] | None = None,
+    *,
+    ledger: ReviewPatchLedger | None = None,
 ) -> tuple[tuple[ReviewPatchMember, ...], tuple[ReviewPatch, ...]]:
     parent_to_final: dict[str, str] = {}
     records: dict[str, ReviewPacketRecord] = {}
@@ -719,6 +789,7 @@ def _project_board(
         )
 
     base_ids = {record.id for record in prefix.base.records}
+    changes_by_id = {change.id: change for change in changes}
     dependency_members: set[str] = set()
     root_groups: dict[str, list[tuple[PlannedProposedChange, _RootProof | None]]] = {}
     for change in changes:
@@ -760,6 +831,7 @@ def _project_board(
                         variant_blocked.add(f"missing_committed_dependency:{parent_id}")
                     else:
                         queue.append(final_id)
+            verified_approved_participants: set[str] = set()
             object_participants: list[AssertionObjectParticipant] = []
             participant_omissions: list[str] = []
             literal_object_source: AssertionRelationSource | None = None
@@ -784,7 +856,8 @@ def _project_board(
                         or final_id in changed_ids
                         or (
                             member.id not in base_ids
-                            and actual[final_id].review_status != ReviewStatus.PENDING
+                            and actual[final_id].review_status
+                            not in {ReviewStatus.PENDING, ReviewStatus.APPROVED}
                         )
                         or any(
                             kind not in {"Source", "Document", "EvidenceTarget"}
@@ -794,6 +867,35 @@ def _project_board(
                     ):
                         participant_omissions.append(f"participant_unavailable:{participant.id}")
                         continue
+                    if (
+                        member.id not in base_ids
+                        and actual[final_id].review_status == ReviewStatus.APPROVED
+                    ):
+                        if ledger is None:
+                            participant_omissions.append(
+                                f"participant_unavailable:{participant.id}"
+                            )
+                            continue
+                        accepted = (
+                            ledger.get_actor(member.id)
+                            if isinstance(member, Actor)
+                            else ledger.get_organization(member.id)
+                        )
+                        try:
+                            reuse_approved_dependency(
+                                changes_by_id[final_id].proposed_json,
+                                "Actor" if isinstance(member, Actor) else "Organization",
+                                member.id,
+                                actual[final_id],
+                                accepted,
+                                ledger.list_provenance_activities_for_input(final_id),
+                            )
+                        except ValueError:
+                            participant_omissions.append(
+                                f"participant_unavailable:{participant.id}"
+                            )
+                            continue
+                        verified_approved_participants.add(final_id)
                     queue.append(final_id)
                     object_participants.append(
                         AssertionObjectParticipant(
@@ -826,7 +928,10 @@ def _project_board(
                         variant_context.add(record_id)
                         continue
                     variant_dependencies.add(proposal_id)
-                    if actual[proposal_id].review_status != ReviewStatus.PENDING:
+                    if (
+                        actual[proposal_id].review_status != ReviewStatus.PENDING
+                        and proposal_id not in verified_approved_participants
+                    ):
                         variant_blocked.add(
                             f"dependency_{actual[proposal_id].review_status.value}:{proposal_id}"
                         )
@@ -868,7 +973,7 @@ def _project_board(
                 ):
                     attachment_omission = "event_has_other_unreviewed_dependencies"
                 else:
-                    existing = get_event(event.id) if get_event is not None else None
+                    existing = ledger.get_event(event.id) if ledger is not None else None
                     state = actual[final_id]
                     if state.review_status == ReviewStatus.PENDING and existing is None:
                         attachment_id = final_id

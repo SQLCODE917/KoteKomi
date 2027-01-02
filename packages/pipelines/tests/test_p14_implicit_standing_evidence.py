@@ -36,7 +36,14 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import Actor, Assertion, ProposedAssertion, ProposedChange, ReviewStatus
+from kotekomi_domain import (
+    Actor,
+    Assertion,
+    Organization,
+    ProposedAssertion,
+    ProposedChange,
+    ReviewStatus,
+)
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
 from kotekomi_pipelines.event_review_workflow import (
@@ -3807,7 +3814,8 @@ def _assert_literal_statement_reachability(
 
 
 @pytest.mark.parametrize(
-    "swapped_roles,legacy_identity_policy", ((False, False), (True, False), (False, True))
+    "swapped_roles,legacy_identity_policy,prior_approval",
+    ((False, False, False), (True, False, False), (False, True, False), (False, False, True)),
 )
 def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     tmp_path: Path,
@@ -3815,6 +3823,7 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     capsys: pytest.CaptureFixture[str],
     swapped_roles: bool,
     legacy_identity_policy: bool,
+    prior_approval: bool,
 ) -> None:
     from datetime import UTC, datetime
     from unittest.mock import patch
@@ -3832,6 +3841,7 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
     from kotekomi_application.proposed_change_review import (
         ReviewProposedChangeInput,
+        approve_proposed_change,
         reject_proposed_change,
     )
     from kotekomi_application.source_ranges import SourceRange
@@ -4118,6 +4128,13 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
                 ),
                 ledger,
             )
+        if prior_approval:
+            approve_proposed_change(
+                ReviewProposedChangeInput(
+                    recipient_proposal.proposal_id, "fixture-review", datetime.now(UTC)
+                ),
+                ledger,
+            )
         board = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
         review_patch = next(p for p in board.patches if p.source_kind == "direct_event")
         (proof,) = review_patch.proofs
@@ -4138,6 +4155,32 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
             validate_event_proposal_acceptance(db, state / "archive", ledger),
         )
         assert not ledger.list_assertions()
+        if prior_approval:
+            (reused,) = [op for op in preview.operations if op.action == "reuse_accepted"]
+            assert reused.record_id == recipient.entity_id
+            assert reused.approval_provenance is not None
+            # Existing approved record without exact approval provenance is
+            # not a source-authorized optional connection.
+            with patch.object(ledger, "list_provenance_activities_for_input", return_value=()):
+                unavailable = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+            (unavailable_patch,) = [p for p in unavailable.patches if p.id == review_patch.id]
+            assert not unavailable_patch.proofs[0].object_participants
+            accepted_recipient = ledger.get_organization(recipient.entity_id)
+            assert accepted_recipient is not None
+            original_lookup = ledger.get_organization
+            wrong_recipient = accepted_recipient.model_copy(update={"name": "Changed Harbor"})
+
+            def changed_recipient(record_id: str) -> Organization | None:
+                return (
+                    wrong_recipient
+                    if record_id == recipient.entity_id
+                    else original_lookup(record_id)
+                )
+
+            with patch.object(ledger, "get_organization", side_effect=changed_recipient):
+                changed = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+            (changed_patch,) = [p for p in changed.patches if p.id == review_patch.id]
+            assert not changed_patch.proofs[0].object_participants
     _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
     with sqlite_ledger_transaction(db, create=False) as ledger:
         (saved,) = ledger.list_assertions()
