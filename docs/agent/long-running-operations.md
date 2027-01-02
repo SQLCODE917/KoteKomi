@@ -31,6 +31,7 @@ Gate the credentialed step on the successful no-key preflight.
    Use the existing command or workflow and a fresh disposable output location for local checks.
    Pin the applicable checkout, Source, retained receipts and candidate census from current evidence.
    Pin the model, runtime, destination and authorized call or spend cap.
+   Before reserving a model, verify ordinary source capture yields the intended nonempty Work, and check the serializer, resolved native launch and resource/route guards inside the actual isolated environment without sending a task.
    Do not reuse a previous run's filenames as authority.
    For full local-suite shards, use the [Check Plan](../CHECK_PLAN.md) command
    `./scripts/verify.sh shard <name>`.
