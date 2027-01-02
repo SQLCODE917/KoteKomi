@@ -3020,7 +3020,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             assert hp6.output_id is not None
             event_preview = load_hybrid_event_semantics_preview(hp6.output_id, ledger, archive)
             assert event_preview.route_policy_id == (
-                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v24"
+                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v25"
             )
             assert len(event_preview.direct_assessments) == int(not legacy_overlap)
             assert len(graph.qualified_event_neighborhoods) == int(not legacy_overlap)
@@ -3078,6 +3078,15 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     )
                     assert not native_literal_binding_matches_route(
                         "native_literal_roles_v6", "hybrid_event_semantics_v24"
+                    )
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v8", "hybrid_event_semantics_v25"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v8", "hybrid_event_semantics_v24"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v7", "hybrid_event_semantics_v25"
                     )
                     fields = {
                         field: getattr(event_preview, field)
@@ -6516,6 +6525,7 @@ def seed_literal_subject_review_fixture(
     monkeypatch: pytest.MonkeyPatch,
     *,
     unasserted_prefix: bool = True,
+    nested_unresolved: bool = False,
 ) -> tuple[Path, str, str]:
     """One real ordinary disposable literal source review, shared by CLI/browser tests."""
     from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
@@ -6527,9 +6537,8 @@ def seed_literal_subject_review_fixture(
         install_predicate_argument_fixture,
     )
 
-    source = (
-        "[7] " if unasserted_prefix else ""
-    ) + "The agreement between Mira and Harbor caused delays."
+    source = ("[7] " if unasserted_prefix else "") + "The agreement between Mira and Harbor caused "
+    source += "ISO certification delays." if nested_unresolved else "delays."
     rows = [
         ("The", "DET", "det", 2),
         ("agreement", "NOUN", "nsubj", 7),
@@ -6541,6 +6550,14 @@ def seed_literal_subject_review_fixture(
         ("delays", "NOUN", "obj", 7),
         (".", "PUNCT", "punct", 7),
     ]
+    if nested_unresolved:
+        assert not unasserted_prefix
+        rows[-2:] = [
+            ("ISO", "PROPN", "compound", 9),
+            ("certification", "NOUN", "compound", 10),
+            ("delays", "NOUN", "obj", 7),
+            (".", "PUNCT", "punct", 7),
+        ]
     offset = 3 if unasserted_prefix else 0
     if unasserted_prefix:
         rows = [
@@ -6553,7 +6570,7 @@ def seed_literal_subject_review_fixture(
             ),
         ]
     analyzer = AppositionAnalyzer(source, rows, "cause")
-    names = ("Mira", "Harbor")
+    names = ("Mira", "Harbor", "ISO") if nested_unresolved else ("Mira", "Harbor")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb="caused", subjects=names
     )
@@ -6562,6 +6579,18 @@ def seed_literal_subject_review_fixture(
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
+        if (
+            nested_unresolved
+            and task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: ISO" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: specific_entity\ncontextual_kind: other\n"
+                    b"discourse_role: modifier\nsupport: s1\n"
+                ),
+            )
         if task.task_type == "hybrid_event_presentation":
             return replace(
                 reply,
@@ -6571,6 +6600,11 @@ def seed_literal_subject_review_fixture(
                 ),
             )
         if task.task_type == "hybrid_semantic_source_support":
+            if nested_unresolved:
+                packet = json.loads(task.rendered_input.decode().splitlines()[-1])
+                (reference,) = packet["literal_source_scope"]["references"]
+                assert reference["status"] == "unresolved" and reference["role"] == "object"
+                assert source[reference["start"] : reference["end"]] == "ISO"
             return replace(
                 reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
             )
@@ -6591,7 +6625,7 @@ def seed_literal_subject_review_fixture(
                 for label, start, end in (
                     ("ARG0", offset, offset + 6),
                     ("PRED", offset + 6, offset + 7),
-                    ("ARG1", offset + 7, offset + 8),
+                    ("ARG1", offset + 7, offset + (10 if nested_unresolved else 8)),
                 )
             ),
         )
@@ -6638,7 +6672,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
     from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
 
     config, run_id, patch_id = seed_literal_subject_review_fixture(
-        tmp_path, monkeypatch, unasserted_prefix=False
+        tmp_path, monkeypatch, unasserted_prefix=False, nested_unresolved=True
     )
     db = tmp_path / "state/kotekomi.db"
     archive = LocalArchiveStore(db.parent / "archive")
@@ -6651,7 +6685,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
         assert neighborhood.subject_expression is not None
         assert neighborhood.subject_expression.text == "The agreement between Mira and Harbor"
         assert neighborhood.predicate_expression.text == "caused"
-        assert neighborhood.literal_object.text == "delays"
+        assert neighborhood.literal_object.text == "ISO certification delays"
         board = build_review_patch_board(run_id, ledger, archive)
         patch = next(patch for patch in board.patches if patch.id == patch_id)
         (proof,) = patch.proofs
@@ -6683,7 +6717,7 @@ def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity
         (saved,) = ledger.list_assertions()
         assert saved.subject_value == "The agreement between Mira and Harbor"
         assert saved.subject_entity_id is None and saved.object_entity_id is None
-        assert saved.relation_text == "caused" and saved.object_value == "delays"
+        assert saved.relation_text == "caused" and saved.object_value == "ISO certification delays"
         assert saved.subject_source and saved.source_relation and saved.literal_object_source
         assert not saved.object_participants
         assert (
