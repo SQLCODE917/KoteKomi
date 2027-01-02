@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import groupby
-from typing import Self
+from typing import Literal, Self
 
 from kotekomi_domain import (
     Actor,
@@ -14,6 +14,7 @@ from kotekomi_domain import (
     Event,
     IdentityOccurrenceKind,
     Organization,
+    ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
 )
@@ -32,6 +33,7 @@ from kotekomi_application.event_construction_review import (
     NativeLiteralReviewOption,
     ReviewCandidateIdentity,
     exact_native_literal_participants,
+    reviewed_reporting_origin_choice,
     subject_reference_choice_id,
 )
 from kotekomi_application.event_entity_connections import (
@@ -56,8 +58,8 @@ from kotekomi_application.graph_patch_review_plan import (
 from kotekomi_application.held_event_construction import (
     HeldEventConstruction,
     HeldNativeLiteralParticipantChoice,
-    HeldNativeParticipantOperation,
     HeldPendingSubjectIdentity,
+    HeldSourceIdentityOperation,
 )
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
@@ -927,7 +929,6 @@ def _accepted_held_identity_provenance(
 ) -> ProvenanceActivity:
     member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
     current = ledger.get_proposed_change(choice.proposal_id)
-    accepted = _current_held_source_identity(choice, ledger)
     if (
         current is None
         or current.review_status is not member.review_status
@@ -935,12 +936,22 @@ def _accepted_held_identity_provenance(
         or current.proposed_json != member.current_body
     ):
         raise ValueError("Source participant identity changed after the displayed choice.")
+    return _require_exact_approved_identity(choice, member, current, ledger)
+
+
+def _require_exact_approved_identity(
+    choice: ReviewedSourceIdentity,
+    member: ReviewPatchMember,
+    current: ProposedChange,
+    ledger: ReviewPatchPlanLedger,
+) -> ProvenanceActivity:
+    """Validate the exact approved original body, accepted record and approval provenance."""
     return reuse_approved_dependency(
         member.proposed_body,
         member.record_type,
         member.record_id,
         current,
-        accepted,
+        _current_held_source_identity(choice, ledger),
         ledger.list_provenance_activities_for_input(current.id),
     )
 
@@ -998,27 +1009,28 @@ def require_native_review_subject_choice(
         )
 
 
+def held_source_identity_disposition(
+    identity: ReviewedSourceIdentity, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
+) -> Literal["pending", "accepted", "held"]:
+    if _pending_source_identity_available(identity, source, ledger):
+        return "pending"
+    try:
+        _accepted_held_identity_provenance(identity, source, ledger)
+    except ValueError:
+        return "held"
+    return "accepted"
+
+
 def held_native_literal_participant_choices(
     packet: EventReviewPacket, source: VerifiedHeldEventSource, ledger: ReviewPatchPlanLedger
 ) -> tuple[HeldNativeLiteralParticipantChoice, ...]:
-    result: list[HeldNativeLiteralParticipantChoice] = []
-    for identity in packet.native_literal_participants:
-        if _pending_source_identity_available(identity, source, ledger):
-            result.append(
-                HeldNativeLiteralParticipantChoice(identity=identity, disposition="pending")
-            )
-        else:
-            try:
-                _accepted_held_identity_provenance(identity, source, ledger)
-            except ValueError:
-                result.append(
-                    HeldNativeLiteralParticipantChoice(identity=identity, disposition="held")
-                )
-            else:
-                result.append(
-                    HeldNativeLiteralParticipantChoice(identity=identity, disposition="accepted")
-                )
-    return tuple(result)
+    return tuple(
+        HeldNativeLiteralParticipantChoice(
+            identity=identity,
+            disposition=held_source_identity_disposition(identity, source, ledger),
+        )
+        for identity in packet.native_literal_participants
+    )
 
 
 def stage_native_literal_participant_operations(
@@ -1029,7 +1041,7 @@ def stage_native_literal_participant_operations(
     *,
     reviewed_at: datetime,
     validate_acceptance: ReviewPatchAcceptanceValidator,
-) -> tuple[HeldNativeParticipantOperation, ...]:
+) -> tuple[HeldSourceIdentityOperation, ...]:
     """Stage only explicitly selected exact identities in the caller's same transaction."""
     selected = decision.native_literal_participants
     if not selected:
@@ -1041,37 +1053,99 @@ def stage_native_literal_participant_operations(
         or len({item.record_id for item in selected}) != len(selected)
     ):
         raise ValueError("Select only the exact distinct offered source participants.")
-    results: list[HeldNativeParticipantOperation] = []
-    for choice in selected:
-        if _pending_source_identity_available(choice, source, ledger):
-            prepared = _stage_pending_source_identity(
-                choice,
-                source,
-                ledger,
-                reviewer=decision.reviewer,
-                reviewed_at=reviewed_at,
-                validate_acceptance=validate_acceptance,
-            )
-            record = prepared.accepted_record
-            if not isinstance(record, (Actor, Organization)):
-                raise ValueError("Source participant acceptance must be a named identity.")
-            results.append(
-                HeldNativeParticipantOperation(
-                    choice,
-                    record,
-                    prepared.provenance_activity,
-                    prepared,
-                )
-            )
-        else:
-            provenance = _accepted_held_identity_provenance(choice, source, ledger)
-            current = ledger.get_proposed_change(choice.proposal_id)
-            accepted = _current_held_source_identity(choice, ledger)
-            if current is None or accepted is None:
-                raise ValueError("Selected source participant lacks exact approved reuse.")
-            validate_acceptance(current)
-            results.append(HeldNativeParticipantOperation(choice, accepted, provenance))
-    return tuple(results)
+    return tuple(
+        _stage_held_source_identity_operation(
+            choice,
+            source,
+            ledger,
+            reviewer=decision.reviewer,
+            reviewed_at=reviewed_at,
+            validate_acceptance=validate_acceptance,
+        )
+        for choice in selected
+    )
+
+
+def _stage_held_source_identity_operation(
+    choice: ReviewedSourceIdentity,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+    *,
+    reviewer: str,
+    reviewed_at: datetime,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> HeldSourceIdentityOperation:
+    """Reuse the same pending/accepted exact identity authority for separate source roles."""
+    if _pending_source_identity_available(choice, source, ledger):
+        prepared = _stage_pending_source_identity(
+            choice,
+            source,
+            ledger,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+            validate_acceptance=validate_acceptance,
+        )
+        record = prepared.accepted_record
+        if not isinstance(record, (Actor, Organization)):
+            raise ValueError("Source identity acceptance must be a named identity.")
+        return HeldSourceIdentityOperation(
+            choice,
+            record,
+            prepared.provenance_activity,
+            prepared,
+        )
+    provenance = _accepted_held_identity_provenance(choice, source, ledger)
+    current = ledger.get_proposed_change(choice.proposal_id)
+    accepted = _current_held_source_identity(choice, ledger)
+    if current is None or accepted is None:
+        raise ValueError("Selected source identity lacks exact approved reuse.")
+    validate_acceptance(current)
+    return HeldSourceIdentityOperation(choice, accepted, provenance)
+
+
+def stage_reporting_origin_operation(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+    *,
+    reviewed_at: datetime,
+    validate_acceptance: ReviewPatchAcceptanceValidator,
+) -> HeldSourceIdentityOperation | None:
+    reporting = reviewed_reporting_origin_choice(packet, decision)
+    if reporting is None:
+        return None
+    return _stage_held_source_identity_operation(
+        reporting,
+        source,
+        ledger,
+        reviewer=decision.reviewer,
+        reviewed_at=reviewed_at,
+        validate_acceptance=validate_acceptance,
+    )
+
+
+def require_approved_reporting_origin(
+    packet: EventReviewPacket,
+    choice: ReviewedSourceIdentity,
+    source: VerifiedHeldEventSource,
+    ledger: ReviewPatchPlanLedger,
+) -> ProvenanceActivity:
+    option = packet.native_literal_option
+    if option is None or option.reporting_origin_identity != choice:
+        raise ValueError("Reviewed reporting origin differs from its exact source choice.")
+    member = next(m for m in source.source.board.members if m.proposal_id == choice.proposal_id)
+    current = ledger.get_proposed_change(choice.proposal_id)
+    if (
+        current is None
+        or member.review_status not in {ReviewStatus.PENDING, ReviewStatus.APPROVED}
+        or member.current_body_sha256 != member.proposed_body_sha256
+    ):
+        raise ValueError("Reviewed reporting origin is not an exact approved source identity.")
+    # During Assertion preparation the same transaction has just staged the
+    # explicit pending→approved choice. Revalidate the *approved* transition,
+    # rather than asking the immutable pre-stage board to have its new status.
+    return _require_exact_approved_identity(choice, member, current, ledger)
 
 
 type HeldConstructionStage = Callable[
@@ -1183,6 +1257,23 @@ class HeldReviewPatchPlan(BaseModel):
             raise ValueError("Held plan differs from the exact pending source identity choice.")
         operations = self.construction.native_participant_operations
         selected = choice.decision.native_literal_participants
+        reporting = choice.decision.reporting_origin_identity
+        origin_operation = self.construction.reporting_origin_operation
+        if (
+            (origin_operation is None) != (reporting is None)
+            or self.construction.review.reviewed_reporting_origin != reporting
+            or (
+                reporting is not None
+                and (
+                    origin_operation is None
+                    or origin_operation.identity != reporting
+                    or self.construction.prepared_assertion.accepted_record.attributed_to_id
+                    != reporting.record_id
+                )
+            )
+        ):
+            raise ValueError("Held plan differs from the exact reviewed reporting origin.")
+        identity_operations = (*operations, *((origin_operation,) if origin_operation else ()))
         if (
             tuple(op.identity for op in operations) != selected
             or self.construction.review.reviewed_native_literal_participants != selected
@@ -1201,10 +1292,10 @@ class HeldReviewPatchPlan(BaseModel):
                         or op.prepared_acceptance.provenance_activity != op.approval_provenance
                     )
                 )
-                for op in operations
+                for op in identity_operations
             )
         ):
-            raise ValueError("Held plan differs from exact source participant choices.")
+            raise ValueError("Held plan differs from exact source identity choices.")
         digest = _sha(self.model_dump(mode="json", exclude={"revision_sha256"}))
         if self.revision_sha256 and self.revision_sha256 != digest:
             raise ValueError("Held plan revision differs from exact content.")

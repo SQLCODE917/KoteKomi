@@ -49,6 +49,7 @@ from kotekomi_application.coordinated_subjects import SubjectMember, explicit_su
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationExclusion,
     DecontextualizationHoldReason,
+    ReviewedReportingOrigin,
     derive_object_title_option,
     derive_unrepresented_governed_actions,
     signing_title_trigger,
@@ -71,6 +72,7 @@ from kotekomi_application.event_construction_review import (
     offer_source_subject_review,
     review_decision_binding_sha256,
     reviewed_native_choice_has_endpoints,
+    reviewed_reporting_origin_choice,
     source_bound_reporting_origin,
     subject_reference_choice_id,
     verify_direct_statement_decision_binding,
@@ -100,13 +102,16 @@ from kotekomi_application.graph_patch_review_held import (
     VerifiedHeldEventSource,
     held_native_literal_participant_choices,
     held_pending_subject_identities,
+    held_source_identity_disposition,
     native_held_literal_packet,
     native_review_subject_choice_available,
     native_review_subject_identity,
     offered_held_subject_candidates,
+    require_approved_reporting_origin,
     require_native_review_subject_choice,
     stage_held_pending_subject_identity,
     stage_native_literal_participant_operations,
+    stage_reporting_origin_operation,
 )
 from kotekomi_application.held_event_construction import (
     HeldAcceptedIdentity,
@@ -179,7 +184,9 @@ from kotekomi_domain import (
     EvidenceTarget,
     IdentityOccurrenceKind,
     ProposedChange,
+    ProvenanceActivity,
     ReviewStatus,
+    SourceAuthority,
     TextView,
 )
 from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource
@@ -864,8 +871,10 @@ def _build_event_review_packet(
             _reporting_origin_evidence(
                 context, source_id, repository, reporting_arguments.reporting_carrier
             )
-            if include_source_review_evidence
-            and review is None
+            if (
+                (include_source_review_evidence and review is None)
+                or (review is not None and review.reviewed_reporting_origin is not None)
+            )
             and reporting_arguments is not None
             and reporting_arguments.reporting_carrier is not None
             else None
@@ -1001,8 +1010,8 @@ def _with_reporting_carrier(
     """Expose an exact outlet and preserve the unresolved attribution prerequisite."""
     if (
         arguments is None
-        or packet.existing_review_id is not None
-        or packet.hold_reason != "unsupported_time_place"
+        or (packet.existing_review_id is not None and origin is None)
+        or (packet.hold_reason != "unsupported_time_place" and origin is None)
     ):
         return packet
 
@@ -1205,6 +1214,16 @@ def _held_event_choices_from_evidence(
             packet, verified_source, context.inventory, context.artifact.tokens
         )
     native_choice_id = native_literal_choice_id(packet)
+    reporting_identity = (
+        packet.native_literal_option.reporting_origin_identity
+        if packet.native_literal_option is not None
+        else None
+    )
+    reporting_disposition = (
+        held_source_identity_disposition(reporting_identity, verified_source, repository)
+        if reporting_identity is not None and verified_source is not None
+        else None
+    )
     native_choice = (
         HeldNativeLiteralChoice(
             choice_id=native_choice_id,
@@ -1214,11 +1233,14 @@ def _held_event_choices_from_evidence(
             )
             if verified_source is not None
             else (),
+            reporting_origin_disposition=reporting_disposition,
         )
         if native_choice_id is not None and packet.native_literal_option is not None
         else None
     )
     blocker = held_event_scope_blocker(packet)
+    if reporting_identity is not None and reporting_disposition not in {"pending", "accepted"}:
+        blocker = "Exact reporting origin identity is unavailable for review."
     if (
         blocker is None
         and packet.native_literal_option is not None
@@ -1306,6 +1328,15 @@ def _held_event_choices_from_evidence(
             if verified_source is not None
             else ()
         ),
+        assertion_type=AssertionType.SOURCE_CLAIM
+        if reporting_identity
+        else AssertionType.REPORTED_OBSERVATION,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE
+        if reporting_identity
+        else AttributionBasis.DIRECT_DOCUMENT,
+        source_authorities=(SourceAuthority.SECONDARY,)
+        if reporting_identity
+        else tuple(SourceAuthority),
         source_subject=packet.subject_text,
         source_relation=packet.relation_label,
         source_object=packet.object_text,
@@ -1451,13 +1482,24 @@ def stage_held_event_construction(
         )
     if held_event_packet_sha256(packet) != expected_packet_sha256:
         raise EventConstructionReviewError("The displayed Event review packet has changed.")
-    packet.require_resolved_scope()
+    reporting = reviewed_reporting_origin_choice(packet, decision)
+    if reporting is None:
+        packet.require_resolved_scope()
+    elif verified_source is None:
+        raise EventConstructionReviewError(
+            "Reporting origin requires the exact verified graph patch."
+        )
     blocker = held_event_scope_blocker(packet)
     if blocker is not None:
         raise EventConstructionReviewError(blocker)
     if (
-        decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
-        or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        (
+            reporting is None
+            and (
+                decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            )
+        )
         or decision.additional_subjects
         or decision.recipient is not None
         or decision.source_subject_option_id is not None
@@ -1549,6 +1591,18 @@ def stage_held_event_construction(
         )
         if verified_source is not None
         else ()
+    )
+    reporting_operation = (
+        stage_reporting_origin_operation(
+            packet,
+            decision,
+            verified_source,
+            repository,
+            reviewed_at=now,
+            validate_acceptance=validate_acceptance,
+        )
+        if verified_source is not None
+        else None
     )
     review = _record_review_packet_decision(context, packet, decision, repository, now=now)
     current_packet = _build_event_review_packet(
@@ -1659,6 +1713,7 @@ def stage_held_event_construction(
         prepared,
         pending_subject_acceptance,
         participant_operations,
+        reporting_operation,
     )
 
 
@@ -1789,6 +1844,24 @@ def _compose_review_packet(
             source_range=option.subject,
             rationale="Operator approved the complete source subject as a nonentity value.",
         )
+    reporting_origin = None
+    if review.reviewed_reporting_origin is not None:
+        origin = packet.reporting_origin_evidence
+        option = packet.native_literal_option
+        if (
+            origin is None
+            or option is None
+            or option.reporting_origin_identity != review.reviewed_reporting_origin
+        ):
+            raise EventConstructionReviewError(
+                "Reviewed reporting origin differs from its exact source."
+            )
+        reporting_origin = ReviewedReportingOrigin(
+            identity_id=review.reviewed_reporting_origin.record_id,
+            origin=origin.origin,
+            carrier=origin.carrier,
+            governed_clause=origin.governed_clause,
+        )
     return compose_ingested_event(
         repository=repository,
         event_id=event_id,
@@ -1811,6 +1884,7 @@ def _compose_review_packet(
         object_completion=packet.object_completion,
         covered_by_nominal=context.covered_by_nominal,
         reviewed_quotation=reviewed_quotation,
+        reviewed_reporting_origin=reporting_origin,
         reviewed_literal_subject=reviewed_literal_subject,
         reviewed_native_literal=(
             packet.native_literal_option if review.reviewed_native_literal_id is not None else None
@@ -1851,15 +1925,21 @@ def _attach_reviewed_native_option(
     archive_path: Path,
     context: _EventReviewContext,
     verified_held_source: VerifiedHeldEventSource | None = None,
-) -> tuple[EventReviewPacket, VerifiedHeldEventSource | None]:
+) -> tuple[EventReviewPacket, VerifiedHeldEventSource | None, ProvenanceActivity | None]:
     if review.reviewed_native_literal_id is None:
-        return packet, None
+        return packet, None, None
     source = _verified_held_source_for_review(
         review, repository, archive_path, verified_held_source
     )
-    return native_held_literal_packet(
-        packet, source, context.inventory, context.artifact.tokens
-    ), source
+    rebound = native_held_literal_packet(packet, source, context.inventory, context.artifact.tokens)
+    approval = (
+        require_approved_reporting_origin(
+            rebound, review.reviewed_reporting_origin, source, repository
+        )
+        if review.reviewed_reporting_origin is not None
+        else None
+    )
+    return rebound, source, approval
 
 
 def recompose_reviewed_event(
@@ -1888,7 +1968,7 @@ def recompose_reviewed_event(
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
         if review is not None:
-            packet, _ = _attach_reviewed_native_option(
+            packet, _, _ = _attach_reviewed_native_option(
                 packet, review, repository, archive_path, context
             )
         recomposed = _recompose_review_packet(context, packet, repository, now=now)
@@ -2440,7 +2520,7 @@ def _event_proposal_scope_validator(
                 context=context,
                 ledger=repository,
             )
-            packet, native_source = _attach_reviewed_native_option(
+            packet, native_source, reporting_approval = _attach_reviewed_native_option(
                 packet, review, repository, archive_path, context, verified_held_source
             )
             packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
@@ -2519,6 +2599,15 @@ def _event_proposal_scope_validator(
                         )
                         or choice.decision.native_literal_participants
                         != review.reviewed_native_literal_participants
+                        or choice.decision.reporting_origin_identity
+                        != review.reviewed_reporting_origin
+                        or (
+                            review.reviewed_reporting_origin is not None
+                            and (
+                                reporting_approval is None
+                                or receipt.results[0].review_provenance_id != reporting_approval.id
+                            )
+                        )
                         or review_decision_binding_sha256(
                             packet, decision_sha256(packet, choice.decision)
                         )

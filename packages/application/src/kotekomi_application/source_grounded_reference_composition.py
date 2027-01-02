@@ -27,6 +27,7 @@ from kotekomi_application.decontextualization_composition import (
     DecontextualizedRole,
     ObjectContentCompletion,
     ReviewedQuotedSubject,
+    ReviewedReportingOrigin,
     build_decontextualized_proposition,
 )
 from kotekomi_application.event_construction_review import NativeLiteralReviewOption
@@ -147,6 +148,7 @@ def compose_event_from_resolution(
     assertion_inputs: AssertionConstructionInputs,
     object_completion: ObjectContentCompletion | None = None,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_reporting_origin: ReviewedReportingOrigin | None = None,
     reviewed_native_literal: NativeLiteralReviewOption | None = None,
     capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
@@ -158,6 +160,23 @@ def compose_event_from_resolution(
             quoted_review is None
             or reviewed_quotation.subject_authorization.exclusion_id != quoted_review.id
             or reviewed_quotation.reporter != quoted_review.quoted_reporter
+        )
+    ):
+        return EventCompositionRecord.held(event_id, source_text_sha256, "attribution_ambiguous")
+    offered_origin = (
+        reviewed_native_literal.reporting_origin_identity
+        if reviewed_native_literal is not None
+        else None
+    )
+    if (
+        (offered_origin is None) != (reviewed_reporting_origin is None)
+        or (offered_origin is None) != (assertion_inputs.reporting_origin_review is None)
+        or (
+            offered_origin is not None
+            and (
+                reviewed_reporting_origin is None
+                or reviewed_reporting_origin.identity_id != offered_origin.record_id
+            )
         )
     ):
         return EventCompositionRecord.held(event_id, source_text_sha256, "attribution_ambiguous")
@@ -198,6 +217,7 @@ def compose_event_from_resolution(
         entities=resolution.references.entities,
         subject_value_authorizations=resolution.references.subject_value_authorizations,
         reviewed_quotation=reviewed_quotation,
+        reviewed_reporting_origin=reviewed_reporting_origin,
         object_completion=object_completion,
         reviewed_subject_ids=assertion_inputs.reviewed_subject_ids,
         reviewed_recipient_id=assertion_inputs.recipient_review.recipient.identity_id

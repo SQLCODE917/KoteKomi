@@ -37,7 +37,7 @@ from kotekomi_application.source_ranges import SourceRange
 
 
 @dataclass(frozen=True)
-class HeldNativeParticipantOperation:
+class HeldSourceIdentityOperation:
     __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
 
     identity: ReviewedSourceIdentity
@@ -72,8 +72,11 @@ class HeldEventConstruction:
         PreparedProposedChangeAcceptance | None, Field(exclude_if=lambda value: value is None)
     ] = None
     native_participant_operations: Annotated[
-        tuple[HeldNativeParticipantOperation, ...], Field(exclude_if=lambda value: not value)
+        tuple[HeldSourceIdentityOperation, ...], Field(exclude_if=lambda value: not value)
     ] = ()
+    reporting_origin_operation: Annotated[
+        HeldSourceIdentityOperation | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def revision_sha256(self) -> str:
@@ -150,6 +153,9 @@ class HeldNativeLiteralChoice(BaseModel):
     participants: tuple[HeldNativeLiteralParticipantChoice, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    reporting_origin_disposition: Literal["pending", "accepted", "held"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HeldEventChoices(BaseModel):
@@ -186,7 +192,13 @@ class HeldEventChoices(BaseModel):
 
 
 def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
-    if packet.scope_prerequisite is not None or packet.reporting_carrier is not None:
+    if packet.scope_prerequisite is not None or (
+        packet.reporting_carrier is not None
+        and (
+            packet.native_literal_option is None
+            or packet.native_literal_option.reporting_origin_identity is None
+        )
+    ):
         return "Independent source scope or reporting attribution is unresolved."
     if (
         packet.existing_review_id is not None

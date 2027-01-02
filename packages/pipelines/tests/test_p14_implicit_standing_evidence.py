@@ -5117,8 +5117,18 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
 
 
-@pytest.mark.parametrize("origin_role", ("origin", "actor", "literal_origin", "literal_actor"))
-def test_ordinary_held_reporting_origin_stays_read_only(
+@pytest.mark.parametrize(
+    "origin_role",
+    (
+        "origin",
+        "actor",
+        "literal_origin",
+        "literal_actor",
+        "literal_origin_reuse",
+        "literal_origin_rejected",
+    ),
+)
+def test_ordinary_held_reporting_origin_requires_exact_source_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     origin_role: str,
@@ -5132,7 +5142,10 @@ def test_ordinary_held_reporting_origin_stays_read_only(
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
     literal = origin_role.startswith("literal_")
-    discourse_role = origin_role.removeprefix("literal_")
+    discourse_role = (
+        origin_role.removeprefix("literal_").removesuffix("_reuse").removesuffix("_rejected")
+    )
+    literal_origin = literal and discourse_role == "origin"
     subject = "officials" if literal else "Northstar"
     source = f"According to Gazette, {subject} adopted a policy."
     rows = [
@@ -5219,8 +5232,12 @@ def test_ordinary_held_reporting_origin_stays_read_only(
         ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
     )
     choices = view.held_choices
-    assert choices is not None and not choices.supported
-    assert choices.hold_reason == "Independent source scope or reporting attribution is unresolved."
+    assert choices is not None and choices.supported is literal_origin
+    if not choices.supported:
+        assert (
+            choices.hold_reason
+            == "Independent source scope or reporting attribution is unresolved."
+        )
     packet = build_event_review_packet(
         ledger_path=db,
         archive_path=archive,
@@ -5255,6 +5272,244 @@ def test_ordinary_held_reporting_origin_stays_read_only(
     with sqlite_ledger_transaction(db, create=False) as ledger:
         assert not ledger.list_assertions() and not ledger.list_organizations()
         assert not ledger.list_review_patch_decision_receipts()
+    if not literal_origin:
+        return
+    from datetime import UTC, datetime
+
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_domain import (
+        AssertionType,
+        AttributionBasis,
+        EpistemicScope,
+        Organization,
+        SourceAuthority,
+    )
+
+    native = choices.native_literal_choice
+    assert native is not None and native.option.reporting_origin_identity is not None
+    publisher = native.option.reporting_origin_identity
+    reuse = origin_role.endswith("_reuse")
+    rejected = origin_role.endswith("_rejected")
+    if reuse or rejected:
+        from kotekomi_application.proposed_change_review import (
+            ReviewProposedChangeInput,
+            approve_proposed_change,
+            reject_proposed_change,
+        )
+
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            prior = ReviewProposedChangeInput(
+                publisher.proposal_id, "prior reviewer", datetime.now(UTC)
+            )
+            if rejected:
+                reject_proposed_change(prior, ledger)
+            else:
+                approve_proposed_change(prior, ledger)
+        view = service.show(
+            ReviewPatchShowInput(
+                ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id
+            )
+        )
+        choices = view.held_choices
+        assert choices is not None and choices.native_literal_choice is not None
+        native = choices.native_literal_choice
+        assert native.option.reporting_origin_identity == publisher
+        assert native.reporting_origin_disposition == ("held" if rejected else "accepted")
+        assert choices.supported is not rejected
+        if rejected:
+            return
+        before = db.read_bytes()
+    decision = EventConstructionDecisionInput(
+        candidate_start=native.option.subject.start,
+        candidate_end=native.option.subject.end,
+        exact_text=native.option.subject.text,
+        identity_kind=None,
+        identity_decision="literal_source",
+        identity_name=None,
+        existing_identity_id=None,
+        predicate="adopt",
+        assertion_type=AssertionType.SOURCE_CLAIM,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+        reviewer="fixture",
+        native_literal_choice_id=native.choice_id,
+        reporting_origin_identity=publisher,
+    )
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=member.proposal_id,
+        proof_proposal_id=member.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer="fixture",
+        reviewed_at=datetime.now(UTC),
+        canonical_predicate="adopt",
+        held_choice=HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision),
+    )
+    for forged in (
+        replace(decision, reporting_origin_identity=None),
+        replace(
+            decision,
+            reporting_origin_identity=publisher.model_copy(update={"record_id": "org_foreign"}),
+        ),
+        replace(decision, attribution_basis=AttributionBasis.DIRECT_DOCUMENT),
+    ):
+        with pytest.raises(ReviewPatchCommandError):
+            service.plan_held(
+                request.model_copy(
+                    update={
+                        "held_choice": HeldEventChoice(
+                            packet_sha256=choices.packet_sha256, decision=forged
+                        )
+                    }
+                )
+            )
+        assert db.read_bytes() == before
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
+    if not reuse:
+        save_org = SQLiteLedgerRepository.save_organization
+
+        def drift_publisher(repository: SQLiteLedgerRepository, record: Organization) -> None:
+            save_org(repository, record.model_copy(update={"name": "Invented outlet"}))
+
+        with monkeypatch.context() as fault:
+            fault.setattr(SQLiteLedgerRepository, "save_organization", drift_publisher)
+            with pytest.raises(ReviewPatchCommandError, match="original typed record"):
+                service.plan_held(request)
+        assert db.read_bytes() == before
+
+    plan = service.plan_held(request)
+    assert plan.prepared_event is None
+    assert plan.construction.reporting_origin_operation is not None
+    assert plan.construction.reporting_origin_operation.identity == publisher
+    assert (plan.construction.reporting_origin_operation.prepared_acceptance is None) is reuse
+    assertion = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(assertion, Assertion)
+    assert assertion.subject_entity_id is None and assertion.subject_value == subject
+    assert assertion.object_value == "a policy"
+    assert assertion.attributed_to_id == publisher.record_id
+    assert assertion.epistemic_scope is EpistemicScope.ATTRIBUTED_STATEMENT
+    assert assertion.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+    assert assertion.source_authority is SourceAuthority.SECONDARY
+    assert (
+        assertion.source_relation is not None and assertion.source_relation.exact_text == "adopted"
+    )
+    assert assertion.subject_source is not None and assertion.subject_source.exact_text == subject
+    assert (
+        assertion.literal_object_source is not None
+        and assertion.literal_object_source.exact_text == "a policy"
+    )
+    assert "According to Gazette" in plan.construction.statement_evidence.exact_text
+    assert db.read_bytes() == before
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=request.patch_id,
+            proof_proposal_id=request.proof_proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve",
+        ),
+    )
+    if not reuse:
+        save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+        def fail_after_attribution(
+            repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+        ) -> None:
+            save_receipt(repository, receipt)
+            assert len(repository.list_organizations()) == len(repository.list_assertions()) == 1
+            assert not repository.list_events()
+            raise RuntimeError("late reporting approval failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(
+                SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_after_attribution
+            )
+            with pytest.raises(RuntimeError, match="late reporting approval"):
+                service.commit(command)
+        assert db.read_bytes() == before
+    receipt = service.commit(command)
+    assert service.commit(command) == receipt
+    assert tuple(r.record_type for r in receipt.results) == ("Organization", "Assertion")
+    assert receipt.results[0].record_id == publisher.record_id
+    assert receipt.results[0].disposition == ("reused_accepted" if reuse else "approved")
+    assert (
+        receipt.results[0].review_provenance_id
+        == plan.construction.reporting_origin_operation.approval_provenance.id
+    )
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved == assertion
+        (organization,) = ledger.list_organizations()
+        assert organization.id == publisher.record_id
+        assert (
+            not ledger.list_events()
+            and not ledger.list_actors()
+            and not ledger.list_relationships()
+        )
+        assert not ledger.list_identity_occurrences()
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+    validate_event_proposals_acceptance(db, archive, (receipt.results[-1].proposal_id,))
+    after = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
+    )
+    assert after.held_choices is not None and not after.held_choices.supported
+    assert after.held_choices.native_literal_choice is None
+    if reuse:
+        return
+    import shutil
+    import sqlite3
+
+    # The decision receipt must certify exactly the approved publisher authority,
+    # not merely a current record or an attacker-rehashed receipt.
+    for mode in ("foreign_provenance", "strip_origin", "changed_publisher"):
+        corrupt = tmp_path / mode
+        shutil.copytree(db.parent, corrupt)
+        corrupt_db = corrupt / db.name
+        with sqlite3.connect(corrupt_db) as connection:
+            if mode == "foreign_provenance":
+                raw = receipt.model_dump(mode="json")
+                raw["results"][0]["review_provenance_id"] = "prv_foreign"
+                raw["receipt_sha256"] = ""
+                forged_receipt = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(raw))
+                connection.execute(
+                    "update review_patch_decision_receipts set payload_json=? where id=?",
+                    (forged_receipt.model_dump_json(), receipt.id),
+                )
+            elif mode == "changed_publisher":
+                body = organization.model_copy(update={"name": "Invented outlet"})
+                connection.execute(
+                    "update organizations set payload_json=? where id=?",
+                    (body.model_dump_json(), organization.id),
+                )
+            else:
+                review = plan.construction.review
+                raw = review.model_dump(mode="json")
+                raw.pop("reviewed_reporting_origin")
+                raw["attribution_basis"] = "direct_document"
+                raw["assertion_type"] = "reported_observation"
+                connection.execute(
+                    "update event_construction_reviews set payload_json=? where id=?",
+                    (json.dumps(raw), review.id),
+                )
+                connection.execute(
+                    "delete from review_patch_decision_receipts where id=?", (receipt.id,)
+                )
+        with pytest.raises(ValueError):
+            validate_event_proposals_acceptance(
+                corrupt_db, corrupt / "archive", (receipt.results[-1].proposal_id,)
+            )
 
 
 @pytest.mark.parametrize(

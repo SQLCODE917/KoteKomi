@@ -95,6 +95,7 @@ class AssertionConstructionInputs:
     predicate_review: EventConstructionReview | None = None
     recipient_review: EventConstructionReview | None = None
     quoted_value_review: EventConstructionReview | None = None
+    reporting_origin_review: EventConstructionReview | None = None
 
 
 def construct_inspectable_assertion(
@@ -219,6 +220,30 @@ def construct_inspectable_assertion(
             )
         attributed_to_id = quoted_review.quoted_reporter.identity_id
         qualifiers["quoted_value_review_id"] = quoted_review.id
+    elif inputs.reporting_origin_review is not None:
+        reporting_review = inputs.reporting_origin_review
+        origin = reporting_review.reviewed_reporting_origin
+        if (
+            origin is None
+            or attribution.kind is not DecontextualizationAttributionKind.TARGETED
+            or attribution.reporter_ref != origin.record_id
+            or attribution.exact_carrier is None
+            or subject_value != reporting_review.literal_subject_value
+            or reporting_review.event_id != proposition.event_id
+            or reporting_review.source_text_sha256 != proposition.source_text_sha256
+            or reporting_review.statement_evidence_target_id != inputs.evidence_target_id
+            or inputs.assertion_type is not AssertionType.SOURCE_CLAIM
+            or inputs.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+            or inputs.source_authority is not SourceAuthority.SECONDARY
+        ):
+            return AssertionConstructionOutcome(
+                event_id=proposition.event_id,
+                status=AssertionConstructionStatus.BLOCKED,
+                block_reason=AssertionBlockReason.UNRESOLVED_REPORTER,
+            )
+        attributed_to_id = origin.record_id
+        qualifiers["reporting_origin"] = origin.exact_text
+        qualifiers["reporting_carrier"] = attribution.exact_carrier.text
     elif attribution.kind is DecontextualizationAttributionKind.TARGETED:
         reporter = attribution.reporter_ref
         attributed_to_id = inputs.identity_by_entity.get(reporter) if reporter is not None else None
@@ -284,9 +309,19 @@ def construct_inspectable_assertion(
         qualifiers["manner"] = reviewed_manner.text
 
     assertion = Assertion(
-        id=_deterministic_assertion_id(proposition, inputs.source_id),
+        id=_deterministic_assertion_id(
+            proposition,
+            inputs.source_id,
+            reporting_origin_id=attributed_to_id
+            if inputs.reporting_origin_review is not None
+            else None,
+        ),
         assertion_type=inputs.assertion_type,
-        epistemic_scope=EpistemicScope.SOURCE_REPORT,
+        epistemic_scope=(
+            EpistemicScope.ATTRIBUTED_STATEMENT
+            if inputs.reporting_origin_review is not None
+            else EpistemicScope.SOURCE_REPORT
+        ),
         subject_entity_id=subject_entity_id,
         subject_value=subject_value,
         predicate=predicate,
@@ -312,6 +347,8 @@ def construct_inspectable_assertion(
 def _deterministic_assertion_id(
     proposition: DecontextualizedProposition,
     source_id: str,
+    *,
+    reporting_origin_id: str | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -353,6 +390,11 @@ def _deterministic_assertion_id(
                 else {}
             ),
             "source_id": source_id,
+            **(
+                {"reporting_origin_id": reporting_origin_id}
+                if reporting_origin_id is not None
+                else {}
+            ),
         },
         allow_nan=False,
         sort_keys=True,

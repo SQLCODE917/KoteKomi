@@ -726,7 +726,6 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if (
             carrier != packet.reporting_carrier
             or packet.required_decisions
-            or packet.existing_review_id is not None
             or packet.hold_reason != "attribution_unresolved"
             or hashlib.sha256(support.text.encode()).hexdigest() != reporting.source_text_sha256
             or not (
@@ -1027,6 +1026,9 @@ class EventConstructionDecisionInput(ParticipantDecision):
     native_literal_participants: Annotated[
         tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
     ] = ()
+    reporting_origin_identity: Annotated[
+        ReviewedSourceIdentity | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def source_only(self) -> bool:
@@ -1035,6 +1037,30 @@ class EventConstructionDecisionInput(ParticipantDecision):
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
         return tuple(sorted((self, *self.additional_subjects), key=lambda c: c.candidate_start))
+
+
+def reviewed_reporting_origin_choice(
+    packet: EventReviewPacket, decision: EventConstructionDecisionInput
+) -> ReviewedSourceIdentity | None:
+    """Require an explicit exact publisher choice, never infer it from a name."""
+    option = packet.native_literal_option
+    expected = option.reporting_origin_identity if option is not None else None
+    if expected is None and decision.reporting_origin_identity is None:
+        return None
+    if (
+        expected is None
+        or decision.reporting_origin_identity != expected
+        or packet.reporting_origin_evidence is None
+        or decision.native_literal_choice_id != native_literal_choice_id(packet)
+        or decision.identity_decision != "literal_source"
+        or decision.assertion_type is not AssertionType.SOURCE_CLAIM
+        or decision.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+        or decision.source_authority is not SourceAuthority.SECONDARY
+    ):
+        raise EventConstructionReviewError(
+            "Select the exact offered reporting origin and attributed source claim."
+        )
+    return expected
 
 
 def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisionInput) -> str:
@@ -1091,6 +1117,15 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
                     ]
                 }
                 if decision.native_literal_participants
+                else {}
+            ),
+            **(
+                {
+                    "reviewed_reporting_origin": decision.reporting_origin_identity.model_dump(
+                        mode="json"
+                    )
+                }
+                if decision.reporting_origin_identity is not None
                 else {}
             ),
             "predicate": decision.predicate,
@@ -1353,6 +1388,7 @@ def _record_literal_source_subject_decision(
 ) -> EventConstructionReview:
     """Record the exact offered nonentity subject with the same review and evidence authority."""
     option = packet.native_literal_option
+    reporting = reviewed_reporting_origin_choice(packet, decision)
     if (
         option is None
         or option.subject_name is not None
@@ -1363,8 +1399,13 @@ def _record_literal_source_subject_decision(
         or (decision.candidate_start, decision.candidate_end, decision.exact_text)
         != (option.subject.start, option.subject.end, option.subject.text)
         or decision.predicate not in (packet.relation_label, option.predicate.text)
-        or decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
-        or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        or (
+            reporting is None
+            and (
+                decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            )
+        )
         or decision.additional_subjects
         or decision.recipient is not None
         or decision.native_literal_participants
@@ -1436,6 +1477,7 @@ def _persist_bound_construction_review(
         reviewed_source_statement_only=decision.source_statement_only,
         reviewed_native_literal_id=decision.native_literal_choice_id,
         reviewed_native_literal_participants=decision.native_literal_participants,
+        reviewed_reporting_origin=decision.reporting_origin_identity,
         source_subject_option_id=decision.source_subject_option_id,
         identity_occurrence_id=occurrence.id if occurrence is not None else None,
         subject_identity_id=occurrence.identity_id if occurrence is not None else None,
@@ -1494,7 +1536,8 @@ def record_event_construction_decision(
     A repeated identical decision returns the stored review and writes nothing.
     """
     validate_packet_bindings(packet)
-    packet.require_resolved_scope()
+    if reviewed_reporting_origin_choice(packet, decision) is None:
+        packet.require_resolved_scope()
     if packet.hold_reason == DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION:
         raise EventConstructionReviewError(
             "This Event has a governed quotation outside its exact reviewed object."
@@ -1730,6 +1773,7 @@ def assertion_inputs_from_review(
             )
         },
         quoted_value_review=review if review.quoted_subject_value is not None else None,
+        reporting_origin_review=review if review.reviewed_reporting_origin is not None else None,
         reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
         if review.additional_subjects
         else (),

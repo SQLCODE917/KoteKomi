@@ -2468,6 +2468,9 @@ class EventConstructionReview(DomainModel):
     reviewed_native_literal_participants: tuple[ReviewedSourceIdentity, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    reviewed_reporting_origin: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_subject_option_id: Annotated[str, Field(pattern=r"^sro_[a-f0-9]{24}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2538,6 +2541,19 @@ class EventConstructionReview(DomainModel):
         ):
             raise ValueError("A source-statement-only review requires one exact direct statement.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
+        reporting = self.reviewed_reporting_origin
+        if reporting is not None and (
+            self.reviewed_native_literal_id is None
+            or self.literal_subject_value is None
+            or reporting.identity_kind is not IdentityOccurrenceKind.ORGANIZATION
+            or not reporting.record_id.startswith("org_")
+            or self.source_authority is not SourceAuthority.SECONDARY
+            or self.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+            or self.assertion_type is not AssertionType.SOURCE_CLAIM
+        ):
+            raise ValueError(
+                "Reviewed reporting origin requires one attributed literal source claim."
+            )
         if self.reviewed_native_literal_id is not None and (
             title_or_reference is not None
             or self.source_subject_option_id is not None
@@ -2547,10 +2563,15 @@ class EventConstructionReview(DomainModel):
             or self.additional_subjects
             or self.recipient is not None
             or self.predicate_phrase is not None
-            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
-            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or (
+                reporting is None
+                and (
+                    self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+                    or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                )
+            )
         ):
-            raise ValueError("A reviewed native literal requires one exact direct statement.")
+            raise ValueError("A reviewed native literal requires one exact source statement.")
         if self.source_subject_option_id is not None and (
             title_or_reference is not None
             or self.token_artifact_sha256 is None
