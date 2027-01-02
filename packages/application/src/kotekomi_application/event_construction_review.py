@@ -327,6 +327,9 @@ class NativeLiteralReviewOption(BaseModel):
     unasserted_prefix: SourceRange | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reporting_origin_identity: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)
@@ -605,6 +608,12 @@ def native_literal_choice_id(packet: EventReviewPacket, *, historical: bool = Fa
     payload = (
         *_review_choice_source_binding(packet),
         option.model_dump(mode="json"),
+        *(
+            (packet.reporting_origin_evidence.model_dump(mode="json"),)
+            if option.reporting_origin_identity is not None
+            and packet.reporting_origin_evidence is not None
+            else ()
+        ),
         *(
             ("named_source_endpoints_v2",)
             if option.subject_name is not None and not historical
@@ -928,6 +937,21 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         ):
             raise EventConstructionReviewError(
                 "Reviewed manner differs from the complete source roles."
+            )
+    if native is not None and native.reporting_origin_identity is not None:
+        origin = packet.reporting_origin_evidence
+        identity = native.reporting_origin_identity
+        if (
+            origin is None
+            or native.subject_name is not None
+            or native.statement.start != origin.carrier.start
+            or native.subject.start != origin.governed_clause.start
+            or native.statement.end > origin.governed_clause.end
+            or (identity.start, identity.end, identity.exact_text)
+            != (origin.origin.start, origin.origin.end, origin.origin.text)
+        ):
+            raise EventConstructionReviewError(
+                "Native review differs from its exact reporting origin."
             )
     if native is not None and native.subject_name is None:
         for span in (native.subject, native.predicate_expression, native.object, native.statement):

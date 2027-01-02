@@ -5117,7 +5117,7 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
 
 
-@pytest.mark.parametrize("origin_role", ("origin", "actor"))
+@pytest.mark.parametrize("origin_role", ("origin", "actor", "literal_origin", "literal_actor"))
 def test_ordinary_held_reporting_origin_stays_read_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -5131,19 +5131,22 @@ def test_ordinary_held_reporting_origin_stays_read_only(
     from kotekomi_pipelines.event_review_workflow import build_event_review_packet
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
-    source = "According to Gazette, Northstar adopted a policy."
+    literal = origin_role.startswith("literal_")
+    discourse_role = origin_role.removeprefix("literal_")
+    subject = "officials" if literal else "Northstar"
+    source = f"According to Gazette, {subject} adopted a policy."
     rows = [
         ("According", "ADP", "case", 3),
         ("to", "ADP", "fixed", 1),
         ("Gazette", "PROPN", "obl", 6),
         (",", "PUNCT", "punct", 3),
-        ("Northstar", "PROPN", "nsubj", 6),
+        (subject, "NOUN" if literal else "PROPN", "nsubj", 6),
         ("adopted", "VERB", "root", 0),
         ("a", "DET", "det", 8),
         ("policy", "NOUN", "obj", 6),
         (".", "PUNCT", "punct", 6),
     ]
-    names = ("Gazette", "Northstar")
+    names = ("Gazette",) if literal else ("Gazette", "Northstar")
     analyzer = AppositionAnalyzer(source, rows, "adopt")
     install_ingestion_fixtures(monkeypatch, analyzer=analyzer, event_verb="adopted", subjects=names)
     _install_apposition_source(monkeypatch, source, names)
@@ -5158,7 +5161,7 @@ def test_ordinary_held_reporting_origin_stays_read_only(
                 reply,
                 raw_output=(
                     "referentiality: specific_entity\ncontextual_kind: organization\n"
-                    f"discourse_role: {origin_role}\nsupport: s1\n"
+                    f"discourse_role: {discourse_role}\nsupport: s1\n"
                 ).encode(),
             )
         if task.task_type == "hybrid_standing_fact_proposal":
@@ -5166,7 +5169,31 @@ def test_ordinary_held_reporting_origin_stays_read_only(
         return reply
 
     monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
-    config = write_fixture_ingestion_config(tmp_path)
+    if literal:
+        from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+
+        from packages.pipelines.tests.support.operator_journey_fixtures import (
+            install_predicate_argument_fixture,
+        )
+
+        def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+            if window != tuple(row[0] for row in rows):
+                return ()
+            return (
+                tuple(
+                    PredicateRoleInterval(label=label, start=start, end=end)
+                    for label, start, end in (
+                        ("ARGM-ADV", 0, 3),
+                        ("ARG0", 4, 5),
+                        ("PRED", 5, 6),
+                        ("ARG1", 6, 8),
+                    )
+                ),
+            )
+
+        config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+    else:
+        config = write_fixture_ingestion_config(tmp_path)
     err = StringIO()
     result = run_ingestion_workflow(
         config_path=config,
@@ -5202,16 +5229,28 @@ def test_ordinary_held_reporting_origin_stays_read_only(
     )
     assert choices.reporting_origin_evidence == packet.reporting_origin_evidence
     origin = choices.reporting_origin_evidence
-    if origin_role == "origin":
+    if discourse_role == "origin":
         assert origin is not None and origin.identity_status == "unverified"
         assert origin.origin.text == "Gazette"
         assert origin.carrier.text == "According to Gazette"
-        assert origin.governed_clause.text == "Northstar adopted a policy."
+        assert origin.governed_clause.text == f"{subject} adopted a policy."
         assert origin.support_evidence_target_id
         assert origin.mention_candidate_id and origin.mention_interpretation_id
+        if literal:
+            native = choices.native_literal_choice
+            assert native is not None and native.option.subject_name is None
+            assert native.option.subject.text == subject
+            assert native.option.object.text == "a policy"
+            assert native.option.statement.text == source[:-1]
+            assert native.option.reporting_origin_identity is not None
+            assert native.option.reporting_origin_identity.exact_text == "Gazette"
+            assert not native.participants
+        else:
+            assert choices.native_literal_choice is None
     else:
         assert origin is None
         assert "reporting_origin_evidence" not in choices.model_dump(mode="json")
+        assert choices.native_literal_choice is None
     assert db.read_bytes() == before
     with sqlite_ledger_transaction(db, create=False) as ledger:
         assert not ledger.list_assertions() and not ledger.list_organizations()

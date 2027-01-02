@@ -299,7 +299,7 @@ def native_held_literal_option(
         packet.event_id != source.event_id
         or packet.ingestion_run_id != source.source.run.id
         or packet.scope_prerequisite is not None
-        or packet.reporting_carrier is not None
+        or (packet.reporting_carrier is not None and packet.reporting_origin_evidence is None)
         or packet.continued_quote is not None
         or packet.subject_members
         or packet.unsupported_coordination
@@ -365,6 +365,35 @@ def native_held_literal_option(
             or packet.source_text[offset : offset + len(support.exact_text)] != support.exact_text
         ):
             raise ValueError("Native held role support differs from the exact review source.")
+        reporting = packet.reporting_origin_evidence
+        reporting_identity = None
+        review_reporting_carrier = None
+        if reporting is not None:
+            if (
+                reporting.support_evidence_target_id != support.id
+                or reporting.linguistic_trace_id != receipt.linguistic_trace_id
+                or reporting.source_segment_id != receipt.source_segment_id
+                or reporting.support.start != offset
+                or reporting.support.text != support.exact_text
+            ):
+                continue
+            reporting_identity = _held_source_identity(
+                packet,
+                source,
+                reporting.origin,
+                candidate_id=reporting.mention_candidate_id,
+                interpretation_id=reporting.mention_interpretation_id,
+            )
+            if (
+                reporting_identity is None
+                or reporting_identity.identity_kind is not IdentityOccurrenceKind.ORGANIZATION
+            ):
+                continue
+            review_reporting_carrier = SourceRange(
+                start=reporting.carrier.start - offset,
+                end=reporting.carrier.end - offset,
+                text=reporting.carrier.text,
+            )
         names = selected_names if legacy_roles else packet.candidates
         exact_names: list[SourceRange] = []
         compatible: dict[str, list[SourceRange]] = {}
@@ -400,6 +429,7 @@ def native_held_literal_option(
             complete_owned_object_extent=True,
             citation_markers=evidence.citation_markers,
             review_literal_subject=True,
+            review_reporting_carrier=review_reporting_carrier,
         )
         if bound is None:
             continue
@@ -432,6 +462,14 @@ def native_held_literal_option(
         time = paragraph_span(bound.time) if bound.time is not None else None
         manner = paragraph_span(bound.manner) if bound.manner is not None else None
         statement = paragraph_span(bound.statement)
+        if reporting is not None and (
+            bound.reporting_carrier != review_reporting_carrier
+            or not literal_subject
+            or subject.start != reporting.governed_clause.start
+            or statement.start != reporting.carrier.start
+            or statement.end > reporting.governed_clause.end
+        ):
+            continue
         native_inventory_required = (
             literal_subject
             or not legacy_roles
@@ -518,6 +556,7 @@ def native_held_literal_option(
             unasserted_prefix=paragraph_span(bound.unasserted_prefix)
             if bound.unasserted_prefix is not None
             else None,
+            reporting_origin_identity=reporting_identity,
         )
         if literal_subject:
             options.append(NativeHeldLiteralOffer(option, ()))
@@ -613,7 +652,12 @@ def native_held_literal_packet(
 
 
 def _held_source_identity(
-    packet: EventReviewPacket, source: VerifiedHeldEventSource, span: SourceRange
+    packet: EventReviewPacket,
+    source: VerifiedHeldEventSource,
+    span: SourceRange,
+    *,
+    candidate_id: str | None = None,
+    interpretation_id: str | None = None,
 ) -> ReviewedSourceIdentity | None:
     """Map an exact role occurrence to its verified current HP9 identity proposal."""
     if (
@@ -640,6 +684,21 @@ def _held_source_identity(
         or mention.authority is LocalIdentityAuthority.HELD
         or mention.receipt_id not in source.member.source_receipt_ids
         or packet.paragraph_node_id not in mention.occurrence.evidence.location.node_ids
+        or (
+            candidate_id is not None
+            and mention.occurrence.hybrid_lineage.get("mention_candidate_id") != candidate_id
+        )
+        or (
+            interpretation_id is not None
+            and interpretation_id
+            not in (
+                v
+                if isinstance(
+                    v := mention.occurrence.hybrid_lineage.get("mention_interpretation_ids"), list
+                )
+                else ()
+            )
+        )
     ):
         return None
     matches = tuple(

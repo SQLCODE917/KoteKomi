@@ -136,6 +136,7 @@ class DirectSourceEvent(BaseModel):
     )
     statement: SourceRange
     unasserted_prefix: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    reporting_carrier: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @property
     def predicate_expression(self) -> SourceRange:
@@ -177,6 +178,7 @@ class DirectSourceEvent(BaseModel):
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
+                *((self.reporting_carrier,) if self.reporting_carrier else ()),
             ),
             key=lambda r: r.start,
         )
@@ -200,6 +202,12 @@ class DirectSourceEvent(BaseModel):
             raise ValueError("An unasserted prefix belongs only to a literal-subject review.")
         if (
             (self.subject_name is not None and not contains(self.subject, self.subject_name))
+            or (
+                self.reporting_carrier is not None
+                and (
+                    self.subject_name is not None or self.reporting_carrier.end > self.subject.start
+                )
+            )
             or (self.time_attachment_token_id is not None and self.time is None)
             or self.predicate_auxiliaries
             != tuple(sorted(self.predicate_auxiliaries, key=lambda r: r.start))

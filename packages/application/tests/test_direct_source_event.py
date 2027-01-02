@@ -1230,3 +1230,58 @@ def test_literal_source_statement_is_outside_complete_surrounding_quote_pairs(
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    "case", ("complete", "wrong_carrier", "unbound", "wrong_role", "purpose_role")
+)
+def test_literal_reporting_review_requires_exact_native_carrier(case: str) -> None:
+    prefix = (
+        ("According", "accord", "VERB", "case", 3),
+        ("to", "to", "ADP", "fixed", 1),
+        ("Gazette", "Gazette", "PROPN", "obl", 5),
+    )
+    # A source-local plural nominal is not a synthetic singular actor.
+    source, tokens = _sentence(
+        (
+            *prefix,
+            ("officials", "official", "NOUN", "nsubj", 5),
+            ("criticized", "criticize", "VERB", "root", None),
+            ("the", "the", "DET", "det", 7),
+            ("policy", "policy", "NOUN", "obj", 5),
+            (".", ".", "PUNCT", "punct", 5),
+        )
+    )
+    tokens = tuple(
+        token.model_copy(update={"ud_features": "Number=Plur"}) if i == 3 else token
+        for i, token in enumerate(tokens)
+    )
+
+    def span(start: int, end: int) -> SourceRange:
+        left, right = tokens[start].start, tokens[end - 1].end
+        return SourceRange(start=left, end=right, text=source[left:right])
+
+    roles = (("ARGM-ADV", 0, 3), ("ARG0", 3, 4), ("PRED", 4, 5), ("ARG1", 5, 7))
+    if case in {"wrong_role", "purpose_role"}:
+        # Do not convert another native scope label into the reporting carrier.
+        roles = (("ARGM-NEG" if case == "wrong_role" else "ARGM-PRP", 0, 3), *roles[1:])
+    receipt = _native_receipt(source, tokens, roles)
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[4].start, tokens[4].end),
+        named_subjects=(span(3, 4),),
+        review_literal_subject=True,
+        review_reporting_carrier=(
+            None if case == "unbound" else span(1, 3) if case == "wrong_carrier" else span(0, 3)
+        ),
+    )
+    if case != "complete":
+        assert bound is None
+        return
+    assert bound is not None and bound.subject_name is None
+    assert bound.reporting_carrier == span(0, 3)
+    assert bound.subject == span(3, 4)
+    assert bound.object == span(5, 7)
+    assert bound.statement == span(0, 7)
