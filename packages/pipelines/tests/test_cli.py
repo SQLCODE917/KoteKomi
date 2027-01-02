@@ -1555,9 +1555,22 @@ def test_user_init_enables_no_config_ingest_and_history(
     captured = capsys.readouterr()
     output_lines = captured.out.splitlines()
     assert output_lines[0].startswith("Ingestion run: igr_")
-    assert output_lines[1].startswith("anthropic_model_release_review.md\t[CAPTURED]\t")
-    assert main(["ingestions", "list"]) == 0
+    assert captured.err == ""
+    assert output_lines[1:-2] == [
+        f"Extraction paragraph {ordinal}/15: complete (executed)" for ordinal in range(1, 16)
+    ]
+    assert output_lines[-2].startswith("anthropic_model_release_review.md\t[CAPTURED]\t")
+    assert "15/15 paragraphs complete; 0 gaps; 0 reused;" in output_lines[-1]
     ingestion_run_id = output_lines[0].removeprefix("Ingestion run: ")
+    from kotekomi_adapters import sqlite_ledger_transaction
+
+    with sqlite_ledger_transaction(
+        tmp_path / "data-home/kotekomi/kotekomi.db", create=False
+    ) as ledger:
+        checkpoints = ledger.list_ingestion_paragraph_checkpoints(ingestion_run_id)
+        assert tuple(c.ordinal for c in checkpoints) == tuple(range(15))
+        assert all(c.graph_delta_sha256 for c in checkpoints)
+    assert main(["ingestions", "list"]) == 0
     assert capsys.readouterr().out.startswith(
         f"{ingestion_run_id}\tanthropic_model_release_review.md\t[CAPTURED]\t"
     )

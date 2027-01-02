@@ -476,11 +476,19 @@ def test_user_ingest_auto_initializes_storage_and_records_history(
     assert captured.err == ""
     assert captured.out.startswith("Ingestion run: igr_")
     assert "src_" not in captured.out
-    run_line, captured_row, summary = captured.out.splitlines()
+    run_line, *progress, captured_row, summary = captured.out.splitlines()
+    assert progress == [
+        f"Extraction paragraph {ordinal}/15: complete (executed)" for ordinal in range(1, 16)
+    ]
     assert summary.startswith(
-        "Extraction: 0 proposed changes; 0/0 paragraphs complete; 0 gaps; 0 reused; "
+        "Extraction: 0 proposed changes; 15/15 paragraphs complete; 0 gaps; 0 reused; "
         "0 candidate identities; reconciliation erp_"
     )
+    run_id = run_line.removeprefix("Ingestion run: ")
+    with sqlite_ledger_transaction(tmp_path / "state/kotekomi.db", create=False) as ledger:
+        checkpoints = ledger.list_ingestion_paragraph_checkpoints(run_id)
+        assert tuple(c.ordinal for c in checkpoints) == tuple(range(15))
+        assert all(c.graph_delta_sha256 for c in checkpoints)
     assert "; proposal plan rdp_" in summary
     assert main(["--config", str(config_path), "ingestions", "list"]) == 0
     history = capsys.readouterr()

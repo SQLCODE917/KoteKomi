@@ -763,6 +763,31 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         )
         assert project_working_graph(repeated.ingestion_run_id, ledger, archive) == pinned
         run_count = len(ledger.list_ingestion_runs())
+        # The independent text deposit now has real paragraph work. Pin the
+        # complete inventory before the injected failures, proving the new
+        # tasks and executions come only from that distinct representation.
+        assert unrelated.run.representation_id is not None
+        assert len(ledger.list_ingestion_paragraph_checkpoints(unrelated.run.id)) == 1
+        unrelated_contexts = {
+            c.id
+            for c in ledger.list_context_manifest_artifacts_for_representation(
+                unrelated.run.representation_id
+            )
+        }
+        tasks = ledger.list_extraction_tasks()
+        model_runs = ledger.list_model_runs()
+        pre_failure_task_ids = tuple(t.id for t in tasks)
+        pre_failure_model_ids = tuple(m.id for m in model_runs)
+        assert set(first_task_ids) <= set(pre_failure_task_ids)
+        assert set(first_model_ids) <= set(pre_failure_model_ids)
+        added_tasks = {t.id for t in tasks if t.id not in first_task_ids}
+        assert added_tasks and added_tasks == {
+            t.id for t in tasks if t.context_manifest_id in unrelated_contexts
+        }
+        added_runs = {m.id for m in model_runs if m.id not in first_model_ids}
+        assert added_runs and added_runs == {
+            m.id for m in model_runs if m.extraction_task_id in added_tasks
+        }
 
     # Real archive failure and SQLite duplicate-ID failure cannot admit an unpinned Run.
     blocked_archive = state / "not-an-archive"
@@ -838,8 +863,8 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         assert read_committed_graph_prefix(failed.run.id, ledger, archive) == prior_prefix
         assert len(ledger.list_ingestion_paragraph_checkpoints(failed.run.id)) == 1
         assert archive.read_committed_graph_delta(orphan_digest)
-        assert tuple(item.id for item in ledger.list_extraction_tasks()) == first_task_ids
-        assert tuple(item.id for item in ledger.list_model_runs()) == first_model_ids
+        assert tuple(item.id for item in ledger.list_extraction_tasks()) == pre_failure_task_ids
+        assert tuple(item.id for item in ledger.list_model_runs()) == pre_failure_model_ids
         assert not ledger.list_assertions()
 
     # All three deltas already committed when the existing closure transaction
@@ -867,8 +892,8 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             complete_prefix = read_committed_graph_prefix(closure.run.id, ledger, archive)
             assert len(complete_prefix.deltas) == 3
             assert all(delta.identity.receipt_id for delta in complete_prefix.deltas)
-            assert tuple(item.id for item in ledger.list_extraction_tasks()) == first_task_ids
-            assert tuple(item.id for item in ledger.list_model_runs()) == first_model_ids
+            assert tuple(item.id for item in ledger.list_extraction_tasks()) == pre_failure_task_ids
+            assert tuple(item.id for item in ledger.list_model_runs()) == pre_failure_model_ids
             assert not ledger.list_assertions()
     finally:
         with sqlite3.connect(state / "kotekomi.db") as connection:
