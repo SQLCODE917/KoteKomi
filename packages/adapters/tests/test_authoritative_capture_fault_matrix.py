@@ -93,6 +93,8 @@ class FaultingLedgerRepository(SQLiteLedgerRepository):
     def save_document_node(self, record: DocumentNode) -> None:
         super().save_document_node(record)
         self._crash("document_node")
+        if record.node_type == "paragraph":
+            self._crash("paragraph_node")
 
     def save_parse_quality_report(self, record: ParseQualityReport) -> None:
         super().save_parse_quality_report(record)
@@ -158,6 +160,7 @@ def _request(
         "representation",
         "text_view",
         "document_node",
+        "paragraph_node",
         "quality_report",
         "attempt_start",
         "attempt_outcome",
@@ -198,8 +201,32 @@ def test_authoritative_capture_fault_matrix_converges_after_restart(
         == RAW_BYTES
     )
     with sqlite3.connect(ledger_path) as connection:
-        text_view_payload = connection.execute("SELECT payload_json FROM text_views").fetchone()[0]
-    assert TextView.model_validate_json(str(text_view_payload)).text == RAW_BYTES.decode()
+        repository = SQLiteLedgerRepository(connection)
+        bundle = repository.get_document_representation_bundle(result.representation_id)
+        provenance = repository.get_provenance_activity(result.provenance_activity_id)
+    assert bundle is not None and provenance is not None
+    (view,) = bundle.text_views
+    assert view.text == RAW_BYTES.decode()
+    root, first, second = sorted(bundle.nodes, key=lambda node: node.order_index)
+    assert root.node_type == "document" and root.parent_node_id is None
+    assert (root.start_char, root.end_char) == (0, len(view.text))
+    expected = ("# Fault matrix fixture", "Authoritative capture bytes.")
+    for node, value in zip((first, second), expected, strict=True):
+        assert node.node_type == "paragraph" and node.parent_node_id == root.id
+        assert node.text_view_id == view.id
+        assert (node.start_char, node.end_char) == (
+            view.text.index(value),
+            view.text.index(value) + len(value),
+        )
+        assert view.text[node.start_char : node.end_char] == value
+    assert provenance.output_ids == (
+        bundle.representation.id,
+        view.id,
+        root.id,
+        first.id,
+        second.id,
+        bundle.quality_report.id,
+    )
     with sqlite3.connect(ledger_path) as connection:
         counts = {
             table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -231,7 +258,7 @@ def test_authoritative_capture_fault_matrix_converges_after_restart(
         "documents": 1,
         "document_representations": 1,
         "text_views": 1,
-        "document_nodes": 1,
+        "document_nodes": 3,
         "parse_quality_reports": 1,
         "provenance_activities": 2,
         "processing_task_fingerprints": 1,

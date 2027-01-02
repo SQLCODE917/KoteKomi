@@ -1649,10 +1649,21 @@ def bind_pdf_named_citation(
     views: dict[str, str],
 ) -> tuple[PdfCitationBinding | None, str]:
     """Corroborate the supported named reference format with its printed target."""
-    number = re.fullmatch(r"/cite_note-([1-9][0-9]*)", destination_name)
-    if number is None or marker_text != f"[{number.group(1)}]":
+    # MediaWiki Cite AnchorFormatter emits an optional normalized reference
+    # name followed by the *global* ID, not necessarily the displayed ordinal.
+    # Support a conservative ASCII name subset; keep numeric name and
+    # underscore normalization rules, and require independent printed evidence.
+    # https://github.com/wikimedia/mediawiki-extensions-Cite/blob/master/src/AnchorFormatter.php
+    anchor = re.fullmatch(
+        r"/cite_note-(?:(?P<name>[A-Za-z0-9_.:-]+)-)?(?P<global_id>[1-9][0-9]*)",
+        destination_name,
+    )
+    if anchor is None:
         return None, "named_destination_visible_marker_disagree"
-    label = f"{number.group(1)}."
+    name, global_id = anchor.group("name", "global_id")
+    if (name is not None and (name.isdecimal() or "__" in name)) or marker_text != f"[{global_id}]":
+        return None, "named_destination_visible_marker_disagree"
+    label = f"{global_id}."
     marker, region, start = marker_binding
     targets = [
         node
@@ -2448,6 +2459,7 @@ class EventConstructionReview(DomainModel):
         default=None, exclude_if=lambda v: v is None
     )
     quoted_subject_value: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
+    literal_subject_value: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
     quoted_reporter: ReviewedEventParticipant | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -2466,6 +2478,9 @@ class EventConstructionReview(DomainModel):
     )
     reviewed_native_literal_participants: tuple[ReviewedSourceIdentity, ...] = Field(
         default=(), exclude_if=lambda value: not value
+    )
+    reviewed_reporting_origin: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     source_subject_option_id: Annotated[str, Field(pattern=r"^sro_[a-f0-9]{24}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -2537,19 +2552,37 @@ class EventConstructionReview(DomainModel):
         ):
             raise ValueError("A source-statement-only review requires one exact direct statement.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
+        reporting = self.reviewed_reporting_origin
+        if reporting is not None and (
+            self.reviewed_native_literal_id is None
+            or self.literal_subject_value is None
+            or reporting.identity_kind is not IdentityOccurrenceKind.ORGANIZATION
+            or not reporting.record_id.startswith("org_")
+            or self.source_authority is not SourceAuthority.SECONDARY
+            or self.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+            or self.assertion_type is not AssertionType.SOURCE_CLAIM
+        ):
+            raise ValueError(
+                "Reviewed reporting origin requires one attributed literal source claim."
+            )
         if self.reviewed_native_literal_id is not None and (
             title_or_reference is not None
             or self.source_subject_option_id is not None
             or self.token_artifact_sha256 is None
-            or self.subject_identity_id is None
+            or (self.subject_identity_id is None and self.literal_subject_value is None)
             or self.quoted_subject_value is not None
             or self.additional_subjects
             or self.recipient is not None
             or self.predicate_phrase is not None
-            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
-            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+            or (
+                reporting is None
+                and (
+                    self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+                    or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                )
+            )
         ):
-            raise ValueError("A reviewed native literal requires one exact direct statement.")
+            raise ValueError("A reviewed native literal requires one exact source statement.")
         if self.source_subject_option_id is not None and (
             title_or_reference is not None
             or self.token_artifact_sha256 is None
@@ -2581,6 +2614,22 @@ class EventConstructionReview(DomainModel):
                 raise ValueError(
                     "A reviewed object title requires a single, analysis-bound signing report."
                 )
+        if self.literal_subject_value is not None:
+            if (
+                any(item is not None for item in identity)
+                or self.quoted_subject_value is not None
+                or self.quoted_reporter is not None
+                or self.reviewed_native_literal_id is None
+                or self.reviewed_native_literal_participants
+                or self.reviewed_source_statement_only
+                or self.source_subject_option_id is not None
+                or self.additional_subjects
+                or self.recipient is not None
+            ):
+                raise ValueError(
+                    "A literal subject requires one complete nonentity source statement."
+                )
+            return self
         if self.quoted_subject_value is not None:
             if (
                 any(item is not None for item in identity)
@@ -2957,6 +3006,9 @@ class Assertion(DomainModel):
     epistemic_scope: EpistemicScope
     subject_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     subject_value: JsonValue = None
+    subject_source: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicate: CanonicalPredicate | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2991,6 +3043,21 @@ class Assertion(DomainModel):
     provenance_activity_ids: tuple[ProvenanceActivityId, ...] = Field(default_factory=tuple)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def source_locator_items(self) -> tuple[tuple[str, AssertionRelationSource], ...]:
+        """Keep each exact locator's source role available to shared validation."""
+        locators: tuple[tuple[str, AssertionRelationSource | None], ...] = (
+            ("subject", self.subject_source),
+            ("relation", self.source_relation),
+            ("literal object", self.literal_object_source),
+            *(("object participant", span) for span in self.object_participants),
+        )
+        return tuple((role, span) for role, span in locators if span is not None)
+
+    @property
+    def source_locators(self) -> tuple[AssertionRelationSource, ...]:
+        return tuple(span for _, span in self.source_locator_items)
 
     @property
     def relation_text(self) -> str:
@@ -3029,6 +3096,14 @@ class Assertion(DomainModel):
             raise ValueError(
                 "Qualified source relation requires its exact evidence and typed optional Event."
             )
+        if self.subject_source is not None and (
+            self.subject_source.evidence_target_id not in self.evidence_target_ids
+            or (
+                self.subject_entity_id is None
+                and self.subject_value != self.subject_source.exact_text
+            )
+        ):
+            raise ValueError("Assertion requires its exact source subject.")
         if self.relation_label is None and self.predicate is None:
             raise ValueError("Assertion requires a source relation label or canonical predicate.")
         if self.relation_label is not None and (
@@ -3036,6 +3111,12 @@ class Assertion(DomainModel):
         ):
             raise ValueError("A role assignment must retain its typed role title.")
         literal = self.literal_object_source
+        if literal is not None and (
+            self.object_entity_id is not None
+            or self.object_value != literal.exact_text
+            or literal.evidence_target_id not in self.evidence_target_ids
+        ):
+            raise ValueError("Literal object locator requires its exact literal source object.")
         if self.object_participants:
             recipients = tuple(p for p in self.object_participants if p.role == "recipient")
             if recipients and (
@@ -3049,8 +3130,6 @@ class Assertion(DomainModel):
             if (
                 literal is None
                 or self.source_relation is None
-                or self.object_entity_id is not None
-                or self.object_value != literal.exact_text
                 or literal.evidence_target_id != self.source_relation.evidence_target_id
             ):
                 raise ValueError("Object participants require their exact literal source object.")
@@ -3072,8 +3151,6 @@ class Assertion(DomainModel):
                         "Object participant differs from its exact literal source span."
                     )
                 previous_end = participant.end_char
-        elif literal is not None:
-            raise ValueError("Literal object source requires a qualified participant.")
         has_subject_entity = self.subject_entity_id is not None
         has_subject_value = self.subject_value is not None
         if has_subject_entity == has_subject_value:
@@ -4095,6 +4172,7 @@ class KnowledgeGraphRetrievalQueryRecord(DomainModel):
     retrieval_query_id: NonEmptyStr
     source_snapshot_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     seed_text: str
+    seed_assertion_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     normalized_seed_text: str
     query_policy_id: NonEmptyStr
     index_manifest_id: NonEmptyStr

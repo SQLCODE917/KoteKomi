@@ -24,6 +24,8 @@ A Pipeline command opens the Ledger transaction around each Application Layer us
 
 A Pipeline command preserves the use case's atomic read, validate, write, and provenance unit.
 
+Local UTF-8 file capture preserves raw bytes and the full identity TextView. Its versioned representation gives each nonblank, blank-line-delimited Source block a paragraph node with exact original offsets and internal whitespace; this is not Markdown interpretation. The ordinary analysis planner uses those nodes, while an empty/whitespace-only representation is blocked and historical document-only representations retain their original bytes.
+
 ## MVP Pipeline Shape
 
 ```text

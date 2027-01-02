@@ -1188,29 +1188,39 @@ def _direct_event_assertion_change(
     if assessment.decision.disposition is not PropositionDisposition.SUPPORTED:
         return None
     candidate_id = assessment.subject_candidate_id
-    candidate = source_names.candidates_by_id.get(candidate_id)
     bound = assessment.bound
     event = next(
         item
         for item in lineage.preview.source_grounded_events
         if item.id == assessment.source_grounded_event_id
     )
-    if (
-        candidate is None
-        or candidate_id not in selected_candidate_ids
-        or candidate.source_segment_id != event.source_segment_id
-        or candidate.source_text_sha256 != assessment.source_text_sha256
-        or (candidate.start, candidate.end, candidate.text)
-        != (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
-    ):
-        raise ValueError("Direct Event subject does not match its retained named occurrence.")
-    subject = typed_candidates[candidate_id]
-    if subject is None or not subject.matches_canonical_spelling:
-        return None
-    if not any(
-        change.proposed_json.get("stable_label") == subject.record_id for change in entity_changes
-    ):
-        return None
+    subject_id: str | None = None
+    subject_value: str | None = None
+    if candidate_id is None:
+        if not bound.complete_native_literal_subject:
+            raise ValueError("Direct source statement lacks its exact literal subject.")
+        subject_value = bound.subject.text
+    else:
+        candidate = source_names.candidates_by_id.get(candidate_id)
+        if (
+            bound.subject_name is None
+            or candidate is None
+            or candidate_id not in selected_candidate_ids
+            or candidate.source_segment_id != event.source_segment_id
+            or candidate.source_text_sha256 != assessment.source_text_sha256
+            or (candidate.start, candidate.end, candidate.text)
+            != (bound.subject_name.start, bound.subject_name.end, bound.subject_name.text)
+        ):
+            raise ValueError("Direct Event subject does not match its retained named occurrence.")
+        subject = typed_candidates[candidate_id]
+        if subject is None or not subject.matches_canonical_spelling:
+            return None
+        if not any(
+            change.proposed_json.get("stable_label") == subject.record_id
+            for change in entity_changes
+        ):
+            return None
+        subject_id = subject.record_id
     target = lineage.evidence_by_id[assessment.proposition.evidence_target_id]
     qualifiers: dict[str, JsonValue] = {"polarity": "affirmed", "modality": "actual"}
     if assessment.auxiliary_presentation_policy is not None:
@@ -1227,7 +1237,8 @@ def _direct_event_assertion_change(
     )
     return _source_report_assertion_change(
         lineage=lineage,
-        subject_id=subject.record_id,
+        subject_id=subject_id,
+        subject_value=subject_value,
         relation_label=bound.predicate_label,
         object_text=bound.object.text,
         qualifiers=qualifiers,
@@ -1239,7 +1250,7 @@ def _direct_event_assertion_change(
             "direct_event_complete_proposition_id": assessment.proposition.id,
             "linguistic_trace_id": assessment.linguistic_trace_id,
             "source_segment_id": event.source_segment_id,
-            "subject_candidate_id": candidate_id,
+            **({"subject_candidate_id": candidate_id} if candidate_id is not None else {}),
             "model_run_ids": [
                 assessment.model_run_id,
                 *(ids[1] for ids in role_execution),
@@ -1281,7 +1292,8 @@ def _direct_event_assertion_change(
 def _source_report_assertion_change(
     *,
     lineage: _Lineage,
-    subject_id: str,
+    subject_id: str | None,
+    subject_value: str | None = None,
     relation_label: str,
     object_text: str,
     qualifiers: dict[str, JsonValue],
@@ -1289,12 +1301,14 @@ def _source_report_assertion_change(
     provenance_activity_id: str,
     hybrid_lineage: dict[str, JsonValue],
 ) -> PlannedProposedChange:
+    if (subject_id is None) == (subject_value is None):
+        raise ValueError("A source report requires exactly one identity or literal subject.")
     target_ids = tuple(target.id for target in targets)
     assertion = ProposedAssertion(
         id=_id(
             "ast",
             lineage.preview.representation_id,
-            subject_id,
+            subject_id if subject_id is not None else _canonical_json(subject_value),
             relation_label,
             object_text,
             _canonical_json(qualifiers),
@@ -1303,6 +1317,7 @@ def _source_report_assertion_change(
         assertion_type=AssertionType.SOURCE_CLAIM,
         epistemic_scope=EpistemicScope.SOURCE_REPORT,
         subject_entity_id=subject_id,
+        subject_value=subject_value,
         relation_label=relation_label,
         object_value=object_text,
         source_authority=SourceAuthority.UNKNOWN,

@@ -441,6 +441,17 @@
       "default": null,
       "title": "Subject Entity Id"
     },
+    "subject_source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AssertionRelationSource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "subject_value": {
       "$ref": "#/$defs/JsonValue",
       "default": null

@@ -30,6 +30,7 @@ from kotekomi_application.predicate_argument_receipt import (
 from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
     has_quotation_delimiter,
+    source_range_outside_quotation_scope,
 )
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
@@ -53,10 +54,14 @@ from kotekomi_application.trigger_dependencies import (
     dependency_subtree,
     direct_dependents,
     exact_temporal_attachment,
+    is_leading_source_review_presentation,
     source_exact_range,
     trigger_head_token,
 )
-from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
+from kotekomi_application.trigger_scope_split import (
+    REPORTING_PREDICATE_LEMMAS,
+    fronted_reporting_carrier,
+)
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -293,7 +298,7 @@ def _assemble_literal_event(
     tokens: tuple[EventEntityLinguisticToken, ...],
     head: EventEntityLinguisticToken,
     subject: SourceRange,
-    name: SourceRange,
+    name: SourceRange | None,
     object_range: SourceRange,
     time: SourceRange | None,
     *,
@@ -304,6 +309,7 @@ def _assemble_literal_event(
     citation_markers: tuple[SourceCitationMarker, ...] = (),
     single_line: bool = False,
     native_object_prefix: SourceRange | None = None,
+    reporting_carrier: SourceRange | None = None,
 ) -> DirectSourceEvent | None:
     """One exact coverage/order invariant for both parser and specialist role sources."""
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
@@ -317,6 +323,7 @@ def _assemble_literal_event(
                 object_range,
                 *((time,) if time else ()),
                 *((manner,) if manner else ()),
+                *((reporting_carrier,) if reporting_carrier else ()),
             ),
             key=lambda span: span.start,
         )
@@ -324,6 +331,22 @@ def _assemble_literal_event(
     uncovered, accounted_citations = literal_source_coverage(
         source_text, tokens, parts, citation_markers
     )
+    unasserted_prefix = None
+    if name is None and uncovered:
+        # Review can choose an exact complete clause within the surrounding
+        # Source. Unlike native citation authority, this asserts nothing about
+        # the explicitly retained leading presentation fragment.
+        prefix = tuple(token for token in tokens if token.end <= parts[0].start)
+        if (
+            prefix
+            and all(is_leading_source_review_presentation(token) for token in prefix)
+            and all(token in prefix for token in uncovered)
+        ):
+            start = prefix[0].start
+            unasserted_prefix = SourceRange(
+                start=start, end=parts[0].start, text=source_text[start : parts[0].start]
+            )
+            uncovered = ()
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
         or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
@@ -351,6 +374,8 @@ def _assemble_literal_event(
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=accounted_citations,
         statement=statement,
+        unasserted_prefix=unasserted_prefix,
+        reporting_carrier=reporting_carrier,
     )
 
 
@@ -654,6 +679,8 @@ def bind_complete_predicate_arguments(
     carry_predicate_context: bool = False,
     complete_owned_object_extent: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
+    review_literal_subject: bool = False,
+    review_reporting_carrier: SourceRange | None = None,
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
 
@@ -665,6 +692,10 @@ def bind_complete_predicate_arguments(
     retained role decision before qualification.
     """
     current = named_subjects is not None
+    if review_literal_subject and (not current or missing_object_candidate):
+        raise ValueError("Literal subjects require current complete native review arguments.")
+    if review_reporting_carrier is not None and not review_literal_subject:
+        raise ValueError("Reporting carrier is only supported for exact human literal review.")
     head = trigger_head_token(*trigger_span, tokens)
     if (
         head is None
@@ -684,6 +715,22 @@ def bind_complete_predicate_arguments(
     allowed = set(core) | {"PRED", "ARGM-TMP"}
     if current:
         allowed.add("ARGM-MNR")
+    if review_reporting_carrier is not None:
+        carrier = fronted_reporting_carrier(
+            source_text,
+            head,
+            direct_dependents(head, sentence),
+            children_by_head(sentence),
+            sentence,
+        )
+        if (
+            carrier is None
+            or carrier[1] != review_reporting_carrier
+            or tuple(r.source_range for r in roles if r.label == "ARGM-ADV")
+            != (review_reporting_carrier,)
+        ):
+            return None
+        allowed.add("ARGM-ADV")
     if not labels <= allowed:
         return None
     if not current and (len(labels) != len(roles) or not {"ARG0", "PRED"} <= labels):
@@ -706,7 +753,28 @@ def bind_complete_predicate_arguments(
         return None
     (subject_role,) = subject_candidates
     subject = subject_role.source_range
-    if named_subjects is None:
+    if (
+        review_literal_subject
+        and subject_head.part_of_speech == "NOUN"
+        and (
+            not any(
+                name.start <= subject_head.start < subject_head.end <= name.end
+                for name in named_subjects or ()
+            )
+            or (
+                review_reporting_carrier is not None
+                and "Number=Plur" in (subject_head.ud_features or "").split("|")
+            )
+        )
+    ):
+        # A nonentity review concerns the complete native nominal expression,
+        # not a guessed identity for a nested named participant or a pronoun.
+        if not source_range_outside_quotation_scope(
+            SourceRange(start=0, end=len(source_text), text=source_text), sentence
+        ):
+            return None
+        subject_name = None
+    elif named_subjects is None:
         subject_name = name_after_subject_title(subject, tokens) or subject
     else:
         exact_names = tuple(
@@ -734,6 +802,8 @@ def bind_complete_predicate_arguments(
             subject_name = selected_name
         else:
             return None
+    if review_reporting_carrier is not None and subject_name is not None:
+        return None
     # The literal complement preserves every original role separately in the
     # receipt. It is not a decision that distinct role labels mean the same thing.
     objects = tuple(
@@ -804,6 +874,26 @@ def bind_complete_predicate_arguments(
         object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
+    if (
+        current
+        and complete_owned_object_extent
+        and time is not None
+        and time_attachment_token_id is None
+        and object_range.end <= time.start
+    ):
+        # The independent parser may attach the native temporal words inside
+        # the single action complement, not to the outer predicate. Carry them
+        # as literal content only when both native ranges cover its whole subtree.
+        combined = _literal_role_span(
+            source_text, (object_range, time), sentence, allow_punctuation=current
+        )
+        complete = complete_owned_native_literal(
+            source_text, object_range, predicate, sentence, root_relation="xcomp"
+        )
+        if combined is not None and complete == combined:
+            native_object_prefix = object_range
+            object_range = complete
+            time = None
     if current and complete_owned_object_extent:
         known = (
             subject,
@@ -813,6 +903,7 @@ def bind_complete_predicate_arguments(
             object_range,
             *((time,) if time else ()),
             *((manner,) if manner else ()),
+            *((review_reporting_carrier,) if review_reporting_carrier else ()),
         )
         uncovered, _ = literal_source_coverage(source_text, sentence, known, citation_markers)
         if uncovered:
@@ -840,4 +931,5 @@ def bind_complete_predicate_arguments(
         citation_markers=citation_markers,
         single_line=True,
         native_object_prefix=native_object_prefix,
+        reporting_carrier=review_reporting_carrier,
     )

@@ -29,6 +29,7 @@ from kotekomi_application.event_construction_review import (
     EventConstructionDecisionInput,
     EventReviewPacket,
     NativeLiteralReviewOption,
+    ReportingOriginEvidence,
 )
 from kotekomi_application.proposed_change_review import PreparedProposedChangeAcceptance
 from kotekomi_application.source_grounded_reference_composition import EventCompositionRecord
@@ -36,7 +37,7 @@ from kotekomi_application.source_ranges import SourceRange
 
 
 @dataclass(frozen=True)
-class HeldNativeParticipantOperation:
+class HeldSourceIdentityOperation:
     __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
 
     identity: ReviewedSourceIdentity
@@ -56,11 +57,11 @@ class HeldEventConstruction:
     packet_sha256: str
     decision: EventConstructionDecisionInput
     review: EventConstructionReview
-    identity_proposal: ProposedChange
-    identity: Actor | Organization
-    occurrence: IdentityOccurrence
-    identity_evidence: EvidenceTarget
-    occurrence_provenance: ProvenanceActivity
+    identity_proposal: ProposedChange | None
+    identity: Actor | Organization | None
+    occurrence: IdentityOccurrence | None
+    identity_evidence: EvidenceTarget | None
+    occurrence_provenance: ProvenanceActivity | None
     construction_provenance: ProvenanceActivity
     statement_evidence: EvidenceTarget
     statement_validation: EvidenceValidationAttempt
@@ -71,8 +72,11 @@ class HeldEventConstruction:
         PreparedProposedChangeAcceptance | None, Field(exclude_if=lambda value: value is None)
     ] = None
     native_participant_operations: Annotated[
-        tuple[HeldNativeParticipantOperation, ...], Field(exclude_if=lambda value: not value)
+        tuple[HeldSourceIdentityOperation, ...], Field(exclude_if=lambda value: not value)
     ] = ()
+    reporting_origin_operation: Annotated[
+        HeldSourceIdentityOperation | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def revision_sha256(self) -> str:
@@ -149,6 +153,9 @@ class HeldNativeLiteralChoice(BaseModel):
     participants: tuple[HeldNativeLiteralParticipantChoice, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    reporting_origin_disposition: Literal["pending", "accepted", "held"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class HeldEventChoices(BaseModel):
@@ -179,10 +186,22 @@ class HeldEventChoices(BaseModel):
     native_literal_choice: HeldNativeLiteralChoice | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reporting_origin_evidence: ReportingOriginEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reviewed_reporting_origin: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
-    if packet.scope_prerequisite is not None or packet.reporting_carrier is not None:
+    if packet.scope_prerequisite is not None or (
+        packet.reporting_carrier is not None
+        and (
+            packet.native_literal_option is None
+            or packet.native_literal_option.reporting_origin_identity is None
+        )
+    ):
         return "Independent source scope or reporting attribution is unresolved."
     if (
         packet.existing_review_id is not None
@@ -195,6 +214,11 @@ def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
         return "This Event requires a different manual construction path."
     if packet.subject_text is None or packet.object_text is None:
         return "Exact source subject or object is unavailable."
+    if (
+        packet.native_literal_option is not None
+        and packet.native_literal_option.subject_name is None
+    ):
+        return None
     if not any(candidate.subject_role for candidate in packet.candidates):
         return "No exact subject identity choice is available."
     return None

@@ -200,10 +200,22 @@ class QualifiedEventNeighborhood(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    subject_edge_id: str
+    subject_edge_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    literal_assertion_proposal_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    literal_event_proposal_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    literal_support_evidence_target_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     complete_proposition_id: str
     assessment_preview_id: str
     source_context: ProposalEvidenceSelector
+    subject_expression: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicate_expression: SourceRange
     literal_object: SourceRange
     time: SourceRange | None
@@ -219,6 +231,25 @@ class QualifiedEventNeighborhood(BaseModel):
     polarity: Literal["affirmed"] = "affirmed"
     modality: Literal["actual"] = "actual"
     status: Literal["qualified_pending"] = "qualified_pending"
+
+    @model_validator(mode="after")
+    def validate_subject_authority(self) -> Self:
+        literal = self.literal_assertion_proposal_id is not None
+        if (
+            literal != (self.literal_support_evidence_target_id is not None)
+            or literal != (self.literal_event_proposal_id is not None)
+            or literal == (self.subject_edge_id is not None)
+            or (
+                literal
+                and (
+                    self.subject_expression is None
+                    or self.addressed_report is not None
+                    or self.object_participants
+                )
+            )
+        ):
+            raise ValueError("Qualified source statement requires one exact subject authority.")
+        return self
 
     @property
     def literal_participant_roles(
@@ -957,6 +988,27 @@ def _qualified_subject_edges(
         ):
             continue
         binding = bind_direct_event_subject(plan, parent, occurrences, ledger)
+        assessment = assessments.get(binding.complete_proposition_id)
+        if (
+            assessment is None
+            or not isinstance(semantics, HybridEventSemanticsPreview)
+            or lineage.get("hp6_preview_id") != semantics.id
+        ):
+            raise ValueError("Qualified Event neighborhood lacks its verified HP-6 assessment.")
+        if binding.subject is None:
+            neighborhoods.append(
+                _project_qualified_event_neighborhood(
+                    None,
+                    binding,
+                    assessment,
+                    semantics,
+                    native_by_proposition.get(binding.complete_proposition_id),
+                    identity,
+                    ledger,
+                    literal_assertion_proposal_id=parent.id,
+                )
+            )
+            continue
         subject = members[binding.subject.proposed_change_id]
         mention = binding.event.mentions[0]
         edge = ProvisionalQualifiedSubjectEdge(
@@ -976,13 +1028,6 @@ def _qualified_subject_edges(
             role_reference_decision_ids=binding.role_reference_decision_ids,
             source_citation_reference_ids=binding.source_citation_reference_ids,
         )
-        assessment = assessments.get(binding.complete_proposition_id)
-        if (
-            assessment is None
-            or not isinstance(semantics, HybridEventSemanticsPreview)
-            or lineage.get("hp6_preview_id") != semantics.id
-        ):
-            raise ValueError("Qualified Event neighborhood lacks its verified HP-6 assessment.")
         neighborhoods.append(
             _project_qualified_event_neighborhood(
                 edge,
@@ -999,20 +1044,31 @@ def _qualified_subject_edges(
 
 
 def _project_qualified_event_neighborhood(
-    edge: ProvisionalQualifiedSubjectEdge,
+    edge: ProvisionalQualifiedSubjectEdge | None,
     binding: DirectEventSubjectBinding,
     assessment: DirectEventAssessment,
     semantics: HybridEventSemanticsPreview,
     native_source: VerifiedNativeDirectSource | None,
     identity: LocalIdentityAppend,
     ledger: CommittedGraphLedger,
+    *,
+    literal_assertion_proposal_id: str | None = None,
 ) -> QualifiedEventNeighborhood:
     """Carry exact already-qualified roles; no new role or identity decision."""
     support, claim, bound = binding.support, binding.assertion, assessment.bound
     if (
         assessment.proposition.id != binding.complete_proposition_id
         or assessment.source_grounded_event_id != binding.source_grounded_event_id
-        or assessment.subject_candidate_id != edge.subject_mention_id
+        or assessment.subject_candidate_id != (edge.subject_mention_id if edge else None)
+        or (edge is None) != (literal_assertion_proposal_id is not None)
+        or (
+            edge is None
+            and (
+                not bound.complete_native_literal_subject
+                or claim.subject_entity_id is not None
+                or claim.subject_value != bound.subject.text
+            )
+        )
         or assessment.proposition.evidence_target_id != support.id
         or assessment.decision.disposition.value != "supported"
         or assessment.role_reference_decision_ids != binding.role_reference_decision_ids
@@ -1031,16 +1087,24 @@ def _project_qualified_event_neighborhood(
         )
 
     _require_native_direct_source(assessment, semantics, native_source)
-    report = _project_qualified_addressed_report(
-        edge, binding, assessment, semantics, native_source, identity, ledger
+    report = (
+        _project_qualified_addressed_report(
+            edge, binding, assessment, semantics, native_source, identity, ledger
+        )
+        if edge is not None
+        else None
     )
     return QualifiedEventNeighborhood(
-        subject_edge_id=edge.id,
+        subject_edge_id=edge.id if edge else None,
+        literal_assertion_proposal_id=literal_assertion_proposal_id,
+        literal_event_proposal_id=binding.event_change.id if edge is None else None,
+        literal_support_evidence_target_id=support.id if edge is None else None,
         complete_proposition_id=binding.complete_proposition_id,
         assessment_preview_id=semantics.id,
         source_context=ProposalEvidenceSelector.model_validate_json(
             json.dumps(pinned_text_evidence_selector(support))
         ),
+        subject_expression=_absolute_source_range(support, bound.subject),
         predicate_expression=_absolute_source_range(support, bound.predicate_expression),
         literal_object=_absolute_source_range(support, bound.object),
         time=_absolute_source_range(support, bound.time) if bound.time else None,
@@ -1050,7 +1114,7 @@ def _project_qualified_event_neighborhood(
             _project_qualified_object_participants(
                 edge, binding.support, assessment, native_source, identity
             )
-            if report is None
+            if report is None and edge is not None
             else ()
         ),
         epistemic_scope=claim.epistemic_scope,

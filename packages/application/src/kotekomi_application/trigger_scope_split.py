@@ -35,6 +35,7 @@ from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
     dependency_subtree,
+    is_leading_source_review_presentation,
     source_exact_range,
 )
 
@@ -228,11 +229,7 @@ def inspect_fronted_reporting_scope(
     # Permit leading citation marks, never discard preceding semantic content.
     if any(
         t.sentence_id != head.sentence_id
-        or (
-            t.start < carrier.end
-            and t.text not in {"[", "]"}
-            and not (t.part_of_speech == "NUM" and t.dependency_relation == "discourse")
-        )
+        or (t.start < carrier.end and not is_leading_source_review_presentation(t))
         for t in clause
     ):
         return None

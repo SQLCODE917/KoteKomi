@@ -608,6 +608,7 @@ def test_cli_renews_legacy_review_only_after_explicit_decide(
         cli.main(recompose)
     assert (journey.ledger.read_bytes(), outcome.read_bytes()) == before
 
+    assert choice.identity_kind is not None
     decide = [
         *base,
         "decide",
@@ -698,6 +699,7 @@ def test_recomposition_refuses_a_different_occurrence_of_the_reviewed_identity(
     )
     assert journey.recompose().status is EventCompositionStatus.HELD
 
+    assert decision.identity_kind is not None
     proposal = propose_reviewed_identity_occurrence(
         subject,
         IdentityOccurrenceProposalInput(
@@ -1027,6 +1029,7 @@ def test_held_event_preview_does_not_commit_prerequisites(
     assert first.review.subject_identity_id
     assert first.composition.assertion is not None
     assert first.prepared_assertion.accepted_record.id == first.composition.assertion.id
+    assert first.identity_proposal is not None
     assert first.identity_proposal.review_status.value == "approved"
     assert first.assertion_proposal.review_status.value == "pending"
     assert first.revision_sha256 == preview().revision_sha256
@@ -1158,6 +1161,7 @@ def test_held_patch_offers_exact_pending_subject_identity(journey: Journey) -> N
     assert request.held_choice.pending_subject_proposal_id == source_identity.proposal_id
     assert request.held_choice.decision.existing_identity_id == source_identity.record_id
     preview = service.plan_held(request)
+    assert preview.construction.identity is not None
     assert preview.construction.identity.id == source_identity.record_id
     assert preview.construction.pending_subject_acceptance is not None
     assert journey.ledger.read_bytes() == before
@@ -1245,6 +1249,7 @@ def test_held_patch_atomic_approval_edit_retry_and_late_failure(
         pending is not None
         and pending.reviewed_change.id == request.held_choice.pending_subject_proposal_id
     )
+    assert original.construction.identity is not None
     assert original.construction.identity.id == pending.accepted_record.id
     from pydantic import ValidationError
 
@@ -1556,6 +1561,7 @@ def test_held_patch_new_identity_requires_explicit_existing_selection(journey: J
     ):
         refreshed_service.plan_held(refreshed)
     selected = refreshed_service.plan_held(_explicit_existing_held_identity(refreshed, identity_id))
+    assert selected.construction.identity is not None
     assert selected.construction.identity.id == identity_id
     assert selected.request.held_choice is not None
     assert selected.request.held_choice.decision.identity_decision == "existing_identity"

@@ -76,6 +76,7 @@ from kotekomi_application.trigger_scope_split import (
     COMPLEMENT_FUNCTION_RELATIONS,
     COMPLEMENT_RELATIONS,
     REPORTING_PREDICATE_LEMMAS,
+    fronted_reporting_carrier,
 )
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeQualifier,
@@ -305,6 +306,16 @@ class ReviewedQuotedSubject:
     subject_authorization: DecontextualizationExclusion
     reporter: ReviewedEventParticipant
     carrier: SourceRange
+
+
+@dataclass(frozen=True)
+class ReviewedReportingOrigin:
+    """One verified fronted source scope and its explicitly approved publisher."""
+
+    identity_id: str
+    origin: SourceRange
+    carrier: SourceRange
+    governed_clause: SourceRange
 
 
 class DecontextualizedProposition(BaseModel):
@@ -1399,6 +1410,7 @@ def build_decontextualized_proposition(
     entities: tuple[DecontextualizationEntityRef, ...],
     subject_value_authorizations: tuple[DecontextualizationExclusion, ...] = (),
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_reporting_origin: ReviewedReportingOrigin | None = None,
     object_completion: ObjectContentCompletion | None = None,
     reviewed_subject_ids: tuple[str, ...] = (),
     reviewed_predicate_phrase: str | None = None,
@@ -1773,7 +1785,40 @@ def build_decontextualized_proposition(
     )
     modality = _modality(dependents)
 
-    if reviewed_quotation is None:
+    if reviewed_reporting_origin is not None:
+        scope = reviewed_reporting_origin
+        sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+        reporter = fronted_reporting_carrier(
+            source_text,
+            head,
+            direct_dependents(head, sentence),
+            children_by_head(sentence),
+            sentence,
+        )
+        if (
+            reviewed_quotation is not None
+            or reporter is None
+            or reporter[1] != scope.carrier
+            or (reporter[0].start, reporter[0].end, reporter[0].text)
+            != (scope.origin.start, scope.origin.end, scope.origin.text)
+            or source_text[scope.governed_clause.start : scope.governed_clause.end]
+            != scope.governed_clause.text
+            or subject_role.subject_value is None
+            or subject_role.exact_fragment.start != scope.governed_clause.start
+            or object_role is None
+            or object_role.exact_fragment.end > scope.governed_clause.end
+            or _reporting_carrier(source_text, head, tokens)[1]
+            is not _ReportingCarrierStatus.PREDICATE_MISSING
+        ):
+            return _held(
+                event_id, source_text_sha256, DecontextualizationHoldReason.ATTRIBUTION_AMBIGUOUS
+            )
+        attribution = DecontextualizedAttribution(
+            kind=DecontextualizationAttributionKind.TARGETED,
+            exact_carrier=scope.carrier,
+            reporter_ref=scope.identity_id,
+        )
+    elif reviewed_quotation is None:
         attribution = _derive_attribution(source_text, head, tokens, exact_arguments, entities)
     else:
         attribution = DecontextualizedAttribution(

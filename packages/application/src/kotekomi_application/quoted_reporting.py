@@ -49,6 +49,24 @@ def _paired_quotation(
     )
 
 
+def source_range_outside_quotation_scope(
+    span: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> bool:
+    """Require complete disjoint retained quote pairs around a direct source statement.
+
+    Unknown/incomplete or intersecting quotation scope is not a direct-document report.
+    A possessive token is not a standalone quotation delimiter.
+    """
+    delimiters = tuple(token for token in tokens if token.text in _QUOTATION_DELIMITERS)
+    if len(delimiters) % 2:
+        return False
+    return all(
+        _paired_quotation(opening, closing, tokens)
+        and (closing.end <= span.start or span.end <= opening.start)
+        for opening, closing in zip(delimiters[::2], delimiters[1::2], strict=True)
+    )
+
+
 def close_literal_object_quotation(
     source_text: str,
     object_range: SourceRange,

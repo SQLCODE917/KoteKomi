@@ -94,6 +94,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_SEMANTIC_SUPPORT_PROMPT_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
     SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+    SOURCE_LITERAL_SUBJECT_POLICY_ID,
     SOURCE_NESTED_SUBJECT_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     AuthoredQuoteAttributionAssessment,
@@ -195,6 +196,8 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     CompleteProposition,
     DirectSourceEvent,
@@ -681,7 +684,9 @@ def run_hybrid_event_semantics_preview(
                 binding_policy = NATIVE_LITERAL_ROLE_POLICY_ID if observations else None
                 # Already complete source binding owns its exact proposition;
                 # optional specialist geometry cannot displace it or re-ask known roles.
-                direct = _direct_source_candidate(context, source_event, trigger, segment)
+                direct: tuple[DirectSourceEvent, str | None, str] | None = _direct_source_candidate(
+                    context, source_event, trigger, segment
+                )
                 receipt_trace: ExtractionStageTrace | None = None
                 presentation_trace = None
                 literal_selection_trace = None
@@ -979,8 +984,8 @@ def run_hybrid_event_semantics_preview(
                         if literal_selection_trace
                         else None,
                         auxiliary_presentation_policy=auxiliary_policy,
-                        specialist_binding_policy=NATIVE_LITERAL_ROLE_POLICY_ID
-                        if receipt_trace is not None and binding_policy is not None
+                        specialist_binding_policy=binding_policy
+                        if receipt_trace is not None
                         else None,
                     )
                 )
@@ -3705,7 +3710,7 @@ def _literal_presentation_supported(
 
 @dataclass(frozen=True)
 class _SpecialistLiteralBinding:
-    direct: tuple[DirectSourceEvent, str, str]
+    direct: tuple[DirectSourceEvent, str | None, str]
     trace: ExtractionStageTrace
     reference_ids: tuple[str, ...]
     auxiliary_policy: NativeAuxiliaryPresentationPolicy | None
@@ -3738,8 +3743,11 @@ def _specialist_literal_candidate(
     compatible_nested_names = (
         _compatible_native_subject_names(context, trigger, segment, names)
         if names is not None
-        and binding_policy == NATIVE_LITERAL_ROLE_POLICY_ID
-        and route_policy_id == SOURCE_NESTED_SUBJECT_POLICY_ID
+        and (binding_policy, route_policy_id)
+        in (
+            (NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
+            (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID),
+        )
         else ()
     )
     matches: list[_SpecialistLiteralBinding] = []
@@ -3764,22 +3772,40 @@ def _specialist_literal_candidate(
             carry_source_bound_time=route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
             carry_predicate_context=binding_policy in NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES
             and route_policy_id
-            in (SOURCE_PREDICATE_CONTEXT_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
+            in (
+                SOURCE_PREDICATE_CONTEXT_POLICY_ID,
+                SOURCE_NESTED_SUBJECT_POLICY_ID,
+                SOURCE_LITERAL_SUBJECT_POLICY_ID,
+            ),
+            review_literal_subject=(
+                (binding_policy, route_policy_id)
+                == (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID)
+                and not missing_object_candidate
+            ),
             citation_markers=segment.source_citations
             if binding_policy in NATIVE_AUXILIARY_ROLE_POLICIES
             else (),
         )
         if bound is None:
             continue
-        direct = _admit_direct_source_candidate(
-            context,
-            source_event,
-            trigger,
-            text,
-            bound,
-            linguistic_trace.id,
-            name_candidates=names,
-        )
+        # A complete nominal literal need not impersonate a MentionID. The
+        # native source-only geometry permits no unasserted prefix or inferred
+        # extension; the ordinary presentation and support tasks still decide.
+        direct: tuple[DirectSourceEvent, str | None, str] | None
+        if bound.subject_name is None:
+            if not bound.complete_native_literal_subject:
+                continue
+            direct = (bound, None, linguistic_trace.id)
+        else:
+            direct = _admit_direct_source_candidate(
+                context,
+                source_event,
+                trigger,
+                text,
+                bound,
+                linguistic_trace.id,
+                name_candidates=names,
+            )
         if direct is None:
             continue
         references: list[str] = []
@@ -3809,6 +3835,13 @@ def _specialist_literal_candidate(
                     support_target_id=segment.support_target.id,
                     reference_preview_id=context.parent.reference_preview_id,
                 )
+                if bound.subject_name is None and any(
+                    decision.status is not ReferenceStatus.RESOLVED
+                    for decision in binding.decisions
+                ):
+                    raise ValueError(
+                        "Literal source claim contains an unresolved source reference."
+                    )
                 references.extend(d.id for d in binding.decisions)
         except ValueError:
             continue
@@ -4300,7 +4333,7 @@ def _admit_direct_source_candidate(
     *,
     name_candidates: tuple[tuple[MentionCandidate, ContextualKind], ...] | None = None,
 ) -> tuple[DirectSourceEvent, str, str] | None:
-    if "\n" in bound.statement.text or "\r" in bound.statement.text:
+    if bound.subject_name is None or "\n" in bound.statement.text or "\r" in bound.statement.text:
         return None
     supplied = (
         _direct_name_candidates(context, source_event, trigger)

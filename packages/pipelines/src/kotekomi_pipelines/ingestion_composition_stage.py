@@ -20,7 +20,11 @@ from kotekomi_application import (
     ReferenceResolution,
     compose_event_from_resolution,
 )
-from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
+from kotekomi_application.decontextualization_composition import (
+    DecontextualizationExclusion,
+    ReviewedQuotedSubject,
+    ReviewedReportingOrigin,
+)
 from kotekomi_application.event_construction_review import NativeLiteralReviewOption
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
@@ -53,6 +57,8 @@ def compose_ingested_event(
     object_completion: ObjectContentCompletion | None = None,
     covered_by_nominal: bool = False,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_reporting_origin: ReviewedReportingOrigin | None = None,
+    reviewed_literal_subject: DecontextualizationExclusion | None = None,
     reviewed_native_literal: NativeLiteralReviewOption | None = None,
     capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
@@ -89,6 +95,16 @@ def compose_ingested_event(
                 for identity_id in pending_identity_ids
             ),
         )
+    if reviewed_literal_subject is not None:
+        resolution = resolution.model_copy(
+            update={
+                "references": resolution.references.model_copy(
+                    update={
+                        "subject_value_authorizations": (reviewed_literal_subject,),
+                    }
+                )
+            }
+        )
     return compose_event_from_resolution(
         event_id=event_id,
         source_text=source_text,
@@ -101,6 +117,7 @@ def compose_ingested_event(
         assertion_inputs=assertion_inputs,
         object_completion=object_completion,
         reviewed_quotation=reviewed_quotation,
+        reviewed_reporting_origin=reviewed_reporting_origin,
         reviewed_native_literal=reviewed_native_literal,
         capture_source_relation=capture_source_relation,
     )

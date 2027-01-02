@@ -267,7 +267,9 @@ class _EvaluationDependencyLinguisticAnalyzer:
         native_metadata: bool = False,
         native_object_suffix: str = "",
         temporal_subtype: bool = False,
+        literal_nominal: bool = False,
     ) -> None:
+        self.literal_nominal = literal_nominal
         self.nested_time = nested_time
         self.native_metadata = native_metadata
         self.native_object_suffix = native_object_suffix
@@ -277,7 +279,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
         occurrences = source_occurrences(request.source_text)
         predicate = next(
             item
-            for item in ("announced", "announce", "saw")
+            for item in ("announced", "announce", "saw", "ended")
             if item in {o.text for o in occurrences}
         )
         token_ids = {item.text: f"t{ordinal}" for ordinal, item in enumerate(occurrences, 1)}
@@ -299,7 +301,13 @@ class _EvaluationDependencyLinguisticAnalyzer:
                     start=item.start,
                     end=item.end
                     + (len(self.native_object_suffix) if item.text == "regulation" else 0),
-                    lemma=("announce" if predicate in ("announced", "announce") else "see")
+                    lemma=(
+                        "announce"
+                        if predicate in ("announced", "announce")
+                        else "end"
+                        if predicate == "ended"
+                        else "see"
+                    )
                     if item.text == predicate
                     else "have"
                     if item.text == "has"
@@ -309,6 +317,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         if item.text == predicate
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
+                        or (self.literal_nominal and item.text in ("Delays", "negotiations"))
                         else UniversalPartOfSpeech.ADVERB
                         if item.text in ("publicly", "already")
                         else UniversalPartOfSpeech.AUXILIARY
@@ -323,7 +332,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         "root"
                         if item.text == predicate
                         else "obj"
-                        if item.text == "regulation"
+                        if item.text in ("regulation", "negotiations")
                         else "advmod"
                         if item.text in ("publicly", "already")
                         else "aux"
@@ -3334,6 +3343,84 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
         )
         with pytest.raises(ValueError, match="retained exact execution"):
             load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+
+
+@pytest.mark.parametrize("mode", ("legacy", "supported", "negated", "missing_object"))
+def test_ordinary_native_literal_subject_qualification_has_no_identity(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from kotekomi_application import hybrid_event_semantics_preview as owner
+    from kotekomi_application.hybrid_event_semantics import SOURCE_LITERAL_SUBJECT_POLICY_ID
+    from kotekomi_application.predicate_argument_receipt import (
+        PredicateArgumentOutput,
+        PredicateRoleInterval,
+    )
+    from kotekomi_application.semantic_proposition import NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID
+
+    monkeypatch.setattr(
+        owner,
+        "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+        "hybrid_event_semantics_v23" if mode == "legacy" else SOURCE_LITERAL_SUBJECT_POLICY_ID,
+    )
+    monkeypatch.setattr(
+        owner,
+        "NATIVE_LITERAL_ROLE_POLICY_ID",
+        "native_literal_roles_v6" if mode == "legacy" else NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    )
+    source = "Delays ended negotiations"
+    runtime = _Runtime(
+        mentions=(),
+        trigger_output=b"event: o2 | end\n",
+        semantic_output=(
+            b"polarity: negated\nmodality: actual\nattribution: source_narrator\n"
+            if mode == "negated"
+            else b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+        ),
+    )
+
+    class Provider:
+        model_fingerprint = "a" * 64
+
+        def propose(
+            self, windows: tuple[tuple[str, ...], ...]
+        ) -> tuple[PredicateArgumentOutput, ...]:
+            (window,) = windows
+            roles = (
+                PredicateRoleInterval(label="ARG1", start=0, end=1),
+                PredicateRoleInterval(label="PRED", start=1, end=2),
+            )
+            if mode != "missing_object":
+                roles += (PredicateRoleInterval(label="ARG2", start=2, end=3),)
+            return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
+
+    ledger, archive, hp4 = _run_to_triggers(
+        "Events\n" + source,
+        (),
+        runtime,
+        linguistic_analyzer=_EvaluationDependencyLinguisticAnalyzer(literal_nominal=True),
+        predicate_argument_proposer=Provider(),
+    )
+    before = len(runtime.requests)
+    result = _run_source_grounding(ledger, archive, hp4, runtime, direct=True)
+    requests = runtime.requests[before:]
+    assert sum(r.task_type == "hybrid_event_presentation" for r in requests) == int(
+        mode in ("supported", "negated")
+    )
+    assert sum(r.task_type == "hybrid_semantic_source_support" for r in requests) == int(
+        mode == "supported"
+    )
+    assert len(result.preview.direct_assessments) == int(mode == "supported")
+    assert (
+        owner.load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+        == result.preview
+    )
+    if mode == "supported":
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.subject_candidate_id is None
+        assert assessment.bound.subject_name is None
+        assert assessment.bound.subject.text == "Delays"
+        assert assessment.bound.object.text == "negotiations"
+        assert assessment.proposition.text == source
 
 
 @pytest.mark.parametrize(

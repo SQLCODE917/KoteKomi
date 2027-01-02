@@ -276,7 +276,13 @@ def test_replay_requires_only_the_selected_runs_coverage(
         try:
             before = _saved_files(root)
             assert main(available) == 0
-            assert capsys.readouterr() == ("", "")
+            output = capsys.readouterr()
+            assert output.err == ""
+            selected, foreign = ("first", "second") if omitted == newest else ("second", "first")
+            assert f"# {selected}" in output.out and f"# {foreign}" not in output.out
+            assert "Acme acted." in output.out
+            assert output.out.count("paragraph 1/2 · complete") == 1
+            assert output.out.count("paragraph 2/2 · complete") == 1
             assert _saved_files(root) == before
             with pytest.raises(
                 SystemExit,

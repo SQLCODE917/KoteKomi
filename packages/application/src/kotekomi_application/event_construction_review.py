@@ -315,14 +315,21 @@ class NativeLiteralReviewOption(BaseModel):
     linguistic_trace_id: str
     support_target_id: str
     subject: SourceRange
-    subject_name: SourceRange
+    subject_name: SourceRange | None
     predicate: SourceRange
     predicate_expression: SourceRange
     selected_object: SourceRange
     object: SourceRange
     time: SourceRange | None
+    manner: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
     statement: SourceRange
     native_inventory_required: bool = Field(default=False, exclude_if=lambda value: not value)
+    unasserted_prefix: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reporting_origin_identity: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)
@@ -593,16 +600,38 @@ def apply_reviewed_object_title(
     )
 
 
-def native_literal_choice_id(packet: EventReviewPacket) -> str | None:
-    """Bind the explicit complete native source option to the original reviewed packet."""
+def native_literal_choice_id(packet: EventReviewPacket, *, historical: bool = False) -> str | None:
+    """Bind the exact native choice and its current source endpoint proof contract."""
     option = packet.native_literal_option
     if option is None:
         return None
     payload = (
         *_review_choice_source_binding(packet),
         option.model_dump(mode="json"),
+        *(
+            (packet.reporting_origin_evidence.model_dump(mode="json"),)
+            if option.reporting_origin_identity is not None
+            and packet.reporting_origin_evidence is not None
+            else ()
+        ),
+        *(
+            ("named_source_endpoints_v2",)
+            if option.subject_name is not None and not historical
+            else ()
+        ),
     )
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def reviewed_native_choice_has_endpoints(packet: EventReviewPacket, choice_id: str) -> bool:
+    """Rebind an exact historical or current choice; only current named choices add endpoints."""
+    option = packet.native_literal_option
+    if option is not None:
+        if choice_id == native_literal_choice_id(packet):
+            return option.subject_name is not None
+        if choice_id == native_literal_choice_id(packet, historical=True):
+            return False
+    raise EventConstructionReviewError("The selected native literal differs from its exact offer.")
 
 
 def exact_native_literal_participants(
@@ -617,12 +646,14 @@ def exact_native_literal_participants(
 
 
 def apply_reviewed_native_literal(
-    packet: EventReviewPacket, choice_id: str | None
+    packet: EventReviewPacket, choice_id: str | None, *, historical: bool = False
 ) -> EventReviewPacket:
     if choice_id is None:
         return packet
+    if historical:
+        reviewed_native_choice_has_endpoints(packet, choice_id)
     option = packet.native_literal_option
-    if option is None or choice_id != native_literal_choice_id(packet):
+    if option is None or (not historical and choice_id != native_literal_choice_id(packet)):
         raise EventConstructionReviewError(
             "The selected native literal differs from its exact offer."
         )
@@ -667,7 +698,53 @@ def _check_controller_antecedent(
     return start, end
 
 
-def validate_packet_bindings(packet: EventReviewPacket) -> None:
+def _reviewed_origin_matches_packet(
+    packet: EventReviewPacket, review: EventConstructionReview | None
+) -> bool:
+    """An unresolved origin cannot claim a review merely by displaying its ID."""
+    origin = packet.reporting_origin_evidence
+    if review is None or origin is None or review.reviewed_reporting_origin is None:
+        return False
+    selected = review.reviewed_reporting_origin
+    native = packet.native_literal_option
+    return (
+        review.reviewed_native_literal_id is not None
+        and review.literal_subject_value is not None
+        and (
+            review.id,
+            review.event_id,
+            review.ingestion_run_id,
+            review.paragraph_node_id,
+            review.representation_id,
+            review.text_view_id,
+            review.source_text_sha256,
+            review.token_artifact_sha256,
+            review.source_id,
+            review.document_id,
+            review.evidence_target_id,
+        )
+        == (
+            packet.existing_review_id,
+            packet.event_id,
+            packet.ingestion_run_id,
+            packet.paragraph_node_id,
+            packet.representation_id,
+            packet.text_view_id,
+            packet.source_text_sha256,
+            packet.token_artifact_sha256,
+            packet.source_id,
+            packet.document_id,
+            packet.evidence_target_id,
+        )
+        and (selected.start, selected.end, selected.exact_text)
+        == (origin.origin.start, origin.origin.end, origin.origin.text)
+        and (native is None or native.reporting_origin_identity == selected)
+    )
+
+
+def validate_packet_bindings(
+    packet: EventReviewPacket, *, existing_review: EventConstructionReview | None = None
+) -> None:
     """Reject a packet whose displayed content does not match its bindings."""
     if packet_source_digest(packet) != packet.source_text_sha256:
         raise EventConstructionReviewError("The packet source text digest does not match.")
@@ -695,7 +772,10 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if (
             carrier != packet.reporting_carrier
             or packet.required_decisions
-            or packet.existing_review_id is not None
+            or (
+                packet.existing_review_id is not None
+                and not _reviewed_origin_matches_packet(packet, existing_review)
+            )
             or packet.hold_reason != "attribution_unresolved"
             or hashlib.sha256(support.text.encode()).hexdigest() != reporting.source_text_sha256
             or not (
@@ -895,6 +975,47 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         )
     for candidate in packet.candidates:
         _check_span(packet, candidate.start, candidate.end, candidate.exact_text)
+    native = packet.native_literal_option
+    if native is not None and native.manner is not None:
+        manner = native.manner
+        _check_span(packet, manner.start, manner.end, manner.text)
+        covered = (native.subject, native.predicate_expression, native.object, native.time)
+        if not native.statement.start <= manner.start < manner.end <= native.statement.end or any(
+            span is not None and span.start < manner.end and manner.start < span.end
+            for span in covered
+        ):
+            raise EventConstructionReviewError(
+                "Reviewed manner differs from the complete source roles."
+            )
+    if native is not None and native.reporting_origin_identity is not None:
+        origin = packet.reporting_origin_evidence
+        identity = native.reporting_origin_identity
+        if (
+            origin is None
+            or native.subject_name is not None
+            or native.statement.start != origin.carrier.start
+            or native.subject.start != origin.governed_clause.start
+            or native.statement.end > origin.governed_clause.end
+            or (identity.start, identity.end, identity.exact_text)
+            != (origin.origin.start, origin.origin.end, origin.origin.text)
+        ):
+            raise EventConstructionReviewError(
+                "Native review differs from its exact reporting origin."
+            )
+    if native is not None and native.subject_name is None:
+        for span in (native.subject, native.predicate_expression, native.object, native.statement):
+            _check_span(packet, span.start, span.end, span.text)
+            if not native.statement.start <= span.start < span.end <= native.statement.end:
+                raise EventConstructionReviewError(
+                    "Literal source role lies outside its exact statement."
+                )
+        if native.unasserted_prefix is not None:
+            prefix = native.unasserted_prefix
+            _check_span(packet, prefix.start, prefix.end, prefix.text)
+            if prefix.end != native.statement.start:
+                raise EventConstructionReviewError(
+                    "Unasserted prefix differs from the reviewed source boundary."
+                )
     if option := packet.source_subject_option:
         span = option.occurrence
         if (
@@ -915,10 +1036,20 @@ class ParticipantDecision:
     candidate_start: int
     candidate_end: int
     exact_text: str
-    identity_kind: IdentityOccurrenceKind
-    identity_decision: Literal["new_identity", "existing_identity"]
+    identity_kind: IdentityOccurrenceKind | None
+    identity_decision: Literal["new_identity", "existing_identity", "literal_source"]
     identity_name: str | None
     existing_identity_id: str | None
+
+    def __post_init__(self) -> None:
+        if self.identity_decision == "literal_source":
+            if any(
+                value is not None
+                for value in (self.identity_kind, self.identity_name, self.existing_identity_id)
+            ):
+                raise ValueError("A literal source subject has no identity selection.")
+        elif self.identity_kind is None:
+            raise ValueError("A named subject choice requires its identity kind.")
 
 
 @dataclass(frozen=True)
@@ -945,6 +1076,9 @@ class EventConstructionDecisionInput(ParticipantDecision):
     native_literal_participants: Annotated[
         tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
     ] = ()
+    reporting_origin_identity: Annotated[
+        ReviewedSourceIdentity | None, Field(exclude_if=lambda value: value is None)
+    ] = None
 
     @property
     def source_only(self) -> bool:
@@ -955,13 +1089,37 @@ class EventConstructionDecisionInput(ParticipantDecision):
         return tuple(sorted((self, *self.additional_subjects), key=lambda c: c.candidate_start))
 
 
+def reviewed_reporting_origin_choice(
+    packet: EventReviewPacket, decision: EventConstructionDecisionInput
+) -> ReviewedSourceIdentity | None:
+    """Require an explicit exact publisher choice, never infer it from a name."""
+    option = packet.native_literal_option
+    expected = option.reporting_origin_identity if option is not None else None
+    if expected is None and decision.reporting_origin_identity is None:
+        return None
+    if (
+        expected is None
+        or decision.reporting_origin_identity != expected
+        or packet.reporting_origin_evidence is None
+        or decision.native_literal_choice_id != native_literal_choice_id(packet)
+        or decision.identity_decision != "literal_source"
+        or decision.assertion_type is not AssertionType.SOURCE_CLAIM
+        or decision.attribution_basis is not AttributionBasis.REPORTED_BY_SOURCE
+        or decision.source_authority is not SourceAuthority.SECONDARY
+    ):
+        raise EventConstructionReviewError(
+            "Select the exact offered reporting origin and attributed source claim."
+        )
+    return expected
+
+
 def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisionInput) -> str:
     def payload_for(c: ParticipantDecision) -> dict[str, str | int | None]:
         return {
             "candidate_start": c.candidate_start,
             "candidate_end": c.candidate_end,
             "exact_text": c.exact_text,
-            "identity_kind": c.identity_kind.value,
+            "identity_kind": c.identity_kind.value if c.identity_kind is not None else None,
             "identity_decision": c.identity_decision,
             "identity_name": c.identity_name,
             "existing_identity_id": c.existing_identity_id,
@@ -1009,6 +1167,15 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
                     ]
                 }
                 if decision.native_literal_participants
+                else {}
+            ),
+            **(
+                {
+                    "reviewed_reporting_origin": decision.reporting_origin_identity.model_dump(
+                        mode="json"
+                    )
+                }
+                if decision.reporting_origin_identity is not None
                 else {}
             ),
             "predicate": decision.predicate,
@@ -1262,6 +1429,148 @@ def bind_review_decision(
     return digest, review
 
 
+def _record_literal_source_subject_decision(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    repository: EventConstructionReviewLedger,
+    *,
+    now: datetime,
+) -> EventConstructionReview:
+    """Record the exact offered nonentity subject with the same review and evidence authority."""
+    option = packet.native_literal_option
+    reporting = reviewed_reporting_origin_choice(packet, decision)
+    if (
+        option is None
+        or option.subject_name is not None
+        or not option.native_inventory_required
+        or decision.native_literal_choice_id != native_literal_choice_id(packet)
+        or decision.source_statement_only
+        or decision.identity_decision != "literal_source"
+        or (decision.candidate_start, decision.candidate_end, decision.exact_text)
+        != (option.subject.start, option.subject.end, option.subject.text)
+        or decision.predicate not in (packet.relation_label, option.predicate.text)
+        or (
+            reporting is None
+            and (
+                decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+                or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            )
+        )
+        or decision.additional_subjects
+        or decision.recipient is not None
+        or decision.native_literal_participants
+        or decision.subject_reference_choice_id is not None
+        or decision.object_title_choice_id is not None
+        or decision.source_subject_option_id is not None
+    ):
+        raise EventConstructionReviewError("Select the exact complete literal source statement.")
+    digest, prior = bind_review_decision(
+        packet, decision_sha256(packet, decision), decision.reviewer, repository, now=now
+    )
+    if prior is not None:
+        return prior
+    subject_target = ensure_packet_evidence(
+        packet, option.subject.start, option.subject.end, repository, now=now
+    )
+    statement_target = ensure_packet_evidence(
+        packet, option.statement.start, option.statement.end, repository, now=now
+    )
+    return _persist_bound_construction_review(
+        packet,
+        decision,
+        repository,
+        digest=digest,
+        subject_evidence_id=subject_target.id,
+        statement_evidence_id=statement_target.id,
+        literal_subject_value=option.subject.text,
+        now=now,
+    )
+
+
+def _persist_bound_construction_review(
+    packet: EventReviewPacket,
+    decision: EventConstructionDecisionInput,
+    repository: EventConstructionReviewLedger,
+    *,
+    digest: str,
+    subject_evidence_id: str,
+    statement_evidence_id: str,
+    now: datetime,
+    occurrences: tuple[IdentityOccurrence, ...] = (),
+    recipient: ReviewedRecipient | None = None,
+    predicate_phrase: str | None = None,
+    literal_subject_value: str | None = None,
+) -> EventConstructionReview:
+    """Persist the single source-bound review record and its actual effects."""
+    occurrence = occurrences[0] if occurrences else None
+    review_id = "ecr_" + digest[:24]
+    provenance_id = (
+        "prv_"
+        + hashlib.sha256(f"record_event_construction_review:{review_id}".encode()).hexdigest()[:24]
+    )
+    review = EventConstructionReview(
+        id=review_id,
+        event_id=packet.event_id,
+        ingestion_run_id=packet.ingestion_run_id,
+        paragraph_node_id=packet.paragraph_node_id,
+        representation_id=packet.representation_id,
+        text_view_id=packet.text_view_id,
+        source_text_sha256=packet.source_text_sha256,
+        token_artifact_sha256=packet.token_artifact_sha256,
+        source_id=packet.source_id,
+        document_id=packet.document_id,
+        evidence_target_id=subject_evidence_id,
+        statement_evidence_target_id=statement_evidence_id,
+        literal_subject_value=literal_subject_value,
+        reviewed_subject_reference_id=decision.subject_reference_choice_id,
+        reviewed_object_title_id=decision.object_title_choice_id,
+        reviewed_source_statement_only=decision.source_statement_only,
+        reviewed_native_literal_id=decision.native_literal_choice_id,
+        reviewed_native_literal_participants=decision.native_literal_participants,
+        reviewed_reporting_origin=decision.reporting_origin_identity,
+        source_subject_option_id=decision.source_subject_option_id,
+        identity_occurrence_id=occurrence.id if occurrence is not None else None,
+        subject_identity_id=occurrence.identity_id if occurrence is not None else None,
+        subject_identity_kind=occurrence.identity_kind if occurrence is not None else None,
+        additional_subjects=tuple(
+            ReviewedEventParticipant(
+                identity_id=o.identity_id,
+                occurrence_id=o.id,
+                evidence_target_id=o.evidence_target_id,
+            )
+            for o in occurrences[1 : len(decision.choices)]
+        ),
+        recipient=recipient,
+        predicate=decision.predicate,
+        predicate_phrase=predicate_phrase,
+        assertion_type=decision.assertion_type,
+        source_authority=decision.source_authority,
+        attribution_basis=decision.attribution_basis,
+        reviewer=decision.reviewer,
+        review_status=ReviewStatus.APPROVED,
+        decision_sha256=digest,
+        provenance_activity_id=provenance_id,
+        created_at=now,
+        updated_at=now,
+    )
+    output_ids = (
+        tuple(item for o in occurrences for item in (o.id, o.evidence_target_id))
+        if occurrences
+        else (subject_evidence_id, statement_evidence_id)
+    )
+    repository.save_provenance_activity(
+        ProvenanceActivity(
+            id=provenance_id,
+            activity_type=RECORD_EVENT_CONSTRUCTION_REVIEW,
+            agent=decision.reviewer,
+            output_ids=(review_id, *output_ids),
+            occurred_at=now,
+        )
+    )
+    repository.save_event_construction_review(review)
+    return review
+
+
 def record_event_construction_decision(
     packet: EventReviewPacket,
     decision: EventConstructionDecisionInput,
@@ -1276,14 +1585,30 @@ def record_event_construction_decision(
     persists one approved construction review bound to the Event's source revision.
     A repeated identical decision returns the stored review and writes nothing.
     """
-    validate_packet_bindings(packet)
-    packet.require_resolved_scope()
+    existing_review = (
+        repository.get_event_construction_review_for_event(packet.event_id)
+        if packet.reporting_origin_evidence is not None and packet.existing_review_id is not None
+        else None
+    )
+    validate_packet_bindings(packet, existing_review=existing_review)
+    if reviewed_reporting_origin_choice(packet, decision) is None:
+        packet.require_resolved_scope()
     if packet.hold_reason == DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION:
         raise EventConstructionReviewError(
             "This Event has a governed quotation outside its exact reviewed object."
         )
     if not decision.predicate.strip() or not decision.reviewer.strip():
         raise EventConstructionReviewError("A decision requires one predicate and one reviewer.")
+    if decision.identity_decision == "literal_source":
+        return _record_literal_source_subject_decision(packet, decision, repository, now=now)
+    if any(
+        choice.identity_decision == "literal_source"
+        for choice in (
+            *decision.additional_subjects,
+            *((decision.recipient,) if decision.recipient else ()),
+        )
+    ):
+        raise EventConstructionReviewError("Literal source subjects cannot be named participants.")
     chosen_phrase = packet.chosen_phrase(decision.predicate)
     if chosen_phrase and decision.assertion_type is not AssertionType.REPORTED_OBSERVATION:
         raise EventConstructionReviewError("A complete action requires a reported observation.")
@@ -1429,6 +1754,7 @@ def record_event_construction_decision(
         proposal_digest = (
             digest if index == 0 else hashlib.sha256(f"{digest}:{index}".encode()).hexdigest()
         )
+        assert choice.identity_kind is not None and choice.identity_decision != "literal_source"
         proposal_input = IdentityOccurrenceProposalInput(
             identity_kind=choice.identity_kind,
             decision=choice.identity_decision,
@@ -1463,41 +1789,14 @@ def record_event_construction_decision(
         packet, packet.statement_start, packet.statement_end, repository, now=now
     )
 
-    review_id = "ecr_" + digest[:24]
-    provenance_id = (
-        "prv_"
-        + hashlib.sha256(f"record_event_construction_review:{review_id}".encode()).hexdigest()[:24]
-    )
-    review = EventConstructionReview(
-        id=review_id,
-        event_id=packet.event_id,
-        ingestion_run_id=packet.ingestion_run_id,
-        paragraph_node_id=packet.paragraph_node_id,
-        representation_id=packet.representation_id,
-        text_view_id=packet.text_view_id,
-        source_text_sha256=packet.source_text_sha256,
-        token_artifact_sha256=packet.token_artifact_sha256,
-        source_id=packet.source_id,
-        document_id=packet.document_id,
-        evidence_target_id=occurrence.evidence_target_id,
-        statement_evidence_target_id=statement_target.id,
-        reviewed_subject_reference_id=decision.subject_reference_choice_id,
-        reviewed_object_title_id=decision.object_title_choice_id,
-        reviewed_source_statement_only=decision.source_statement_only,
-        reviewed_native_literal_id=decision.native_literal_choice_id,
-        reviewed_native_literal_participants=decision.native_literal_participants,
-        source_subject_option_id=decision.source_subject_option_id,
-        identity_occurrence_id=occurrence.id,
-        subject_identity_id=occurrence.identity_id,
-        subject_identity_kind=occurrence.identity_kind,
-        additional_subjects=tuple(
-            ReviewedEventParticipant(
-                identity_id=o.identity_id,
-                occurrence_id=o.id,
-                evidence_target_id=o.evidence_target_id,
-            )
-            for o in occurrences[1 : len(decision.choices)]
-        ),
+    return _persist_bound_construction_review(
+        packet,
+        decision,
+        repository,
+        digest=digest,
+        subject_evidence_id=occurrence.evidence_target_id,
+        statement_evidence_id=statement_target.id,
+        occurrences=tuple(occurrences),
         recipient=ReviewedRecipient(
             identity_id=occurrences[-1].identity_id,
             occurrence_id=occurrences[-1].id,
@@ -1508,32 +1807,9 @@ def record_event_construction_decision(
         )
         if roles
         else None,
-        predicate=decision.predicate,
         predicate_phrase=chosen_phrase,
-        assertion_type=decision.assertion_type,
-        source_authority=decision.source_authority,
-        attribution_basis=decision.attribution_basis,
-        reviewer=decision.reviewer,
-        review_status=ReviewStatus.APPROVED,
-        decision_sha256=digest,
-        provenance_activity_id=provenance_id,
-        created_at=now,
-        updated_at=now,
+        now=now,
     )
-    repository.save_provenance_activity(
-        ProvenanceActivity(
-            id=provenance_id,
-            activity_type=RECORD_EVENT_CONSTRUCTION_REVIEW,
-            agent=decision.reviewer,
-            output_ids=(
-                review_id,
-                *(item for o in occurrences for item in (o.id, o.evidence_target_id)),
-            ),
-            occurred_at=now,
-        )
-    )
-    repository.save_event_construction_review(review)
-    return review
 
 
 def assertion_inputs_from_review(
@@ -1552,6 +1828,7 @@ def assertion_inputs_from_review(
             )
         },
         quoted_value_review=review if review.quoted_subject_value is not None else None,
+        reporting_origin_review=review if review.reviewed_reporting_origin is not None else None,
         reviewed_subject_ids=tuple(s.identity_id for s in review.subjects)
         if review.additional_subjects
         else (),

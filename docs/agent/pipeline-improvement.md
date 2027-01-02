@@ -195,10 +195,14 @@ Disclose changes in reviewer, protocol, population, or implementation order befo
 Preserve completed measurements and their provenance when a human delegates later work.
 Do not combine incompatible measurements into an acceptance claim.
 
-Keep reserved content and expected meanings outside the implementing agent's context until the declared evaluation.
+For consequential semantic or transfer changes, an independent evaluator selects complete unseen Source documents, prepares a source-grounded assessment inventory and acceptance criteria before the candidate is frozen, and keeps the reserved content and expected meanings outside the implementing agent's context.
+Developer fixtures and counterfactual controls demonstrate the intended mechanism; independently assessed ordinary execution on the reserved documents tests product transfer. Include source-disjoint positive, adverse, ambiguous, and otherwise comparable changed-fact cases where relevant.
+Freeze the candidate revision and evaluation criteria before the independent run. Assess precision and coverage at the exact evidence and complete-meaning boundary; account for valid unanticipated discoveries separately, not as false outputs merely because they were absent from the expected inventory.
+No fixture input substitution, recorded model response, or assisted review can stand in for an ordinary automatic extraction claim. Use them as separately labeled proof of their actual boundary.
 After exposure or evaluation, those cases can inform development but cannot remain fresh independent evidence.
 Do not tune against reserved failures and claim the same evaluation as independent validation.
 Reviewed expected meanings are not regenerated from changed implementation output.
+Scale independent evaluation to the risk and breadth of the claimed change; do not require a fresh corpus or full gate for each focused correction.
 Join construction reviews to their Assertion proposals rather than counting unrelated ingestion proposals as reviewed results.
 Assessment of a proposed Assertion does not accept it into the Ledger.
 

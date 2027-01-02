@@ -44,7 +44,13 @@ async function selectPatch(page, id) {
 }
 
 async function assertEvidence(page, selection) {
-  const neighborhood = selection.patch.proofs[0].neighborhood;
+  const selectedProof = selection.patch.proofs[0];
+  const neighborhood = selectedProof.neighborhood;
+  const subject = neighborhood.subject_expression || neighborhood.subject?.span;
+  assert(subject, "Qualified source must retain its exact subject expression");
+  assert.equal(selectedProof.subject_source.exact_text, subject.text);
+  assert.equal(await page.locator("#source-pane p.meta").filter({hasText:"Subject [" + subject.start + ", " + subject.end + "):"}).textContent(),
+    "Subject [" + subject.start + ", " + subject.end + "): " + subject.text);
   const contexts = neighborhood.carrier ?
     [neighborhood.carrier.source_context, neighborhood.quote.source_context] : [neighborhood.source_context];
   const blocks = page.locator("#source-pane .source-block");
@@ -100,6 +106,8 @@ async function assertEditPreservation(page, quote) {
   assert.equal(composed.request.edit.canonical_predicate, "reported");
   const linked = composed.operations.find(op => op.record_type === "Assertion").accepted_record;
   assert.equal(linked.source_relation.exact_text, "wrote");
+  assert(linked.subject_source.exact_text, "Exact subject expression survives canonical mapping edits");
+  assert.equal(linked.subject_source.evidence_target_id, linked.source_relation.evidence_target_id);
   assert.equal(linked.qualifiers.event_id, composed.operations.find(op => op.record_type === "Event").record_id);
   assert.equal(composed.request.edit.base_plan_revision_sha256, original.revision_sha256);
   assert.deepEqual(await page.locator("#graph-diff .operation[data-proposal-id]").evaluateAll(
@@ -506,16 +514,123 @@ async function heldReview(page, patchId, titleMode = false) {
   return receipt;
 }
 
+async function literalSubjectReview(page, patchId, approve, previewOnly = false, attributed = false) {
+  await page.locator("#show-held").check();
+  const view = await selectPatch(page,patchId);
+  const h = view.held_choices, offered = h.native_literal_choice;
+  assert(h.supported && offered.option.subject_name === null);
+  assert.equal(h.subject_choices.length,0);
+  const reporting=offered.option.reporting_origin_identity;
+  assert.equal(Boolean(reporting),attributed);
+  const source = page.locator("#source-pane");
+  if (attributed) {
+    const origin=h.reporting_origin_evidence;
+    assert(origin && reporting.exact_text===origin.origin.text);
+    assert(["pending","accepted"].includes(offered.reporting_origin_disposition));
+    assert((await page.locator("#graph-diff").textContent()).includes(origin.carrier.text));
+    assert((await page.locator("#held-native-literal").locator("..").textContent()).includes(reporting.exact_text));
+    if (!previewOnly) {
+      assert.equal(reporting.exact_text,"Gazette");
+      assert.equal(offered.option.subject.text,"officials");
+      assert.equal(offered.option.predicate_expression.text,"adopted");
+      assert.equal(offered.option.object.text,"a policy");
+    }
+  } else {
+    if (!previewOnly) {
+      assert.equal(offered.option.subject.text,"The agreement between Mira and Harbor");
+      assert.equal(offered.option.predicate_expression.text,"caused");
+      assert.equal(offered.option.object.text,"delays");
+      assert.equal(offered.option.unasserted_prefix.text,"[7] ");
+    }
+    assert(offered.option.unasserted_prefix);
+    assert((await source.textContent()).includes("Unasserted preceding source"));
+    assert((await source.textContent()).includes(offered.option.unasserted_prefix.text));
+  }
+  assert((await source.textContent()).includes(offered.option.statement.text));
+  const anchor = await source.locator(".source-block").first().getAttribute("data-selector");
+  for (const control of ["held-subject","held-kind","held-mode","held-name","held-existing","held-pending"])
+    assert.equal(await page.locator("#"+control).count(),0,"Literal source does not need "+control);
+  await page.locator("#held-authority").selectOption("secondary");
+  await page.locator("#predicate").fill(h.source_relation);
+  assert(await page.locator("#prepare").isDisabled(),"Literal source statement requires explicit confirmation");
+  await page.locator("#held-native-literal").check();
+  const first = await prepare(page);
+  const exact = first.construction.prepared_assertion.accepted_record;
+  assert.equal(first.request.held_choice.decision.identity_decision,"literal_source");
+  assert.equal(first.request.held_choice.decision.identity_kind,null);
+  assert.equal(first.request.held_choice.decision.native_literal_choice_id,offered.choice_id);
+  assert.equal(first.construction.identity,null);
+  assert(!first.prepared_event);
+  assert.equal(exact.subject_value,offered.option.subject.text);
+  assert.equal(exact.source_relation.exact_text,offered.option.predicate_expression.text);
+  assert.equal(exact.object_value,offered.option.object.text);
+  assert.equal(exact.predicate,h.source_relation);
+  if (attributed) {
+    assert.deepEqual(first.request.held_choice.decision.reporting_origin_identity,reporting);
+    assert.deepEqual(first.construction.reporting_origin_operation.identity,reporting);
+    assert.equal(exact.attributed_to_id,reporting.record_id);
+    assert.equal(exact.epistemic_scope,"attributed_statement");
+    assert.equal(exact.source_authority,"secondary");
+    assert.equal(exact.attribution_basis,"reported_by_source");
+    assert((await page.locator("#graph-diff").textContent()).includes("Reporting origin identity / "+reporting.exact_text));
+    assert(await page.locator("#graph-diff").getByText("Required operations · 2",{exact:true}).isVisible());
+    // The source-origin evidence card is inspectable, not a required operation.
+    assert.equal(await page.locator("#graph-diff .operation").count(),3);
+  } else {
+    assert(!first.construction.reporting_origin_operation);
+    assert(await page.locator("#graph-diff").getByText("Required operations · 1",{exact:true}).isVisible());
+    assert.equal(await page.locator("#graph-diff .operation").count(),1);
+  }
+  assert.equal(await page.locator("#graph-diff .graph-relation .graph-predicate span").textContent(),offered.option.predicate_expression.text);
+  if (previewOnly) return first;
+  if (!approve) return await commit(page,first,"reject");
+  await clickVisible(page,"#edit-toggle");
+  assert(await page.locator("#held-native-literal").isChecked());
+  assert.equal(await page.locator("#held-authority").inputValue(),"secondary");
+  const classification=attributed ? offered.option.predicate_expression.text : "caused";
+  await page.locator("#predicate").fill(classification);
+  const revised = await prepare(page);
+  assert.notEqual(revised.revision_sha256,first.revision_sha256);
+  const edited = revised.construction.prepared_assertion.accepted_record;
+  assert.equal(edited.predicate,classification);
+  if (attributed) {
+    assert.deepEqual(revised.request.held_choice.decision.reporting_origin_identity,reporting);
+    assert.equal(edited.attributed_to_id,exact.attributed_to_id);
+    assert.equal(edited.epistemic_scope,exact.epistemic_scope);
+  }
+  assert.deepEqual(edited.subject_source,exact.subject_source);
+  assert.deepEqual(edited.source_relation,exact.source_relation);
+  assert.deepEqual(edited.literal_object_source,exact.literal_object_source);
+  assert.equal(await source.locator(".source-block").first().getAttribute("data-selector"),anchor);
+  const receipt = await commit(page,revised,"approve");
+  // The commit receipt precedes the asynchronous next-group refresh. Wait for
+  // the settled empty ready queue before selecting the pending optional Event.
+  await page.waitForFunction(() => document.querySelector("#status").textContent.includes("No next qualified patch"));
+  await page.locator("#show-held").check();
+  const after = await selectPatch(page,patchId);
+  assert(!after.held_choices.supported && !after.held_choices.native_literal_choice);
+  assert(after.held_choices.hold_reason.includes("already reviewed"));
+  if (attributed) {
+    assert.deepEqual(after.held_choices.reviewed_reporting_origin,reporting);
+    assert((await page.locator("#graph-diff").textContent()).includes("Reporting origin · reviewed identity"));
+  }
+  assert.equal(await page.locator("#held-native-literal").count(),0);
+  return receipt;
+}
+
 async function main() {
   const [url, quote, label, screenshot, scenario = "all"] = process.argv.slice(2);
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: scenario === "reporting-origin-preview" || scenario.startsWith("attributed-") || scenario.startsWith("literal-") ? ["--disable-gpu"] : [],
+  });
   try {
     const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
     const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
     assert.equal(runtime.chromium,pinnedChromium.browserVersion,"Chromium is not the locked browser revision");
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    page.setDefaultTimeout(30000);
+    page.setDefaultTimeout(scenario === "attributed-preview" ? 60000 : 30000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     const receipts = [];
@@ -533,6 +648,34 @@ async function main() {
       page.waitForResponse(r => new URL(r.url()).pathname === "/api/workspace"), page.goto(url),
     ]);
     const initialWorkspace = await initial.json();
+    if (scenario === "reporting-origin-preview") {
+      await page.locator("#show-held").check();
+      const selected=await selectPatch(page,quote);
+      const held=selected.held_choices;
+      const origin=held.reporting_origin_evidence;
+      assert(origin && origin.identity_status==="unverified" && !held.supported);
+      assert.equal(await page.locator("#graph-diff h3").filter({hasText:"Reporting origin · identity unverified"}).count(),1);
+      assert.equal(await page.locator("#graph-diff .source-text").textContent(),origin.origin.text);
+      assert((await page.locator("#graph-diff").textContent()).includes(origin.carrier.text+" · attribution remains unresolved"));
+      assert(!await page.locator("#prepare-controls").isVisible());
+      assert(!await page.locator("#decision-controls").isVisible());
+      assert(!requests.some(r=>r.path==="/api/plan" || r.path==="/api/commit"));
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({receipts,origin,requests,runtime}));
+      return;
+    }
+    if (scenario === "literal-preview" || scenario === "attributed-preview") {
+      const plan=await literalSubjectReview(page,quote,false,true,scenario === "attributed-preview");
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({receipts,plan,requests,runtime}));
+      return;
+    }
+    if (scenario === "literal-approve-ci" || scenario === "literal-reject-ci" || scenario === "attributed-literal-ci") {
+      receipts.push(await literalSubjectReview(page,quote,scenario !== "literal-reject-ci", false, scenario === "attributed-literal-ci"));
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({receipts,requests,runtime}));
+      return;
+    }
     if (scenario === "held-ci" || scenario === "held-title-ci") {
       receipts.push(await heldReview(page,quote,scenario === "held-title-ci"));
       assert.deepEqual(errors,[]);
@@ -616,4 +759,4 @@ async function main() {
     await browser.close();
   }
 }
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+main().catch(error => { console.error(error.stack || error.message); process.exitCode = 1; });

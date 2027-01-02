@@ -93,7 +93,7 @@ def test_realized_main_clause_keeps_its_entire_source_object_and_time() -> None:
     )
     assert candidate is not None
     assert candidate.subject.text == "Mira"
-    assert candidate.subject_name.text == "Mira"
+    assert candidate.subject_name is not None and candidate.subject_name.text == "Mira"
     assert candidate.predicate.text == "published"
     assert candidate.predicate_label == "publish"
     assert candidate.object.text == "a report"
@@ -1121,3 +1121,168 @@ def test_exact_reported_literal_carries_only_outer_attached_native_time() -> Non
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "plain",
+        "presentation",
+        "negated",
+        "conditional",
+        "unreviewed_context",
+        "named",
+        "competing",
+        "quoted",
+        "open_quote",
+    ),
+)
+def test_literal_subject_review_requires_complete_exact_nominal_source(case: str) -> None:
+    prefix = {
+        "presentation": (
+            ("[", "[", "PUNCT", "punct", 2),
+            ("7", "7", "NUM", "discourse", 6),
+            ("]", "]", "PUNCT", "punct", 2),
+        ),
+        "conditional": (("If", "if", "SCONJ", "mark", 4),),
+        "unreviewed_context": (("Perhaps", "perhaps", "ADV", "discourse", 4),),
+        "quoted": (('"', '"', "PUNCT", "punct", 4),),
+        "open_quote": (('"', '"', "PUNCT", "punct", 4),),
+    }.get(case, ())
+    n = len(prefix)
+    subject_word = "Mira" if case == "named" else "outage"
+    predicate_index = n + 3 + int(case == "negated")
+    spec = (
+        *prefix,
+        ("The", "the", "DET", "det", n + 2),
+        (
+            subject_word,
+            subject_word.casefold(),
+            "PROPN" if case == "named" else "NOUN",
+            "nsubj",
+            predicate_index,
+        ),
+        *((("not", "not", "PART", "advmod", predicate_index),) if case == "negated" else ()),
+        ("caused", "cause", "VERB", "root", None),
+        ("delays", "delay", "NOUN", "obj", predicate_index),
+        (".", ".", "PUNCT", "punct", predicate_index),
+        *((('"', '"', "PUNCT", "punct", predicate_index),) if case == "quoted" else ()),
+    )
+    source, tokens = _sentence(spec)
+    roles = (
+        ("ARG1", n, n + 2),
+        ("PRED", predicate_index - 1, predicate_index),
+        ("ARG2", predicate_index, predicate_index + 1),
+    )
+    if case == "competing":
+        roles = (*roles, ("ARG0", n + 1, n + 2))
+    receipt = _native_receipt(source, tokens, roles)
+
+    def bind(review: bool):
+        return bind_complete_predicate_arguments(
+            receipt=receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(tokens[predicate_index - 1].start, tokens[predicate_index - 1].end),
+            named_subjects=(),
+            review_literal_subject=review,
+        )
+
+    assert bind(False) is None
+    bound = bind(True)
+    if case not in {"plain", "presentation"}:
+        assert bound is None
+        return
+    assert bound is not None and bound.subject_name is None
+    assert bound.subject.text == "The outage"
+    assert bound.predicate.text == "caused" and bound.object.text == "delays"
+    assert (bound.unasserted_prefix is not None) == (case == "presentation")
+    assert bound.complete_native_literal_subject is (case != "presentation")
+    if bound.unasserted_prefix is not None:
+        assert bound.unasserted_prefix.text == source[: bound.statement.start]
+
+
+@pytest.mark.parametrize(
+    "words,first,last,expected",
+    (
+        (("She", "said", '"', "hello", '"', "The", "outage", "caused", "delays"), 5, 8, True),
+        (("The", "outage", "caused", "delays", '"', "hello", '"'), 0, 3, True),
+        (('"', "The", "outage", "caused", "delays", '"'), 1, 4, False),
+        (('"', "The", "outage", "caused", "delays"), 1, 4, False),
+        (("Mira", "'s", "outage", "caused", "delays"), 0, 4, True),
+        (("The", "outage", "caused", "delays", '"'), 0, 3, False),
+    ),
+)
+def test_literal_source_statement_is_outside_complete_surrounding_quote_pairs(
+    words: tuple[str, ...], first: int, last: int, expected: bool
+) -> None:
+    from kotekomi_application.quoted_reporting import source_range_outside_quotation_scope
+
+    source, tokens = _sentence(
+        tuple(
+            (word, word.casefold(), "PUNCT" if word == '"' else "NOUN", "root", None)
+            for word in words
+        )
+    )
+    start, end = tokens[first].start, tokens[last].end
+    assert (
+        source_range_outside_quotation_scope(
+            SourceRange(start=start, end=end, text=source[start:end]), tokens
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ("complete", "wrong_carrier", "unbound", "wrong_role", "purpose_role")
+)
+def test_literal_reporting_review_requires_exact_native_carrier(case: str) -> None:
+    prefix = (
+        ("According", "accord", "VERB", "case", 3),
+        ("to", "to", "ADP", "fixed", 1),
+        ("Gazette", "Gazette", "PROPN", "obl", 5),
+    )
+    # A source-local plural nominal is not a synthetic singular actor.
+    source, tokens = _sentence(
+        (
+            *prefix,
+            ("officials", "official", "NOUN", "nsubj", 5),
+            ("criticized", "criticize", "VERB", "root", None),
+            ("the", "the", "DET", "det", 7),
+            ("policy", "policy", "NOUN", "obj", 5),
+            (".", ".", "PUNCT", "punct", 5),
+        )
+    )
+    tokens = tuple(
+        token.model_copy(update={"ud_features": "Number=Plur"}) if i == 3 else token
+        for i, token in enumerate(tokens)
+    )
+
+    def span(start: int, end: int) -> SourceRange:
+        left, right = tokens[start].start, tokens[end - 1].end
+        return SourceRange(start=left, end=right, text=source[left:right])
+
+    roles = (("ARGM-ADV", 0, 3), ("ARG0", 3, 4), ("PRED", 4, 5), ("ARG1", 5, 7))
+    if case in {"wrong_role", "purpose_role"}:
+        # Do not convert another native scope label into the reporting carrier.
+        roles = (("ARGM-NEG" if case == "wrong_role" else "ARGM-PRP", 0, 3), *roles[1:])
+    receipt = _native_receipt(source, tokens, roles)
+    bound = bind_complete_predicate_arguments(
+        receipt=receipt,
+        source_text=source,
+        tokens=tokens,
+        trigger_span=(tokens[4].start, tokens[4].end),
+        named_subjects=(span(3, 4),),
+        review_literal_subject=True,
+        review_reporting_carrier=(
+            None if case == "unbound" else span(1, 3) if case == "wrong_carrier" else span(0, 3)
+        ),
+    )
+    if case != "complete":
+        assert bound is None
+        return
+    assert bound is not None and bound.subject_name is None
+    assert bound.reporting_carrier == span(0, 3)
+    assert bound.subject == span(3, 4)
+    assert bound.object == span(5, 7)
+    assert bound.statement == span(0, 7)

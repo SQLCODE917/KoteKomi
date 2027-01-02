@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
@@ -18,6 +17,7 @@ from kotekomi_domain import (
     Organization,
     ProposedAssertion,
     ProposedChange,
+    ProvenanceActivity,
     ReviewStatus,
 )
 from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource, JsonValue
@@ -67,18 +67,27 @@ from kotekomi_application.ingestion_observability import (
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
+from kotekomi_application.proposed_change_review import (
+    APPROVED_ACTIVITY_TYPE,
+    deterministic_review_provenance_activity_id,
+)
 from kotekomi_application.review_queue_packet import (
     ReviewPacketRecord,
     proposed_record_from_json,
     review_record_references,
 )
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
+from kotekomi_application.source_ranges import SourceRange
 
 
 class ReviewPatchLedger(
     CommittedGraphLedger, HybridProposalLedger, AcceptedGraphHeadReader, Protocol
 ):
     """Read ports from existing committed graph and HP9 replay owners."""
+
+    def list_provenance_activities_for_input(
+        self, record_id: str
+    ) -> tuple[ProvenanceActivity, ...]: ...
 
 
 class ReviewPatchMember(BaseModel):
@@ -120,6 +129,9 @@ class ReviewPatchProof(BaseModel):
     accepted_context_record_ids: tuple[str, ...]
     blocked_reasons: tuple[str, ...]
     source_relation: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    subject_source: AssertionRelationSource | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     literal_object_source: AssertionRelationSource | None = Field(
@@ -245,6 +257,60 @@ class _RootProof:
     event_parent_id: str | None = None
 
 
+def _source_endpoint_selectors(
+    proof: _RootProof | None, claim: ReviewPacketRecord
+) -> tuple[AssertionRelationSource | None, AssertionRelationSource | None]:
+    """Carry exact source subject and literal object independently of identity names."""
+    if proof is None or not isinstance(claim, ProposedAssertion):
+        return None, None
+    neighborhood = proof.neighborhood
+    if isinstance(neighborhood, QualifiedAuthoredQuoteNeighborhood):
+        subject_span, subject_target = (
+            neighborhood.subject_expression,
+            neighborhood.carrier.evidence_target_id,
+        )
+        object_span, object_target = (
+            neighborhood.literal_object,
+            neighborhood.quote.evidence_target_id,
+        )
+    elif isinstance(neighborhood, QualifiedEventNeighborhood):
+        if proof.source_relation is None or neighborhood.subject_expression is None:
+            raise ValueError("Qualified Event lacks its exact source subject or relation.")
+        subject_span = neighborhood.subject_expression
+        subject_target = object_target = proof.source_relation.evidence_target_id
+        object_span = neighborhood.literal_object
+    else:
+        subject_span, subject_target = neighborhood.subject.span, neighborhood.evidence_target_id
+        object_span, object_target = neighborhood.object.span, neighborhood.evidence_target_id
+
+    def locator(span: SourceRange, target_id: str) -> AssertionRelationSource:
+        if target_id not in claim.evidence_target_ids:
+            raise ValueError("Qualified endpoint locator lacks its exact Assertion evidence.")
+        return AssertionRelationSource(
+            evidence_target_id=target_id,
+            start_char=span.start,
+            end_char=span.end,
+            exact_text=span.text,
+        )
+
+    subject_source = (
+        locator(subject_span, subject_target)
+        if claim.subject_entity_id is not None or claim.subject_value == subject_span.text
+        else None
+    )
+    literal_source = (
+        locator(object_span, object_target)
+        if claim.object_entity_id is None
+        and claim.object_value == object_span.text
+        and (
+            not isinstance(neighborhood, QualifiedStandingFactNeighborhood)
+            or neighborhood.object.binding_status == "literal"
+        )
+        else None
+    )
+    return subject_source, literal_source
+
+
 def _sha(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -278,7 +344,26 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
 
     edges = {edge.id: edge for delta in prefix.deltas for edge in delta.qualified_subject_edges}
     for neighborhood in prefix.qualified_event_neighborhoods:
-        edge = edges.get(neighborhood.subject_edge_id)
+        if neighborhood.literal_assertion_proposal_id is not None:
+            target_id = neighborhood.literal_support_evidence_target_id
+            if neighborhood.subject_edge_id is not None or target_id is None:
+                raise ValueError("Qualified literal source lacks its exact Assertion authority.")
+            bind(
+                neighborhood.literal_assertion_proposal_id,
+                _RootProof(
+                    "direct_event",
+                    (neighborhood.source_context,),
+                    neighborhood,
+                    source_relation=AssertionRelationSource(
+                        evidence_target_id=target_id,
+                        start_char=neighborhood.predicate_expression.start,
+                        end_char=neighborhood.predicate_expression.end,
+                        exact_text=neighborhood.predicate_expression.text,
+                    ),
+                ),
+            )
+            continue
+        edge = edges.get(neighborhood.subject_edge_id or "")
         if edge is None or edge.complete_proposition_id != neighborhood.complete_proposition_id:
             raise ValueError("Qualified Event neighborhood lacks its committed subject edge.")
         bind(
@@ -324,7 +409,20 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
         bind(
             neighborhood.assertion_proposal_id,
             _RootProof(
-                "standing_fact", (neighborhood.source_context,), neighborhood, held_reason=held
+                "standing_fact",
+                (neighborhood.source_context,),
+                neighborhood,
+                held_reason=held,
+                source_relation=(
+                    AssertionRelationSource(
+                        evidence_target_id=neighborhood.evidence_target_id,
+                        start_char=neighborhood.relation_expression.start,
+                        end_char=neighborhood.relation_expression.end,
+                        exact_text=neighborhood.relation_expression.text,
+                    )
+                    if neighborhood.relation_expression is not None
+                    else None
+                ),
             ),
         )
     return roots
@@ -644,7 +742,7 @@ def read_verified_review_source(
         ):
             raise ValueError("Review board proposal differs from exact HP9 publication.")
         actual[change.id] = current
-    members, patches = _project_board(plan.proposed_changes, actual, prefix, ledger.get_event)
+    members, patches = _project_board(plan.proposed_changes, actual, prefix, ledger=ledger)
     context_ids = {
         record_id for patch in patches for record_id in patch.accepted_context_record_ids
     }
@@ -682,11 +780,73 @@ def read_verified_review_source(
     )
 
 
+def reuse_approved_dependency(
+    expected_body: dict[str, JsonValue],
+    record_type: str,
+    record_id: str,
+    current: ProposedChange,
+    accepted: object,
+    activities: tuple[ProvenanceActivity, ...],
+    qualified_subject_id: str | None = None,
+) -> ProvenanceActivity:
+    original = expected_body.get("record")
+    if (
+        record_type not in {"Actor", "Organization", "Event"}
+        or not isinstance(original, dict)
+        or not isinstance(accepted, BaseModel)
+        or current.review_status != ReviewStatus.APPROVED
+        or current.proposed_json != expected_body
+    ):
+        raise ValueError("Selected prerequisite does not have exact approved reuse authority.")
+    # Legacy approval could generate absent bookkeeping timestamps during
+    # typed parse. Compare every supplied source field and the exact accepted
+    # metadata, never substitute a timestamp that the original actually supplied.
+    if current.accepted_json is None:
+        raise ValueError("Approved prerequisite lacks an accepted transition.")
+    retained = dict(original)
+    for field in ("created_at", "updated_at"):
+        if field not in retained and field in current.accepted_json:
+            retained[field] = current.accepted_json[field]
+    if qualified_subject_id is not None:
+        retained = reviewed_event_subject_body(
+            retained,
+            "Actor" if qualified_subject_id.startswith("act_") else "Organization",
+            qualified_subject_id,
+            present=True,
+        )
+    typed = proposed_record_from_json(record_type=record_type, record_json=retained)
+    if (
+        current.accepted_json != typed.model_dump(mode="json")
+        or accepted.model_dump(mode="json") != current.accepted_json
+    ):
+        raise ValueError("Approved prerequisite does not match its original typed record.")
+    # Prior approval reviewer is not recorded directly on ProposedChange.
+    # Match the exact existing approval activity; never infer from accepted ID.
+    matching = [
+        activity
+        for activity in activities
+        if activity.activity_type == APPROVED_ACTIVITY_TYPE
+        and activity.input_ids == (current.id,)
+        and activity.output_ids == (record_id,)
+        and activity.occurred_at == current.updated_at
+        and activity.id
+        == deterministic_review_provenance_activity_id(
+            proposed_change_id=current.id,
+            activity_type=APPROVED_ACTIVITY_TYPE,
+            reviewer=activity.agent or "",
+        )
+    ]
+    if len(matching) != 1:
+        raise ValueError("Approved prerequisite lacks its exact approval provenance.")
+    return matching[0]
+
+
 def _project_board(
     changes: tuple[PlannedProposedChange, ...],
     actual: dict[str, ProposedChange],
     prefix: CommittedGraphPrefix,
-    get_event: Callable[[str], Event | None] | None = None,
+    *,
+    ledger: ReviewPatchLedger | None = None,
 ) -> tuple[tuple[ReviewPatchMember, ...], tuple[ReviewPatch, ...]]:
     parent_to_final: dict[str, str] = {}
     records: dict[str, ReviewPacketRecord] = {}
@@ -719,6 +879,7 @@ def _project_board(
         )
 
     base_ids = {record.id for record in prefix.base.records}
+    changes_by_id = {change.id: change for change in changes}
     dependency_members: set[str] = set()
     root_groups: dict[str, list[tuple[PlannedProposedChange, _RootProof | None]]] = {}
     for change in changes:
@@ -734,6 +895,37 @@ def _project_board(
     changed_ids = {
         change.id for change in changes if actual[change.id].proposed_json != change.proposed_json
     }
+    # One exact current-approval proof per shared prerequisite in this board snapshot.
+    # Plan preparation independently verifies it again and records the read set.
+    reusable_dependencies: set[str] = set()
+    if ledger is not None:
+        for proposal_id, member in records.items():
+            if (
+                proposal_id in changed_ids
+                or actual[proposal_id].review_status != ReviewStatus.APPROVED
+                or not isinstance(member, (Actor, Organization, Event))
+                or member.id in base_ids
+            ):
+                continue
+            accepted = (
+                ledger.get_actor(member.id)
+                if isinstance(member, Actor)
+                else ledger.get_organization(member.id)
+                if isinstance(member, Organization)
+                else ledger.get_event(member.id)
+            )
+            try:
+                reuse_approved_dependency(
+                    changes_by_id[proposal_id].proposed_json,
+                    str(changes_by_id[proposal_id].proposed_json["record_type"]),
+                    member.id,
+                    actual[proposal_id],
+                    accepted,
+                    ledger.list_provenance_activities_for_input(proposal_id),
+                )
+            except ValueError:
+                continue
+            reusable_dependencies.add(proposal_id)
     for root_id, group in root_groups.items():
         root_ids = {change.id for change, _ in group}
         dependency_ids: set[str] = set()
@@ -762,29 +954,27 @@ def _project_board(
                         queue.append(final_id)
             object_participants: list[AssertionObjectParticipant] = []
             participant_omissions: list[str] = []
-            literal_object_source: AssertionRelationSource | None = None
+            subject_source, literal_object_source = _source_endpoint_selectors(
+                proof, records[change.id]
+            )
             if (
                 proof is not None
                 and isinstance(proof.neighborhood, QualifiedEventNeighborhood)
-                and proof.source_relation is not None
+                and literal_object_source is not None
                 and proof.neighborhood.literal_participant_roles
             ):
-                literal = proof.neighborhood.literal_object
-                claim = records[change.id]
                 for participant, role in proof.neighborhood.literal_participant_roles:
                     final_id = parent_to_final.get(participant.proposal_id or "")
                     member = records.get(final_id) if final_id is not None else None
                     if (
-                        not isinstance(claim, ProposedAssertion)
-                        or claim.object_value != literal.text
-                        or claim.object_entity_id is not None
-                        or participant.binding_status != "exact_occurrence"
+                        participant.binding_status != "exact_occurrence"
                         or not isinstance(member, (Actor, Organization))
                         or final_id is None
                         or final_id in changed_ids
                         or (
                             member.id not in base_ids
                             and actual[final_id].review_status != ReviewStatus.PENDING
+                            and final_id not in reusable_dependencies
                         )
                         or any(
                             kind not in {"Source", "Document", "EvidenceTarget"}
@@ -797,20 +987,13 @@ def _project_board(
                     queue.append(final_id)
                     object_participants.append(
                         AssertionObjectParticipant(
-                            evidence_target_id=proof.source_relation.evidence_target_id,
+                            evidence_target_id=literal_object_source.evidence_target_id,
                             start_char=participant.span.start,
                             end_char=participant.span.end,
                             exact_text=participant.span.text,
                             entity_id=member.id,
                             role=role,
                         )
-                    )
-                if object_participants:
-                    literal_object_source = AssertionRelationSource(
-                        evidence_target_id=proof.source_relation.evidence_target_id,
-                        start_char=literal.start,
-                        end_char=literal.end,
-                        exact_text=literal.text,
                     )
             seen: set[str] = set()
             while queue:
@@ -826,7 +1009,10 @@ def _project_board(
                         variant_context.add(record_id)
                         continue
                     variant_dependencies.add(proposal_id)
-                    if actual[proposal_id].review_status != ReviewStatus.PENDING:
+                    if (
+                        actual[proposal_id].review_status != ReviewStatus.PENDING
+                        and proposal_id not in reusable_dependencies
+                    ):
                         variant_blocked.add(
                             f"dependency_{actual[proposal_id].review_status.value}:{proposal_id}"
                         )
@@ -868,38 +1054,26 @@ def _project_board(
                 ):
                     attachment_omission = "event_has_other_unreviewed_dependencies"
                 else:
-                    existing = get_event(event.id) if get_event is not None else None
+                    existing = ledger.get_event(event.id) if ledger is not None else None
                     state = actual[final_id]
                     if state.review_status == ReviewStatus.PENDING and existing is None:
                         attachment_id = final_id
                     elif state.review_status == ReviewStatus.APPROVED and existing is not None:
-                        original = _object(state.proposed_json.get("record"), "Event record")
-                        for field in ("created_at", "updated_at"):
-                            if (
-                                field not in original
-                                and state.accepted_json is not None
-                                and field in state.accepted_json
-                            ):
-                                original = {**original, field: state.accepted_json[field]}
-                        expected = reviewed_event_subject_body(
-                            original,
-                            "Actor"
-                            if claim.subject_entity_id.startswith("act_")
-                            else "Organization",
-                            claim.subject_entity_id,
-                            present=True,
-                        )
-                        typed_expected = Event.model_validate_json(json.dumps(expected)).model_dump(
-                            mode="json"
-                        )
-                        if (
-                            typed_expected
-                            == state.accepted_json
-                            == existing.model_dump(mode="json")
-                        ):
-                            attachment_id = final_id
-                        else:
+                        assert ledger is not None
+                        try:
+                            reuse_approved_dependency(
+                                changes_by_id[final_id].proposed_json,
+                                "Event",
+                                event.id,
+                                state,
+                                existing,
+                                ledger.list_provenance_activities_for_input(final_id),
+                                claim.subject_entity_id,
+                            )
+                        except ValueError:
                             attachment_omission = "event_accepted_body_differs"
+                        else:
+                            attachment_id = final_id
                     else:
                         attachment_omission = "event_unavailable_for_attachment"
                     if attachment_id is not None:
@@ -929,6 +1103,7 @@ def _project_board(
                         accepted_context_record_ids=tuple(sorted(variant_context)),
                         blocked_reasons=tuple(sorted(variant_blocked)),
                         source_relation=proof.source_relation,
+                        subject_source=subject_source,
                         literal_object_source=literal_object_source,
                         object_participants=tuple(
                             sorted(object_participants, key=lambda item: item.start_char)
@@ -956,6 +1131,13 @@ def _project_board(
             )
         )
     all_root_ids = {pid for patch in patches for pid in patch.root_proposal_ids}
+    # A qualified literal statement already owns this same exact source proposition.
+    # Retain its sibling Event candidate, but do not offer a second composition.
+    literal_event_parents = {
+        neighborhood.literal_event_proposal_id
+        for neighborhood in prefix.qualified_event_neighborhoods
+        if neighborhood.literal_event_proposal_id is not None
+    }
     members: list[ReviewPatchMember] = []
     for change in changes:
         review_status = actual[change.id].review_status
@@ -970,7 +1152,14 @@ def _project_board(
             disposition = "dependency"
         else:
             disposition = "held"
-            reason = reason or "candidate_without_qualified_source_root"
+            if (
+                isinstance(records[change.id], Event)
+                and len(parent_ids[change.id]) == 1
+                and parent_ids[change.id][0] in literal_event_parents
+            ):
+                reason = reason or "source_statement_already_qualified"
+            else:
+                reason = reason or "candidate_without_qualified_source_root"
         members.append(
             ReviewPatchMember(
                 proposal_id=change.id,

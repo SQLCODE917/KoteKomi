@@ -149,18 +149,25 @@ def source_exact_range(
     return SourceRange(start=start, end=end, text=source_text[start:end])
 
 
+def native_literal_complement_roots(
+    selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
+) -> tuple[EventEntityLinguisticToken, ...]:
+    """Direct literal complement authority for the existing human native review."""
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None:
+        return ()
+    return tuple(
+        token
+        for token in direct_dependents(head, tokens)
+        if token.dependency_relation in {"obj", "obl", "ccomp", "xcomp"}
+        and selected.start <= token.start < token.end <= selected.end
+    )
+
+
 def _native_literal_owned_tokens(
     selected: SourceRange, predicate: SourceRange, tokens: tuple[EventEntityLinguisticToken, ...]
 ) -> tuple[tuple[EventEntityLinguisticToken, ...], set[str]]:
-    head = trigger_head_token(predicate.start, predicate.end, tokens)
-    if head is None:
-        return (), set()
-    roots = tuple(
-        token
-        for token in direct_dependents(head, tokens)
-        if token.dependency_relation in {"obj", "obl", "ccomp"}
-        and selected.start <= token.start < token.end <= selected.end
-    )
+    roots = native_literal_complement_roots(selected, predicate, tokens)
     children = children_by_head(tokens)
     return roots, {token.token_id for root in roots for token in dependency_subtree(root, children)}
 
@@ -197,10 +204,12 @@ def complete_owned_native_literal(
     selected: SourceRange,
     predicate: SourceRange,
     tokens: tuple[EventEntityLinguisticToken, ...],
+    *,
+    root_relation: str = "obj",
 ) -> SourceRange:
-    """Carry a clipped single direct object only across its exact parser-owned subtree."""
+    """Carry a clipped single complement only across its exact parser-owned subtree."""
     roots, owned = _native_literal_owned_tokens(selected, predicate, tokens)
-    if len(roots) != 1 or roots[0].dependency_relation != "obj":
+    if len(roots) != 1 or roots[0].dependency_relation != root_relation:
         return selected
     own_tokens = tuple(t for t in tokens if t.token_id in owned)
     if not own_tokens or own_tokens[0].start != selected.start:
@@ -216,6 +225,34 @@ def complete_owned_native_literal(
     return selected
 
 
+def exact_outer_adjunct_attachment(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    head: EventEntityLinguisticToken,
+    span: SourceRange,
+    *,
+    allowed_relations: frozenset[str] = frozenset({"obl", "advmod"}),
+    allow_ud_subtypes: bool = False,
+) -> str | None:
+    """Confirm that a supplied source role covers one exact outer parser attachment."""
+    children = children_by_head(tokens)
+    matches: list[str] = []
+    for dependent in direct_dependents(head, tokens):
+        relation = dependent.dependency_relation
+        if allow_ud_subtypes:
+            relation = relation.split(":", maxsplit=1)[0]
+        if relation not in allowed_relations:
+            continue
+        subtree = tuple(
+            t
+            for t in dependency_subtree(dependent, children)
+            if t.part_of_speech != "PUNCT" or span.start <= t.start < t.end <= span.end
+        )
+        if source_exact_range(source_text, subtree, tokens) == span:
+            matches.append(dependent.token_id)
+    return matches[0] if len(matches) == 1 else None
+
+
 def exact_temporal_attachment(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -225,19 +262,18 @@ def exact_temporal_attachment(
     allow_ud_subtypes: bool = False,
 ) -> str | None:
     """Confirm one native temporal role with the parser's exact outer attachment."""
-    children = children_by_head(tokens)
-    matches: list[str] = []
-    for dependent in direct_dependents(head, tokens):
-        relation = dependent.dependency_relation
-        if allow_ud_subtypes:
-            relation = relation.split(":", maxsplit=1)[0]
-        if relation not in {"obl", "advmod", "obl:tmod"}:
-            continue
-        subtree = tuple(
-            t
-            for t in dependency_subtree(dependent, children)
-            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
-        )
-        if source_exact_range(source_text, subtree, tokens) == time:
-            matches.append(dependent.token_id)
-    return matches[0] if len(matches) == 1 else None
+    return exact_outer_adjunct_attachment(
+        source_text,
+        tokens,
+        head,
+        time,
+        allowed_relations=frozenset({"obl", "advmod", "obl:tmod"}),
+        allow_ud_subtypes=allow_ud_subtypes,
+    )
+
+
+def is_leading_source_review_presentation(token: EventEntityLinguisticToken) -> bool:
+    """Existing exact fronted review prefix allowance, not a citation classification."""
+    return token.text in {"[", "]"} or (
+        token.part_of_speech == "NUM" and token.dependency_relation == "discourse"
+    )

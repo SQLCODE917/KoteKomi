@@ -115,6 +115,7 @@ PDFium supplies the visible text inside the native annotation rectangle.
 KoteKomi binds that text only to a unique exact Docling span wholly inside its Source region.
 
 A supported named citation requires the authored name, exact visible marker, destination page, and unique printed bibliography label.
+MediaWiki Cite anchors can include a normalized reference name before the global ID. The global ID is not necessarily the displayed ordinal: admit the supported name format only when the visible ordinal and unique printed target label independently corroborate it.
 Raw destination coordinates remain metadata, not verified target-region geometry.
 The typed DocumentReference preserves both Source endpoints; ambiguous bindings remain held.
 

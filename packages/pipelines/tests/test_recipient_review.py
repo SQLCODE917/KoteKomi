@@ -321,6 +321,8 @@ def test_review_recipient(
         assert result["selected_record_ids"] == [saved.id]
         (hit,) = result["hits"]
         assert hit["source_record_id"] == saved.id
+        assert not saved.source_locators
+        assert "source_evidence" not in hit
         assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
         assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
     assert (

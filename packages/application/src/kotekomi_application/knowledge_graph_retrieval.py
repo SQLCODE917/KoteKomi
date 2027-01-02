@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Protocol
 
 from kotekomi_domain import (
@@ -14,8 +16,10 @@ from kotekomi_domain import (
     Assertion,
     AssertionStatus,
     AssertionType,
+    AttributionBasis,
     DocumentRepresentationBundle,
     Entity,
+    EpistemicScope,
     Event,
     EvidenceTarget,
     KnowledgeGraphEdge,
@@ -34,7 +38,10 @@ from kotekomi_domain import (
     Relationship,
     RetrievalChannel,
     RetrievalChannelObservation,
+    SourceAuthority,
 )
+from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from kotekomi_application.assertion_participants import (
     assertion_participants,
@@ -51,10 +58,16 @@ from kotekomi_application.context_planning import (
 )
 from kotekomi_application.document_retrieval import normalize_exact_text
 from kotekomi_application.ports import AcceptedCanonicalRecord
-from kotekomi_application.proposed_change_review import require_assertion_evidence_target
+from kotekomi_application.proposed_change_review import (
+    AssertionSourceEvidenceMissing,
+    require_assertion_source_locators,
+)
 
 KNOWLEDGE_GRAPH_UNIT_POLICY_ID = "knowledge_graph_current_unit_v1"
 KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v2"
+KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID = (
+    "knowledge_graph_source_attribution_projection_v3"
+)
 KNOWLEDGE_GRAPH_QUERY_POLICY_ID = "knowledge_graph_current_traversal_v1"
 KNOWLEDGE_GRAPH_BUILDER_VERSION = "dr6_knowledge_graph_projection_v2"
 KNOWLEDGE_GRAPH_CONTEXT_PLANNER_POLICY_ID = "knowledge_graph_retrieval_selection_v1"
@@ -96,6 +109,7 @@ class QueryKnowledgeGraphCommand:
     maximum_hits: int = 10
     context_profile_id: str = "retrieval-validation-v1"
     policy_id: str = KNOWLEDGE_GRAPH_QUERY_POLICY_ID
+    seed_assertion_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +142,33 @@ class BuildKnowledgeGraphProjectionResult:
     failure: KnowledgeGraphRetrievalFailureCode | None = None
 
 
+class KnowledgeGraphSourceAssertionEvidence(BaseModel):
+    """Transient exact source expression of a supporting Assertion, not an inferred hit."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    evidence_assertion_id: str
+    subject_entity_id: str | None
+    object_entity_id: str | None
+    relation_label: str | None
+    predicate: str | None
+    subject_source: AssertionRelationSource | None
+    source_relation: AssertionRelationSource | None
+    literal_object_source: AssertionRelationSource | None
+    object_participants: tuple[AssertionObjectParticipant, ...]
+    epistemic_scope: str
+    attribution_basis: str
+    status: AssertionStatus
+    source_authority: SourceAuthority
+    attributed_to_id: str | None
+    qualifiers: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class KnowledgeGraphHitSourceEvidence:
+    retrieval_unit_id: str
+    assertions: tuple[KnowledgeGraphSourceAssertionEvidence, ...]
+
+
 @dataclass(frozen=True)
 class QueryKnowledgeGraphResult:
     status: str
@@ -139,6 +180,7 @@ class QueryKnowledgeGraphResult:
     context_results: tuple[LedgerContextResult, ...]
     failure: KnowledgeGraphRetrievalFailureCode | None = None
     query_policy_id: str | None = None
+    source_evidence: tuple[KnowledgeGraphHitSourceEvidence, ...] = ()
 
 
 class KnowledgeGraphStateLedger(Protocol):
@@ -146,8 +188,6 @@ class KnowledgeGraphStateLedger(Protocol):
 
 
 class KnowledgeGraphLedger(KnowledgeGraphStateLedger, ContextPlanningLedger, Protocol):
-    def get_assertion(self, record_id: str) -> Assertion | None: ...
-    def get_evidence_target(self, record_id: str) -> EvidenceTarget | None: ...
     def get_document_representation_bundle(
         self, record_id: str
     ) -> DocumentRepresentationBundle | None: ...
@@ -214,18 +254,24 @@ def query_knowledge_graph(
 ) -> QueryKnowledgeGraphResult:
     try:
         _validate_query(command)
-        units, manifest = _ensure_knowledge_graph_projection(ledger_repository, projection)
+        graph, manifest = _ensure_knowledge_graph_projection(ledger_repository, projection)
         snapshot = manifest.source_snapshot_digest
         normalized_seed = normalize_exact_text(command.seed_text)
         try:
-            seed_candidates, seed_id = _resolve_seed(
-                command.seed_text, normalized_seed, manifest, projection
-            )
+            if command.seed_assertion_id is None:
+                seed_candidates, seed_id = _resolve_seed(
+                    command.seed_text, normalized_seed, manifest, projection
+                )
+            else:
+                seed_candidates, seed_id = _resolve_assertion_seed(
+                    command.seed_assertion_id, graph, manifest.index_manifest_id
+                )
         except KnowledgeGraphRetrievalError as exc:
             record = KnowledgeGraphRetrievalQueryRecord(
                 retrieval_query_id=_query_id(command, manifest.index_manifest_id, snapshot),
                 source_snapshot_digest=snapshot,
                 seed_text=command.seed_text,
+                seed_assertion_id=command.seed_assertion_id,
                 normalized_seed_text=normalized_seed,
                 query_policy_id=command.policy_id,
                 index_manifest_id=manifest.index_manifest_id,
@@ -246,20 +292,26 @@ def query_knowledge_graph(
                 query_policy_id=command.policy_id,
             )
         edges = projection.load_edges(manifest)
-        hits = _traverse(
+        if edges != graph.edges:
+            raise KnowledgeGraphRetrievalError(
+                KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT,
+                "Cached Knowledge-Graph edges differ from the exact current Ledger projection.",
+            )
+        hits, source_evidence = _traverse(
             seed_id,
-            units,
+            graph,
             edges,
             manifest.index_manifest_id,
             command.maximum_hops,
             command.maximum_hits,
-            ledger_repository,
+            include_seed=command.seed_assertion_id is not None,
         )
-        contexts = _context_results(hits, command, ledger_repository, tokenizer)
+        contexts = _context_results(hits, command, graph.targets, ledger_repository, tokenizer)
         record = KnowledgeGraphRetrievalQueryRecord(
             retrieval_query_id=_query_id(command, manifest.index_manifest_id, snapshot),
             source_snapshot_digest=snapshot,
             seed_text=command.seed_text,
+            seed_assertion_id=command.seed_assertion_id,
             normalized_seed_text=normalized_seed,
             query_policy_id=command.policy_id,
             index_manifest_id=manifest.index_manifest_id,
@@ -279,6 +331,7 @@ def query_knowledge_graph(
             selected_record_ids=record.selected_record_ids,
             context_results=contexts,
             query_policy_id=command.policy_id,
+            source_evidence=source_evidence,
         )
     except KnowledgeGraphRetrievalError as exc:
         return QueryKnowledgeGraphResult(
@@ -296,10 +349,12 @@ def query_knowledge_graph(
 def _ensure_knowledge_graph_projection(
     ledger_repository: KnowledgeGraphLedger,
     projection: KnowledgeGraphProjectionPort,
-) -> tuple[tuple[KnowledgeGraphRetrievalUnit, ...], KnowledgeGraphRetrievalIndexManifest]:
-    units, nodes, edges, snapshot = build_knowledge_graph_retrieval_state(ledger_repository)
+) -> tuple[_GraphSnapshot, KnowledgeGraphRetrievalIndexManifest]:
+    graph = _read_knowledge_graph_snapshot(ledger_repository)
+    units, nodes, edges, snapshot = graph.projection_state
     manifest = projection.get_complete_manifest()
-    if manifest is None or not _is_current(manifest, snapshot):
+    policy = _projection_policy_id(edges)
+    if manifest is None or not _is_current(manifest, snapshot, policy):
         projection.publish(
             KnowledgeGraphProjectionBuildInput(
                 _manifest(snapshot, units, nodes, edges), units, nodes, edges
@@ -311,19 +366,26 @@ def _ensure_knowledge_graph_projection(
             KnowledgeGraphRetrievalFailureCode.INDEX_NOT_FOUND,
             "No complete Knowledge-Graph retrieval projection exists.",
         )
-    if not _is_current(manifest, snapshot):
+    if not _is_current(manifest, snapshot, policy):
         raise KnowledgeGraphRetrievalError(
             KnowledgeGraphRetrievalFailureCode.INDEX_STALE,
             "Knowledge-Graph retrieval projection does not match current Ledger state.",
         )
-    return units, manifest
+    return graph, manifest
 
 
-def _is_current(manifest: KnowledgeGraphRetrievalIndexManifest, snapshot: str) -> bool:
+def _projection_policy_id(edges: tuple[KnowledgeGraphEdge, ...]) -> str:
+    # New attribution-bearing graphs replace their earlier derived v2 cache.
+    # Graphs with no newly supported edge retain their exact historical policy.
     return (
-        manifest.source_snapshot_digest == snapshot
-        and manifest.projection_policy_id == KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
+        KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID
+        if any(edge.edge_type == "assertion_attribution" for edge in edges)
+        else KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
     )
+
+
+def _is_current(manifest: KnowledgeGraphRetrievalIndexManifest, snapshot: str, policy: str) -> bool:
+    return manifest.source_snapshot_digest == snapshot and manifest.projection_policy_id == policy
 
 
 def build_knowledge_graph_retrieval_state(
@@ -334,6 +396,45 @@ def build_knowledge_graph_retrieval_state(
     tuple[KnowledgeGraphEdge, ...],
     str,
 ]:
+    return _read_knowledge_graph_snapshot(ledger_repository).projection_state
+
+
+@dataclass(frozen=True)
+class _GraphSnapshot:
+    units: tuple[KnowledgeGraphRetrievalUnit, ...]
+    nodes: tuple[KnowledgeGraphNode, ...]
+    edges: tuple[KnowledgeGraphEdge, ...]
+    digest: str
+    assertions: Mapping[str, Assertion]
+    targets: Mapping[str, EvidenceTarget]
+    validated_assertion_ids: frozenset[str]
+
+    @property
+    def projection_state(
+        self,
+    ) -> tuple[
+        tuple[KnowledgeGraphRetrievalUnit, ...],
+        tuple[KnowledgeGraphNode, ...],
+        tuple[KnowledgeGraphEdge, ...],
+        str,
+    ]:
+        return self.units, self.nodes, self.edges, self.digest
+
+
+def _validate_source_locators(assertion: Assertion, targets: Mapping[str, EvidenceTarget]) -> None:
+    try:
+        require_assertion_source_locators(assertion, targets.get)
+    except AssertionSourceEvidenceMissing as error:
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING, str(error)
+        ) from error
+    except ValueError as error:
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
+        ) from error
+
+
+def _read_knowledge_graph_snapshot(ledger_repository: KnowledgeGraphStateLedger) -> _GraphSnapshot:
     records = ledger_repository.list_accepted_canonical_records()
     snapshot = _digest(
         tuple(
@@ -344,19 +445,7 @@ def build_knowledge_graph_retrieval_state(
     current_assertions = _current_assertions(records)
     targets = {record.id: record for record in records if isinstance(record, EvidenceTarget)}
     for assertion in current_assertions:
-        if assertion.source_relation is not None:
-            target = targets.get(assertion.source_relation.evidence_target_id)
-            if target is None:
-                raise KnowledgeGraphRetrievalError(
-                    KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
-                    "Qualified source relation EvidenceTarget is missing.",
-                )
-            try:
-                require_assertion_evidence_target(assertion, target)
-            except ValueError as error:
-                raise KnowledgeGraphRetrievalError(
-                    KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
-                ) from error
+        _validate_source_locators(assertion, targets)
     current_assertion_ids = {item.id for item in current_assertions}
     knowledge_records = (
         tuple(
@@ -376,7 +465,17 @@ def build_knowledge_graph_retrieval_state(
     units = tuple(_unit(record, snapshot, index) for index, record in enumerate(knowledge_records))
     events = {item.id: item for item in node_records if isinstance(item, Event)}
     edges = _edges(knowledge_records, node_ids, events)
-    return units, nodes, edges, snapshot
+    return _GraphSnapshot(
+        units,
+        nodes,
+        edges,
+        snapshot,
+        MappingProxyType(
+            {record.id: record for record in records if isinstance(record, Assertion)}
+        ),
+        MappingProxyType(targets),
+        frozenset(current_assertion_ids),
+    )
 
 
 def _current_assertions(records: tuple[AcceptedCanonicalRecord, ...]) -> tuple[Assertion, ...]:
@@ -481,6 +580,19 @@ def _edges(
                 (entity_id, "assertion_object_participant")
                 for entity_id in roles.object_participant_ids
             )
+            if (
+                record.epistemic_scope is EpistemicScope.ATTRIBUTED_STATEMENT
+                and record.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+                and record.source_locators
+            ):
+                if record.attributed_to_id is None:
+                    raise KnowledgeGraphRetrievalError(
+                        KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT,
+                        "Exact source attribution has no accepted identity.",
+                    )
+                # Verified source attribution is a separate role, not a
+                # claimant, recipient, or inferred relationship.
+                destinations.append((record.attributed_to_id, "assertion_attribution"))
             if record.qualified_event_id is not None:
                 try:
                     require_qualified_event_attachment(
@@ -516,7 +628,9 @@ def _edges(
                     target_id,
                     edge_type,
                     assertion_ids,
-                    KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+                    KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID
+                    if edge_type == "assertion_attribution"
+                    else KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
                 )
             )
             edges.append(
@@ -569,23 +683,51 @@ def _resolve_seed(
     return candidates, candidates[0].node_id
 
 
+def _resolve_assertion_seed(
+    assertion_id: str, graph: _GraphSnapshot, manifest_id: str
+) -> tuple[tuple[KnowledgeGraphSeedCandidate, ...], str]:
+    assertion = graph.assertions.get(assertion_id)
+    if (
+        assertion is None
+        or assertion_id not in graph.validated_assertion_ids
+        or assertion.assertion_type is AssertionType.ANALYTIC_INFERENCE
+    ):
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.SEED_MISSING,
+            "No current accepted source Assertion matches the exact ID.",
+        )
+    return (
+        KnowledgeGraphSeedCandidate(
+            node_id=assertion.id,
+            node_type="Assertion",
+            label=assertion.relation_text,
+            channel_observation=RetrievalChannelObservation(
+                channel=RetrievalChannel.EXACT,
+                index_manifest_id=manifest_id,
+                channel_rank=1,
+                matched_field="assertion_id",
+            ),
+        ),
+    ), assertion.id
+
+
 def _traverse(
     seed_id: str,
-    units: tuple[KnowledgeGraphRetrievalUnit, ...],
+    graph: _GraphSnapshot,
     edges: tuple[KnowledgeGraphEdge, ...],
     manifest_id: str,
     maximum_hops: int,
     maximum_hits: int,
-    ledger_repository: KnowledgeGraphLedger,
-) -> tuple[KnowledgeGraphRetrievalHit, ...]:
+    *,
+    include_seed: bool,
+) -> tuple[tuple[KnowledgeGraphRetrievalHit, ...], tuple[KnowledgeGraphHitSourceEvidence, ...]]:
     by_node: dict[str, list[tuple[str, KnowledgeGraphEdge, str]]] = {}
     for edge in edges:
         by_node.setdefault(edge.source_node_id, []).append((edge.target_node_id, edge, "forward"))
         by_node.setdefault(edge.target_node_id, []).append((edge.source_node_id, edge, "reverse"))
-    paths: dict[str, KnowledgeGraphTraversalPath] = {}
-    pending: list[KnowledgeGraphTraversalPath] = [
-        KnowledgeGraphTraversalPath(node_ids=(seed_id,), edge_ids=(), edge_directions=())
-    ]
+    initial = KnowledgeGraphTraversalPath(node_ids=(seed_id,), edge_ids=(), edge_directions=())
+    paths: dict[str, KnowledgeGraphTraversalPath] = {seed_id: initial} if include_seed else {}
+    pending = [initial]
     while pending:
         path = pending.pop(0)
         if len(path.edge_ids) == maximum_hops:
@@ -604,22 +746,29 @@ def _traverse(
             if existing is None or _path_key(next_path) < _path_key(existing):
                 paths[target_id] = next_path
                 pending.append(next_path)
-    units_by_record = {unit.source_record_id: unit for unit in units}
+    units_by_record = {unit.source_record_id: unit for unit in graph.units}
     candidates = tuple(
         (record_id, path) for record_id, path in paths.items() if record_id in units_by_record
     )
     ordered = sorted(candidates, key=lambda item: (_path_key(item[1]), item[0]))[:maximum_hits]
     hits: list[KnowledgeGraphRetrievalHit] = []
+    source_evidence: list[KnowledgeGraphHitSourceEvidence] = []
+    validated = set(graph.validated_assertion_ids)
     for rank, (record_id, path) in enumerate(ordered, start=1):
         unit = units_by_record[record_id]
+        evidence_ids, supporting = _terminal_source_evidence(
+            unit.evidence_assertion_ids, graph, validated
+        )
+        if supporting:
+            source_evidence.append(
+                KnowledgeGraphHitSourceEvidence(unit.retrieval_unit_id, supporting)
+            )
         hits.append(
             KnowledgeGraphRetrievalHit(
                 retrieval_unit_id=unit.retrieval_unit_id,
                 source_record_id=record_id,
                 record_type=unit.record_type,
-                terminal_evidence_target_ids=_terminal_evidence_target_ids(
-                    unit.evidence_assertion_ids, ledger_repository
-                ),
+                terminal_evidence_target_ids=evidence_ids,
                 traversal_path=path,
                 channel_observations=(
                     RetrievalChannelObservation(
@@ -631,10 +780,14 @@ def _traverse(
                 ),
                 final_rank=rank,
                 selected=True,
-                selection_reason="shortest_canonical_graph_path",
+                selection_reason=(
+                    "exact_accepted_assertion_seed"
+                    if not path.edge_ids
+                    else "shortest_canonical_graph_path"
+                ),
             )
         )
-    return tuple(hits)
+    return tuple(hits), tuple(source_evidence)
 
 
 def _path_key(path: KnowledgeGraphTraversalPath) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
@@ -644,13 +797,14 @@ def _path_key(path: KnowledgeGraphTraversalPath) -> tuple[int, tuple[str, ...], 
 def _context_results(
     hits: tuple[KnowledgeGraphRetrievalHit, ...],
     command: QueryKnowledgeGraphCommand,
+    targets: Mapping[str, EvidenceTarget],
     ledger_repository: KnowledgeGraphLedger,
     tokenizer: ContextTokenizer,
 ) -> tuple[LedgerContextResult, ...]:
     node_ids_by_representation: dict[str, set[str]] = {}
     for hit in hits:
         for evidence_id in hit.terminal_evidence_target_ids:
-            evidence = ledger_repository.get_evidence_target(evidence_id)
+            evidence = targets.get(evidence_id)
             if evidence is None:
                 raise KnowledgeGraphRetrievalError(
                     KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
@@ -707,18 +861,19 @@ def _context_results(
     return tuple(results)
 
 
-def _terminal_evidence_target_ids(
-    assertion_ids: tuple[str, ...], ledger_repository: KnowledgeGraphLedger
-) -> tuple[str, ...]:
+def _terminal_source_evidence(
+    assertion_ids: tuple[str, ...], graph: _GraphSnapshot, validated: set[str]
+) -> tuple[tuple[str, ...], tuple[KnowledgeGraphSourceAssertionEvidence, ...]]:
     pending = list(assertion_ids)
     visited: set[str] = set()
     evidence_ids: set[str] = set()
+    supporting: list[KnowledgeGraphSourceAssertionEvidence] = []
     while pending:
         assertion_id = pending.pop()
         if assertion_id in visited:
             continue
         visited.add(assertion_id)
-        assertion = ledger_repository.get_assertion(assertion_id)
+        assertion = graph.assertions.get(assertion_id)
         if assertion is None or assertion.status is AssertionStatus.PROPOSED:
             raise KnowledgeGraphRetrievalError(
                 KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
@@ -728,12 +883,37 @@ def _terminal_evidence_target_ids(
             pending.extend(assertion.supporting_assertion_ids)
         else:
             evidence_ids.update(assertion.evidence_target_ids)
+            if assertion.source_locators:
+                if assertion.id not in validated:
+                    _validate_source_locators(assertion, graph.targets)
+                    validated.add(assertion.id)
+                supporting.append(
+                    KnowledgeGraphSourceAssertionEvidence(
+                        evidence_assertion_id=assertion.id,
+                        subject_entity_id=assertion.subject_entity_id,
+                        object_entity_id=assertion.object_entity_id,
+                        relation_label=assertion.relation_label,
+                        predicate=assertion.predicate,
+                        subject_source=assertion.subject_source,
+                        source_relation=assertion.source_relation,
+                        literal_object_source=assertion.literal_object_source,
+                        object_participants=assertion.object_participants,
+                        epistemic_scope=assertion.epistemic_scope.value,
+                        attribution_basis=assertion.attribution_basis.value,
+                        status=assertion.status,
+                        source_authority=assertion.source_authority,
+                        attributed_to_id=assertion.attributed_to_id,
+                        qualifiers=assertion.qualifiers,
+                    )
+                )
     if not evidence_ids:
         raise KnowledgeGraphRetrievalError(
             KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
             "Knowledge-Graph result has no terminal EvidenceTarget.",
         )
-    return tuple(sorted(evidence_ids))
+    return tuple(sorted(evidence_ids)), tuple(
+        sorted(supporting, key=lambda item: item.evidence_assertion_id)
+    )
 
 
 def _record_type(record: Assertion | Relationship | Outcome) -> LedgerRetrievalRecordType:
@@ -750,10 +930,11 @@ def _manifest(
     nodes: tuple[KnowledgeGraphNode, ...],
     edges: tuple[KnowledgeGraphEdge, ...],
 ) -> KnowledgeGraphRetrievalIndexManifest:
+    policy = _projection_policy_id(edges)
     content = _digest(
         {
             "snapshot": snapshot,
-            "projection_policy": KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+            "projection_policy": policy,
             "units": tuple(item.unit_fingerprint for item in units),
             "nodes": tuple(item.model_dump(mode="json") for item in nodes),
             "edges": tuple(item.model_dump(mode="json") for item in edges),
@@ -768,7 +949,7 @@ def _manifest(
         ),
         source_snapshot_digest=snapshot,
         unit_policy_id=KNOWLEDGE_GRAPH_UNIT_POLICY_ID,
-        projection_policy_id=KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+        projection_policy_id=policy,
         query_policy_compatibility=KNOWLEDGE_GRAPH_QUERY_POLICY_ID,
         adapter_identity="sqlite_knowledge_graph_retrieval_v1",
         adapter_configuration_digest=_digest({"adapter": "sqlite_knowledge_graph_retrieval_v1"}),
@@ -782,7 +963,9 @@ def _manifest(
 
 
 def _validate_query(command: QueryKnowledgeGraphCommand) -> None:
-    if not command.seed_text.strip():
+    if not command.seed_text.strip() or (
+        command.seed_assertion_id is not None and command.seed_assertion_id != command.seed_text
+    ):
         raise KnowledgeGraphRetrievalError(
             KnowledgeGraphRetrievalFailureCode.SEED_EMPTY,
             "Knowledge-Graph traversal requires a name phrase.",
@@ -800,8 +983,15 @@ def _validate_query(command: QueryKnowledgeGraphCommand) -> None:
 
 
 def _query_id(command: QueryKnowledgeGraphCommand, manifest_id: str, snapshot: str) -> str:
+    identity = (
+        command.seed_text,
+        command.maximum_hops,
+        command.maximum_hits,
+        manifest_id,
+        snapshot,
+    )
     fingerprint = _digest(
-        (command.seed_text, command.maximum_hops, command.maximum_hits, manifest_id, snapshot)
+        identity if command.seed_assertion_id is None else (*identity, "assertion_id")
     )
     return f"grq_{fingerprint[:24]}"
 

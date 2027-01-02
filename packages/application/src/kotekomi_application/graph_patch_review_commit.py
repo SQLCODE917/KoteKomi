@@ -131,13 +131,25 @@ class ReviewPatchDecisionReceipt(BaseModel):
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
         if held_choice is not None and self.commit_input.decision == "approve":
+            literal_subject = held_choice.decision.identity_decision == "literal_source"
             expected: tuple[tuple[str, str], ...] = (
-                ("IdentityOccurrence", "approved"),
-                ("Assertion", "approved"),
+                (("Assertion", "approved"),)
+                if literal_subject
+                else (("IdentityOccurrence", "approved"), ("Assertion", "approved"))
             )
+            if literal_subject and (
+                not source_only
+                or held_choice.pending_subject_proposal_id is not None
+                or held_choice.decision.native_literal_participants
+            ):
+                raise ValueError(
+                    "Literal source approval cannot contain identity or Event effects."
+                )
             if not source_only:
                 expected = (*expected, ("Event", "edited"))
             if held_choice.pending_subject_proposal_id is not None:
+                if held_choice.decision.identity_kind is None:
+                    raise ValueError("Pending identity receipt requires a named subject.")
                 first = self.results[0]
                 expected = (
                     (
@@ -155,16 +167,22 @@ class ReviewPatchDecisionReceipt(BaseModel):
                     raise ValueError(
                         "Held approval receipt differs from exact pending identity choice."
                     )
-            participants = held_choice.decision.native_literal_participants
+            reporting = held_choice.decision.reporting_origin_identity
+            source_identities = (
+                *((reporting,) if reporting else ()),
+                *held_choice.decision.native_literal_participants,
+            )
+            if reporting is not None and not literal_subject:
+                raise ValueError("Reporting origin requires a literal source approval.")
             start = int(held_choice.pending_subject_proposal_id is not None)
-            participant_results = self.results[start : start + len(participants)]
-            if len(participant_results) != len(participants) or any(
+            identity_results = self.results[start : start + len(source_identities)]
+            if len(identity_results) != len(source_identities) or any(
                 result.proposal_id != item.proposal_id
                 or result.record_id != item.record_id
                 or result.record_type
                 != ("Actor" if item.identity_kind.value == "actor" else "Organization")
                 or result.disposition not in {"approved", "reused_accepted"}
-                for item, result in zip(participants, participant_results, strict=True)
+                for item, result in zip(source_identities, identity_results, strict=True)
             ):
                 raise ValueError(
                     "Held approval receipt differs from exact source participant choices."
@@ -176,7 +194,7 @@ class ReviewPatchDecisionReceipt(BaseModel):
                         "Actor" if item.identity_kind.value == "actor" else "Organization",
                         r.disposition,
                     )
-                    for item, r in zip(participants, participant_results, strict=True)
+                    for item, r in zip(source_identities, identity_results, strict=True)
                 ),
                 *expected[start:],
             )
@@ -391,7 +409,11 @@ def commit_held_review_patch(
             else ()
         )
         pending = staged.pending_subject_acceptance
-        participant_results = tuple(
+        source_identity_operations = (
+            *((staged.reporting_origin_operation,) if staged.reporting_origin_operation else ()),
+            *staged.native_participant_operations,
+        )
+        source_identity_results = tuple(
             _result(prepared_proposed_change_result(op.prepared_acceptance), "approved")
             if op.prepared_acceptance is not None
             else ReviewPatchDecisionResult(
@@ -403,7 +425,7 @@ def commit_held_review_patch(
                 else "Organization",
                 review_provenance_id=op.approval_provenance.id,
             )
-            for op in staged.native_participant_operations
+            for op in source_identity_operations
         )
         results = (
             *(
@@ -411,13 +433,21 @@ def commit_held_review_patch(
                 if pending is not None
                 else ()
             ),
-            *participant_results,
-            ReviewPatchDecisionResult(
-                proposal_id=staged.identity_proposal.id,
-                disposition="approved",
-                record_id=staged.occurrence.id,
-                record_type="IdentityOccurrence",
-                review_provenance_id=staged.occurrence_provenance.id,
+            *source_identity_results,
+            *(
+                (
+                    ReviewPatchDecisionResult(
+                        proposal_id=staged.identity_proposal.id,
+                        disposition="approved",
+                        record_id=staged.occurrence.id,
+                        record_type="IdentityOccurrence",
+                        review_provenance_id=staged.occurrence_provenance.id,
+                    ),
+                )
+                if staged.identity_proposal is not None
+                and staged.occurrence is not None
+                and staged.occurrence_provenance is not None
+                else ()
             ),
             _result(assertion, "approved"),
             *event_results,

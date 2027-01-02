@@ -43,6 +43,20 @@ def test_graph_retrieval_commands_route_to_the_public_pipeline(
     )
     assert captured["seed"] == "Anthropic"
     assert captured["maximum_hops"] == 2
+    args = [
+        "retrieval",
+        "query-graph",
+        "--seed-assertion",
+        "ast_exact",
+        "--maximum-hits",
+        "5",
+        "--context-profile",
+        "retrieval-validation-v1",
+    ]
+    assert main(args) == 0
+    assert captured["seed"] is None and captured["seed_assertion_id"] == "ast_exact"
+    with raises(SystemExit):
+        main([*args, "--seed", "Anthropic"])
 
 
 def test_cross_plane_query_routes_one_free_text_query_to_the_public_pipeline(

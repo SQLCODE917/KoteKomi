@@ -28,7 +28,8 @@ from kotekomi_application.evidence_targets import source_span_evidence_target
 from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
-    NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
     CompleteProposition,
@@ -45,11 +46,13 @@ NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID = "hybrid_event_semantics_v20"
 SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID = "hybrid_event_semantics_v21"
 SOURCE_PREDICATE_CONTEXT_POLICY_ID = "hybrid_event_semantics_v22"
 SOURCE_NESTED_SUBJECT_POLICY_ID = "hybrid_event_semantics_v23"
-HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_NESTED_SUBJECT_POLICY_ID
+SOURCE_LITERAL_SUBJECT_POLICY_ID = "hybrid_event_semantics_v24"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_LITERAL_SUBJECT_POLICY_ID
 SOURCE_BOUND_TIME_PRESENTATION_POLICIES = (
     SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     SOURCE_NESTED_SUBJECT_POLICY_ID,
+    SOURCE_LITERAL_SUBJECT_POLICY_ID,
 )
 
 
@@ -57,7 +60,8 @@ def native_literal_binding_matches_route(binding: str, route: str | None) -> boo
     """Retain exact pairs for every semantic change in native role admission."""
     pairs = {
         NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID: SOURCE_PREDICATE_CONTEXT_POLICY_ID,
-        NATIVE_LITERAL_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
+        NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
+        NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID: SOURCE_LITERAL_SUBJECT_POLICY_ID,
     }
     if binding in pairs or route in pairs.values():
         return pairs.get(binding) == route
@@ -551,7 +555,9 @@ class DirectEventAssessment(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     source_grounded_event_id: Annotated[str, Field(pattern=r"^sge_[a-f0-9]{24}$")]
-    subject_candidate_id: Annotated[str, Field(pattern=r"^mnc_[a-f0-9]{24}$")]
+    subject_candidate_id: Annotated[str, Field(pattern=r"^mnc_[a-f0-9]{24}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     linguistic_trace_id: Annotated[str, Field(pattern=r"^xst_[a-f0-9]{24}$")]
     source_text_sha256: Annotated[str, Field(pattern=_SHA256)]
     bound: DirectSourceEvent
@@ -578,6 +584,7 @@ class DirectEventAssessment(BaseModel):
             "native_literal_roles_v4",
             "native_literal_roles_v5",
             "native_literal_roles_v6",
+            "native_literal_roles_v7",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -596,6 +603,19 @@ class DirectEventAssessment(BaseModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if self.bound.subject_name is None:
+            if (
+                self.subject_candidate_id is not None
+                or self.specialist_binding_policy != NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID
+                or not self.bound.complete_native_literal_subject
+                or self.predicate_argument_trace_id is None
+                or self.literal_object_selection_trace_id is not None
+            ):
+                raise ValueError(
+                    "Qualified direct assessment lacks exact literal subject authority."
+                )
+        elif self.subject_candidate_id is None:
+            raise ValueError("Qualified direct assessment requires a named source subject.")
         if (
             self.bound.predicate_context_roles
             and self.specialist_binding_policy not in NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES
@@ -830,6 +850,7 @@ class HybridEventSemanticsPreview(BaseModel):
             "hybrid_event_semantics_v21",
             "hybrid_event_semantics_v22",
             "hybrid_event_semantics_v23",
+            "hybrid_event_semantics_v24",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)

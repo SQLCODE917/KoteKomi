@@ -391,6 +391,14 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("read_accepted_graph_head_revision", "read_current_accepted_graph_base")
     calls("read_verified_review_source", "read_accepted_graph_head_revision")
     calls("_prepared_assertion_evidence_links", "require_assertion_evidence_target")
+    calls("build_knowledge_graph_retrieval_state", "_read_knowledge_graph_snapshot")
+    calls("_ensure_knowledge_graph_projection", "_read_knowledge_graph_snapshot")
+    calls("_read_knowledge_graph_snapshot", "_validate_source_locators")
+    calls("_validate_source_locators", "require_assertion_source_locators")
+    calls("query_knowledge_graph", "_resolve_assertion_seed")
+    calls("_traverse", "_terminal_source_evidence")
+    calls("build_ledger_retrieval_units", "require_assertion_source_locators")
+    calls("require_assertion_source_locators", "require_assertion_evidence_target")
     calls("run_ingestion_workflow", "compose_ingested_run")
     calls("compose_ingested_run", "replay_whole_paragraph_analysis")
     calls("replay_whole_paragraph_analysis", "event_entity_linguistic_evidence_from_trace")
@@ -398,7 +406,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     owner("replay_whole_paragraph_analysis")
     calls("read_held_event_choices", "_held_event_choices_from_evidence")
     calls("read_held_event_choices_batch", "_held_event_choices_from_evidence")
-    calls("read_held_event_choices_batch", "_load_event_review_evidence")
+    calls("read_held_event_choices_batch", "load_grouped_paragraphs")
     calls("read_held_event_choices_batch", "_bind_review_evidence")
     calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
     calls("run_hybrid_document_ingestion", "bind_committed_graph_delta")
@@ -547,16 +555,18 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         node.name: node for node in source_class.body if isinstance(node, ast.FunctionDef)
     }
     for method, callees in (
-        ("_selected_binding", ("verify_retained_pins",)),
         (
             "project_verified_paragraph",
             (
+                "verify_retained_pins",
                 "_selected_binding",
                 "read_hybrid_paragraph_stage_outputs",
                 "paragraph_input_from_validated_receipt",
             ),
         ),
-        ("load_paragraph", ("_selected_binding", "load_inspection_paragraph")),
+        ("load_paragraph", ("verify_retained_pins", "_load_bound_paragraph")),
+        ("_load_bound_paragraph", ("_selected_binding", "load_inspection_paragraph")),
+        ("load_grouped_paragraphs", ("verify_retained_pins", "_load_bound_paragraph")),
     ):
         for callee in callees:
             assert any(
@@ -663,6 +673,9 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("native_held_literal_option", "bind_complete_predicate_arguments")
     calls("native_held_literal_option", "native_literal_extent_owned")
     calls("native_held_literal_packet", "with_verified_native_literal_roles")
+    calls("native_held_literal_packet", "source_range_outside_quotation_scope")
+    calls("bind_complete_predicate_arguments", "source_range_outside_quotation_scope")
+    calls("source_range_outside_quotation_scope", "_paired_quotation")
     calls("compose_event_from_resolution", "with_verified_native_literal_roles")
     calls("with_verified_native_literal_roles", "validate_exact_argument_interpretation")
     calls("validate_exact_argument_interpretation", "exact_temporal_attachment")
@@ -684,6 +697,12 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_compose_review_packet", "compose_ingested_event")
     calls("compose_ingested_event", "compose_event_from_resolution")
     calls("_record_review_packet_decision", "record_event_construction_decision")
+    calls("record_event_construction_decision", "_record_literal_source_subject_decision")
+    calls("record_event_construction_decision", "_persist_bound_construction_review")
+    calls("_record_literal_source_subject_decision", "_persist_bound_construction_review")
+    calls("bind_complete_predicate_arguments", "_assemble_literal_event")
+    calls("_assemble_literal_event", "is_leading_source_review_presentation")
+    calls("inspect_fronted_reporting_scope", "is_leading_source_review_presentation")
     calls("_compose_review_packet", "_require_reviewed_subject_choice")
     calls("_require_reviewed_subject_choice", "subject_reference_choice_id")
     calls("stage_held_event_construction", "_recompose_review_packet")
@@ -696,9 +715,20 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_stage_pending_source_identity", "prepare_proposed_change_approval")
     calls("_stage_pending_source_identity", "apply_prepared_proposed_change_acceptance")
     calls("stage_held_event_construction", "stage_native_literal_participant_operations")
-    calls("stage_native_literal_participant_operations", "_stage_pending_source_identity")
+    calls("stage_native_literal_participant_operations", "_stage_held_source_identity_operation")
+    calls("stage_held_event_construction", "stage_reporting_origin_operation")
+    calls("stage_reporting_origin_operation", "_stage_held_source_identity_operation")
+    calls("_stage_held_source_identity_operation", "_stage_pending_source_identity")
     calls("native_held_literal_option", "native_literal_object_participants")
-    calls("_accepted_held_identity_provenance", "reuse_approved_dependency")
+    calls("_accepted_held_identity_provenance", "_require_exact_approved_identity")
+    calls("_attach_reviewed_native_option", "require_approved_reporting_origin")
+    calls("require_approved_reporting_origin", "_require_exact_approved_identity")
+    calls("_require_exact_approved_identity", "reuse_approved_dependency")
+    owner("_require_exact_approved_identity")
+    calls("bind_complete_predicate_arguments", "fronted_reporting_carrier")
+    calls("build_decontextualized_proposition", "fronted_reporting_carrier")
+    calls("_project_board", "reuse_approved_dependency")
+    calls("_prepare_selected_review_patch", "reuse_approved_dependency")
     calls("bind_review_decision", "review_decision_binding_sha256")
     calls("_event_proposal_scope_validator", "review_decision_binding_sha256")
     calls("_event_proposal_scope_validator", "review_patch_decision_receipt_id")
@@ -737,6 +767,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("read_verified_review_source", "require_committed_document_activity")
     calls("read_verified_review_source", "_project_board")
     calls("_project_board", "_qualified_roots")
+    calls("_project_board", "_source_endpoint_selectors")
     calls("_project_board", "review_record_references")
     calls("_replay_committed_graph_bindings", "prepare")
     calls("_replay_committed_graph_bindings", "apply")

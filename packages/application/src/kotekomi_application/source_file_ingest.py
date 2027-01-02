@@ -160,6 +160,26 @@ class AuthoritativePdfCaptureOutcome:
     parser_diagnostic: str | None = None
 
 
+def _text_paragraph_ranges(text: str) -> tuple[tuple[int, int], ...]:
+    """Blank-line delimited source blocks, retaining original in-block characters."""
+    ranges: list[tuple[int, int]] = []
+    start: int | None = None
+    end = offset = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if body.strip():
+            if start is None:
+                start = offset
+            end = offset + len(body)
+        elif start is not None:
+            ranges.append((start, end))
+            start = None
+        offset += len(line)
+    if start is not None:
+        ranges.append((start, end))
+    return tuple(ranges)
+
+
 def commit_authoritative_capture(
     ingest_input: AuthoritativeCaptureRequest,
     archive_store: ArchiveStore,
@@ -253,11 +273,13 @@ def commit_authoritative_capture(
         blob_id=identity.raw_blob_id,
         input_digest=content_sha256,
         processor_name="local_file",
-        processor_version="1",
-        processor_config_digest=hashlib.sha256(b"utf8_identity_v1").hexdigest(),
+        processor_version="2",
+        processor_config_digest=hashlib.sha256(
+            b"utf8_identity_v1_blank_line_paragraphs_v1"
+        ).hexdigest(),
         build_identity=ingest_input.build_identity,
-        policy_id="local_file_v1",
-        output_contract_version="1",
+        policy_id="local_file_v2",
+        output_contract_version="2",
     )
     representation_id = deterministic_representation_id(task.id)
     representation_provenance_activity_id = _representation_provenance_activity_id(
@@ -379,14 +401,28 @@ def commit_authoritative_capture(
                 start_char=0,
                 end_char=len(extracted_text),
             )
+            paragraphs = tuple(
+                DocumentNode(
+                    id=f"nod_{representation_key}_paragraph_{ordinal:06d}",
+                    representation_id=representation_id,
+                    parent_node_id=document_node.id,
+                    node_type="paragraph",
+                    order_index=ordinal,
+                    text_view_id=text_view.id,
+                    start_char=start,
+                    end_char=end,
+                )
+                for ordinal, (start, end) in enumerate(_text_paragraph_ranges(extracted_text), 1)
+            )
+            nodes = (document_node, *paragraphs)
             quality_report = ParseQualityReport(
                 id=quality_report_id,
                 representation_id=representation_id,
                 metric_values={"text_char_count": len(extracted_text)},
-                issues=("empty_text",) if not extracted_text else (),
+                issues=("empty_text",) if not paragraphs else (),
                 analyzability=(
                     RepresentationAnalyzability.BLOCKED
-                    if not extracted_text
+                    if not paragraphs
                     else RepresentationAnalyzability.ACCEPTABLE
                 ),
             )
@@ -394,8 +430,8 @@ def commit_authoritative_capture(
                 id=representation_id,
                 document_id=document.id,
                 parser_name="local_file",
-                parser_version="1",
-                parser_config_digest=hashlib.sha256(b"utf8_identity_v1").hexdigest(),
+                parser_version=task.processor_version,
+                parser_config_digest=task.processor_config_digest,
                 processing_task_fingerprint_id=task.id,
                 input_blob_digest=content_sha256,
                 canonical_output_digest="0" * 64,
@@ -406,7 +442,7 @@ def commit_authoritative_capture(
                     "canonical_output_digest": canonical_representation_digest(
                         representation_template,
                         text_views=(text_view,),
-                        nodes=(document_node,),
+                        nodes=nodes,
                         edges=(),
                         source_regions=(),
                         quality_report=quality_report,
@@ -416,7 +452,7 @@ def commit_authoritative_capture(
             representation_bundle = DocumentRepresentationBundle(
                 representation=representation,
                 text_views=(text_view,),
-                nodes=(document_node,),
+                nodes=nodes,
                 quality_report=quality_report,
             )
             provenance_activity = ProvenanceActivity(
@@ -427,7 +463,7 @@ def commit_authoritative_capture(
                 output_ids=(
                     representation_id,
                     text_view_id,
-                    document_node_id,
+                    *(node.id for node in nodes),
                     quality_report_id,
                 ),
                 occurred_at=ingest_input.ingested_at,

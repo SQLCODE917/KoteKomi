@@ -91,10 +91,13 @@ class NaturalLanguageInferencePort(Protocol):
 
 
 NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID = "native_literal_roles_v5"
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v6"
+NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID = "native_literal_roles_v6"
+NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID = "native_literal_roles_v7"
+NATIVE_LITERAL_ROLE_POLICY_ID = NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID
 NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES = (
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
-    NATIVE_LITERAL_ROLE_POLICY_ID,
+    NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
+    NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
 )
 NATIVE_AUXILIARY_ROLE_POLICIES = (
     "native_literal_roles_v4",
@@ -117,7 +120,7 @@ class DirectSourceEvent(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     subject: SourceRange
-    subject_name: SourceRange
+    subject_name: SourceRange | None
     predicate: SourceRange
     predicate_label: Annotated[str, Field(min_length=1)]
     object: SourceRange
@@ -135,6 +138,22 @@ class DirectSourceEvent(BaseModel):
         default=(), exclude_if=lambda v: not v
     )
     statement: SourceRange
+    unasserted_prefix: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    reporting_carrier: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @property
+    def complete_native_literal_subject(self) -> bool:
+        """Initial automatic literal-subject scope: no unasserted or inferred role extent."""
+        return (
+            self.subject_name is None
+            and self.unasserted_prefix is None
+            and self.reporting_carrier is None
+            and self.native_object_prefix is None
+            and not self.predicate_auxiliaries
+            and not self.predicate_context_roles
+            and self.time is None
+            and self.manner is None
+        )
 
     @property
     def predicate_expression(self) -> SourceRange:
@@ -176,6 +195,7 @@ class DirectSourceEvent(BaseModel):
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
+                *((self.reporting_carrier,) if self.reporting_carrier else ()),
             ),
             key=lambda r: r.start,
         )
@@ -193,8 +213,18 @@ class DirectSourceEvent(BaseModel):
             raise ValueError(
                 "Direct Source Event citation markers overlap semantic roles or each other."
             )
+        if self.unasserted_prefix is not None and (
+            self.subject_name is not None or self.unasserted_prefix.end != self.statement.start
+        ):
+            raise ValueError("An unasserted prefix belongs only to a literal-subject review.")
         if (
-            not contains(self.subject, self.subject_name)
+            (self.subject_name is not None and not contains(self.subject, self.subject_name))
+            or (
+                self.reporting_carrier is not None
+                and (
+                    self.subject_name is not None or self.reporting_carrier.end > self.subject.start
+                )
+            )
             or (self.time_attachment_token_id is not None and self.time is None)
             or self.predicate_auxiliaries
             != tuple(sorted(self.predicate_auxiliaries, key=lambda r: r.start))
