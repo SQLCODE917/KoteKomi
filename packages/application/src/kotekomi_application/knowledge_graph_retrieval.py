@@ -103,6 +103,7 @@ class QueryKnowledgeGraphCommand:
     maximum_hits: int = 10
     context_profile_id: str = "retrieval-validation-v1"
     policy_id: str = KNOWLEDGE_GRAPH_QUERY_POLICY_ID
+    seed_assertion_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -247,14 +248,20 @@ def query_knowledge_graph(
         snapshot = manifest.source_snapshot_digest
         normalized_seed = normalize_exact_text(command.seed_text)
         try:
-            seed_candidates, seed_id = _resolve_seed(
-                command.seed_text, normalized_seed, manifest, projection
-            )
+            if command.seed_assertion_id is None:
+                seed_candidates, seed_id = _resolve_seed(
+                    command.seed_text, normalized_seed, manifest, projection
+                )
+            else:
+                seed_candidates, seed_id = _resolve_assertion_seed(
+                    command.seed_assertion_id, graph, manifest.index_manifest_id
+                )
         except KnowledgeGraphRetrievalError as exc:
             record = KnowledgeGraphRetrievalQueryRecord(
                 retrieval_query_id=_query_id(command, manifest.index_manifest_id, snapshot),
                 source_snapshot_digest=snapshot,
                 seed_text=command.seed_text,
+                seed_assertion_id=command.seed_assertion_id,
                 normalized_seed_text=normalized_seed,
                 query_policy_id=command.policy_id,
                 index_manifest_id=manifest.index_manifest_id,
@@ -282,12 +289,14 @@ def query_knowledge_graph(
             manifest.index_manifest_id,
             command.maximum_hops,
             command.maximum_hits,
+            include_seed=command.seed_assertion_id is not None,
         )
         contexts = _context_results(hits, command, graph.targets, ledger_repository, tokenizer)
         record = KnowledgeGraphRetrievalQueryRecord(
             retrieval_query_id=_query_id(command, manifest.index_manifest_id, snapshot),
             source_snapshot_digest=snapshot,
             seed_text=command.seed_text,
+            seed_assertion_id=command.seed_assertion_id,
             normalized_seed_text=normalized_seed,
             query_policy_id=command.policy_id,
             index_manifest_id=manifest.index_manifest_id,
@@ -636,6 +645,34 @@ def _resolve_seed(
     return candidates, candidates[0].node_id
 
 
+def _resolve_assertion_seed(
+    assertion_id: str, graph: _GraphSnapshot, manifest_id: str
+) -> tuple[tuple[KnowledgeGraphSeedCandidate, ...], str]:
+    assertion = graph.assertions.get(assertion_id)
+    if (
+        assertion is None
+        or assertion_id not in graph.validated_assertion_ids
+        or assertion.assertion_type is AssertionType.ANALYTIC_INFERENCE
+    ):
+        raise KnowledgeGraphRetrievalError(
+            KnowledgeGraphRetrievalFailureCode.SEED_MISSING,
+            "No current accepted source Assertion matches the exact ID.",
+        )
+    return (
+        KnowledgeGraphSeedCandidate(
+            node_id=assertion.id,
+            node_type="Assertion",
+            label=assertion.relation_text,
+            channel_observation=RetrievalChannelObservation(
+                channel=RetrievalChannel.EXACT,
+                index_manifest_id=manifest_id,
+                channel_rank=1,
+                matched_field="assertion_id",
+            ),
+        ),
+    ), assertion.id
+
+
 def _traverse(
     seed_id: str,
     graph: _GraphSnapshot,
@@ -643,15 +680,16 @@ def _traverse(
     manifest_id: str,
     maximum_hops: int,
     maximum_hits: int,
+    *,
+    include_seed: bool,
 ) -> tuple[tuple[KnowledgeGraphRetrievalHit, ...], tuple[KnowledgeGraphHitSourceEvidence, ...]]:
     by_node: dict[str, list[tuple[str, KnowledgeGraphEdge, str]]] = {}
     for edge in edges:
         by_node.setdefault(edge.source_node_id, []).append((edge.target_node_id, edge, "forward"))
         by_node.setdefault(edge.target_node_id, []).append((edge.source_node_id, edge, "reverse"))
-    paths: dict[str, KnowledgeGraphTraversalPath] = {}
-    pending: list[KnowledgeGraphTraversalPath] = [
-        KnowledgeGraphTraversalPath(node_ids=(seed_id,), edge_ids=(), edge_directions=())
-    ]
+    initial = KnowledgeGraphTraversalPath(node_ids=(seed_id,), edge_ids=(), edge_directions=())
+    paths: dict[str, KnowledgeGraphTraversalPath] = {seed_id: initial} if include_seed else {}
+    pending = [initial]
     while pending:
         path = pending.pop(0)
         if len(path.edge_ids) == maximum_hops:
@@ -704,7 +742,11 @@ def _traverse(
                 ),
                 final_rank=rank,
                 selected=True,
-                selection_reason="shortest_canonical_graph_path",
+                selection_reason=(
+                    "exact_accepted_assertion_seed"
+                    if not path.edge_ids
+                    else "shortest_canonical_graph_path"
+                ),
             )
         )
     return tuple(hits), tuple(source_evidence)
@@ -878,7 +920,9 @@ def _manifest(
 
 
 def _validate_query(command: QueryKnowledgeGraphCommand) -> None:
-    if not command.seed_text.strip():
+    if not command.seed_text.strip() or (
+        command.seed_assertion_id is not None and command.seed_assertion_id != command.seed_text
+    ):
         raise KnowledgeGraphRetrievalError(
             KnowledgeGraphRetrievalFailureCode.SEED_EMPTY,
             "Knowledge-Graph traversal requires a name phrase.",
@@ -896,8 +940,15 @@ def _validate_query(command: QueryKnowledgeGraphCommand) -> None:
 
 
 def _query_id(command: QueryKnowledgeGraphCommand, manifest_id: str, snapshot: str) -> str:
+    identity = (
+        command.seed_text,
+        command.maximum_hops,
+        command.maximum_hits,
+        manifest_id,
+        snapshot,
+    )
     fingerprint = _digest(
-        (command.seed_text, command.maximum_hops, command.maximum_hits, manifest_id, snapshot)
+        identity if command.seed_assertion_id is None else (*identity, "assertion_id")
     )
     return f"grq_{fingerprint[:24]}"
 

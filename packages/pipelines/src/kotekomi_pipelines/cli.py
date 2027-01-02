@@ -490,6 +490,7 @@ def main(argv: list[str] | None = None, *, supervise_ingest: bool = False) -> in
         return query_knowledge_graph_retrieval_index(
             ledger_path=config.ledger_path,
             seed=args.seed,
+            seed_assertion_id=args.seed_assertion,
             maximum_hops=args.maximum_hops,
             maximum_hits=args.maximum_hits,
             context_profile=args.context_profile,
@@ -1218,9 +1219,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     retrieval_graph_build_parser.add_argument("--ledger-path", type=Path, default=None)
     retrieval_graph_query_parser = retrieval_subparsers.add_parser(
-        "query-graph", help="Traverse current accepted Ledger knowledge from a name phrase."
+        "query-graph",
+        help="Traverse current accepted Ledger knowledge from a name or exact source Assertion ID.",
     )
-    retrieval_graph_query_parser.add_argument("--seed", required=True)
+    graph_seed = retrieval_graph_query_parser.add_mutually_exclusive_group(required=True)
+    graph_seed.add_argument("--seed")
+    graph_seed.add_argument("--seed-assertion", metavar="ASSERTION_ID")
     retrieval_graph_query_parser.add_argument("--maximum-hops", type=int, choices=(1, 2), default=2)
     retrieval_graph_query_parser.add_argument("--maximum-hits", required=True, type=int)
     retrieval_graph_query_parser.add_argument("--context-profile", required=True)
@@ -2191,7 +2195,8 @@ def build_knowledge_graph_retrieval_index(
 def query_knowledge_graph_retrieval_index(
     *,
     ledger_path: Path,
-    seed: str,
+    seed: str | None,
+    seed_assertion_id: str | None = None,
     maximum_hops: int,
     maximum_hits: int,
     context_profile: str,
@@ -2202,7 +2207,8 @@ def query_knowledge_graph_retrieval_index(
         with sqlite_ledger_transaction(ledger_path) as ledger_repository:
             result = query_knowledge_graph(
                 QueryKnowledgeGraphCommand(
-                    seed_text=seed,
+                    seed_text=seed if seed is not None else seed_assertion_id or "",
+                    seed_assertion_id=seed_assertion_id,
                     maximum_hops=maximum_hops,
                     maximum_hits=maximum_hits,
                     context_profile_id=context_profile,

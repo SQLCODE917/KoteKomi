@@ -395,6 +395,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("_ensure_knowledge_graph_projection", "_read_knowledge_graph_snapshot")
     calls("_read_knowledge_graph_snapshot", "_validate_source_locators")
     calls("_validate_source_locators", "require_assertion_source_locators")
+    calls("query_knowledge_graph", "_resolve_assertion_seed")
     calls("_traverse", "_terminal_source_evidence")
     calls("build_ledger_retrieval_units", "require_assertion_source_locators")
     calls("require_assertion_source_locators", "require_assertion_evidence_target")

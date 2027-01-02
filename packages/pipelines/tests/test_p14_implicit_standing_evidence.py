@@ -4424,6 +4424,55 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
             for hit in output["hits"]
         ]
 
+        # Direct exact record navigation returns the record itself even with a
+        # zero-edge path. An entity or absent ID cannot be treated as a claim.
+        from typing import Any
+
+        def query_assertion(assertion_id: str) -> tuple[int, dict[str, Any]]:
+            code = cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    "--ledger-path",
+                    str(db),
+                    "--format",
+                    "json",
+                    "--seed-assertion",
+                    assertion_id,
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            return code, json.loads(capsys.readouterr().out)
+
+        code, exact = query_assertion(saved.id)
+        assert code == 0
+        exact_hits = exact["hits"]
+        selected = exact_hits[0]
+        assert selected["final_rank"] == 1
+        assert selected["source_record_id"] == saved.id
+        assert selected["traversal_path"] == {
+            "node_ids": [saved.id],
+            "edge_ids": [],
+            "edge_directions": [],
+        }
+        assert selected["source_evidence"] == direct["source_evidence"]
+        with sqlite3.connect(db.with_suffix(".knowledge-graph.sqlite")) as connection:
+            (raw,) = connection.execute(
+                "SELECT record_json FROM knowledge_graph_query_records WHERE retrieval_query_id=?",
+                (exact["retrieval_query_id"],),
+            ).fetchone()
+        assert json.loads(raw)["seed_assertion_id"] == saved.id
+        for missing in (saved.subject_entity_id, "ast_foreign"):
+            code, refused = query_assertion(missing)
+            assert code == 1
+            assert refused["failure"] == "knowledge_graph_seed_missing"
+            assert refused["hits"] == []
+
 
 @pytest.mark.parametrize(("resolved", "source_only"), ((True, False), (True, True), (False, False)))
 def test_ordinary_held_reference_requires_an_explicit_source_choice(

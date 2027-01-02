@@ -4121,6 +4121,7 @@ class KnowledgeGraphRetrievalQueryRecord(DomainModel):
     retrieval_query_id: NonEmptyStr
     source_snapshot_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     seed_text: str
+    seed_assertion_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     normalized_seed_text: str
     query_policy_id: NonEmptyStr
     index_manifest_id: NonEmptyStr
