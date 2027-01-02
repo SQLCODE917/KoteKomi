@@ -4628,11 +4628,13 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         from collections.abc import Iterator
         from typing import Any
 
+        from kotekomi_application.graph_patch_review import VerifiedReviewSource
         from kotekomi_application.graph_patch_review_held import (
             VerifiedHeldEventSource,
             has_exact_held_event_source,
         )
         from kotekomi_application.held_event_construction import HeldEventChoices
+        from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
         from kotekomi_application.ingestion_inspection import ParagraphInput
         from kotekomi_pipelines import event_review_workflow
         from kotekomi_pipelines.ingestion_token_artifact import IngestionTokenArtifact
@@ -4664,7 +4666,14 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
         }
         loads: list[str] = []
         artifacts: list[str] = []
-        load = VerifiedHeldEventSource.load_paragraph
+        pins: list[str] = []
+        load = VerifiedHeldEventSource._load_bound_paragraph  # pyright: ignore[reportPrivateUsage]
+        verify_pins = VerifiedReviewSource.verify_retained_pins
+
+        def count_pins(self: VerifiedReviewSource) -> None:
+            pins.append(self.run.id)
+            verify_pins(self)
+
         read_artifact = event_review_workflow._read_review_artifact  # pyright: ignore[reportPrivateUsage]
 
         def count_load(self: VerifiedHeldEventSource, *args: Any, **kwargs: Any) -> ParagraphInput:
@@ -4676,7 +4685,8 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
             return read_artifact(ledger_path, paragraph)
 
         with monkeypatch.context() as observe:
-            observe.setattr(VerifiedHeldEventSource, "load_paragraph", count_load)
+            observe.setattr(VerifiedHeldEventSource, "_load_bound_paragraph", count_load)
+            observe.setattr(VerifiedReviewSource, "verify_retained_pins", count_pins)
             observe.setattr(event_review_workflow, "_read_review_artifact", count_artifact)
             normal = service.workspace(
                 ReviewPatchWorkspaceInput(
@@ -4685,11 +4695,13 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
             )
             assert "held_choice_summary" not in normal.queue.model_dump(mode="json")
-            assert len(loads) == len(artifacts) == 1
+            assert len(loads) == len(artifacts) == len(pins) == 1
             loads.clear()
             artifacts.clear()
+            pins.clear()
             scanned = service.workspace(scanned_request)
         assert set(loads) == receipts and len(loads) == len(artifacts) == len(receipts)
+        assert pins == [result.ingestion_run_id, result.ingestion_run_id]
         assert scanned.selection == normal.selection == view
         summary = scanned.queue.held_choice_summary
         assert summary is not None and summary.revision_sha256 == normal.queue.revision_sha256
@@ -4746,6 +4758,78 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
                 with pytest.raises(ReviewPatchCommandError, match=error):
                     service.workspace(scanned_request)
+        archive_root = ledger_path.parent / "archive"
+        archive = LocalArchiveStore(archive_root)
+        selected_raw: tuple[Path, bytes] | None = None
+
+        def corrupt_selected_lower(
+            self: VerifiedHeldEventSource, *args: Any, **kwargs: Any
+        ) -> ParagraphInput:
+            nonlocal selected_raw
+            assert selected_raw is None
+            validated = next(
+                v
+                for c, v in self.source.bindings
+                if c.receipt_id == self.member.source_receipt_ids[0]
+            )
+            hp1 = next(
+                output
+                for stage, output in validated.stage_outputs.items()
+                if stage.value == "hp1_mentions"
+            )
+            assert isinstance(hp1, HybridExtractionPreview)
+            run = next(
+                r
+                for run_id in hp1.model_run_ids
+                if (r := self.source.ledger.get_model_run(run_id)) is not None
+                and r.output_digest is not None
+            )
+            path = archive_root / archive.ingestion_evidence_path("ModelRunOutput", run.id)
+            data = path.read_bytes()
+            selected_raw = (path, data)
+            path.write_bytes(data + b"\n")
+            return load(self, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    VerifiedHeldEventSource, "_load_bound_paragraph", corrupt_selected_lower
+                )
+                with pytest.raises(ReviewPatchCommandError, match="Static HP1 evidence differs"):
+                    service.workspace(scanned_request)
+        finally:
+            assert selected_raw is not None
+            selected_raw[0].write_bytes(selected_raw[1])
+
+        late_pin: tuple[Path, bytes] | None = None
+
+        def corrupt_final_pin(**kwargs: Any) -> Iterator[tuple[str, HeldEventChoices]]:
+            nonlocal late_pin
+            source = kwargs["sources"][0].source
+            path = archive_root / archive.ingestion_evidence_path(
+                "DocumentEntityReconciliationPreview", source.retained.preview.id
+            )
+            data = path.read_bytes()
+            count = 0
+            for item in real_batch(**kwargs):
+                yield item
+                count += 1
+                if count == len(exact_members):
+                    late_pin = (path, data)
+                    path.write_bytes(data + b"\n")
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    graph_patch_review_service, "read_held_event_choices_batch", corrupt_final_pin
+                )
+                with pytest.raises(
+                    ReviewPatchCommandError, match="does not use canonical encoding"
+                ):
+                    service.workspace(scanned_request)
+        finally:
+            assert late_pin is not None
+            late_pin[0].write_bytes(late_pin[1])
         assert ledger_path.read_bytes() == before_scan
     if not resolved:
         return

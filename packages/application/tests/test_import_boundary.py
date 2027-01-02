@@ -406,7 +406,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     owner("replay_whole_paragraph_analysis")
     calls("read_held_event_choices", "_held_event_choices_from_evidence")
     calls("read_held_event_choices_batch", "_held_event_choices_from_evidence")
-    calls("read_held_event_choices_batch", "_load_event_review_evidence")
+    calls("read_held_event_choices_batch", "load_grouped_paragraphs")
     calls("read_held_event_choices_batch", "_bind_review_evidence")
     calls("run_hybrid_document_ingestion", "open_committed_graph_fold")
     calls("run_hybrid_document_ingestion", "bind_committed_graph_delta")
@@ -555,16 +555,18 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
         node.name: node for node in source_class.body if isinstance(node, ast.FunctionDef)
     }
     for method, callees in (
-        ("_selected_binding", ("verify_retained_pins",)),
         (
             "project_verified_paragraph",
             (
+                "verify_retained_pins",
                 "_selected_binding",
                 "read_hybrid_paragraph_stage_outputs",
                 "paragraph_input_from_validated_receipt",
             ),
         ),
-        ("load_paragraph", ("_selected_binding", "load_inspection_paragraph")),
+        ("load_paragraph", ("verify_retained_pins", "_load_bound_paragraph")),
+        ("_load_bound_paragraph", ("_selected_binding", "load_inspection_paragraph")),
+        ("load_grouped_paragraphs", ("verify_retained_pins", "_load_bound_paragraph")),
     ):
         for callee in callees:
             assert any(

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import groupby
 from typing import Self
 
 from kotekomi_domain import (
@@ -148,7 +149,6 @@ class VerifiedHeldEventSource:
             or not has_exact_held_event_source(self.member)
         ):
             raise ValueError(error)
-        self.source.verify_retained_pins()
         bindings = tuple(
             (checkpoint, validated)
             for checkpoint, validated in self.source.bindings
@@ -188,6 +188,7 @@ class VerifiedHeldEventSource:
         the projection from mutable carried values. The acceptance owner will
         independently replay selected lower source/model evidence after effects.
         """
+        self.source.verify_retained_pins()
         checkpoint, validated = self._selected_binding(ledger)
         outputs = read_hybrid_paragraph_stage_outputs(validated.receipt, self.source.archive)
         bundle = ledger.get_document_representation_bundle(validated.receipt.representation_id)
@@ -225,6 +226,12 @@ class VerifiedHeldEventSource:
     def load_paragraph(
         self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
     ) -> ParagraphInput:
+        self.source.verify_retained_pins()
+        return self._load_bound_paragraph(ledger, state_root=state_root, archive_root=archive_root)
+
+    def _load_bound_paragraph(
+        self, ledger: ReviewPatchLedger, *, state_root: str, archive_root: str | None
+    ) -> ParagraphInput:
         checkpoint, validated = self._selected_binding(ledger)
         # A new read, and acceptance after staged effects, independently
         # recheck the selected lower source/model evidence.
@@ -239,6 +246,43 @@ class VerifiedHeldEventSource:
             self.source.archive,
         )
         return self._require_paragraph_binding(paragraph, checkpoint, validated)
+
+    @staticmethod
+    def load_grouped_paragraphs(
+        sources: tuple[VerifiedHeldEventSource, ...],
+        ledger: ReviewPatchLedger,
+        *,
+        state_root: str,
+        archive_root: str | None,
+    ) -> Iterator[tuple[tuple[VerifiedHeldEventSource, ...], ParagraphInput]]:
+        """Bound one complete read-only scan by the same full retained source pins.
+
+        Each selected paragraph still independently replays its lower receipt,
+        including raw execution custody. Individual reads and acceptance retain
+        their own full pin checks; only this complete batch shares the outer pins.
+        """
+        if not sources:
+            return
+        source = sources[0].source
+        if any(
+            item.source is not source
+            or source.ledger is not ledger
+            or item.member not in source.board.members
+            or not has_exact_held_event_source(item.member)
+            for item in sources
+        ):
+            raise ValueError("Held choice scan differs from its exact verified board.")
+        source.verify_retained_pins()
+        ordered = sorted(sources, key=lambda item: item.member.source_receipt_ids[0])
+        for _, group in groupby(ordered, key=lambda item: item.member.source_receipt_ids[0]):
+            members = tuple(group)
+            yield (
+                members,
+                members[0]._load_bound_paragraph(
+                    ledger, state_root=state_root, archive_root=archive_root
+                ),
+            )
+        source.verify_retained_pins()
 
 
 @dataclass(frozen=True)

@@ -13,7 +13,6 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -99,7 +98,6 @@ from kotekomi_application.graph_patch_review import (
 from kotekomi_application.graph_patch_review_commit import review_patch_decision_receipt_id
 from kotekomi_application.graph_patch_review_held import (
     VerifiedHeldEventSource,
-    has_exact_held_event_source,
     held_native_literal_participant_choices,
     held_pending_subject_identities,
     native_held_literal_packet,
@@ -351,6 +349,25 @@ def _packet_from_evidence(
     )
 
 
+def _require_verified_held_scope(
+    source: VerifiedHeldEventSource,
+    ledger: SQLiteLedgerRepository | None,
+    ingestion_run_id: str,
+    event_id: str,
+    archive_path: Path,
+) -> None:
+    archive = source.source.archive
+    if (
+        ledger is None
+        or ledger is not source.source.ledger
+        or ingestion_run_id != source.source.run.id
+        or event_id != source.event_id
+        or not isinstance(archive, LocalArchiveStore)
+        or archive.archive_root.resolve() != archive_path.resolve()
+    ):
+        raise ValueError("Verified held Event source belongs to another review command.")
+
+
 def _load_event_review_evidence(
     *,
     ledger_path: Path,
@@ -368,16 +385,10 @@ def _load_event_review_evidence(
                 ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
             )
         else:
-            archive = verified_source.source.archive
-            if (
-                ledger is None
-                or ledger is not verified_source.source.ledger
-                or ingestion_run_id != verified_source.source.run.id
-                or event_id != verified_source.event_id
-                or not isinstance(archive, LocalArchiveStore)
-                or archive.archive_root.resolve() != archive_path.resolve()
-            ):
-                raise ValueError("Verified held Event source belongs to another review command.")
+            _require_verified_held_scope(
+                verified_source, ledger, ingestion_run_id, event_id, archive_path
+            )
+            assert ledger is not None
             state_root = str(ledger_path.parent)
             archive_root = inspection_archive_root(ledger_path, archive_path)
             paragraph = (
@@ -1148,49 +1159,28 @@ def read_held_event_choices_batch(
     """Read each exact retained paragraph once in this owned review snapshot."""
     if not sources:
         return
-    source = sources[0].source
-    if any(
-        item.source is not source
-        or source.ledger is not repository
-        or item.member not in source.board.members
-        or not has_exact_held_event_source(item.member)
-        for item in sources
+    first = sources[0]
+    source = first.source
+    _require_verified_held_scope(first, repository, source.run.id, first.event_id, archive_path)
+    for members, paragraph in VerifiedHeldEventSource.load_grouped_paragraphs(
+        sources,
+        repository,
+        state_root=str(ledger_path.parent),
+        archive_root=inspection_archive_root(ledger_path, archive_path),
     ):
-        raise ValueError("Held choice scan differs from its exact verified board.")
-    source.verify_retained_pins()
-    ordered = sorted(sources, key=lambda item: item.member.source_receipt_ids[0])
-    for _, group in groupby(ordered, key=lambda item: item.member.source_receipt_ids[0]):
-        first, *remaining = group
-        evidence = _load_event_review_evidence(
-            ledger_path=ledger_path,
-            archive_path=archive_path,
-            ingestion_run_id=source.run.id,
-            event_id=first.event_id,
-            ledger=repository,
-            verified_source=first,
-        )
-        yield (
-            first.member.proposal_id,
-            _held_event_choices_from_evidence(
-                ledger_path, source.run.id, evidence, repository, first
-            ),
-        )
-        for item in remaining:
-            event = next(
-                (event for event in evidence.events if event.event_id == item.event_id), None
-            )
+        events = _paragraph_events(paragraph)
+        artifact = _read_review_artifact(ledger_path, paragraph)
+        for item in members:
+            event = next((event for event in events if event.event_id == item.event_id), None)
             if event is None:
                 raise ValueError("Held choice Event differs from its verified paragraph.")
-            selected = _bind_review_evidence(
-                evidence.paragraph, evidence.events, event, evidence.artifact
-            )
+            selected = _bind_review_evidence(paragraph, events, event, artifact)
             yield (
                 item.member.proposal_id,
                 _held_event_choices_from_evidence(
                     ledger_path, source.run.id, selected, repository, item
                 ),
             )
-    source.verify_retained_pins()
 
 
 def _held_event_choices_from_evidence(
