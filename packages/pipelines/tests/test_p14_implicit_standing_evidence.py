@@ -3020,7 +3020,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             assert hp6.output_id is not None
             event_preview = load_hybrid_event_semantics_preview(hp6.output_id, ledger, archive)
             assert event_preview.route_policy_id == (
-                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v23"
+                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v24"
             )
             assert len(event_preview.direct_assessments) == int(not legacy_overlap)
             assert len(graph.qualified_event_neighborhoods) == int(not legacy_overlap)
@@ -3069,6 +3069,15 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     )
                     assert not native_literal_binding_matches_route(
                         "native_literal_roles_v6", "hybrid_event_semantics_v22"
+                    )
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v7", "hybrid_event_semantics_v24"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v7", "hybrid_event_semantics_v23"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v6", "hybrid_event_semantics_v24"
                     )
                     fields = {
                         field: getattr(event_preview, field)
@@ -6505,6 +6514,8 @@ def test_ordinary_native_literal_participants_reach_one_statement(
 def seed_literal_subject_review_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    unasserted_prefix: bool = True,
 ) -> tuple[Path, str, str]:
     """One real ordinary disposable literal source review, shared by CLI/browser tests."""
     from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
@@ -6516,7 +6527,9 @@ def seed_literal_subject_review_fixture(
         install_predicate_argument_fixture,
     )
 
-    source = "[7] The agreement between Mira and Harbor caused delays."
+    source = (
+        "[7] " if unasserted_prefix else ""
+    ) + "The agreement between Mira and Harbor caused delays."
     rows = [
         ("The", "DET", "det", 2),
         ("agreement", "NOUN", "nsubj", 7),
@@ -6528,18 +6541,45 @@ def seed_literal_subject_review_fixture(
         ("delays", "NOUN", "obj", 7),
         (".", "PUNCT", "punct", 7),
     ]
-    rows = [
-        ("[", "PUNCT", "punct", 2),
-        ("7", "NUM", "discourse", 10),
-        ("]", "PUNCT", "punct", 2),
-        *((word, pos, relation, head + 3 if head else 0) for word, pos, relation, head in rows),
-    ]
+    offset = 3 if unasserted_prefix else 0
+    if unasserted_prefix:
+        rows = [
+            ("[", "PUNCT", "punct", 2),
+            ("7", "NUM", "discourse", 10),
+            ("]", "PUNCT", "punct", 2),
+            *(
+                (word, pos, relation, head + offset if head else 0)
+                for word, pos, relation, head in rows
+            ),
+        ]
     analyzer = AppositionAnalyzer(source, rows, "cause")
     names = ("Mira", "Harbor")
     install_ingestion_analysis_fixtures(
         monkeypatch, analyzer=analyzer, event_verb="caused", subjects=names
     )
     _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture exact complete source statement.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    if not unasserted_prefix:
+        monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
 
     def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
         if "caused" not in window:
@@ -6549,9 +6589,9 @@ def seed_literal_subject_review_fixture(
             tuple(
                 PredicateRoleInterval(label=label, start=start, end=end)
                 for label, start, end in (
-                    ("ARG0", 3, 9),
-                    ("PRED", 9, 10),
-                    ("ARG1", 10, 11),
+                    ("ARG0", offset, offset + 6),
+                    ("PRED", offset + 6, offset + 7),
+                    ("ARG1", offset + 7, offset + 8),
                 )
             ),
         )
@@ -6573,6 +6613,10 @@ def seed_literal_subject_review_fixture(
         load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
     )
     board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    if not unasserted_prefix:
+        (patch,) = board.patches
+        assert patch.status == "ready" and patch.source_kind == "direct_event"
+        return config, result.ingestion_run_id, patch.id
     assert not board.patches
     (held,) = tuple(
         m
@@ -6582,6 +6626,104 @@ def seed_literal_subject_review_fixture(
         and record.get("name") == "caused"
     )
     return config, result.ingestion_run_id, held.proposal_id
+
+
+def test_ordinary_qualified_literal_subject_reaches_graph_patch_without_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
+
+    config, run_id, patch_id = seed_literal_subject_review_fixture(
+        tmp_path, monkeypatch, unasserted_prefix=False
+    )
+    db = tmp_path / "state/kotekomi.db"
+    archive = LocalArchiveStore(db.parent / "archive")
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        prefix = read_committed_graph_prefix(run_id, ledger, archive)
+        assert not any(delta.qualified_subject_edges for delta in prefix.deltas)
+        (neighborhood,) = prefix.qualified_event_neighborhoods
+        assert neighborhood.subject_edge_id is None
+        assert neighborhood.literal_assertion_proposal_id is not None
+        assert neighborhood.subject_expression is not None
+        assert neighborhood.subject_expression.text == "The agreement between Mira and Harbor"
+        assert neighborhood.predicate_expression.text == "caused"
+        assert neighborhood.literal_object.text == "delays"
+        board = build_review_patch_board(run_id, ledger, archive)
+        patch = next(patch for patch in board.patches if patch.id == patch_id)
+        (proof,) = patch.proofs
+        assert patch.status == "ready" and not proof.dependency_proposal_ids
+        assert proof.event_attachment_proposal_id is None
+        assert proof.subject_source and proof.source_relation and proof.literal_object_source
+        assert not proof.object_participants
+        assert not ledger.list_assertions()
+        from kotekomi_application.graph_patch_review_held import has_exact_held_event_source
+
+        (event_candidate,) = tuple(m for m in board.members if m.record_type == "Event")
+        assert event_candidate.held_reason == "source_statement_already_qualified"
+        assert not has_exact_held_event_source(event_candidate)
+        preview = plan_review_patch(
+            ReviewPatchPlanInput(
+                ingestion_run_id=run_id,
+                patch_id=patch.id,
+                proof_proposal_id=proof.proposal_id,
+                expected_revision_sha256=board.revision_sha256,
+                reviewer="fixture",
+                reviewed_at=datetime.now(UTC),
+            ),
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, db.parent / "archive", ledger),
+        )
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.subject_value == "The agreement between Mira and Harbor"
+        assert saved.subject_entity_id is None and saved.object_entity_id is None
+        assert saved.relation_text == "caused" and saved.object_value == "delays"
+        assert saved.subject_source and saved.source_relation and saved.literal_object_source
+        assert not saved.object_participants
+        assert (
+            not ledger.list_events()
+            and not ledger.list_actors()
+            and not ledger.list_organizations()
+        )
+        assert read_committed_graph_prefix(run_id, ledger, archive) == prefix
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+        cold_board = build_review_patch_board(run_id, ledger, archive)
+        (cold_event,) = tuple(m for m in cold_board.members if m.record_type == "Event")
+        assert cold_event == event_candidate
+        assert not has_exact_held_event_source(cold_event)
+    graph_args = ["--ledger-path", str(db), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "retrieval",
+                "query-graph",
+                "--seed-assertion",
+                saved.id,
+                "--maximum-hops",
+                "1",
+                "--maximum-hits",
+                "5",
+                "--context-profile",
+                "retrieval-validation-v1",
+                *graph_args,
+            ]
+        )
+        == 0
+    )
+    record = json.loads(capsys.readouterr().out)
+    (hit,) = record["hits"]
+    (evidence,) = hit["source_evidence"]
+    assert evidence["subject_source"] == saved.subject_source.model_dump(mode="json")
+    assert evidence["source_relation"] == saved.source_relation.model_dump(mode="json")
+    assert evidence["literal_object_source"] == saved.literal_object_source.model_dump(mode="json")
 
 
 @pytest.mark.parametrize("approve", (True, False))

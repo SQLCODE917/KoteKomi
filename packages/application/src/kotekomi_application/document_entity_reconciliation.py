@@ -1267,7 +1267,7 @@ class DirectEventSubjectBinding:
     assertion: ProposedAssertion
     event: Event
     event_change: PlannedProposedChange
-    subject: EntityMentionEvidence
+    subject: EntityMentionEvidence | None
     support: EvidenceTarget
     support_validation_attempt_id: str
     role_reference_decision_ids: tuple[str, ...]
@@ -1293,10 +1293,11 @@ def bind_direct_event_subject(
     claim = ProposedAssertion.model_validate_json(_canonical_json(parent.proposed_json["record"]))
     source_event = lineage.get("source_grounded_event_id")
     candidate = lineage.get("subject_candidate_id")
+    literal_subject = claim.subject_entity_id is None
     if (
         not isinstance(source_event, str)
-        or not isinstance(candidate, str)
-        or claim.subject_entity_id is None
+        or (literal_subject and (candidate is not None or not isinstance(claim.subject_value, str)))
+        or (not literal_subject and not isinstance(candidate, str))
         or claim.object_entity_id is not None
         or not isinstance(claim.object_value, str)
         or claim.assertion_type is not AssertionType.SOURCE_CLAIM
@@ -1322,9 +1323,10 @@ def bind_direct_event_subject(
         and original_occurrences[change.id].original_record_id == claim.subject_entity_id
         and original_occurrences[change.id].hybrid_lineage.get("mention_candidate_id") == candidate
     )
-    if len(parent_events) != 1 or len(subject_members) != 1:
+    if len(parent_events) != 1 or len(subject_members) != (0 if literal_subject else 1):
         raise ValueError("Qualified Event subject lacks a unique exact source occurrence.")
-    event_change, subject = parent_events[0], subject_members[0]
+    event_change = parent_events[0]
+    subject = subject_members[0] if subject_members else None
     if (event_change.source_id, event_change.document_id) != (parent.source_id, parent.document_id):
         raise ValueError("Qualified Event subject belongs to a foreign source plan.")
     event = Event.model_validate_json(_canonical_json(event_change.proposed_json["record"]))
@@ -1334,26 +1336,31 @@ def bind_direct_event_subject(
         raise ValueError("Qualified Event subject lacks the exact sibling EventMention support.")
     mention = event.mentions[0]
     support = ledger.get_evidence_target(mention.support_evidence_target_id)
-    selector = subject.evidence
     if (
         support is None
-        or (support.source_id, support.document_id, support.representation_id, support.text_view_id)
-        != (
+        or (support.source_id, support.document_id) != (parent.source_id, parent.document_id)
+        or support.representation_id != parent_plan.representation_id
+    ):
+        raise ValueError("Qualified Event subject differs from its exact source support.")
+    if subject is not None:
+        selector = subject.evidence
+        if (
+            support.source_id,
+            support.document_id,
+            support.representation_id,
+            support.text_view_id,
+        ) != (
             selector.source_id,
             selector.document_id,
             selector.location.representation_id,
             selector.location.text_view_id,
-        )
-        or (support.source_id, support.document_id) != (parent.source_id, parent.document_id)
-        or support.representation_id != parent_plan.representation_id
-        or not (
+        ) or not (
             support.start_char
             <= selector.location.start_char
             < selector.location.end_char
             <= support.end_char
-        )
-    ):
-        raise ValueError("Qualified Event subject differs from its exact source support.")
+        ):
+            raise ValueError("Qualified Event subject differs from its exact source support.")
     evidence_links = parent.proposed_json.get("evidence_links")
     if (
         not isinstance(evidence_links, list)
@@ -1450,6 +1457,13 @@ def _project_qualified_event_subject_links(
             parent_by_change[parent.id], parent, original_occurrences, ledger
         )
         subject = binding.subject
+        if subject is None:
+            # Literal source statements have no canonical subject mapping or
+            # named Event-subject link. The already verified HP9 parent remains
+            # the exact literal Assertion authority.
+            if claim.model_copy(update={"id": binding.assertion.id}) != binding.assertion:
+                raise ValueError("Qualified literal source Assertion differs from its parent.")
+            continue
         identity = identities[subject.proposed_change_id]
         event_change = events_by_parent.get(binding.event_change.id)
         subject_change = (

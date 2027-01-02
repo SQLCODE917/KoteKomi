@@ -344,7 +344,26 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
 
     edges = {edge.id: edge for delta in prefix.deltas for edge in delta.qualified_subject_edges}
     for neighborhood in prefix.qualified_event_neighborhoods:
-        edge = edges.get(neighborhood.subject_edge_id)
+        if neighborhood.literal_assertion_proposal_id is not None:
+            target_id = neighborhood.literal_support_evidence_target_id
+            if neighborhood.subject_edge_id is not None or target_id is None:
+                raise ValueError("Qualified literal source lacks its exact Assertion authority.")
+            bind(
+                neighborhood.literal_assertion_proposal_id,
+                _RootProof(
+                    "direct_event",
+                    (neighborhood.source_context,),
+                    neighborhood,
+                    source_relation=AssertionRelationSource(
+                        evidence_target_id=target_id,
+                        start_char=neighborhood.predicate_expression.start,
+                        end_char=neighborhood.predicate_expression.end,
+                        exact_text=neighborhood.predicate_expression.text,
+                    ),
+                ),
+            )
+            continue
+        edge = edges.get(neighborhood.subject_edge_id or "")
         if edge is None or edge.complete_proposition_id != neighborhood.complete_proposition_id:
             raise ValueError("Qualified Event neighborhood lacks its committed subject edge.")
         bind(
@@ -1112,6 +1131,13 @@ def _project_board(
             )
         )
     all_root_ids = {pid for patch in patches for pid in patch.root_proposal_ids}
+    # A qualified literal statement already owns this same exact source proposition.
+    # Retain its sibling Event candidate, but do not offer a second composition.
+    literal_event_parents = {
+        neighborhood.literal_event_proposal_id
+        for neighborhood in prefix.qualified_event_neighborhoods
+        if neighborhood.literal_event_proposal_id is not None
+    }
     members: list[ReviewPatchMember] = []
     for change in changes:
         review_status = actual[change.id].review_status
@@ -1126,7 +1152,14 @@ def _project_board(
             disposition = "dependency"
         else:
             disposition = "held"
-            reason = reason or "candidate_without_qualified_source_root"
+            if (
+                isinstance(records[change.id], Event)
+                and len(parent_ids[change.id]) == 1
+                and parent_ids[change.id][0] in literal_event_parents
+            ):
+                reason = reason or "source_statement_already_qualified"
+            else:
+                reason = reason or "candidate_without_qualified_source_root"
         members.append(
             ReviewPatchMember(
                 proposal_id=change.id,

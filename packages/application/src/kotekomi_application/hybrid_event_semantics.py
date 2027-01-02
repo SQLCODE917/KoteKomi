@@ -28,8 +28,8 @@ from kotekomi_application.evidence_targets import source_span_evidence_target
 from kotekomi_application.extraction_stage_trace import ExtractionStageTrace
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_ROLE_POLICIES,
-    NATIVE_LITERAL_ROLE_POLICY_ID,
     NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
     CompleteProposition,
@@ -47,7 +47,7 @@ SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID = "hybrid_event_semantics_v21"
 SOURCE_PREDICATE_CONTEXT_POLICY_ID = "hybrid_event_semantics_v22"
 SOURCE_NESTED_SUBJECT_POLICY_ID = "hybrid_event_semantics_v23"
 SOURCE_LITERAL_SUBJECT_POLICY_ID = "hybrid_event_semantics_v24"
-HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_NESTED_SUBJECT_POLICY_ID
+HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_LITERAL_SUBJECT_POLICY_ID
 SOURCE_BOUND_TIME_PRESENTATION_POLICIES = (
     SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
@@ -60,7 +60,7 @@ def native_literal_binding_matches_route(binding: str, route: str | None) -> boo
     """Retain exact pairs for every semantic change in native role admission."""
     pairs = {
         NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID: SOURCE_PREDICATE_CONTEXT_POLICY_ID,
-        NATIVE_LITERAL_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
+        NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
         NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID: SOURCE_LITERAL_SUBJECT_POLICY_ID,
     }
     if binding in pairs or route in pairs.values():

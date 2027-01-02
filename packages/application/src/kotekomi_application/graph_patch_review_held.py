@@ -123,6 +123,7 @@ def has_exact_held_event_source(member: ReviewPatchMember) -> bool:
     return (
         member.record_type == "Event"
         and member.disposition == "held"
+        and member.held_reason != "source_statement_already_qualified"
         and member.review_status is ReviewStatus.PENDING
         and member.current_body_sha256 == member.proposed_body_sha256
         and len(member.parent_proposal_ids) == 1

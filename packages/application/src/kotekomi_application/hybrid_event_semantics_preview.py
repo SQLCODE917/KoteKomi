@@ -197,6 +197,7 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_LITERAL_ROLE_POLICIES,
     NATIVE_LITERAL_ROLE_POLICY_ID,
     NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+    NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     CompleteProposition,
     DirectSourceEvent,
@@ -3744,7 +3745,7 @@ def _specialist_literal_candidate(
         if names is not None
         and (binding_policy, route_policy_id)
         in (
-            (NATIVE_LITERAL_ROLE_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
+            (NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID, SOURCE_NESTED_SUBJECT_POLICY_ID),
             (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, SOURCE_LITERAL_SUBJECT_POLICY_ID),
         )
         else ()
