@@ -48,6 +48,14 @@ class TaggedRow:
     object_id: str
     header_mcids: tuple[int, ...]
     value_mcids: tuple[int, ...]
+    table_title: TaggedTableTitle | None = None
+
+
+@dataclass(frozen=True)
+class TaggedTableTitle:
+    table_object_id: str
+    header_object_id: str
+    mcids: tuple[int, ...]
 
 
 def _cell_refs(cell: PdfStructureElement) -> Iterator[PdfMarkedContentRef]:
@@ -71,9 +79,13 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
     if not structure.marked:
         return
 
+    element_ids = Counter(
+        element.element_id for element in structure.iter_elements() if element.element_id
+    )
     for table in structure.iter_elements():
         if _standard_role(structure, table) != "Table":
             continue
+        title = _tagged_two_column_title(structure, table, element_ids)
         for row in table.kids:
             if (
                 not isinstance(row, PdfStructureElement)
@@ -111,7 +123,48 @@ def tagged_rows(structure: PdfStructure) -> Iterator[TaggedRow]:
             hm = tuple(dict.fromkeys(item.mcid for item in hrefs))
             vm = tuple(dict.fromkeys(item.mcid for item in vrefs))
             if page is not None and page > 0 and set(hm).isdisjoint(vm):
-                yield TaggedRow(page, row.id, hm, vm)
+                scoped_title = None
+                if title is not None:
+                    title_header, title_refs = title
+                    title_mcids = tuple(dict.fromkeys(ref.mcid for ref in title_refs))
+                    if (
+                        title_header.element_id in refs
+                        and element_ids[header.element_id] == 1
+                        and {ref.page_no for ref in title_refs} == {page}
+                        and set(title_mcids).isdisjoint((*hm, *vm))
+                    ):
+                        scoped_title = TaggedTableTitle(table.id, title_header.id, title_mcids)
+                yield TaggedRow(page, row.id, hm, vm, scoped_title)
+
+
+def _tagged_two_column_title(
+    structure: PdfStructure, table: PdfStructureElement, element_ids: Counter[str]
+) -> tuple[PdfStructureElement, tuple[PdfMarkedContentRef, ...]] | None:
+    if not table.id or not table.kids:
+        return None
+    first = next((child for child in table.kids if isinstance(child, PdfStructureElement)), None)
+    if (
+        not isinstance(first, PdfStructureElement)
+        or _standard_role(structure, first) != "TR"
+        or len(first.kids) != 1
+    ):
+        return None
+    header = first.kids[0]
+    if not isinstance(header, PdfStructureElement):
+        return None
+    attrs = header.attributes.get("/Table", {})
+    if (
+        _standard_role(structure, header) != "TH"
+        or not header.id
+        or not header.element_id
+        or element_ids[header.element_id] != 1
+        or attrs.get("/Scope") != "/Column"
+        or attrs.get("/ColSpan") != 2
+        or attrs.get("/RowSpan", 1) != 1
+    ):
+        return None
+    refs = tuple(_cell_refs(header))
+    return (header, refs) if refs else None
 
 
 @dataclass(frozen=True)
@@ -538,7 +591,13 @@ class TaggedScopePdfBackend(_DecodedLinesPdfBackend):
                 marks = tuple(page._result.get_marked_content())
                 if rows:
                     wanted = {
-                        mcid for row in rows for mcid in (*row.header_mcids, *row.value_mcids)
+                        mcid
+                        for row in rows
+                        for mcid in (
+                            *row.header_mcids,
+                            *row.value_mcids,
+                            *(row.table_title.mcids if row.table_title else ()),
+                        )
                     }
                     tags = tuple(tag for tag in marks if tag.mcid in wanted)
                     self.tagged_scope_pages.append((number, tuple(rows), tags))
@@ -609,6 +668,70 @@ def _whole_nodes(
     return tuple(text_by_node)
 
 
+def _fused_row_scope(
+    row: TaggedRow,
+    tags: tuple[PdfMarkedContentTag, ...],
+    items: dict[str, _LayoutItem],
+) -> tuple[str, str, str] | None:
+    title = row.table_title
+    if title is None:
+        return None
+    all_mcids = (*row.header_mcids, *row.value_mcids, *title.mcids)
+    if not {tag.mcid for tag in tags}.issuperset(all_mcids):
+        return None
+    titles = _whole_nodes(title.mcids, tags, items)
+    if len(titles) != 1:
+        return None
+    (title_id,) = titles
+    if items[title_id].node_type != "heading":
+        return None
+    owned: set[str] = set()
+    parts: list[str] = []
+    intervals: list[tuple[int, int]] = []
+    for mcids in (row.header_mcids, row.value_mcids):
+        glyphs = sorted(
+            (tag for tag in tags if tag.mcid in mcids and tag.text.strip()),
+            key=lambda tag: tag.index,
+        )
+        if not glyphs:
+            return None
+        indices = [tag.index for tag in glyphs]
+        if len(set(indices)) != len(indices):
+            return None
+        intervals.append((indices[0], indices[-1]))
+        for glyph in glyphs:
+            hits = _mark_item_hits(glyph, items)
+            if len(hits) != 1:
+                return None
+            owned.add(hits[0])
+        parts.append("".join("".join(tag.text for tag in glyphs).split()))
+    if len(owned) != 1 or intervals[0][1] >= intervals[1][0]:
+        return None
+    (focus,) = owned
+    if items[focus].node_type != "paragraph":
+        return None
+    text = items[focus].text
+    visible = tuple(index for index, char in enumerate(text) if not char.isspace())
+    if (
+        focus == title_id
+        or "".join(text[index] for index in visible) != "".join(parts)
+        or not all(parts)
+    ):
+        return None
+    split = len(parts[0])
+    header_end, value_start = visible[split - 1] + 1, visible[split]
+    if header_end >= value_start:
+        return None
+    # Local canonical character intervals, not a guessed split or a semantic claim.
+    provenance = (
+        f"docling_tagged_fused_row_v1:page_{row.page}:table_{title.table_object_id}"
+        f":object_{row.object_id}:title_{title.header_object_id}"
+        f":header_{visible[0]}_{header_end}:value_{value_start}_{visible[-1] + 1}"
+        f":sha256_{hashlib.sha256(text.encode()).hexdigest()}"
+    )
+    return focus, title_id, provenance
+
+
 def tagged_header_edges(
     tagged_scope_pages: tuple[
         tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
@@ -620,17 +743,23 @@ def tagged_header_edges(
     if not tagged_scope_pages:
         return ()
     scopes: list[tuple[TaggedRow, str, tuple[str, ...]]] = []
+    fused: list[tuple[str, str, str]] = []
     for page, rows, tags in tagged_scope_pages:
-        page_items = {
+        source_items = {
             node.id: item
             for item, node in zip(items, nodes, strict=True)
-            if node.node_type == "paragraph"
-            and len(item.regions) == 1
+            if len(item.regions) == 1
             and item.regions[0].page_number == page
             and item.source_item_key is not None
         }
+        page_items = {
+            node_id: item for node_id, item in source_items.items() if item.node_type == "paragraph"
+        }
         observed_mcids = {tag.mcid for tag in tags}
         for row in rows:
+            fused_scope = _fused_row_scope(row, tags, source_items)
+            if fused_scope is not None:
+                fused.append(fused_scope)
             # Require the complete header. A known value fragment can own a
             # header dependency even when another value reference has no glyphs.
             if not observed_mcids.issuperset(row.header_mcids):
@@ -640,6 +769,7 @@ def tagged_header_edges(
             if len(headers) > 1 and len(values) == 1 and values[0] not in headers:
                 scopes.append((row, values[0], headers))
     focus_counts = Counter(value for _, value, _ in scopes)
+    fused_counts = Counter(focus for focus, _, _ in fused)
     edges: list[DocumentEdge] = []
     for row, value, headers in scopes:
         if focus_counts[value] != 1:
@@ -654,6 +784,19 @@ def tagged_header_edges(
                     edge_type=PDF_TAGGED_ROW_HEADER_EDGE,
                     provenance_kind=DocumentEdgeProvenanceKind.PARSER,
                     provenance_id=f"docling_tagged_row_v1:page_{row.page}:object_{row.object_id}",
+                )
+            )
+    for focus, title, provenance in fused:
+        if fused_counts[focus] == 1 and focus not in focus_counts:
+            edges.append(
+                DocumentEdge(
+                    id=f"deg_{representation_id.removeprefix('rep_')}_tagged_header_{len(edges):04d}",
+                    representation_id=representation_id,
+                    from_node_id=focus,
+                    to_node_id=title,
+                    edge_type=PDF_TAGGED_ROW_HEADER_EDGE,
+                    provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+                    provenance_id=provenance,
                 )
             )
     return tuple(edges)

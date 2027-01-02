@@ -148,6 +148,135 @@ def test_only_exact_source_tagged_split_headers_are_recorded(control: str) -> No
 
 
 @pytest.mark.parametrize(
+    "control", ["valid", "wrong_title", "missing_mark", "overlap", "ambiguous", "uncovered"]
+)
+def test_native_fused_row_requires_exact_partition_and_authored_title(control: str) -> None:
+    structure = PdfStructure.model_validate(
+        {
+            "marked": True,
+            "elements": [
+                {
+                    "type": "/Table",
+                    "id": "11 0",
+                    "kids": [
+                        {"kind": "mcid", "page_no": 1, "mcid": 0},
+                        {
+                            "kind": "element",
+                            "type": "/TR",
+                            "id": "12 0",
+                            "kids": [
+                                {
+                                    "kind": "element",
+                                    "type": "/TH",
+                                    "id": "13 0",
+                                    "element_id": "title",
+                                    "attributes": {"/Table": {"/Scope": "/Column", "/ColSpan": 2}},
+                                    "kids": [{"kind": "mcid", "page_no": 1, "mcid": 1}],
+                                }
+                            ],
+                        },
+                        {
+                            "kind": "element",
+                            "type": "/TR",
+                            "id": "14 0",
+                            "kids": [
+                                {
+                                    "kind": "element",
+                                    "type": "/TH",
+                                    "element_id": "label",
+                                    "attributes": {"/Table": {"/Scope": "/Row"}},
+                                    "kids": [{"kind": "mcid", "page_no": 1, "mcid": 2}],
+                                },
+                                {
+                                    "kind": "element",
+                                    "type": "/TD",
+                                    "attributes": {
+                                        "/Table": {
+                                            "/Headers": [
+                                                "label",
+                                                "other" if control == "wrong_title" else "title",
+                                            ]
+                                        }
+                                    },
+                                    "kids": [
+                                        {"kind": "mcid", "page_no": 1, "mcid": 3},
+                                        {"kind": "mcid", "page_no": 1, "mcid": 4},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "type": "/Table",
+                    "id": "21 0",
+                    "kids": [
+                        {
+                            "kind": "element",
+                            "type": "/TR",
+                            "id": "22 0",
+                            "kids": [
+                                {
+                                    "kind": "element",
+                                    "type": "/TH",
+                                    "id": "23 0",
+                                    "element_id": "other",
+                                    "attributes": {"/Table": {"/Scope": "/Column", "/ColSpan": 2}},
+                                    "kids": [{"kind": "mcid", "page_no": 1, "mcid": 10}],
+                                }
+                            ],
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    items = (
+        replace(_item("Harbor record", 10, 10, "title"), node_type="heading", heading_level=1),
+        _item("Started soon" if control == "uncovered" else "Started Monday", 10, 30, "row"),
+        *((_item("Unrelated row", 10, 30, "ambiguous"),) if control == "ambiguous" else ()),
+        replace(
+            _item("Island record", 100, 10, "other-title"), node_type="heading", heading_level=1
+        ),
+    )
+    glyphs = (
+        _glyph(1, 1, "Harbor record", 12, 12),
+        _glyph(10, 10, "Island record", 102, 12),
+        _glyph(2, 2, "Started", 12, 32),
+        _glyph(
+            3,
+            2 if control == "overlap" else 3,
+            "Monday" if control == "missing_mark" else "Mon",
+            23,
+            32,
+        ),
+        *(() if control == "missing_mark" else (_glyph(4, 4, "day", 27, 32),)),
+    )
+    bundle = build_docling_representation_bundle(
+        parse_input=PdfParseInput(
+            document=Document(id="doc_fused", source_id="src_fused", content_sha256=RAW_DIGEST),
+            raw_bytes=RAW_PDF,
+            policy_id="born_digital_layout_v1",
+            processing_task_fingerprint_id="ptf_fused",
+            parsed_at=NOW,
+        ),
+        page_geometry=(_PageGeometry(1, 200, 200, 0),),
+        layout_items=items,
+        parser_version="test",
+        config=DoclingPdfParserConfig(),
+        tagged_scope_pages=((1, tuple(tagged_rows(structure)), glyphs),),
+    )
+    edges = tuple(e for e in bundle.edges if e.edge_type == "pdf_tagged_row_header")
+    if control == "valid":
+        (edge,) = edges
+        assert edge.from_node_id == bundle.nodes[2].id and edge.to_node_id == bundle.nodes[1].id
+        assert ":header_0_7:value_8_14:" in edge.provenance_id
+        assert DocumentRepresentationBundle.model_validate_json(bundle.model_dump_json()) == bundle
+    else:
+        assert not edges
+
+
+@pytest.mark.parametrize(
     "control",
     [
         "valid",
