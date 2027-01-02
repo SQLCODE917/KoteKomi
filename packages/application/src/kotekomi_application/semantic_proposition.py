@@ -94,12 +94,14 @@ NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID = "native_literal_roles_v5"
 NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID = "native_literal_roles_v6"
 NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID = "native_literal_roles_v7"
 NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID = "native_literal_roles_v8"
-NATIVE_LITERAL_ROLE_POLICY_ID = NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID
+NATIVE_PURPOSE_ROLE_POLICY_ID = "native_literal_roles_v9"
+NATIVE_LITERAL_ROLE_POLICY_ID = NATIVE_PURPOSE_ROLE_POLICY_ID
 NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES = (
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
     NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
     NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
+    NATIVE_PURPOSE_ROLE_POLICY_ID,
 )
 NATIVE_AUXILIARY_ROLE_POLICIES = (
     "native_literal_roles_v4",
@@ -129,6 +131,7 @@ class DirectSourceEvent(BaseModel):
     native_object_prefix: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     time: SourceRange | None = None
     manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
+    purpose: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
     predicate_context_roles: tuple[PredicateArgumentRole, ...] = Field(
         default=(), exclude_if=lambda v: not v
@@ -155,6 +158,7 @@ class DirectSourceEvent(BaseModel):
             and not self.predicate_context_roles
             and self.time is None
             and self.manner is None
+            and self.purpose is None
         )
 
     @property
@@ -197,6 +201,7 @@ class DirectSourceEvent(BaseModel):
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
+                *((self.purpose,) if self.purpose else ()),
                 *((self.reporting_carrier,) if self.reporting_carrier else ()),
             ),
             key=lambda r: r.start,
@@ -228,6 +233,10 @@ class DirectSourceEvent(BaseModel):
                 )
             )
             or (self.time_attachment_token_id is not None and self.time is None)
+            or (
+                self.purpose is not None
+                and (self.subject_name is None or self.purpose.start < self.object.end)
+            )
             or self.predicate_auxiliaries
             != tuple(sorted(self.predicate_auxiliaries, key=lambda r: r.start))
             or any(

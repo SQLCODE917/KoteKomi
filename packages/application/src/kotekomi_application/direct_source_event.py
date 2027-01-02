@@ -53,6 +53,7 @@ from kotekomi_application.trigger_dependencies import (
     complete_owned_native_literal,
     dependency_subtree,
     direct_dependents,
+    exact_outer_adjunct_attachment,
     exact_temporal_attachment,
     is_leading_source_review_presentation,
     source_exact_range,
@@ -303,6 +304,7 @@ def _assemble_literal_event(
     time: SourceRange | None,
     *,
     manner: SourceRange | None = None,
+    purpose: SourceRange | None = None,
     predicate_auxiliaries: tuple[SourceRange, ...] = (),
     predicate_context_roles: tuple[PredicateArgumentRole, ...] = (),
     time_attachment_token_id: str | None = None,
@@ -323,6 +325,7 @@ def _assemble_literal_event(
                 object_range,
                 *((time,) if time else ()),
                 *((manner,) if manner else ()),
+                *((purpose,) if purpose else ()),
                 *((reporting_carrier,) if reporting_carrier else ()),
             ),
             key=lambda span: span.start,
@@ -369,6 +372,7 @@ def _assemble_literal_event(
         native_object_prefix=native_object_prefix,
         time=time,
         manner=manner,
+        purpose=purpose,
         predicate_auxiliaries=predicate_auxiliaries,
         predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,
@@ -677,6 +681,7 @@ def bind_complete_predicate_arguments(
     carry_source_context: bool = False,
     carry_source_bound_time: bool = False,
     carry_predicate_context: bool = False,
+    carry_source_purpose: bool = False,
     complete_owned_object_extent: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
     review_literal_subject: bool = False,
@@ -715,6 +720,8 @@ def bind_complete_predicate_arguments(
     allowed = set(core) | {"PRED", "ARGM-TMP"}
     if current:
         allowed.add("ARGM-MNR")
+    if current and carry_source_purpose and not missing_object_candidate:
+        allowed.add("ARGM-PRP")
     if review_reporting_carrier is not None:
         carrier = fronted_reporting_carrier(
             source_text,
@@ -833,9 +840,17 @@ def bind_complete_predicate_arguments(
         if role.label == "ARGM-TMP" and role not in predicate_context_roles
     )
     manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
+    purpose_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-PRP")
     time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
     manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
     if (time_ranges and time is None) or (manner_ranges and manner is None):
+        return None
+    purpose = _literal_role_span(source_text, purpose_ranges, sentence, allow_punctuation=current)
+    if purpose_ranges and (
+        purpose is None
+        or subject_name is None
+        or exact_outer_adjunct_attachment(source_text, sentence, head, purpose) is None
+    ):
         return None
     # The native model supplies temporal role semantics; the independent
     # retained parser can prove its exact attachment to this predicate. Only
@@ -913,6 +928,8 @@ def bind_complete_predicate_arguments(
                 object_range = close_literal_object_quotation(source_text, complete, tokens)
                 if object_range is None:
                     return None
+    if purpose is not None and purpose.start < object_range.end:
+        return None
     # A projected native singleton supplies the same exact retained head.
     if (predicate.start, predicate.end) != (head.start, head.end):
         return None
@@ -925,6 +942,7 @@ def bind_complete_predicate_arguments(
         object_range,
         time,
         manner=manner,
+        purpose=purpose,
         predicate_auxiliaries=predicate_auxiliaries,
         predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,

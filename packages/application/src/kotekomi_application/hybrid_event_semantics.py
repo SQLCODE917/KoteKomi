@@ -33,6 +33,7 @@ from kotekomi_application.semantic_proposition import (
     NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
     NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
+    NATIVE_PURPOSE_ROLE_POLICY_ID,
     CompleteProposition,
     DirectSourceEvent,
     NativeAuxiliaryPresentationPolicy,
@@ -49,13 +50,15 @@ SOURCE_PREDICATE_CONTEXT_POLICY_ID = "hybrid_event_semantics_v22"
 SOURCE_NESTED_SUBJECT_POLICY_ID = "hybrid_event_semantics_v23"
 SOURCE_LITERAL_SUBJECT_POLICY_ID = "hybrid_event_semantics_v24"
 SOURCE_LITERAL_SCOPE_POLICY_ID = "hybrid_event_semantics_v25"
-HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_LITERAL_SCOPE_POLICY_ID
+SOURCE_PURPOSE_POLICY_ID = "hybrid_event_semantics_v26"
+HYBRID_EVENT_SEMANTICS_POLICY_ID = SOURCE_PURPOSE_POLICY_ID
 SOURCE_BOUND_TIME_PRESENTATION_POLICIES = (
     SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
     SOURCE_PREDICATE_CONTEXT_POLICY_ID,
     SOURCE_NESTED_SUBJECT_POLICY_ID,
     SOURCE_LITERAL_SUBJECT_POLICY_ID,
     SOURCE_LITERAL_SCOPE_POLICY_ID,
+    SOURCE_PURPOSE_POLICY_ID,
 )
 
 
@@ -66,6 +69,7 @@ def native_literal_binding_matches_route(binding: str, route: str | None) -> boo
         NATIVE_NESTED_SUBJECT_ROLE_POLICY_ID: SOURCE_NESTED_SUBJECT_POLICY_ID,
         NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID: SOURCE_LITERAL_SUBJECT_POLICY_ID,
         NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID: SOURCE_LITERAL_SCOPE_POLICY_ID,
+        NATIVE_PURPOSE_ROLE_POLICY_ID: SOURCE_PURPOSE_POLICY_ID,
     }
     if binding in pairs or route in pairs.values():
         return pairs.get(binding) == route
@@ -590,6 +594,7 @@ class DirectEventAssessment(BaseModel):
             "native_literal_roles_v6",
             "native_literal_roles_v7",
             "native_literal_roles_v8",
+            "native_literal_roles_v9",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda v: v is None)
@@ -612,7 +617,11 @@ class DirectEventAssessment(BaseModel):
             if (
                 self.subject_candidate_id is not None
                 or self.specialist_binding_policy
-                not in (NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID, NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID)
+                not in (
+                    NATIVE_LITERAL_SUBJECT_ROLE_POLICY_ID,
+                    NATIVE_LITERAL_SCOPE_ROLE_POLICY_ID,
+                    NATIVE_PURPOSE_ROLE_POLICY_ID,
+                )
                 or not self.bound.complete_native_literal_subject
                 or self.predicate_argument_trace_id is None
                 or self.literal_object_selection_trace_id is not None
@@ -634,6 +643,12 @@ class DirectEventAssessment(BaseModel):
             raise ValueError(
                 "Citation marker evidence requires the current specialist binding policy."
             )
+        if self.bound.purpose is not None and (
+            self.specialist_binding_policy != NATIVE_PURPOSE_ROLE_POLICY_ID
+            or self.predicate_argument_trace_id is None
+            or self.literal_object_selection_trace_id is not None
+        ):
+            raise ValueError("Source purpose requires its exact current native binding.")
         if bool(self.bound.predicate_auxiliaries) != (
             self.auxiliary_presentation_policy is not None
         ) or (
@@ -858,6 +873,7 @@ class HybridEventSemanticsPreview(BaseModel):
             "hybrid_event_semantics_v23",
             "hybrid_event_semantics_v24",
             "hybrid_event_semantics_v25",
+            "hybrid_event_semantics_v26",
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)

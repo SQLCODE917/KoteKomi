@@ -1229,6 +1229,8 @@ def _direct_event_assertion_change(
         qualifiers["time"] = bound.time.text
     if bound.manner is not None:
         qualifiers["manner"] = bound.manner.text
+    if bound.purpose is not None:
+        qualifiers["purpose"] = bound.purpose.text
     selection_trace_id = assessment.literal_object_selection_trace_id
     role_execution = tuple(
         trace.execution_record_ids
