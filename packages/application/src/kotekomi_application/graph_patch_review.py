@@ -332,7 +332,20 @@ def _qualified_roots(prefix: CommittedGraphPrefix) -> dict[str, _RootProof]:
         bind(
             neighborhood.assertion_proposal_id,
             _RootProof(
-                "standing_fact", (neighborhood.source_context,), neighborhood, held_reason=held
+                "standing_fact",
+                (neighborhood.source_context,),
+                neighborhood,
+                held_reason=held,
+                source_relation=(
+                    AssertionRelationSource(
+                        evidence_target_id=neighborhood.evidence_target_id,
+                        start_char=neighborhood.relation_expression.start,
+                        end_char=neighborhood.relation_expression.end,
+                        exact_text=neighborhood.relation_expression.text,
+                    )
+                    if neighborhood.relation_expression is not None
+                    else None
+                ),
             ),
         )
     return roots

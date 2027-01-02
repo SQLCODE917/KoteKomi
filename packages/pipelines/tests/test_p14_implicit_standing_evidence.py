@@ -472,6 +472,29 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         board = build_review_patch_board(ingestion.id, ledger, archive)
         patches = [patch for patch in board.patches if patch.source_kind == "standing_fact"]
         assert len(patches) == 2
+        association_proof = next(
+            proof
+            for patch in patches
+            for proof in patch.proofs
+            if proof.parent_proposal_id == standing["associated with"].assertion_proposal_id
+        )
+        assert association_proof.source_relation is not None
+        expression = standing["associated with"].relation_expression
+        assert expression is not None
+        assert (
+            association_proof.source_relation.start_char,
+            association_proof.source_relation.end_char,
+            association_proof.source_relation.exact_text,
+        ) == (expression.start, expression.end, expression.text)
+        assert (
+            next(
+                proof
+                for patch in patches
+                for proof in patch.proofs
+                if proof.parent_proposal_id == standing["classification"].assertion_proposal_id
+            ).source_relation
+            is None
+        )
         assert all(len(patch.root_proposal_ids) == 1 for patch in patches)
         assert set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids)
         assert len({member.proposal_id for member in board.members}) == len(board.members)
@@ -940,6 +963,54 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         # Commit-time graph remains historical; no new truth or review authority.
         assert read_committed_graph_prefix(ingestion.id, ledger, archive) == graph
         assert not ledger.list_assertions()
+        current = build_review_patch_board(ingestion.id, ledger, archive)
+        (association_patch,) = [
+            patch
+            for patch in current.patches
+            if any(
+                proof.parent_proposal_id == standing["associated with"].assertion_proposal_id
+                for proof in patch.proofs
+            )
+        ]
+        (proof,) = association_patch.proofs
+        assert association_patch.status == "ready"
+        association_preview = plan_review_patch(
+            request.model_copy(
+                update={
+                    "patch_id": association_patch.id,
+                    "proof_proposal_id": proof.proposal_id,
+                    "expected_revision_sha256": current.revision_sha256,
+                    "canonical_predicate": None,
+                }
+            ),
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(state / "kotekomi.db", state / "archive", ledger),
+        )
+    _commit_literal_review_fixture(
+        association_preview, config, state / "kotekomi.db", tmp_path, capsys
+    )
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.source_relation == association_proof.source_relation
+        assert saved.relation_text == "associated with"
+        assert saved.source_relation is not None
+        target = ledger.get_evidence_target(saved.source_relation.evidence_target_id)
+        assert target is not None and saved.source_relation.matches(target)
+        from kotekomi_application.proposed_change_review import require_assertion_evidence_target
+
+        shifted = saved.source_relation.model_copy(
+            update={
+                "start_char": saved.source_relation.start_char + 1,
+                "end_char": saved.source_relation.end_char + 1,
+            }
+        )
+        with pytest.raises(ValueError, match="differs from its exact EvidenceTarget"):
+            require_assertion_evidence_target(
+                saved.model_copy(update={"source_relation": shifted}), target
+            )
+        assert saved.qualified_event_id is None and not ledger.list_events()
+        assert read_committed_graph_prefix(ingestion.id, ledger, archive) == graph
 
 
 @pytest.mark.parametrize(("supported", "wrong_kind"), [(True, False), (False, False), (True, True)])
