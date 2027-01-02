@@ -521,7 +521,7 @@ def test_commit_authoritative_capture_creates_source_document_and_provenance() -
     assert provenance.output_ids == (
         result.representation_id,
         f"tvw_{result.representation_id.removeprefix('rep_')}_logical",
-        f"nod_{result.representation_id.removeprefix('rep_')}_document",
+        *(node.id for node in sorted(ledger.document_nodes.values(), key=lambda n: n.order_index)),
         f"pqr_{result.representation_id.removeprefix('rep_')}_quality_v1",
     )
     capture_provenance = next(
@@ -572,7 +572,7 @@ def test_commit_authoritative_capture_is_idempotent_after_records_exist() -> Non
     assert len(ledger.documents) == 1
     assert len(ledger.document_representations) == 1
     assert len(ledger.text_views) == 1
-    assert len(ledger.document_nodes) == 1
+    assert len(ledger.document_nodes) == 16
     assert len(ledger.parse_quality_reports) == 1
     assert len(ledger.provenance_activities) == 2
 

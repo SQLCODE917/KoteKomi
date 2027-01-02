@@ -143,7 +143,7 @@ def test_source_add_file_ingests_fixture_into_ledger_and_archive(
     assert len(source_captures) == 1
     assert len(document_representations) == 1
     assert len(text_views) == 1
-    assert len(document_nodes) == 1
+    assert len(document_nodes) == 16
     assert len(parse_quality_reports) == 1
     assert len(provenance_activities) == 2
     assert task_count == 1
@@ -178,13 +178,129 @@ def test_source_add_file_ingests_fixture_into_ledger_and_archive(
     assert representation_provenance.output_ids == (
         document_representations[0].id,
         f"tvw_{document_representations[0].id.removeprefix('rep_')}_logical",
-        f"nod_{document_representations[0].id.removeprefix('rep_')}_document",
+        *(node.id for node in sorted(document_nodes, key=lambda n: n.order_index)),
         f"pqr_{document_representations[0].id.removeprefix('rep_')}_quality_v1",
     )
     with sqlite_ledger_transaction(ledger_path) as repository:
         bundle = repository.get_document_representation_bundle(document_representations[0].id)
     assert bundle is not None
-    assert (bundle.nodes[0].start_char, bundle.nodes[0].end_char) == (0, len(text_views[0].text))
+    root, *paragraphs = sorted(bundle.nodes, key=lambda n: n.order_index)
+    assert (root.start_char, root.end_char) == (0, len(text_views[0].text))
+    assert tuple(text_views[0].text[n.start_char : n.end_char] for n in paragraphs) == tuple(
+        FIXTURE_PATH.read_text().rstrip("\n").split("\n\n")
+    )
+
+
+@pytest.mark.parametrize("suffix", (".txt", ".md"))
+def test_local_text_source_has_exact_ordinary_paragraph_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], suffix: str
+) -> None:
+    from hashlib import sha256
+
+    from kotekomi_application.hybrid_document_orchestration import (
+        HybridPolicyManifestInput,
+        HybridPolicyPin,
+        plan_hybrid_document,
+    )
+
+    # Non-ASCII, CRLF, leading indentation, a wrapped line, a blank line
+    # with spaces, multiple blank lines and no final newline.
+    paragraphs = ("  Cedar chose tea.\r\nA second line.  ", "Mira read café notes.")
+    text = "\r\n" + paragraphs[0] + "\r\n \r\n\r\n" + paragraphs[1]
+    source = tmp_path / f"notes{suffix}"
+    source.write_bytes(text.encode("utf-8"))
+    ledger_path = tmp_path / "ledger/kotekomi.db"
+    archive_path = tmp_path / "archive"
+    assert main(ledger_init_args(ledger_path, archive_path)) == 0
+    capsys.readouterr()
+    args = [
+        "--config",
+        str(processing_config(tmp_path)),
+        "source",
+        "add-file",
+        str(source),
+        "--source-url",
+        "https://example.test/article",
+        "--ledger-path",
+        str(ledger_path),
+        "--archive-path",
+        str(archive_path),
+        "--format",
+        "json",
+    ]
+    assert main(args) == 0
+    captured = json.loads(capsys.readouterr().out)
+    archive = LocalArchiveStore(archive_path)
+    with sqlite_ledger_transaction(ledger_path) as repo:
+        bundle = repo.get_document_representation_bundle(captured["representation_id"])
+        assert bundle is not None
+        plan = plan_hybrid_document(
+            HybridPolicyManifestInput(
+                representation_id=bundle.representation.id,
+                model_identity={"name": "fixture"},
+                generation_parameters={"temperature": 0},
+                mention_proposer_identity={"model": "fixture"},
+                entity_linker_identity={"model": "fixture"},
+                pins=(HybridPolicyPin(kind="prompt", identity="fixture", sha256="a" * 64),),
+            ),
+            repo,
+            archive,
+        )
+        assert plan.manifest.selected_node_count == 2
+        assert plan.manifest.excluded_node_count == 1
+        root, *nodes = sorted(bundle.nodes, key=lambda n: n.order_index)
+        (view,) = bundle.text_views
+        assert view.text == text
+        assert tuple(view.text[n.start_char : n.end_char] for n in nodes) == paragraphs
+        assert all(n.parent_node_id == root.id and n.node_type == "paragraph" for n in nodes)
+        assert tuple(w.paragraph_node_id for w in plan.manifest.work_items) == tuple(
+            n.id for n in nodes
+        )
+        assert tuple(w.source_text_sha256 for w in plan.manifest.work_items) == tuple(
+            sha256(p.encode()).hexdigest() for p in paragraphs
+        )
+    assert main(args) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["status"] == "reused"
+    with sqlite_ledger_transaction(ledger_path) as repo:
+        assert repo.get_document_representation_bundle(captured["representation_id"]) == bundle
+
+
+def test_local_text_whitespace_is_not_analyzable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "blank.txt"
+    source.write_bytes(b" \r\n\t\n")
+    ledger_path = tmp_path / "ledger/kotekomi.db"
+    archive_path = tmp_path / "archive"
+    assert main(ledger_init_args(ledger_path, archive_path)) == 0
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "--config",
+                str(processing_config(tmp_path)),
+                "source",
+                "add-file",
+                str(source),
+                "--source-url",
+                "https://example.test/blank",
+                "--ledger-path",
+                str(ledger_path),
+                "--archive-path",
+                str(archive_path),
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    captured = json.loads(capsys.readouterr().out)
+    with sqlite_ledger_transaction(ledger_path) as repo:
+        bundle = repo.get_document_representation_bundle(captured["representation_id"])
+        assert bundle is not None and len(bundle.nodes) == 1
+        assert bundle.quality_report.analyzability.value == "blocked"
+        assert bundle.text_views[0].text == source.read_bytes().decode("utf-8")
 
 
 def test_public_source_add_file_reuses_exact_successful_pdf_task(
@@ -558,7 +674,7 @@ def test_source_add_file_is_idempotent(
         assert len(repository.list_documents()) == 1
         assert len(repository.list_document_representations()) == 1
         assert len(repository.list_text_views()) == 1
-        assert len(repository.list_document_nodes()) == 1
+        assert len(repository.list_document_nodes()) == 16
         assert len(repository.list_parse_quality_reports()) == 1
         assert len(repository.list_provenance_activities()) == 2
     with sqlite3.connect(ledger_path) as connection:

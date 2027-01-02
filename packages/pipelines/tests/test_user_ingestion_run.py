@@ -2848,6 +2848,8 @@ def test_user_ingest_uses_the_original_config_snapshot(
     output = capsys.readouterr()
     with sqlite_ledger_transaction(original_ledger) as repository:
         (run,) = repository.list_ingestion_runs()
+        checkpoints = repository.list_ingestion_paragraph_checkpoints(run.id)
+    assert len(checkpoints) == int(source_exists)
     assert output.out.splitlines()[0] == f"Ingestion run: {run.id}"
     if source_exists:
         assert output.err == ""
