@@ -241,3 +241,10 @@ def exact_temporal_attachment(
         if source_exact_range(source_text, subtree, tokens) == time:
             matches.append(dependent.token_id)
     return matches[0] if len(matches) == 1 else None
+
+
+def is_leading_source_review_presentation(token: EventEntityLinguisticToken) -> bool:
+    """Existing exact fronted review prefix allowance, not a citation classification."""
+    return token.text in {"[", "]"} or (
+        token.part_of_speech == "NUM" and token.dependency_relation == "discourse"
+    )

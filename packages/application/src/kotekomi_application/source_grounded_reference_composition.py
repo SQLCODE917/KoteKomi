@@ -260,6 +260,13 @@ def _require_reviewed_native_literal(
     if (
         proposition.subject is None
         or proposition.subject.exact_fragment != option.subject
+        or (
+            option.subject_name is None
+            and (
+                proposition.subject.subject_value != option.subject.text
+                or proposition.subject.entity_ref is not None
+            )
+        )
         or proposition.relation_range != option.predicate
         or proposition.recipient is not None
         or proposition.predicate_phrase is not None

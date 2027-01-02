@@ -56,11 +56,11 @@ class HeldEventConstruction:
     packet_sha256: str
     decision: EventConstructionDecisionInput
     review: EventConstructionReview
-    identity_proposal: ProposedChange
-    identity: Actor | Organization
-    occurrence: IdentityOccurrence
-    identity_evidence: EvidenceTarget
-    occurrence_provenance: ProvenanceActivity
+    identity_proposal: ProposedChange | None
+    identity: Actor | Organization | None
+    occurrence: IdentityOccurrence | None
+    identity_evidence: EvidenceTarget | None
+    occurrence_provenance: ProvenanceActivity | None
     construction_provenance: ProvenanceActivity
     statement_evidence: EvidenceTarget
     statement_validation: EvidenceValidationAttempt
@@ -195,6 +195,11 @@ def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
         return "This Event requires a different manual construction path."
     if packet.subject_text is None or packet.object_text is None:
         return "Exact source subject or object is unavailable."
+    if (
+        packet.native_literal_option is not None
+        and packet.native_literal_option.subject_name is None
+    ):
+        return None
     if not any(candidate.subject_role for candidate in packet.candidates):
         return "No exact subject identity choice is available."
     return None

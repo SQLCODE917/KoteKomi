@@ -131,13 +131,25 @@ class ReviewPatchDecisionReceipt(BaseModel):
         ):
             raise ValueError("Review decision receipt differs from explicit human edit intent.")
         if held_choice is not None and self.commit_input.decision == "approve":
+            literal_subject = held_choice.decision.identity_decision == "literal_source"
             expected: tuple[tuple[str, str], ...] = (
-                ("IdentityOccurrence", "approved"),
-                ("Assertion", "approved"),
+                (("Assertion", "approved"),)
+                if literal_subject
+                else (("IdentityOccurrence", "approved"), ("Assertion", "approved"))
             )
+            if literal_subject and (
+                not source_only
+                or held_choice.pending_subject_proposal_id is not None
+                or held_choice.decision.native_literal_participants
+            ):
+                raise ValueError(
+                    "Literal source approval cannot contain identity or Event effects."
+                )
             if not source_only:
                 expected = (*expected, ("Event", "edited"))
             if held_choice.pending_subject_proposal_id is not None:
+                if held_choice.decision.identity_kind is None:
+                    raise ValueError("Pending identity receipt requires a named subject.")
                 first = self.results[0]
                 expected = (
                     (
@@ -412,12 +424,20 @@ def commit_held_review_patch(
                 else ()
             ),
             *participant_results,
-            ReviewPatchDecisionResult(
-                proposal_id=staged.identity_proposal.id,
-                disposition="approved",
-                record_id=staged.occurrence.id,
-                record_type="IdentityOccurrence",
-                review_provenance_id=staged.occurrence_provenance.id,
+            *(
+                (
+                    ReviewPatchDecisionResult(
+                        proposal_id=staged.identity_proposal.id,
+                        disposition="approved",
+                        record_id=staged.occurrence.id,
+                        record_type="IdentityOccurrence",
+                        review_provenance_id=staged.occurrence_provenance.id,
+                    ),
+                )
+                if staged.identity_proposal is not None
+                and staged.occurrence is not None
+                and staged.occurrence_provenance is not None
+                else ()
             ),
             _result(assertion, "approved"),
             *event_results,

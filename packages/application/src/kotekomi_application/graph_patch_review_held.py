@@ -96,7 +96,9 @@ from kotekomi_application.proposed_change_review import (
 from kotekomi_application.review_queue_packet import proposed_record_from_json
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import native_literal_extent_owned
+from kotekomi_application.trigger_dependencies import (
+    native_literal_extent_owned,
+)
 
 
 def held_event_id(member: ReviewPatchMember) -> str:
@@ -330,8 +332,6 @@ def native_held_literal_option(
                     continue
                 compatible.setdefault(identity.record_id, []).append(relative)
             exact_names.append(relative)
-        if not exact_names:
-            continue
         linguistic = tuple(t for t in triggers.traces if t.id == receipt.linguistic_trace_id)
         if len(linguistic) != 1:
             raise ValueError("Native held role lacks its exact linguistic trace.")
@@ -352,23 +352,34 @@ def native_held_literal_option(
             carry_predicate_context=True,
             complete_owned_object_extent=True,
             citation_markers=evidence.citation_markers,
+            review_literal_subject=True,
         )
         if bound is None or bound.manner is not None:
+            continue
+        literal_subject = bound.subject_name is None
+        if literal_subject and (bound.predicate_auxiliaries or bound.time is not None):
             continue
 
         def paragraph_span(span: SourceRange, offset: int = offset) -> SourceRange:
             return SourceRange(start=span.start + offset, end=span.end + offset, text=span.text)
 
         subject = paragraph_span(bound.subject)
-        subject_name = paragraph_span(bound.subject_name)
+        subject_name = (
+            paragraph_span(bound.subject_name) if bound.subject_name is not None else None
+        )
         predicate = paragraph_span(bound.predicate)
         expression = paragraph_span(bound.predicate_expression)
         literal = paragraph_span(bound.object)
         time = paragraph_span(bound.time) if bound.time is not None else None
         statement = paragraph_span(bound.statement)
-        native_inventory_required = not legacy_roles or bound.native_object_prefix is not None
+        native_inventory_required = (
+            literal_subject or not legacy_roles or bound.native_object_prefix is not None
+        )
         if native_inventory_required:
-            if _held_source_identity(packet, source, subject_name) is None:
+            if (
+                subject_name is not None
+                and _held_source_identity(packet, source, subject_name) is None
+            ):
                 continue
             selected = (
                 paragraph_span(bound.native_object_prefix)
@@ -376,6 +387,7 @@ def native_held_literal_option(
                 else literal
             )
         else:
+            assert subject_name is not None
             assert (
                 packet.object_start is not None
                 and packet.object_end is not None
@@ -439,7 +451,13 @@ def native_held_literal_option(
             time=time,
             statement=statement,
             native_inventory_required=native_inventory_required,
+            unasserted_prefix=paragraph_span(bound.unasserted_prefix)
+            if bound.unasserted_prefix is not None
+            else None,
         )
+        if literal_subject:
+            options.append(NativeHeldLiteralOffer(option, ()))
+            continue
         names = source_local_named_ranges(source.source.prefix.identities.mentions, support)
         spans = native_literal_object_participants(
             bound=bound,
@@ -481,12 +499,19 @@ def native_held_literal_packet(
     ):
         return packet
     if option.native_inventory_required:
-        subject = SubjectMember(option.subject, option.subject_name.start)
+        subject = (
+            SubjectMember(option.subject, option.subject_name.start)
+            if option.subject_name is not None
+            else None
+        )
         candidates = tuple(
             sorted(
                 (
                     candidate.model_copy(
-                        update={"subject_role": subject.matches(candidate.start, candidate.end)}
+                        update={
+                            "subject_role": subject is not None
+                            and subject.matches(candidate.start, candidate.end)
+                        }
                     )
                     for candidate in packet.candidates
                 ),
@@ -500,7 +525,8 @@ def native_held_literal_packet(
             subject_text=option.subject.text,
             subject_name_start=(
                 option.subject_name.start
-                if option.subject_name.start > option.subject.start
+                if option.subject_name is not None
+                and option.subject_name.start > option.subject.start
                 else None
             ),
             object_start=option.object.start,
@@ -581,6 +607,8 @@ def offered_held_subject_candidates(
 ) -> tuple[ReviewCandidateIdentity, ...]:
     """Native exact identity choice is narrower than titled-subject geometric eligibility."""
     option = packet.native_literal_option
+    if option is not None and option.subject_name is None:
+        return ()
     return tuple(
         candidate
         for candidate in packet.candidates
@@ -588,8 +616,11 @@ def offered_held_subject_candidates(
         and (
             option is None
             or not option.native_inventory_required
-            or (candidate.start, candidate.end, candidate.exact_text)
-            == (option.subject_name.start, option.subject_name.end, option.subject_name.text)
+            or (
+                option.subject_name is not None
+                and (candidate.start, candidate.end, candidate.exact_text)
+                == (option.subject_name.start, option.subject_name.end, option.subject_name.text)
+            )
         )
     )
 
@@ -975,6 +1006,23 @@ class HeldReviewPatchPlan(BaseModel):
         ):
             raise ValueError("Held plan differs from the exact displayed human construction.")
         source_only = choice.decision.source_only
+        identity_effects = (
+            self.construction.identity_proposal,
+            self.construction.identity,
+            self.construction.occurrence,
+            self.construction.identity_evidence,
+            self.construction.occurrence_provenance,
+        )
+        literal_subject = self.construction.review.literal_subject_value
+        if (
+            (literal_subject is not None) != (choice.decision.identity_decision == "literal_source")
+            or (
+                literal_subject is not None
+                and (not source_only or any(effect is not None for effect in identity_effects))
+            )
+            or (literal_subject is None and any(effect is None for effect in identity_effects))
+        ):
+            raise ValueError("Held plan differs from its reviewed subject disposition.")
         if choice.decision.source_statement_only:
             assertion = self.construction.prepared_assertion.accepted_record
             span = self.construction.composition.supporting_relation_span
@@ -1001,6 +1049,7 @@ class HeldReviewPatchPlan(BaseModel):
             pending is not None
             and (
                 pending.reviewed_change.id != pending_id
+                or self.construction.identity is None
                 or pending.accepted_record.id != self.construction.identity.id
             )
         ):
@@ -1010,7 +1059,11 @@ class HeldReviewPatchPlan(BaseModel):
         if (
             tuple(op.identity for op in operations) != selected
             or self.construction.review.reviewed_native_literal_participants != selected
-            or any(item.record_id == self.construction.identity.id for item in selected)
+            or any(
+                self.construction.identity is not None
+                and item.record_id == self.construction.identity.id
+                for item in selected
+            )
             or any(
                 op.accepted_record.id != op.identity.record_id
                 or (
@@ -1059,7 +1112,16 @@ def prepare_held_review_patch(
         or construction.review.document_id != construction.assertion_proposal.document_id
         or construction.review.event_id != held_event_id(member)
         or construction.composition.assertion is None
-        or construction.composition.assertion.subject_entity_id != construction.identity.id
+        or construction.composition.assertion.subject_entity_id
+        != (construction.identity.id if construction.identity is not None else None)
+        or (
+            construction.identity is None
+            and (
+                construction.review.literal_subject_value is None
+                or construction.composition.assertion.subject_value
+                != construction.review.literal_subject_value
+            )
+        )
     ):
         raise ValueError("Held Event and explicit composed subject do not match.")
     current = ledger.get_proposed_change(member.proposal_id)
@@ -1074,6 +1136,8 @@ def prepare_held_review_patch(
         raise ValueError("Held Event changed while preparing the reviewed construction.")
     prepared_event = None
     if not source_only:
+        if construction.identity is None:
+            raise ValueError("Literal source subjects cannot accept an Event.")
         original = prepare_proposed_change_approval(
             ReviewProposedChangeInput(
                 member.proposal_id,

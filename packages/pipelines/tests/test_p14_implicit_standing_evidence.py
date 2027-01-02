@@ -3027,6 +3027,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             if not legacy_overlap:
                 (assessment,) = event_preview.direct_assessments
                 assert assessment.bound.subject.text == "Northstar director Mira"
+                assert assessment.bound.subject_name is not None
                 assert assessment.bound.subject_name.text == "Mira"
                 assert assessment.bound.object.text == "a plan"
                 (claim,) = tuple(
@@ -4833,7 +4834,11 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
     assert ledger_path.read_bytes() == before
     plan = service.plan_held(request)
     assert plan.construction.pending_subject_acceptance is not None
-    assert plan.construction.identity.id == pending.record_id
+    assert (
+        plan.construction.identity is not None
+        and plan.construction.identity.id == pending.record_id
+    )
+    assert plan.construction.identity_evidence is not None
     assert plan.construction.identity_evidence.exact_text == subject.exact_text
     assert plan.construction.review.reviewed_subject_reference_id == reference.choice_id
     prepared_assertion = plan.construction.prepared_assertion.accepted_record
@@ -5420,6 +5425,7 @@ def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
     if native_report:
         assert prepared.epistemic_scope.value == "source_report"
         assert prepared.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+        assert plan.construction.identity is not None
         assert prepared.subject_entity_id == plan.construction.identity.id
         assert prepared.object_entity_id is None and not prepared.object_participants
     assert db.read_bytes() == before
@@ -5722,3 +5728,184 @@ def test_ordinary_native_literal_participants_reach_one_statement(
         assert len(ledger.list_review_patch_decision_receipts()) == 1
         assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == cold
     _assert_literal_statement_reachability(db, saved, "Mira", capsys)
+
+
+@pytest.mark.parametrize("approve", (True, False))
+def test_ordinary_complete_native_literal_subject_reviews_without_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approve: bool
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_domain import AssertionType, AttributionBasis, SourceAuthority
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = "The agreement between Mira and Harbor caused delays."
+    rows = [
+        ("The", "DET", "det", 2),
+        ("agreement", "NOUN", "nsubj", 7),
+        ("between", "ADP", "case", 4),
+        ("Mira", "PROPN", "nmod", 2),
+        ("and", "CCONJ", "cc", 6),
+        ("Harbor", "PROPN", "conj", 4),
+        ("caused", "VERB", "root", 0),
+        ("delays", "NOUN", "obj", 7),
+        (".", "PUNCT", "punct", 7),
+    ]
+    analyzer = AppositionAnalyzer(source, rows, "cause")
+    names = ("Mira", "Harbor")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb="caused", subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "caused" not in window:
+            return ()
+        assert window == tuple(row[0] for row in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in (
+                    ("ARG0", 0, 6),
+                    ("PRED", 6, 7),
+                    ("ARG1", 7, 8),
+                )
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    db = tmp_path / "state/kotekomi.db"
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/literal-source-subject",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    assert not board.patches
+    (held,) = tuple(
+        m
+        for m in board.members
+        if m.record_type == "Event"
+        and isinstance(record := m.proposed_body.get("record"), dict)
+        and record.get("name") == "caused"
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None and choices.supported and not choices.subject_choices
+    native = choices.native_literal_choice
+    assert native is not None and native.option.subject_name is None
+    assert native.option.subject.text == "The agreement between Mira and Harbor"
+    assert native.option.object.text == "delays" and not native.participants
+    decision = EventConstructionDecisionInput(
+        candidate_start=native.option.subject.start,
+        candidate_end=native.option.subject.end,
+        exact_text=native.option.subject.text,
+        identity_kind=None,
+        identity_decision="literal_source",
+        identity_name=None,
+        existing_identity_id=None,
+        predicate="caused",
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        native_literal_choice_id=native.choice_id,
+    )
+    choice = HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision)
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=held.proposal_id,
+        proof_proposal_id=held.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer=decision.reviewer,
+        reviewed_at=datetime.now(UTC),
+        canonical_predicate=decision.predicate,
+        held_choice=choice,
+    )
+    before = db.read_bytes()
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchCommandError
+
+    for wrong in (
+        replace(decision, exact_text="Mira"),
+        replace(decision, native_literal_choice_id="0" * 64),
+    ):
+        invalid = request.model_copy(
+            update={"held_choice": choice.model_copy(update={"decision": wrong})}
+        )
+        with pytest.raises(ReviewPatchCommandError):
+            service.plan_held(invalid)
+        assert db.read_bytes() == before
+    plan = service.plan_held(request)
+    assert db.read_bytes() == before
+    assert plan.prepared_event is None and plan.construction.identity is None
+    assert plan.construction.occurrence is None
+    plan = HeldReviewPatchPlan.model_validate_json(plan.model_dump_json())
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=held.proposal_id,
+            proof_proposal_id=held.proposal_id,
+            expected_board_revision_sha256=view.revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve" if approve else "reject",
+            reason="Fixture reviewed source choice",
+        ),
+    )
+    receipt = service.commit(command)
+    assert service.commit(command) == receipt
+    if approve:
+        after = service.show(
+            ReviewPatchShowInput(
+                ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id
+            )
+        ).held_choices
+        assert after is not None and not after.supported and after.native_literal_choice is None
+        assert "already reviewed" in (after.hold_reason or "")
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        assert (
+            not ledger.list_actors()
+            and not ledger.list_organizations()
+            and not ledger.list_events()
+        )
+        assert len(ledger.list_assertions()) == int(approve)
+        if approve:
+            (saved,) = ledger.list_assertions()
+            assert saved.subject_entity_id is None and saved.object_entity_id is None
+            assert saved.subject_value == native.option.subject.text
+            assert saved.relation_text == "caused" and saved.object_value == "delays"
+            assert saved.subject_source and saved.source_relation and saved.literal_object_source
+            assert len(receipt.results) == 1 and receipt.results[0].record_type == "Assertion"
+            original = ledger.get_proposed_change(held.proposal_id)
+            assert original is not None and original.review_status is ReviewStatus.PENDING
+            proposal = ledger.get_proposed_change(receipt.results[0].proposal_id)
+            assert proposal is not None
+            validate_event_proposal_acceptance(db, db.parent / "archive", ledger)(proposal)
+        else:
+            assert len(receipt.results) == 1 and receipt.results[0].disposition == "rejected"

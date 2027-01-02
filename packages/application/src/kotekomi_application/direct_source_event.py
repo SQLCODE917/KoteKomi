@@ -53,6 +53,7 @@ from kotekomi_application.trigger_dependencies import (
     dependency_subtree,
     direct_dependents,
     exact_temporal_attachment,
+    is_leading_source_review_presentation,
     source_exact_range,
     trigger_head_token,
 )
@@ -293,7 +294,7 @@ def _assemble_literal_event(
     tokens: tuple[EventEntityLinguisticToken, ...],
     head: EventEntityLinguisticToken,
     subject: SourceRange,
-    name: SourceRange,
+    name: SourceRange | None,
     object_range: SourceRange,
     time: SourceRange | None,
     *,
@@ -324,6 +325,22 @@ def _assemble_literal_event(
     uncovered, accounted_citations = literal_source_coverage(
         source_text, tokens, parts, citation_markers
     )
+    unasserted_prefix = None
+    if name is None and uncovered:
+        # Review can choose an exact complete clause within the surrounding
+        # Source. Unlike native citation authority, this asserts nothing about
+        # the explicitly retained leading presentation fragment.
+        prefix = tuple(token for token in tokens if token.end <= parts[0].start)
+        if (
+            prefix
+            and all(is_leading_source_review_presentation(token) for token in prefix)
+            and all(token in prefix for token in uncovered)
+        ):
+            start = prefix[0].start
+            unasserted_prefix = SourceRange(
+                start=start, end=parts[0].start, text=source_text[start : parts[0].start]
+            )
+            uncovered = ()
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
         or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
@@ -351,6 +368,7 @@ def _assemble_literal_event(
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=accounted_citations,
         statement=statement,
+        unasserted_prefix=unasserted_prefix,
     )
 
 
@@ -654,6 +672,7 @@ def bind_complete_predicate_arguments(
     carry_predicate_context: bool = False,
     complete_owned_object_extent: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
+    review_literal_subject: bool = False,
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
 
@@ -665,6 +684,8 @@ def bind_complete_predicate_arguments(
     retained role decision before qualification.
     """
     current = named_subjects is not None
+    if review_literal_subject and (not current or missing_object_candidate):
+        raise ValueError("Literal subjects require current complete native review arguments.")
     head = trigger_head_token(*trigger_span, tokens)
     if (
         head is None
@@ -706,7 +727,18 @@ def bind_complete_predicate_arguments(
         return None
     (subject_role,) = subject_candidates
     subject = subject_role.source_range
-    if named_subjects is None:
+    if (
+        review_literal_subject
+        and subject_head.part_of_speech == "NOUN"
+        and not any(
+            name.start <= subject_head.start < subject_head.end <= name.end
+            for name in named_subjects or ()
+        )
+    ):
+        # A nonentity review concerns the complete native nominal expression,
+        # not a guessed identity for a nested named participant or a pronoun.
+        subject_name = None
+    elif named_subjects is None:
         subject_name = name_after_subject_title(subject, tokens) or subject
     else:
         exact_names = tuple(

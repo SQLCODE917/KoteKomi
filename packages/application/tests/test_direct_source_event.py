@@ -93,7 +93,7 @@ def test_realized_main_clause_keeps_its_entire_source_object_and_time() -> None:
     )
     assert candidate is not None
     assert candidate.subject.text == "Mira"
-    assert candidate.subject_name.text == "Mira"
+    assert candidate.subject_name is not None and candidate.subject_name.text == "Mira"
     assert candidate.predicate.text == "published"
     assert candidate.predicate_label == "publish"
     assert candidate.object.text == "a report"
@@ -1121,3 +1121,68 @@ def test_exact_reported_literal_carries_only_outer_attached_native_time() -> Non
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("plain", "presentation", "negated", "conditional", "unreviewed_context", "named", "competing"),
+)
+def test_literal_subject_review_requires_complete_exact_nominal_source(case: str) -> None:
+    prefix = {
+        "presentation": (
+            ("[", "[", "PUNCT", "punct", 2),
+            ("7", "7", "NUM", "discourse", 6),
+            ("]", "]", "PUNCT", "punct", 2),
+        ),
+        "conditional": (("If", "if", "SCONJ", "mark", 4),),
+        "unreviewed_context": (("Perhaps", "perhaps", "ADV", "discourse", 4),),
+    }.get(case, ())
+    n = len(prefix)
+    subject_word = "Mira" if case == "named" else "outage"
+    predicate_index = n + 3 + int(case == "negated")
+    spec = (
+        *prefix,
+        ("The", "the", "DET", "det", n + 2),
+        (
+            subject_word,
+            subject_word.casefold(),
+            "PROPN" if case == "named" else "NOUN",
+            "nsubj",
+            predicate_index,
+        ),
+        *((("not", "not", "PART", "advmod", predicate_index),) if case == "negated" else ()),
+        ("caused", "cause", "VERB", "root", None),
+        ("delays", "delay", "NOUN", "obj", predicate_index),
+        (".", ".", "PUNCT", "punct", predicate_index),
+    )
+    source, tokens = _sentence(spec)
+    roles = (
+        ("ARG1", n, n + 2),
+        ("PRED", predicate_index - 1, predicate_index),
+        ("ARG2", predicate_index, predicate_index + 1),
+    )
+    if case == "competing":
+        roles = (*roles, ("ARG0", n + 1, n + 2))
+    receipt = _native_receipt(source, tokens, roles)
+
+    def bind(review: bool):
+        return bind_complete_predicate_arguments(
+            receipt=receipt,
+            source_text=source,
+            tokens=tokens,
+            trigger_span=(tokens[predicate_index - 1].start, tokens[predicate_index - 1].end),
+            named_subjects=(),
+            review_literal_subject=review,
+        )
+
+    assert bind(False) is None
+    bound = bind(True)
+    if case not in {"plain", "presentation"}:
+        assert bound is None
+        return
+    assert bound is not None and bound.subject_name is None
+    assert bound.subject.text == "The outage"
+    assert bound.predicate.text == "caused" and bound.object.text == "delays"
+    assert (bound.unasserted_prefix is not None) == (case == "presentation")
+    if bound.unasserted_prefix is not None:
+        assert bound.unasserted_prefix.text == source[: bound.statement.start]

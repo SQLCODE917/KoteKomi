@@ -1196,7 +1196,8 @@ def _direct_event_assertion_change(
         if item.id == assessment.source_grounded_event_id
     )
     if (
-        candidate is None
+        bound.subject_name is None
+        or candidate is None
         or candidate_id not in selected_candidate_ids
         or candidate.source_segment_id != event.source_segment_id
         or candidate.source_text_sha256 != assessment.source_text_sha256

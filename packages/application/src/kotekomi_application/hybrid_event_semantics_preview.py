@@ -4300,7 +4300,7 @@ def _admit_direct_source_candidate(
     *,
     name_candidates: tuple[tuple[MentionCandidate, ContextualKind], ...] | None = None,
 ) -> tuple[DirectSourceEvent, str, str] | None:
-    if "\n" in bound.statement.text or "\r" in bound.statement.text:
+    if bound.subject_name is None or "\n" in bound.statement.text or "\r" in bound.statement.text:
         return None
     supplied = (
         _direct_name_candidates(context, source_event, trigger)

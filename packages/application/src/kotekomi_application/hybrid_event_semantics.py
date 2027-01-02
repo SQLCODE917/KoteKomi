@@ -596,6 +596,8 @@ class DirectEventAssessment(BaseModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
+        if self.bound.subject_name is None:
+            raise ValueError("Qualified direct assessment requires a named source subject.")
         if (
             self.bound.predicate_context_roles
             and self.specialist_binding_policy not in NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES

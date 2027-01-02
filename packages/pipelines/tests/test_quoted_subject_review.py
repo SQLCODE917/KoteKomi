@@ -2532,7 +2532,9 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             (inner,) = legacy.preview.direct_assessments
             assert inner.decision.disposition.value == "supported", legacy.preview.model_dump_json()
             assert (
-                inner.bound.subject_name.text == "Leo" and inner.bound.predicate_label == "announce"
+                inner.bound.subject_name is not None
+                and inner.bound.subject_name.text == "Leo"
+                and inner.bound.predicate_label == "announce"
             )
             assert legacy.preview.parent_preview_id == hp6.parent_preview_id
             payload = hp6.model_dump(mode="json", exclude={"id"})

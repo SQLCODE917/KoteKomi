@@ -2448,6 +2448,7 @@ class EventConstructionReview(DomainModel):
         default=None, exclude_if=lambda v: v is None
     )
     quoted_subject_value: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
+    literal_subject_value: NonEmptyStr | None = Field(default=None, exclude_if=lambda v: v is None)
     quoted_reporter: ReviewedEventParticipant | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -2541,7 +2542,7 @@ class EventConstructionReview(DomainModel):
             title_or_reference is not None
             or self.source_subject_option_id is not None
             or self.token_artifact_sha256 is None
-            or self.subject_identity_id is None
+            or (self.subject_identity_id is None and self.literal_subject_value is None)
             or self.quoted_subject_value is not None
             or self.additional_subjects
             or self.recipient is not None
@@ -2581,6 +2582,22 @@ class EventConstructionReview(DomainModel):
                 raise ValueError(
                     "A reviewed object title requires a single, analysis-bound signing report."
                 )
+        if self.literal_subject_value is not None:
+            if (
+                any(item is not None for item in identity)
+                or self.quoted_subject_value is not None
+                or self.quoted_reporter is not None
+                or self.reviewed_native_literal_id is None
+                or self.reviewed_native_literal_participants
+                or self.reviewed_source_statement_only
+                or self.source_subject_option_id is not None
+                or self.additional_subjects
+                or self.recipient is not None
+            ):
+                raise ValueError(
+                    "A literal subject requires one complete nonentity source statement."
+                )
+            return self
         if self.quoted_subject_value is not None:
             if (
                 any(item is not None for item in identity)
