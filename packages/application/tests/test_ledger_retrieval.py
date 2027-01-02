@@ -1,15 +1,24 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from kotekomi_application.knowledge_graph_retrieval import (
+    KnowledgeGraphRetrievalError,
+    KnowledgeGraphRetrievalFailureCode,
+    build_knowledge_graph_retrieval_state,
+)
 from kotekomi_application.ledger_retrieval import (
     LEDGER_AUDIT_HISTORY_POLICY_ID,
     LEDGER_CURRENT_LATEST_POLICY_ID,
     LEDGER_CURRENT_RELEVANCE_POLICY_ID,
     LedgerChannelCandidate,
     LedgerProjectionBuildInput,
+    LedgerRetrievalError,
+    LedgerRetrievalFailureCode,
     LedgerRetrievalFilters,
     LedgerRetrievalLedger,
     LedgerRetrievalProjectionPort,
     QueryLedgerRetrievalCommand,
+    build_ledger_exact_lexical_representation,
     build_ledger_retrieval_units,
     query_ledger_retrieval,
 )
@@ -35,6 +44,7 @@ from kotekomi_domain import (
     RetrievalChannel,
     SourceAuthority,
 )
+from kotekomi_domain.models import AssertionRelationSource
 
 NOW = datetime(2026, 8, 23, tzinfo=UTC)
 
@@ -46,9 +56,10 @@ class FakeLedger(LedgerRetrievalLedger):
             "ast_current": _assertion("ast_current", AssertionStatus.REPORTED, NOW),
             "ast_old": _assertion("ast_old", AssertionStatus.SUPERSEDED, NOW - timedelta(days=1)),
         }
+        self.targets: dict[str, EvidenceTarget] = {}
 
     def list_accepted_canonical_records(self) -> tuple[AcceptedCanonicalRecord, ...]:
-        return (self.organization, *self.assertions.values())
+        return (self.organization, *self.assertions.values(), *self.targets.values())
 
     def get_assertion(self, record_id: str) -> Assertion | None:
         return self.assertions.get(record_id)
@@ -69,7 +80,7 @@ class FakeLedger(LedgerRetrievalLedger):
         return None
 
     def get_evidence_target(self, record_id: str) -> EvidenceTarget | None:
-        return None
+        return self.targets.get(record_id)
 
     def get_document_representation_bundle(
         self, record_id: str
@@ -95,6 +106,81 @@ class FakeLedger(LedgerRetrievalLedger):
         child_analysis_units: tuple[AnalysisUnitArtifact, ...],
     ) -> None:
         del manifest, child_analysis_units
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_both_retrieval_paths_refuse_shifted_source_locator(implicit: bool) -> None:
+    ledger = FakeLedger()
+    carrier = EvidenceTarget(
+        id="etg_carrier",
+        source_id="src_anthropic",
+        document_id="doc_test",
+        representation_id="rep_test",
+        text_view_id="tvw_test",
+        text_view_digest="a" * 64,
+        start_char=0,
+        end_char=18,
+        exact_text="Anthropic reported",
+        normalization_policy="test",
+        node_ids=("nod_carrier",),
+    )
+    quote = carrier.model_copy(
+        update={
+            "id": "etg_quote",
+            "start_char": 20,
+            "end_char": 26,
+            "exact_text": "a plan",
+            "node_ids": ("nod_quote",),
+        }
+    )
+    subject = AssertionRelationSource(
+        evidence_target_id=carrier.id, start_char=0, end_char=9, exact_text="Anthropic"
+    )
+    relation = AssertionRelationSource(
+        evidence_target_id=carrier.id, start_char=10, end_char=18, exact_text="reported"
+    )
+    literal = AssertionRelationSource(
+        evidence_target_id=quote.id, start_char=20, end_char=26, exact_text="a plan"
+    )
+    claim = ledger.assertions["ast_current"].model_copy(
+        update={
+            "relation_label": "classification" if implicit else "report",
+            "predicate": None,
+            "object_value": literal.exact_text,
+            "source_relation": None if implicit else relation,
+            "subject_source": subject,
+            "literal_object_source": literal,
+            "evidence_target_ids": (carrier.id, quote.id),
+        }
+    )
+    claim = Assertion.model_validate_json(claim.model_dump_json())
+    ledger.assertions = {claim.id: claim}
+    ledger.targets = {carrier.id: carrier, quote.id: quote}
+    assert build_knowledge_graph_retrieval_state(ledger)[0]
+    (unit,), _ = build_ledger_retrieval_units(ledger)
+    assert build_ledger_exact_lexical_representation(unit, ledger)
+    locator = subject if implicit else literal
+    shifted = locator.model_copy(
+        update={"start_char": locator.start_char + 1, "end_char": locator.end_char + 1}
+    )
+    bad = claim.model_copy(
+        update={"subject_source" if implicit else "literal_object_source": shifted}
+    )
+    ledger.assertions = {bad.id: bad}
+    with pytest.raises(KnowledgeGraphRetrievalError) as graph_error:
+        build_knowledge_graph_retrieval_state(ledger)
+    assert graph_error.value.code is KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT
+    with pytest.raises(LedgerRetrievalError) as ledger_error:
+        build_ledger_retrieval_units(ledger)
+    assert ledger_error.value.code is LedgerRetrievalFailureCode.INDEX_CORRUPT
+    ledger.assertions = {claim.id: claim}
+    ledger.targets.pop(quote.id)
+    with pytest.raises(KnowledgeGraphRetrievalError) as missing_graph:
+        build_knowledge_graph_retrieval_state(ledger)
+    assert missing_graph.value.code is KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING
+    with pytest.raises(LedgerRetrievalError) as missing_ledger:
+        build_ledger_retrieval_units(ledger)
+    assert missing_ledger.value.code is LedgerRetrievalFailureCode.INDEX_CORRUPT
 
 
 class FakeProjection(LedgerRetrievalProjectionPort):

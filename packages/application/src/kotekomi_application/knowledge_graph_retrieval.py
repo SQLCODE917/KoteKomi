@@ -51,7 +51,10 @@ from kotekomi_application.context_planning import (
 )
 from kotekomi_application.document_retrieval import normalize_exact_text
 from kotekomi_application.ports import AcceptedCanonicalRecord
-from kotekomi_application.proposed_change_review import require_assertion_evidence_target
+from kotekomi_application.proposed_change_review import (
+    AssertionSourceEvidenceMissing,
+    require_assertion_source_locators,
+)
 
 KNOWLEDGE_GRAPH_UNIT_POLICY_ID = "knowledge_graph_current_unit_v1"
 KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v2"
@@ -344,19 +347,16 @@ def build_knowledge_graph_retrieval_state(
     current_assertions = _current_assertions(records)
     targets = {record.id: record for record in records if isinstance(record, EvidenceTarget)}
     for assertion in current_assertions:
-        if assertion.source_relation is not None:
-            target = targets.get(assertion.source_relation.evidence_target_id)
-            if target is None:
-                raise KnowledgeGraphRetrievalError(
-                    KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING,
-                    "Qualified source relation EvidenceTarget is missing.",
-                )
-            try:
-                require_assertion_evidence_target(assertion, target)
-            except ValueError as error:
-                raise KnowledgeGraphRetrievalError(
-                    KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
-                ) from error
+        try:
+            require_assertion_source_locators(assertion, targets.get)
+        except AssertionSourceEvidenceMissing as error:
+            raise KnowledgeGraphRetrievalError(
+                KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING, str(error)
+            ) from error
+        except ValueError as error:
+            raise KnowledgeGraphRetrievalError(
+                KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT, str(error)
+            ) from error
     current_assertion_ids = {item.id for item in current_assertions}
     knowledge_records = (
         tuple(

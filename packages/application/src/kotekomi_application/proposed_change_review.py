@@ -1212,14 +1212,26 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         or target.id not in assertion.evidence_target_ids
     ):
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
-    for span in (
-        assertion.source_relation,
-        assertion.subject_source,
-        assertion.literal_object_source,
-        *assertion.object_participants,
-    ):
-        if span is not None and span.evidence_target_id == target.id and not span.matches(target):
-            raise ValueError("Assertion source relation differs from its exact EvidenceTarget.")
+    for span in assertion.source_locators:
+        if span.evidence_target_id == target.id and not span.matches(target):
+            raise ValueError("Assertion source locator differs from its exact EvidenceTarget.")
+
+
+class AssertionSourceEvidenceMissing(ValueError):
+    """The exact EvidenceTarget for a qualified locator is unavailable."""
+
+
+def require_assertion_source_locators(
+    assertion: Assertion, get_target: Callable[[str], EvidenceTarget | None]
+) -> None:
+    """Validate every distinct exact locator target through the accepted-evidence owner."""
+    for target_id in dict.fromkeys(span.evidence_target_id for span in assertion.source_locators):
+        target = get_target(target_id)
+        if target is None:
+            raise AssertionSourceEvidenceMissing(
+                "Qualified source locator EvidenceTarget is missing."
+            )
+        require_assertion_evidence_target(assertion, target)
 
 
 def require_reviewed_assertion_link_activity(

@@ -2996,6 +2996,19 @@ class Assertion(DomainModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     @property
+    def source_locators(self) -> tuple[AssertionRelationSource, ...]:
+        return tuple(
+            span
+            for span in (
+                self.subject_source,
+                self.source_relation,
+                self.literal_object_source,
+                *self.object_participants,
+            )
+            if span is not None
+        )
+
+    @property
     def relation_text(self) -> str:
         """Exact source expression, retained label, then historical classification."""
         if self.source_relation is not None:
