@@ -87,6 +87,9 @@ A canonical predicate is optional human classification, not an approval prerequi
 Historical predicate-only Assertions retain their original meaning and bytes.
 A proposed label may be a gloss; a source-qualified relation retains its exact subspan within existing EvidenceTarget evidence.
 The graph displays that source wording without replacing the original label or optional classification.
+An exact subject occurrence and a literal object may also retain their own bound source locators, independent of canonical entity identity.
+Every present locator matches its exact EvidenceTarget; a literal endpoint does not create an entity or participant. Historical Assertions without these locators remain valid.
+The verified graph query exposes supporting Assertion evidence and stored qualifiers, status and source authority, not newly inferred locator semantics; a stable accepted Assertion ID can select that evidence directly.
 A verified Event and subject participant may be attached in the same approval.
 A rejected, changed or incompatible Event draft does not block an independently qualified Assertion.
 Post-capture Event review inventory retains exact tokens and initial holds; it does not recompose a qualified Assertion or supply imagined reviewed inputs. Explicit human Event composition uses the selected Event and its reviewed source evidence.
@@ -127,6 +130,8 @@ An analytic inference has no direct Source or EvidenceTarget reference.
 Every supporting Assertion chain ends in a Direct Assertion.
 
 An attributed statement has `attributed_to_id`.
+An explicitly reviewed source-reported statement may link its exact publisher as reporting origin, separately from its literal or entity subject and report recipient.
+The verified graph can navigate from that publisher to the same accepted attributed Assertion without inferring actor participation or asserting the reported content as independently true.
 
 A primary-source-backed Assertion has authority Source IDs and authority EvidenceTarget IDs.
 
