@@ -1212,9 +1212,9 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         or target.id not in assertion.evidence_target_ids
     ):
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
-    for span in assertion.source_locators:
+    for role, span in assertion.source_locator_items:
         if span.evidence_target_id == target.id and not span.matches(target):
-            raise ValueError("Assertion source locator differs from its exact EvidenceTarget.")
+            raise ValueError(f"Assertion source {role} differs from its exact EvidenceTarget.")
 
 
 class AssertionSourceEvidenceMissing(ValueError):

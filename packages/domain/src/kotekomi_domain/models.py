@@ -3013,17 +3013,19 @@ class Assertion(DomainModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     @property
-    def source_locators(self) -> tuple[AssertionRelationSource, ...]:
-        return tuple(
-            span
-            for span in (
-                self.subject_source,
-                self.source_relation,
-                self.literal_object_source,
-                *self.object_participants,
-            )
-            if span is not None
+    def source_locator_items(self) -> tuple[tuple[str, AssertionRelationSource], ...]:
+        """Keep each exact locator's source role available to shared validation."""
+        locators: tuple[tuple[str, AssertionRelationSource | None], ...] = (
+            ("subject", self.subject_source),
+            ("relation", self.source_relation),
+            ("literal object", self.literal_object_source),
+            *(("object participant", span) for span in self.object_participants),
         )
+        return tuple((role, span) for role, span in locators if span is not None)
+
+    @property
+    def source_locators(self) -> tuple[AssertionRelationSource, ...]:
+        return tuple(span for _, span in self.source_locator_items)
 
     @property
     def relation_text(self) -> str:

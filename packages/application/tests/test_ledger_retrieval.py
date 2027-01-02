@@ -167,10 +167,11 @@ def test_both_retrieval_paths_refuse_shifted_source_locator(implicit: bool) -> N
         update={"subject_source" if implicit else "literal_object_source": shifted}
     )
     ledger.assertions = {bad.id: bad}
-    with pytest.raises(KnowledgeGraphRetrievalError) as graph_error:
+    role = "subject" if implicit else "literal object"
+    with pytest.raises(KnowledgeGraphRetrievalError, match=f"source {role} differs") as graph_error:
         build_knowledge_graph_retrieval_state(ledger)
     assert graph_error.value.code is KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT
-    with pytest.raises(LedgerRetrievalError) as ledger_error:
+    with pytest.raises(LedgerRetrievalError, match=f"source {role} differs") as ledger_error:
         build_ledger_retrieval_units(ledger)
     assert ledger_error.value.code is LedgerRetrievalFailureCode.INDEX_CORRUPT
     ledger.assertions = {claim.id: claim}
