@@ -3877,6 +3877,10 @@ def _assert_literal_statement_reachability(
     subject_name: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from unittest.mock import patch
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
     graph_args = ["--ledger-path", str(db), "--format", "json"]
     assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
     capsys.readouterr()
@@ -3884,29 +3888,61 @@ def _assert_literal_statement_reachability(
         (subject_name, saved.subject_entity_id),
         *((p.exact_text, p.entity_id) for p in saved.object_participants),
     ):
-        assert (
-            cli.main(
-                [
-                    "retrieval",
-                    "query-graph",
-                    *graph_args,
-                    "--seed",
-                    seed,
-                    "--maximum-hops",
-                    "1",
-                    "--maximum-hits",
-                    "5",
-                    "--context-profile",
-                    "retrieval-validation-v1",
-                ]
+        with (
+            patch.object(
+                SQLiteLedgerRepository,
+                "get_assertion",
+                side_effect=AssertionError("snapshot already holds assertion"),
+            ),
+            patch.object(
+                SQLiteLedgerRepository,
+                "get_evidence_target",
+                side_effect=AssertionError("snapshot already holds target"),
+            ),
+        ):
+            assert (
+                cli.main(
+                    [
+                        "retrieval",
+                        "query-graph",
+                        *graph_args,
+                        "--seed",
+                        seed,
+                        "--maximum-hops",
+                        "1",
+                        "--maximum-hits",
+                        "5",
+                        "--context-profile",
+                        "retrieval-validation-v1",
+                    ]
+                )
+                == 0
             )
-            == 0
-        )
         output = json.loads(capsys.readouterr().out)
         assert output["selected_record_ids"] == [saved.id]
         (hit,) = output["hits"]
         assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
         assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
+        if saved.source_locators:
+            (evidence,) = hit["source_evidence"]
+            assert evidence["evidence_assertion_id"] == saved.id
+            assert evidence.get("subject_entity_id") == saved.subject_entity_id
+            assert evidence.get("source_relation") == (
+                saved.source_relation.model_dump(mode="json") if saved.source_relation else None
+            )
+            assert evidence.get("subject_source") == (
+                saved.subject_source.model_dump(mode="json") if saved.subject_source else None
+            )
+            assert evidence.get("literal_object_source") == (
+                saved.literal_object_source.model_dump(mode="json")
+                if saved.literal_object_source
+                else None
+            )
+            assert evidence["object_participants"] == [
+                p.model_dump(mode="json") for p in saved.object_participants
+            ]
+        else:
+            assert "source_evidence" not in hit
 
 
 @pytest.mark.parametrize(
@@ -4333,6 +4369,60 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
             expected.add((saved.id, "assertion_recipient", recipient.entity_id))
         assert {(e.source_node_id, e.edge_type, e.target_node_id) for e in edges} == expected
     _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
+    if not swapped_roles and not legacy_identity_policy and not prior_approval:
+        # The derived relationship is a test-only graph record; its source
+        # evidence still belongs to the independently approved Assertion.
+        import sqlite3
+
+        from kotekomi_domain import Relationship
+
+        assert saved.subject_entity_id is not None
+
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            ledger.save_relationship(
+                Relationship(
+                    id="rel_derived_report",
+                    subject_id=saved.subject_entity_id,
+                    predicate="communicates_with",
+                    object_id=recipient.entity_id,
+                    assertion_ids=(saved.id,),
+                )
+            )
+        assert (
+            cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    "--ledger-path",
+                    str(db),
+                    "--format",
+                    "json",
+                    "--seed",
+                    "Northstar",
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            == 0
+        )
+        output = json.loads(capsys.readouterr().out)
+        by_record = {hit["source_record_id"]: hit for hit in output["hits"]}
+        direct, derived = by_record[saved.id], by_record["rel_derived_report"]
+        assert direct["source_evidence"] == derived["source_evidence"]
+        assert derived["source_evidence"][0]["evidence_assertion_id"] == saved.id
+        with sqlite3.connect(db.with_suffix(".knowledge-graph.sqlite")) as connection:
+            (raw,) = connection.execute(
+                "SELECT record_json FROM knowledge_graph_query_records WHERE retrieval_query_id=?",
+                (output["retrieval_query_id"],),
+            ).fetchone()
+        assert json.loads(raw)["candidate_hits"] == [
+            {key: value for key, value in hit.items() if key != "source_evidence"}
+            for hit in output["hits"]
+        ]
 
 
 @pytest.mark.parametrize(("resolved", "source_only"), ((True, False), (True, True), (False, False)))

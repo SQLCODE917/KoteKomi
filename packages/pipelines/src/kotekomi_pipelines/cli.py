@@ -2213,13 +2213,29 @@ def query_knowledge_graph_retrieval_index(
             )
     finally:
         projection.close()
+    source_evidence = {
+        item.retrieval_unit_id: [
+            evidence.model_dump(mode="json", exclude_none=True) for evidence in item.assertions
+        ]
+        for item in result.source_evidence
+    }
     return _print_retrieval_payload(
         {
             "status": result.status,
             "retrieval_query_id": result.retrieval_query_id,
             "index_manifest_id": result.index_manifest_id,
             "seed_candidates": [item.model_dump(mode="json") for item in result.seed_candidates],
-            "hits": [item.model_dump(mode="json") for item in result.hits],
+            "hits": [
+                {
+                    **item.model_dump(mode="json"),
+                    **(
+                        {"source_evidence": source_evidence[item.retrieval_unit_id]}
+                        if item.retrieval_unit_id in source_evidence
+                        else {}
+                    ),
+                }
+                for item in result.hits
+            ],
             "selected_record_ids": list(result.selected_record_ids),
             "context_results": [item.model_dump(mode="json") for item in result.context_results],
             "failure": result.failure.value if result.failure is not None else None,
