@@ -223,8 +223,10 @@ function renderSource() {
     if (h.native_literal_choice) {
       const offer = h.native_literal_choice.option;
       add(pane,"h3","Complete native source offer");
-      for (const [name,span] of [["Verb expression",offer.predicate_expression],
-        ["Complete literal",offer.object],["Outer time",offer.time]]) {
+      for (const [name,span] of [["Literal subject",offer.subject_name === null ? offer.subject : null],
+        ["Verb expression",offer.predicate_expression],
+        ["Complete literal",offer.object],["Outer time",offer.time],
+        ["Unasserted preceding source",offer.unasserted_prefix]]) {
         if (span) add(pane,"p",name+" ["+span.start+", "+span.end+"): "+span.text,"meta");
       }
       add(pane,"p","Exact statement: "+offer.statement.text,"meta");
@@ -327,6 +329,20 @@ function operationRow(parent, m, op, names) {
 function heldDecision() {
   const h = held();
   if (!h?.supported) return null;
+  const native = h.native_literal_choice;
+  if (native?.option.subject_name === null) {
+    const subject = native.option.subject;
+    const authority = $("held-authority")?.value;
+    if (!authority || !$("held-native-literal")?.checked) return null;
+    return {
+      candidate_start:subject.start, candidate_end:subject.end, exact_text:subject.text,
+      identity_kind:null, identity_decision:"literal_source", identity_name:null,
+      existing_identity_id:null, predicate:$("predicate").value.trim(),
+      assertion_type:h.assertion_type, source_authority:authority,
+      attribution_basis:h.attribution_basis, reviewer:state.reviewer,
+      native_literal_choice_id:native.choice_id,
+    };
+  }
   const pick = $("held-subject")?.value;
   const candidate = pick !== undefined && pick !== "" ? h.subject_choices[Number(pick)] : null;
   const kind = $("held-kind")?.value;
@@ -374,8 +390,11 @@ function heldForm(parent) {
   const fields = add(parent,"div","","held-form");
   fields.id = "held-form";
   add(fields,"h3","Explicit manual source decision");
-  add(fields,"p","Choose the exact subject and identity, source authority, and canonical predicate. You can review the bounded source statement without accepting the optional Event.","meta");
   const nativeChoice=h.native_literal_choice;
+  const literalSubject=nativeChoice?.option.subject_name === null;
+  add(fields,"p",literalSubject
+    ? "Review the exact literal subject and statement. No named identity or Event will be created."
+    : "Choose the exact subject and identity, source authority, and canonical predicate. You can review the bounded source statement without accepting the optional Event.","meta");
   const sourceOnly=add(fields,"label",nativeChoice
     ? (nativeChoice.option.native_inventory_required ? "Confirm required complete native source statement (Event remains pending)" : "Review complete source statement only (Event remains pending)")
     : "Review this bounded source statement only (Event remains pending; other source content unasserted)");
@@ -401,46 +420,50 @@ function heldForm(parent) {
     select.value=value; select.addEventListener("change",controls);
     return select;
   }
-  const chosen = previous ? h.subject_choices.findIndex(c => c.start === previous.candidate_start && c.end === previous.candidate_end && c.exact_text === previous.exact_text) : -1;
-  selectField("held-subject","Exact subject occurrence",
-    h.subject_choices.map((c,i)=>[String(i),c.exact_text+" ["+c.start+","+c.end+")"]),chosen >= 0 ? String(chosen) : "");
-  if (h.subject_reference_choice) {
-    const reference = h.subject_reference_choice;
-    const field = add(fields,"label","Confirm exact subject reference");
-    const control = add(field,"input");
-    control.type="checkbox"; control.id="held-reference";
-    control.checked=previous?.subject_reference_choice_id === reference.choice_id;
-    control.addEventListener("change",controls);
-    add(field,"span","Review “" + reference.controller.text + "” as referring to “" +
-      reference.evidence.antecedent.text + "”. Identity must still be chosen explicitly.");
+  if (!literalSubject) {
+    const chosen = previous ? h.subject_choices.findIndex(c => c.start === previous.candidate_start && c.end === previous.candidate_end && c.exact_text === previous.exact_text) : -1;
+    selectField("held-subject","Exact subject occurrence",
+      h.subject_choices.map((c,i)=>[String(i),c.exact_text+" ["+c.start+","+c.end+")"]),chosen >= 0 ? String(chosen) : "");
+    if (h.subject_reference_choice) {
+      const reference = h.subject_reference_choice;
+      const field = add(fields,"label","Confirm exact subject reference");
+      const control = add(field,"input");
+      control.type="checkbox"; control.id="held-reference";
+      control.checked=previous?.subject_reference_choice_id === reference.choice_id;
+      control.addEventListener("change",controls);
+      add(field,"span","Review “" + reference.controller.text + "” as referring to “" +
+        reference.evidence.antecedent.text + "”. Identity must still be chosen explicitly.");
+    }
+    if (h.object_title_choice) {
+      const title = h.object_title_choice;
+      const field = add(fields,"label","Confirm exact object title");
+      const control = add(field,"input");
+      control.type="checkbox"; control.id="held-title";
+      control.checked=previous?.object_title_choice_id === title.choice_id;
+      control.addEventListener("change",controls);
+      add(field,"span","Review the full source object: " + title.evidence.completed_range.text);
+    }
+    selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
+    const pendingChoices = h.pending_subject_identities || [];
+    const modes = [["new_identity","Create new identity"],["existing_identity","Use accepted identity"]];
+    if (pendingChoices.length) modes.push(["pending_identity","Approve exact pending source identity"]);
+    selectField("held-mode","Identity decision",modes,
+      previousChoice?.pending_subject_proposal_id ? "pending_identity" : previous?.identity_decision || "");
+    if (pendingChoices.length) selectField("held-pending","Exact pending source identity",
+      pendingChoices.map(i=>[i.proposal_id,i.name+" · "+label(i.identity_kind)+(i.subject_reference_choice_id ? " (exact antecedent: "+i.exact_text+")" : "")]),
+      previousChoice?.pending_subject_proposal_id || "");
+    const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";
+    name.value=previous?.identity_name || ""; name.addEventListener("input",controls);
+    selectField("held-existing","Existing accepted identity",h.accepted_identities.map(i=>[i.id,i.name+" · "+label(i.identity_kind)]),previous?.existing_identity_id || "");
   }
-  if (h.object_title_choice) {
-    const title = h.object_title_choice;
-    const field = add(fields,"label","Confirm exact object title");
-    const control = add(field,"input");
-    control.type="checkbox"; control.id="held-title";
-    control.checked=previous?.object_title_choice_id === title.choice_id;
-    control.addEventListener("change",controls);
-    add(field,"span","Review the full source object: " + title.evidence.completed_range.text);
-  }
-  selectField("held-kind","Identity type",h.identity_kinds.map(k=>[k,label(k)]),previous?.identity_kind || "");
-  const pendingChoices = h.pending_subject_identities || [];
-  const modes = [["new_identity","Create new identity"],["existing_identity","Use accepted identity"]];
-  if (pendingChoices.length) modes.push(["pending_identity","Approve exact pending source identity"]);
-  selectField("held-mode","Identity decision",modes,
-    previousChoice?.pending_subject_proposal_id ? "pending_identity" : previous?.identity_decision || "");
-  if (pendingChoices.length) selectField("held-pending","Exact pending source identity",
-    pendingChoices.map(i=>[i.proposal_id,i.name+" · "+label(i.identity_kind)+(i.subject_reference_choice_id ? " (exact antecedent: "+i.exact_text+")" : "")]),
-    previousChoice?.pending_subject_proposal_id || "");
-  const name = add(add(fields,"label","New identity name"),"input"); name.id="held-name"; name.type="text";
-  name.value=previous?.identity_name || ""; name.addEventListener("input",controls);
-  selectField("held-existing","Existing accepted identity",h.accepted_identities.map(i=>[i.id,i.name+" · "+label(i.identity_kind)]),previous?.existing_identity_id || "");
   selectField("held-authority","Source authority",h.source_authorities.map(a=>[a,label(a)]),previous?.source_authority || "");
   add(fields,"p","Assertion type: "+label(h.assertion_type)+" · Attribution: "+label(h.attribution_basis),"meta");
 }
 function renderHeldGraph(target,view) {
   const h = held();
-  add(target,"p",h.supported ? "This exact held Event can be manually constructed. No source meaning is accepted yet." :
+  add(target,"p",h.supported ? (h.native_literal_choice?.option.subject_name === null
+    ? "This exact source statement can be reviewed without creating an identity or Event. No source meaning is accepted yet."
+    : "This exact held Event can be manually constructed. No source meaning is accepted yet.") :
     h.hold_reason || "Manual construction unavailable.", "meta");
   if (h.supported && (!state.plan || state.editing)) heldForm(target);
   if (!state.plan?.construction) {
@@ -453,7 +476,7 @@ function renderHeldGraph(target,view) {
   add(target,"h3","Human-prepared source Assertion");
   graphRelation(target,c.prepared_assertion.accepted_record,names);
   const pending = c.pending_subject_acceptance;
-  add(target,"h3","Required operations · "+(2+(pending ? 1 : 0)+roles.length+(state.plan.prepared_event ? 1 : 0)));
+  add(target,"h3","Required operations · "+(1+(c.identity ? 1 : 0)+(pending ? 1 : 0)+roles.length+(state.plan.prepared_event ? 1 : 0)));
   if (pending) {
     const sourceIdentity=add(target,"article","","operation");
     badge(sourceIdentity,"approve"); add(sourceIdentity,"strong"," Existing pending source identity · "+pending.accepted_record.name);
@@ -465,9 +488,11 @@ function renderHeldGraph(target,view) {
     add(node,"strong"," Exact object participant / "+role.identity.exact_text);
     details(node,"Reviewed identity operation and exact source role",role);
   }
-  const identity=add(target,"article","","operation");
-  badge(identity,"approve"); add(identity,"strong"," Exact identity occurrence · "+c.identity.name);
-  details(identity,"Exact reviewed occurrence and source",{identity:c.identity,occurrence:c.occurrence,evidence:c.identity_evidence,review:c.review});
+  if (c.identity) {
+    const identity=add(target,"article","","operation");
+    badge(identity,"approve"); add(identity,"strong"," Exact identity occurrence · "+c.identity.name);
+    details(identity,"Exact reviewed occurrence and source",{identity:c.identity,occurrence:c.occurrence,evidence:c.identity_evidence,review:c.review});
+  }
   const assertion=add(target,"article","","operation");
   badge(assertion,"approve"); add(assertion,"strong"," Source Assertion");
   details(assertion,"Exact prepared Assertion and evidence",c.prepared_assertion);
@@ -662,7 +687,7 @@ async function prepare() {
   if (held()?.supported) {
     const decision=heldDecision(); if (!decision) return;
     input.held_choice={packet_sha256:held().packet_sha256,decision};
-    if ($("held-mode").value === "pending_identity")
+    if ($("held-mode")?.value === "pending_identity")
       input.held_choice.pending_subject_proposal_id=$("held-pending").value;
   }
   busy(true);

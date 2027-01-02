@@ -28,6 +28,7 @@ from kotekomi_pipelines.graph_patch_review_service import create_review_patch_co
 from packages.pipelines.tests.test_operator_journey import seed_held_event_fixture
 from packages.pipelines.tests.test_order_title_review import seed_signing_fixture
 from packages.pipelines.tests.test_p14_implicit_standing_evidence import (
+    seed_literal_subject_review_fixture,
     seed_organization_class_association_fixture,
 )
 from packages.pipelines.tests.test_quoted_subject_review import seed_authored_quote_fixture
@@ -101,6 +102,15 @@ def _held_fixture(root: Path, *, title: bool = False) -> BrowserFixture:
     )
 
 
+def _literal_fixture(root: Path) -> BrowserFixture:
+    root.mkdir()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        config, run_id, patch_id = seed_literal_subject_review_fixture(root, monkeypatch)
+    return BrowserFixture(
+        config, root / "state/kotekomi.db", root / "state/archive", run_id, (patch_id,)
+    )
+
+
 def _child_environment() -> dict[str, str]:
     environment = dict(os.environ)
     environment.pop("NODE_PATH", None)
@@ -114,7 +124,7 @@ def _child_environment() -> dict[str, str]:
 
 
 def _browser_result(
-    fixture: BrowserFixture, scenario: str, node: str
+    fixture: BrowserFixture, scenario: str, node: str, *, raw_result_path: Path | None = None
 ) -> tuple[ReviewPatchDecisionReceipt, ...]:
     environment = _child_environment()
     args = [
@@ -159,6 +169,9 @@ def _browser_result(
             timeout=120,
             check=False,
         )
+        if raw_result_path is not None:
+            raw_result_path.write_text(completed.stdout, encoding="utf-8")
+            raw_result_path.with_suffix(".stderr").write_text(completed.stderr, encoding="utf-8")
         assert completed.returncode == 0, completed.stderr
         raw = cast(dict[str, object], json.loads(completed.stdout))
         values = raw["receipts"]
@@ -254,6 +267,36 @@ def _assert_held_durable(
         assert [r.disposition for r in receipt.results] == expected
 
 
+def _assert_literal_durable(
+    fixture: BrowserFixture, receipts: tuple[ReviewPatchDecisionReceipt, ...], *, approve: bool
+) -> None:
+    (receipt,) = receipts
+    choice = receipt.review_request.held_choice
+    assert choice is not None
+    assert choice.decision.identity_decision == "literal_source"
+    assert choice.decision.identity_kind is None and choice.pending_subject_proposal_id is None
+    with sqlite_ledger_transaction(fixture.ledger, create=False) as ledger:
+        assert ledger.list_review_patch_decision_receipts() == (receipt,)
+        assert not ledger.list_actors() and not ledger.list_organizations()
+        assert not ledger.list_identity_occurrences() and not ledger.list_events()
+        assert len(receipt.results) == 1
+        assert len(ledger.list_assertions()) == int(approve)
+        if approve:
+            (assertion,) = ledger.list_assertions()
+            assert receipt.results[0].record_id == assertion.id
+            assert assertion.subject_entity_id is None and assertion.object_entity_id is None
+            assert assertion.subject_value == "The agreement between Mira and Harbor"
+            assert assertion.relation_text == "caused" and assertion.object_value == "delays"
+            assert (
+                assertion.subject_source
+                and assertion.source_relation
+                and assertion.literal_object_source
+            )
+            assert assertion.predicate == "caused"
+        else:
+            assert receipt.results[0].disposition == "rejected"
+
+
 def main() -> None:
     node = shutil.which("node")
     assert node is not None, "Install the pinned Node runtime before browser verification."
@@ -279,6 +322,12 @@ def main() -> None:
         _assert_held_durable(
             title_fixture, _browser_result(title_fixture, "held-title-ci", node), title=True
         )
+        for approve in (True, False):
+            scenario = "literal-approve-ci" if approve else "literal-reject-ci"
+            literal_fixture = _literal_fixture(Path(directory) / scenario)
+            _assert_literal_durable(
+                literal_fixture, _browser_result(literal_fixture, scenario, node), approve=approve
+            )
 
 
 if __name__ == "__main__":

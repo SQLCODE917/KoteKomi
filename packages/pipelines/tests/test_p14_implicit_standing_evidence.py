@@ -5730,23 +5730,13 @@ def test_ordinary_native_literal_participants_reach_one_statement(
     _assert_literal_statement_reachability(db, saved, "Mira", capsys)
 
 
-@pytest.mark.parametrize("approve", (True, False))
-def test_ordinary_complete_native_literal_subject_reviews_without_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approve: bool
-) -> None:
-    from datetime import UTC, datetime
-
-    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
-    from kotekomi_application.graph_patch_review_commands import (
-        ReviewPatchCommitCommandInput,
-        ReviewPatchRunInput,
-        ReviewPatchShowInput,
-    )
-    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
-    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
-    from kotekomi_application.held_event_construction import HeldEventChoice
+def seed_literal_subject_review_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, str, str]:
+    """One real ordinary disposable literal source review, shared by CLI/browser tests."""
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
     from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
-    from kotekomi_domain import AssertionType, AttributionBasis, SourceAuthority
     from kotekomi_pipelines.config import load_config
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
@@ -5754,7 +5744,7 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
         install_predicate_argument_fixture,
     )
 
-    source = "The agreement between Mira and Harbor caused delays."
+    source = "[7] The agreement between Mira and Harbor caused delays."
     rows = [
         ("The", "DET", "det", 2),
         ("agreement", "NOUN", "nsubj", 7),
@@ -5765,6 +5755,12 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
         ("caused", "VERB", "root", 0),
         ("delays", "NOUN", "obj", 7),
         (".", "PUNCT", "punct", 7),
+    ]
+    rows = [
+        ("[", "PUNCT", "punct", 2),
+        ("7", "NUM", "discourse", 10),
+        ("]", "PUNCT", "punct", 2),
+        *((word, pos, relation, head + 3 if head else 0) for word, pos, relation, head in rows),
     ]
     analyzer = AppositionAnalyzer(source, rows, "cause")
     names = ("Mira", "Harbor")
@@ -5781,16 +5777,15 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
             tuple(
                 PredicateRoleInterval(label=label, start=start, end=end)
                 for label, start, end in (
-                    ("ARG0", 0, 6),
-                    ("PRED", 6, 7),
-                    ("ARG1", 7, 8),
+                    ("ARG0", 3, 9),
+                    ("PRED", 9, 10),
+                    ("ARG1", 10, 11),
                 )
             ),
         )
 
     fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
     config = fixture.config_on()
-    db = tmp_path / "state/kotekomi.db"
     err = StringIO()
     result = run_ingestion_workflow(
         config_path=config,
@@ -5814,15 +5809,41 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
         and isinstance(record := m.proposed_body.get("record"), dict)
         and record.get("name") == "caused"
     )
-    view = service.show(
-        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id)
+    return config, result.ingestion_run_id, held.proposal_id
+
+
+@pytest.mark.parametrize("approve", (True, False))
+def test_ordinary_complete_native_literal_subject_reviews_without_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approve: bool
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommitCommandInput,
+        ReviewPatchShowInput,
     )
+    from kotekomi_application.graph_patch_review_held import HeldReviewPatchPlan
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.held_event_construction import HeldEventChoice
+    from kotekomi_domain import AssertionType, AttributionBasis, SourceAuthority
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    config, run_id, patch_id = seed_literal_subject_review_fixture(tmp_path, monkeypatch)
+    db = tmp_path / "state/kotekomi.db"
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    view = service.show(ReviewPatchShowInput(ingestion_run_id=run_id, patch_id=patch_id))
     choices = view.held_choices
     assert choices is not None and choices.supported and not choices.subject_choices
     native = choices.native_literal_choice
     assert native is not None and native.option.subject_name is None
     assert native.option.subject.text == "The agreement between Mira and Harbor"
     assert native.option.object.text == "delays" and not native.participants
+    assert native.option.unasserted_prefix is not None
+    assert native.option.unasserted_prefix.text == "[7] "
     decision = EventConstructionDecisionInput(
         candidate_start=native.option.subject.start,
         candidate_end=native.option.subject.end,
@@ -5840,9 +5861,9 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
     )
     choice = HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision)
     request = ReviewPatchPlanInput(
-        ingestion_run_id=result.ingestion_run_id,
-        patch_id=held.proposal_id,
-        proof_proposal_id=held.proposal_id,
+        ingestion_run_id=run_id,
+        patch_id=patch_id,
+        proof_proposal_id=patch_id,
         expected_revision_sha256=view.revision_sha256,
         reviewer=decision.reviewer,
         reviewed_at=datetime.now(UTC),
@@ -5870,8 +5891,8 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
     command = ReviewPatchCommitCommandInput(
         displayed_plan=plan,
         decision=ReviewPatchCommitInput(
-            patch_id=held.proposal_id,
-            proof_proposal_id=held.proposal_id,
+            patch_id=patch_id,
+            proof_proposal_id=patch_id,
             expected_board_revision_sha256=view.revision_sha256,
             expected_plan_revision_sha256=plan.revision_sha256,
             decision="approve" if approve else "reject",
@@ -5882,9 +5903,7 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
     assert service.commit(command) == receipt
     if approve:
         after = service.show(
-            ReviewPatchShowInput(
-                ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id
-            )
+            ReviewPatchShowInput(ingestion_run_id=run_id, patch_id=patch_id)
         ).held_choices
         assert after is not None and not after.supported and after.native_literal_choice is None
         assert "already reviewed" in (after.hold_reason or "")
@@ -5902,7 +5921,7 @@ def test_ordinary_complete_native_literal_subject_reviews_without_identity(
             assert saved.relation_text == "caused" and saved.object_value == "delays"
             assert saved.subject_source and saved.source_relation and saved.literal_object_source
             assert len(receipt.results) == 1 and receipt.results[0].record_type == "Assertion"
-            original = ledger.get_proposed_change(held.proposal_id)
+            original = ledger.get_proposed_change(patch_id)
             assert original is not None and original.review_status is ReviewStatus.PENDING
             proposal = ledger.get_proposed_change(receipt.results[0].proposal_id)
             assert proposal is not None
