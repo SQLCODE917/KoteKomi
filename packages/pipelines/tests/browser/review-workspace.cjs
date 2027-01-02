@@ -514,22 +514,38 @@ async function heldReview(page, patchId, titleMode = false) {
   return receipt;
 }
 
-async function literalSubjectReview(page, patchId, approve, previewOnly = false) {
+async function literalSubjectReview(page, patchId, approve, previewOnly = false, attributed = false) {
   await page.locator("#show-held").check();
   const view = await selectPatch(page,patchId);
   const h = view.held_choices, offered = h.native_literal_choice;
   assert(h.supported && offered.option.subject_name === null);
   assert.equal(h.subject_choices.length,0);
-  if (!previewOnly) {
-    assert.equal(offered.option.subject.text,"The agreement between Mira and Harbor");
-    assert.equal(offered.option.predicate_expression.text,"caused");
-    assert.equal(offered.option.object.text,"delays");
-    assert.equal(offered.option.unasserted_prefix.text,"[7] ");
-  }
-  assert(offered.option.unasserted_prefix);
+  const reporting=offered.option.reporting_origin_identity;
+  assert.equal(Boolean(reporting),attributed);
   const source = page.locator("#source-pane");
-  assert((await source.textContent()).includes("Unasserted preceding source"));
-  assert((await source.textContent()).includes(offered.option.unasserted_prefix.text));
+  if (attributed) {
+    const origin=h.reporting_origin_evidence;
+    assert(origin && reporting.exact_text===origin.origin.text);
+    assert(["pending","accepted"].includes(offered.reporting_origin_disposition));
+    assert((await page.locator("#graph-diff").textContent()).includes(origin.carrier.text));
+    assert((await page.locator("#held-native-literal").locator("..").textContent()).includes(reporting.exact_text));
+    if (!previewOnly) {
+      assert.equal(reporting.exact_text,"Gazette");
+      assert.equal(offered.option.subject.text,"officials");
+      assert.equal(offered.option.predicate_expression.text,"adopted");
+      assert.equal(offered.option.object.text,"a policy");
+    }
+  } else {
+    if (!previewOnly) {
+      assert.equal(offered.option.subject.text,"The agreement between Mira and Harbor");
+      assert.equal(offered.option.predicate_expression.text,"caused");
+      assert.equal(offered.option.object.text,"delays");
+      assert.equal(offered.option.unasserted_prefix.text,"[7] ");
+    }
+    assert(offered.option.unasserted_prefix);
+    assert((await source.textContent()).includes("Unasserted preceding source"));
+    assert((await source.textContent()).includes(offered.option.unasserted_prefix.text));
+  }
   assert((await source.textContent()).includes(offered.option.statement.text));
   const anchor = await source.locator(".source-block").first().getAttribute("data-selector");
   for (const control of ["held-subject","held-kind","held-mode","held-name","held-existing","held-pending"])
@@ -549,19 +565,39 @@ async function literalSubjectReview(page, patchId, approve, previewOnly = false)
   assert.equal(exact.source_relation.exact_text,offered.option.predicate_expression.text);
   assert.equal(exact.object_value,offered.option.object.text);
   assert.equal(exact.predicate,h.source_relation);
-  assert(await page.locator("#graph-diff").getByText("Required operations · 1",{exact:true}).isVisible());
-  assert.equal(await page.locator("#graph-diff .operation").count(),1);
+  if (attributed) {
+    assert.deepEqual(first.request.held_choice.decision.reporting_origin_identity,reporting);
+    assert.deepEqual(first.construction.reporting_origin_operation.identity,reporting);
+    assert.equal(exact.attributed_to_id,reporting.record_id);
+    assert.equal(exact.epistemic_scope,"attributed_statement");
+    assert.equal(exact.source_authority,"secondary");
+    assert.equal(exact.attribution_basis,"reported_by_source");
+    assert((await page.locator("#graph-diff").textContent()).includes("Reporting origin identity / "+reporting.exact_text));
+    assert(await page.locator("#graph-diff").getByText("Required operations · 2",{exact:true}).isVisible());
+    // The source-origin evidence card is inspectable, not a required operation.
+    assert.equal(await page.locator("#graph-diff .operation").count(),3);
+  } else {
+    assert(!first.construction.reporting_origin_operation);
+    assert(await page.locator("#graph-diff").getByText("Required operations · 1",{exact:true}).isVisible());
+    assert.equal(await page.locator("#graph-diff .operation").count(),1);
+  }
   assert.equal(await page.locator("#graph-diff .graph-relation .graph-predicate span").textContent(),offered.option.predicate_expression.text);
   if (previewOnly) return first;
   if (!approve) return await commit(page,first,"reject");
   await clickVisible(page,"#edit-toggle");
   assert(await page.locator("#held-native-literal").isChecked());
   assert.equal(await page.locator("#held-authority").inputValue(),"secondary");
-  await page.locator("#predicate").fill("caused");
+  const classification=attributed ? offered.option.predicate_expression.text : "caused";
+  await page.locator("#predicate").fill(classification);
   const revised = await prepare(page);
   assert.notEqual(revised.revision_sha256,first.revision_sha256);
   const edited = revised.construction.prepared_assertion.accepted_record;
-  assert.equal(edited.predicate,"caused");
+  assert.equal(edited.predicate,classification);
+  if (attributed) {
+    assert.deepEqual(revised.request.held_choice.decision.reporting_origin_identity,reporting);
+    assert.equal(edited.attributed_to_id,exact.attributed_to_id);
+    assert.equal(edited.epistemic_scope,exact.epistemic_scope);
+  }
   assert.deepEqual(edited.subject_source,exact.subject_source);
   assert.deepEqual(edited.source_relation,exact.source_relation);
   assert.deepEqual(edited.literal_object_source,exact.literal_object_source);
@@ -574,6 +610,10 @@ async function literalSubjectReview(page, patchId, approve, previewOnly = false)
   const after = await selectPatch(page,patchId);
   assert(!after.held_choices.supported && !after.held_choices.native_literal_choice);
   assert(after.held_choices.hold_reason.includes("already reviewed"));
+  if (attributed) {
+    assert.deepEqual(after.held_choices.reviewed_reporting_origin,reporting);
+    assert((await page.locator("#graph-diff").textContent()).includes("Reporting origin · reviewed identity"));
+  }
   assert.equal(await page.locator("#held-native-literal").count(),0);
   return receipt;
 }
@@ -583,14 +623,14 @@ async function main() {
   assert(url && quote && label, "URL and two exact source-backed patch IDs are required");
   const browser = await chromium.launch({
     headless: true,
-    args: scenario === "reporting-origin-preview" ? ["--disable-gpu"] : [],
+    args: scenario === "reporting-origin-preview" || scenario.startsWith("attributed-") || scenario.startsWith("literal-") ? ["--disable-gpu"] : [],
   });
   try {
     const runtime = {node:process.version,playwright:require("playwright/package.json").version,chromium:browser.version()};
     const pinnedChromium = require("./node_modules/playwright-core/browsers.json").browsers.find(item => item.name === "chromium");
     assert.equal(runtime.chromium,pinnedChromium.browserVersion,"Chromium is not the locked browser revision");
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    page.setDefaultTimeout(30000);
+    page.setDefaultTimeout(scenario === "attributed-preview" ? 60000 : 30000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     const receipts = [];
@@ -624,14 +664,14 @@ async function main() {
       console.log(JSON.stringify({receipts,origin,requests,runtime}));
       return;
     }
-    if (scenario === "literal-preview") {
-      const plan=await literalSubjectReview(page,quote,false,true);
+    if (scenario === "literal-preview" || scenario === "attributed-preview") {
+      const plan=await literalSubjectReview(page,quote,false,true,scenario === "attributed-preview");
       assert.deepEqual(errors,[]);
       console.log(JSON.stringify({receipts,plan,requests,runtime}));
       return;
     }
-    if (scenario === "literal-approve-ci" || scenario === "literal-reject-ci") {
-      receipts.push(await literalSubjectReview(page,quote,scenario === "literal-approve-ci"));
+    if (scenario === "literal-approve-ci" || scenario === "literal-reject-ci" || scenario === "attributed-literal-ci") {
+      receipts.push(await literalSubjectReview(page,quote,scenario !== "literal-reject-ci", false, scenario === "attributed-literal-ci"));
       assert.deepEqual(errors,[]);
       console.log(JSON.stringify({receipts,requests,runtime}));
       return;

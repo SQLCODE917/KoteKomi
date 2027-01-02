@@ -5117,35 +5117,18 @@ def test_ordinary_held_reference_requires_an_explicit_source_choice(
                 )
 
 
-@pytest.mark.parametrize(
-    "origin_role",
-    (
-        "origin",
-        "actor",
-        "literal_origin",
-        "literal_actor",
-        "literal_origin_reuse",
-        "literal_origin_rejected",
-    ),
-)
-def test_ordinary_held_reporting_origin_requires_exact_source_review(
+def seed_reporting_origin_review_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    origin_role: str,
-) -> None:
-    from kotekomi_application.graph_patch_review_commands import (
-        ReviewPatchRunInput,
-        ReviewPatchShowInput,
-    )
+    *,
+    literal: bool = True,
+    discourse_role: str = "origin",
+) -> tuple[Path, str, str]:
+    """Seed one ordinary source/receipt review, shared by the browser journey."""
+    from kotekomi_application.graph_patch_review_commands import ReviewPatchRunInput
     from kotekomi_pipelines.config import load_config
-    from kotekomi_pipelines.event_review_workflow import build_event_review_packet
     from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
 
-    literal = origin_role.startswith("literal_")
-    discourse_role = (
-        origin_role.removeprefix("literal_").removesuffix("_reuse").removesuffix("_rejected")
-    )
-    literal_origin = literal and discourse_role == "origin"
     subject = "officials" if literal else "Northstar"
     source = f"According to Gazette, {subject} adopted a policy."
     rows = [
@@ -5218,19 +5201,60 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
     )
     assert result.ingestion_code == 0, err.getvalue()
     assert result.ingestion_run_id is not None
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (member,) = tuple(
+        m for m in board.members if m.record_type == "Event" and m.disposition == "held"
+    )
+    return config, result.ingestion_run_id, member.proposal_id
+
+
+@pytest.mark.parametrize(
+    "origin_role",
+    (
+        "origin",
+        "actor",
+        "literal_origin",
+        "literal_actor",
+        "literal_origin_reuse",
+        "literal_origin_rejected",
+        "literal_origin_patch_reject",
+    ),
+)
+def test_ordinary_held_reporting_origin_requires_exact_source_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin_role: str,
+) -> None:
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchShowInput,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.event_review_workflow import build_event_review_packet
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    literal = origin_role.startswith("literal_")
+    discourse_role = (
+        origin_role.removeprefix("literal_")
+        .removesuffix("_reuse")
+        .removesuffix("_rejected")
+        .removesuffix("_patch_reject")
+    )
+    literal_origin = literal and discourse_role == "origin"
+    subject = "officials" if literal else "Northstar"
+    source = f"According to Gazette, {subject} adopted a policy."
+    config, run_id, patch_id = seed_reporting_origin_review_fixture(
+        tmp_path, monkeypatch, literal=literal, discourse_role=discourse_role
+    )
     db = tmp_path / "state" / "kotekomi.db"
     archive = db.parent / "archive"
     service = create_review_patch_command_service(
         load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
     )
     before = db.read_bytes()
-    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
-    (member,) = tuple(
-        m for m in board.members if m.record_type == "Event" and m.disposition == "held"
-    )
-    view = service.show(
-        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
-    )
+    view = service.show(ReviewPatchShowInput(ingestion_run_id=run_id, patch_id=patch_id))
     choices = view.held_choices
     assert choices is not None and choices.supported is literal_origin
     if not choices.supported:
@@ -5241,7 +5265,7 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
     packet = build_event_review_packet(
         ledger_path=db,
         archive_path=archive,
-        ingestion_run_id=result.ingestion_run_id,
+        ingestion_run_id=run_id,
         event_id=choices.event_id,
     )
     assert choices.reporting_origin_evidence == packet.reporting_origin_evidence
@@ -5315,11 +5339,7 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
                 reject_proposed_change(prior, ledger)
             else:
                 approve_proposed_change(prior, ledger)
-        view = service.show(
-            ReviewPatchShowInput(
-                ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id
-            )
-        )
+        view = service.show(ReviewPatchShowInput(ingestion_run_id=run_id, patch_id=patch_id))
         choices = view.held_choices
         assert choices is not None and choices.native_literal_choice is not None
         native = choices.native_literal_choice
@@ -5346,9 +5366,9 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
         reporting_origin_identity=publisher,
     )
     request = ReviewPatchPlanInput(
-        ingestion_run_id=result.ingestion_run_id,
-        patch_id=member.proposal_id,
-        proof_proposal_id=member.proposal_id,
+        ingestion_run_id=run_id,
+        patch_id=patch_id,
+        proof_proposal_id=patch_id,
         expected_revision_sha256=view.revision_sha256,
         reviewer="fixture",
         reviewed_at=datetime.now(UTC),
@@ -5421,6 +5441,25 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
             decision="approve",
         ),
     )
+    if origin_role.endswith("_patch_reject"):
+        rejected = service.commit(
+            command.model_copy(
+                update={
+                    "decision": command.decision.model_copy(
+                        update={
+                            "decision": "reject",
+                            "reason": "Explicit controlled source rejection",
+                        }
+                    )
+                }
+            )
+        )
+        assert len(rejected.results) == 1 and rejected.results[0].disposition == "rejected"
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            assert not ledger.list_organizations() and not ledger.list_assertions()
+            assert not ledger.list_event_construction_reviews()
+            assert ledger.list_review_patch_decision_receipts() == (rejected,)
+        return
     if not reuse:
         save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
 
@@ -5461,11 +5500,10 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
         assert not ledger.list_identity_occurrences()
         assert len(ledger.list_review_patch_decision_receipts()) == 1
     validate_event_proposals_acceptance(db, archive, (receipt.results[-1].proposal_id,))
-    after = service.show(
-        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
-    )
+    after = service.show(ReviewPatchShowInput(ingestion_run_id=run_id, patch_id=patch_id))
     assert after.held_choices is not None and not after.held_choices.supported
     assert after.held_choices.native_literal_choice is None
+    assert after.held_choices.reviewed_reporting_origin == publisher
     if reuse:
         return
     import shutil

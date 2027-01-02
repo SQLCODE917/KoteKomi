@@ -1250,6 +1250,7 @@ def _held_event_choices_from_evidence(
         and not native_review_subject_choice_available(packet, verified_source, repository)
     ):
         blocker = "Complete native source requires its exact retained subject identity."
+    reviewed_reporting_origin = None
     if (
         packet.existing_review_id is not None
         and packet.native_literal_option is not None
@@ -1274,6 +1275,19 @@ def _held_event_choices_from_evidence(
         ):
             native_choice = None
             blocker = "Source statement already reviewed; optional Event remains pending."
+            if review.reviewed_reporting_origin is not None:
+                if (
+                    review.reviewed_reporting_origin == reporting_identity
+                    and reporting_disposition == "accepted"
+                    and receipt.review_request.held_choice.decision.reporting_origin_identity
+                    == reporting_identity
+                ):
+                    reviewed_reporting_origin = reporting_identity
+                else:
+                    blocker = (
+                        "Reviewed source statement's reporting origin is unavailable; "
+                        "inspect its existing decision."
+                    )
     reference_choice = subject_reference_choice_id(packet)
     subject_reference = None
     if reference_choice is not None:
@@ -1345,6 +1359,7 @@ def _held_event_choices_from_evidence(
         object_title_choice=title_choice,
         native_literal_choice=native_choice,
         reporting_origin_evidence=packet.reporting_origin_evidence,
+        reviewed_reporting_origin=reviewed_reporting_origin,
     )
 
 

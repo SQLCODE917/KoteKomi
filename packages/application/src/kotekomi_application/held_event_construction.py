@@ -189,6 +189,9 @@ class HeldEventChoices(BaseModel):
     reporting_origin_evidence: ReportingOriginEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_reporting_origin: ReviewedSourceIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def held_event_scope_blocker(packet: EventReviewPacket) -> str | None:
