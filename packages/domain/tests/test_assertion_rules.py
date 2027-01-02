@@ -106,6 +106,25 @@ def test_exact_source_relation_owns_wording_and_optional_event_without_reclassif
     assert assertion.relation_text == "had negotiated" and assertion.qualified_event_id is None
     attached = Assertion(**kwargs, qualifiers={"event_id": "evt_existing"})
     assert attached.qualified_event_id == "evt_existing"
+    # A qualified literal may have its own separately evidenced target (e.g.
+    # an authored quote), without any resolved named object participant.
+    literal = AssertionRelationSource(
+        evidence_target_id="etg_quote_content",
+        start_char=100,
+        end_char=102,
+        exact_text="it",
+    )
+    literal_kwargs = dict(kwargs)
+    literal_kwargs.pop("object_entity_id")
+    literal_kwargs["object_value"] = "it"
+    literal_kwargs["literal_object_source"] = literal
+    literal_kwargs["evidence_target_ids"] = (target.id, literal.evidence_target_id)
+    exact = Assertion(**literal_kwargs)
+    assert exact.literal_object_source == literal and not exact.object_participants
+    with pytest.raises(ValidationError, match="exact literal source object"):
+        Assertion.model_validate({**literal_kwargs, "object_value": "different"})
+    with pytest.raises(ValidationError, match="exact literal source object"):
+        Assertion.model_validate({**literal_kwargs, "evidence_target_ids": (target.id,)})
     with pytest.raises(ValidationError, match="typed optional Event"):
         Assertion(**kwargs, qualifiers={"event_id": "org_not_event"})
     kwargs["evidence_target_ids"] = ("etg_foreign",)

@@ -4217,6 +4217,9 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         (proof,) = review_patch.proofs
         assert review_patch.status == "ready" and proof.event_attachment_proposal_id is None
         assert proof.object_participants == (() if legacy_identity_policy else (recipient,))
+        assert proof.literal_object_source is not None
+        assert proof.literal_object_source.exact_text == "Harbor that it might open a clinic in May"
+        literal_source = proof.literal_object_source
         request = ReviewPatchPlanInput(
             ingestion_run_id=repeated.ingestion_run_id,
             patch_id=review_patch.id,
@@ -4266,6 +4269,9 @@ def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
         assert saved.object_entity_id is None and saved.qualified_event_id is None
         assert saved.qualifiers["modality"] == "actual"
         assert saved.object_participants == (() if legacy_identity_policy else (recipient,))
+        assert saved.literal_object_source == literal_source
+        literal_target = ledger.get_evidence_target(literal_source.evidence_target_id)
+        assert literal_target is not None and literal_source.matches(literal_target)
         if legacy_identity_policy:
             assert all(row.id != recipient.entity_id for row in ledger.list_organizations())
         else:

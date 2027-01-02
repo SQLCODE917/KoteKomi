@@ -2177,6 +2177,13 @@ def test_ordinary_hp1_reads_preceding_authored_quote_context_without_borrowing_e
             assert neighborhood.subject_expression.text == "Mira"
             assert neighborhood.predicate_expression.text == "wrote"
             assert neighborhood.literal_object.text == quote_text
+            literal = report_patch.proofs[0].literal_object_source
+            relation = report_patch.proofs[0].source_relation
+            assert literal is not None and relation is not None
+            assert literal.exact_text == quote_text
+            assert literal.evidence_target_id == neighborhood.quote.evidence_target_id
+            assert relation.evidence_target_id == neighborhood.carrier.evidence_target_id
+            assert literal.evidence_target_id != relation.evidence_target_id
             assert neighborhood.status == "qualified_pending"
             assert neighborhood.epistemic_scope.value == "source_report"
             assert neighborhood.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE

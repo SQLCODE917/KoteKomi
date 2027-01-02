@@ -253,6 +253,36 @@ class _RootProof:
     event_parent_id: str | None = None
 
 
+def _literal_source_selector(
+    proof: _RootProof | None, claim: ReviewPacketRecord
+) -> AssertionRelationSource | None:
+    """Carry an exact qualified literal independently of any resolved participant."""
+    if (
+        proof is None
+        or proof.source_relation is None
+        or not isinstance(claim, ProposedAssertion)
+        or claim.object_entity_id is not None
+    ):
+        return None
+    neighborhood = proof.neighborhood
+    if isinstance(neighborhood, QualifiedAuthoredQuoteNeighborhood):
+        span, target_id = neighborhood.literal_object, neighborhood.quote.evidence_target_id
+    elif isinstance(neighborhood, QualifiedEventNeighborhood):
+        span, target_id = neighborhood.literal_object, proof.source_relation.evidence_target_id
+    else:
+        span, target_id = neighborhood.object.span, neighborhood.evidence_target_id
+    if claim.object_value != span.text:
+        return None
+    if target_id not in claim.evidence_target_ids:
+        raise ValueError("Qualified literal locator lacks its exact Assertion evidence.")
+    return AssertionRelationSource(
+        evidence_target_id=target_id,
+        start_char=span.start,
+        end_char=span.end,
+        exact_text=span.text,
+    )
+
+
 def _sha(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -877,23 +907,18 @@ def _project_board(
                         queue.append(final_id)
             object_participants: list[AssertionObjectParticipant] = []
             participant_omissions: list[str] = []
-            literal_object_source: AssertionRelationSource | None = None
+            literal_object_source = _literal_source_selector(proof, records[change.id])
             if (
                 proof is not None
                 and isinstance(proof.neighborhood, QualifiedEventNeighborhood)
-                and proof.source_relation is not None
+                and literal_object_source is not None
                 and proof.neighborhood.literal_participant_roles
             ):
-                literal = proof.neighborhood.literal_object
-                claim = records[change.id]
                 for participant, role in proof.neighborhood.literal_participant_roles:
                     final_id = parent_to_final.get(participant.proposal_id or "")
                     member = records.get(final_id) if final_id is not None else None
                     if (
-                        not isinstance(claim, ProposedAssertion)
-                        or claim.object_value != literal.text
-                        or claim.object_entity_id is not None
-                        or participant.binding_status != "exact_occurrence"
+                        participant.binding_status != "exact_occurrence"
                         or not isinstance(member, (Actor, Organization))
                         or final_id is None
                         or final_id in changed_ids
@@ -913,20 +938,13 @@ def _project_board(
                     queue.append(final_id)
                     object_participants.append(
                         AssertionObjectParticipant(
-                            evidence_target_id=proof.source_relation.evidence_target_id,
+                            evidence_target_id=literal_object_source.evidence_target_id,
                             start_char=participant.span.start,
                             end_char=participant.span.end,
                             exact_text=participant.span.text,
                             entity_id=member.id,
                             role=role,
                         )
-                    )
-                if object_participants:
-                    literal_object_source = AssertionRelationSource(
-                        evidence_target_id=proof.source_relation.evidence_target_id,
-                        start_char=literal.start,
-                        end_char=literal.end,
-                        exact_text=literal.text,
                     )
             seen: set[str] = set()
             while queue:

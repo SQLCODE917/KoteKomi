@@ -3036,6 +3036,13 @@ class Assertion(DomainModel):
         ):
             raise ValueError("A role assignment must retain its typed role title.")
         literal = self.literal_object_source
+        if literal is not None and (
+            self.source_relation is None
+            or self.object_entity_id is not None
+            or self.object_value != literal.exact_text
+            or literal.evidence_target_id not in self.evidence_target_ids
+        ):
+            raise ValueError("Literal object locator requires its exact literal source object.")
         if self.object_participants:
             recipients = tuple(p for p in self.object_participants if p.role == "recipient")
             if recipients and (
@@ -3049,8 +3056,6 @@ class Assertion(DomainModel):
             if (
                 literal is None
                 or self.source_relation is None
-                or self.object_entity_id is not None
-                or self.object_value != literal.exact_text
                 or literal.evidence_target_id != self.source_relation.evidence_target_id
             ):
                 raise ValueError("Object participants require their exact literal source object.")
@@ -3072,8 +3077,6 @@ class Assertion(DomainModel):
                         "Object participant differs from its exact literal source span."
                     )
                 previous_end = participant.end_char
-        elif literal is not None:
-            raise ValueError("Literal object source requires a qualified participant.")
         has_subject_entity = self.subject_entity_id is not None
         has_subject_value = self.subject_value is not None
         if has_subject_entity == has_subject_value:
