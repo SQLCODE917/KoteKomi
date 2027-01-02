@@ -9,7 +9,6 @@ recomposition runs the same path again after approval.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
 
 from kotekomi_application import (
     AssertionConstructionInputs,
@@ -22,12 +21,12 @@ from kotekomi_application import (
     compose_event_from_resolution,
 )
 from kotekomi_application.decontextualization_composition import ReviewedQuotedSubject
+from kotekomi_application.event_construction_review import NativeLiteralReviewOption
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.hybrid_event_semantics import EVENT_SCOPE_UNRESOLVED
-from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
-    build_constituent_candidate_inventory,
+    validate_constituent_inventory_inputs,
 )
 
 from kotekomi_pipelines.live_identity_reference_provider import (
@@ -54,6 +53,8 @@ def compose_ingested_event(
     object_completion: ObjectContentCompletion | None = None,
     covered_by_nominal: bool = False,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_native_literal: NativeLiteralReviewOption | None = None,
+    capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds.
 
@@ -100,109 +101,42 @@ def compose_ingested_event(
         assertion_inputs=assertion_inputs,
         object_completion=object_completion,
         reviewed_quotation=reviewed_quotation,
+        reviewed_native_literal=reviewed_native_literal,
+        capture_source_relation=capture_source_relation,
     )
 
 
-def compose_paragraph_events(
+def record_initial_paragraph_holds(
     *,
-    repository: LiveIdentityReferenceLedger,
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     events: tuple[tuple[str, int, int], ...],
-    assertion_inputs_by_event: Mapping[str, AssertionConstructionInputs],
-    representation_id: str,
-    text_view_id: str,
     store: EventCompositionStore,
-    node_start_char: int = 0,
-    pending_identity_ids_by_event: Mapping[str, tuple[str, ...]] | None = None,
     unresolved_scope_events: frozenset[str] = frozenset(),
 ) -> tuple[EventCompositionRecord, ...]:
-    """Compose every Event in one ingested paragraph and persist each outcome.
+    """Persist the initial held inventory, before any human construction decision.
 
-    A missing dependency inventory or missing reviewed assertion inputs produces
-    an explicit held record. No Event is skipped.
+    Source-qualified open assertions already belong to the ingestion plan.
+    Manual Event composition is a separate, explicit single-Event command.
     """
     source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
-    pending = pending_identity_ids_by_event or {}
     records: list[EventCompositionRecord] = []
-    covered: frozenset[tuple[int, int]] = frozenset()
-    if assertion_inputs_by_event:
-        covered = supporting_verb_spans(
-            tokens, source_text, frozenset((start, end) for _, start, end in events)
-        )
     for event_id, trigger_start, trigger_end in events:
         if event_id in unresolved_scope_events:
-            record = EventCompositionRecord.held(
-                event_id, source_text_sha256, EVENT_SCOPE_UNRESOLVED
-            )
-            store.save(record)
-            records.append(record)
-            continue
-        record = _compose_one_paragraph_event(
-            repository=repository,
-            event_id=event_id,
-            source_text=source_text,
-            source_text_sha256=source_text_sha256,
-            tokens=tokens,
-            covered_by_nominal=(trigger_start, trigger_end) in covered,
-            trigger_start=trigger_start,
-            trigger_end=trigger_end,
-            assertion_inputs=assertion_inputs_by_event.get(event_id),
-            representation_id=representation_id,
-            text_view_id=text_view_id,
-            node_start_char=node_start_char,
-            pending_identity_ids=pending.get(event_id, ()),
-        )
+            reason = EVENT_SCOPE_UNRESOLVED
+        else:
+            try:
+                validate_constituent_inventory_inputs(
+                    source_text=source_text,
+                    tokens=tokens,
+                    event_expression_start=trigger_start,
+                    event_expression_end=trigger_end,
+                )
+            except ValueError:
+                reason = "inventory_unavailable"
+            else:
+                reason = "assertion_inputs_unavailable"
+        record = EventCompositionRecord.held(event_id, source_text_sha256, reason)
         store.save(record)
         records.append(record)
     return tuple(records)
-
-
-def _compose_one_paragraph_event(
-    *,
-    repository: LiveIdentityReferenceLedger,
-    event_id: str,
-    source_text: str,
-    source_text_sha256: str,
-    tokens: tuple[EventEntityLinguisticToken, ...],
-    covered_by_nominal: bool,
-    trigger_start: int,
-    trigger_end: int,
-    assertion_inputs: AssertionConstructionInputs | None,
-    representation_id: str,
-    text_view_id: str,
-    node_start_char: int,
-    pending_identity_ids: tuple[str, ...],
-) -> EventCompositionRecord:
-    if not tokens:
-        return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
-    try:
-        inventory = build_constituent_candidate_inventory(
-            source_text=source_text,
-            event_id=event_id,
-            tokens=tokens,
-            event_expression_start=trigger_start,
-            event_expression_end=trigger_end,
-        )
-    except ValueError:
-        return EventCompositionRecord.held(event_id, source_text_sha256, "inventory_unavailable")
-    if assertion_inputs is None:
-        return EventCompositionRecord.held(
-            event_id, source_text_sha256, "assertion_inputs_unavailable"
-        )
-    return compose_ingested_event(
-        repository=repository,
-        event_id=event_id,
-        source_text=source_text,
-        source_text_sha256=source_text_sha256,
-        inventory=inventory,
-        covered_by_nominal=covered_by_nominal,
-        trigger_head_start=trigger_start,
-        trigger_head_end=trigger_end,
-        tokens=tokens,
-        assertion_inputs=assertion_inputs,
-        representation_id=representation_id,
-        text_view_id=text_view_id,
-        node_start_char=node_start_char,
-        pending_identity_ids=pending_identity_ids,
-    )

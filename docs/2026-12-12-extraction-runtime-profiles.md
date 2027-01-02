@@ -44,13 +44,17 @@ Check the indicated credit or spending limit before rerunning a quota failure.
 
 ## Native llama-server on the local workstation
 
-Verify the GGUF SHA-256 against the configured pin before launch. Start a fresh
-`llama-server` process from that exact file on a literal loopback address, with
-one slot and the pinned build and chat template. Keep the GGUF file unchanged
-until the run ends. Restart from the verified file whenever replacing the file
-or changing the launch configuration. The Adapter verifies the disk file and
-checks the server's reported path, alias, build and template. It cannot attest
-the weights mapped by an already-running process.
+Before launch, resolve the exact native profile, binary path and loader environment used by the launch.
+Verify the binary and GGUF SHA-256 against their approved pins. With that same environment and binary,
+run `llama-server --version` and `llama-server --list-devices`; a missing expected device blocks launch
+even if the listing exits zero. This probe loads no model and sends no inference request.
+Correct a proven loader or setup failure before starting; do not count it as a semantic RED or retry a generation.
+
+Start a fresh `llama-server` process from that exact file on a literal loopback address, with one slot
+and the pinned build and chat template. Keep the GGUF file unchanged until the run ends.
+Restart from the verified file whenever replacing the file or changing the launch configuration.
+The Adapter verifies the disk file and checks the server's reported path, alias, build and template.
+A prelaunch device listing does not attest to the loaded weights, template or server readiness.
 
 Example profile for an 8,192-token context. Replace the model alias, path,
 SHA-256 values and exact `build_info` string with the pins for your launch.

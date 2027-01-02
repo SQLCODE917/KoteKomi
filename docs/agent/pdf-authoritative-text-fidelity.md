@@ -98,6 +98,16 @@ different page, and independently retained nonoverlapping body on the
 candidate page. Ambiguous or differently placed body stays in the logical
 view. The existing exact corroborated-heading restoration remains separate.
 
+An explicit native furniture label can contradict a standard authored PDF
+paragraph. On the existing tagged-scope decode, restore the whole Docling item
+as a paragraph only when all its observed visible, non-artifact glyphs belong
+uniquely to one authored paragraph, its exact non-whitespace text and geometry
+match, and no other item, paragraph or table-cell evidence competes. Drawing-only
+marked references can have no text glyph; their absence alone never authorizes
+restoration. Keep Docling's literal text and original geometry unchanged.
+Ambiguous, untagged or incomplete visible-item evidence stays native furniture.
+The separate strict complete-MCID block and table partition remains unchanged.
+
 ## Native source references
 
 QPDF retains the PDF-authored link object and its destination.

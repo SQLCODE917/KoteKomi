@@ -51,7 +51,7 @@ from kotekomi_domain import (
 )
 
 from .pdf_layout_faults import merge_source_lines, source_covering_items
-from .pdf_page_accounting_assertions import assert_equivalent_pdf_page_accounting
+from .pdf_page_accounting_assertions import assert_retained_pdf_accounting
 from .pdf_subprocess import run_pdf_test_in_subprocess
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
@@ -516,8 +516,9 @@ def test_public_pdf_layout_is_rotation_safe_ordered_hierarchical_and_restart_sta
     assert second_bundle == first_bundle
     assert first_accounting is not None
     assert second_accounting is not None
-    assert first.preflight_report_id != second.preflight_report_id
-    assert_equivalent_pdf_page_accounting(first_accounting, second_accounting)
+    assert first.preflight_report_id == second.preflight_report_id
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        assert_retained_pdf_accounting(first_accounting, second_accounting, repository)
     assert [page.rotation for page in first_accounting.page_inventory] == [0, 0, 90]
     assert all(
         status.status is PdfPageQualityStatus.ACCEPTABLE

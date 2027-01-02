@@ -6,38 +6,57 @@ meaning of an unresolved subordinate or reported action.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationRoleKind,
     ObjectComplementUnsupported,
     derive_object_content_completion,
 )
-from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
+from kotekomi_application.event_entity_connections import (
+    EventEntityLinguisticEvidence,
+    EventEntityLinguisticToken,
+)
+from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
 from kotekomi_application.parser_constituent_candidate_generation import (
     build_constituent_candidate_inventory,
 )
 from kotekomi_application.predicate_argument_receipt import (
     CORE_PREDICATE_ROLES,
     PredicateArgumentReceipt,
+    PredicateArgumentRole,
+    complete_predicate_frame,
 )
 from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
     has_quotation_delimiter,
 )
-from kotekomi_application.semantic_proposition import DirectSourceEvent
+from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+    DirectSourceEvent,
+    NativeAuxiliaryPresentationPolicy,
+)
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
     role_boundary_ranges,
     select_source_grounded_constituents,
 )
 from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
-from kotekomi_application.subject_names import name_after_subject_title
+from kotekomi_application.subject_names import (
+    exact_named_occurrence,
+    exact_nested_subject_name,
+    name_after_subject_title,
+)
 from kotekomi_application.trigger_dependencies import (
     children_by_head,
+    complete_owned_native_literal,
     dependency_subtree,
     direct_dependents,
+    exact_temporal_attachment,
     source_exact_range,
     trigger_head_token,
 )
+from kotekomi_application.trigger_scope_split import REPORTING_PREDICATE_LEMMAS
 from kotekomi_application.trigger_time_qualifier import (
     TriggerTimeUnsupported,
     derive_trigger_arguments,
@@ -155,6 +174,67 @@ def derive_direct_source_event(
     return _assemble_literal_event(source_text, tokens, head, subject, name, object_range, time)
 
 
+def native_auxiliary_presentation_policy(
+    bound: DirectSourceEvent, evidence: EventEntityLinguisticEvidence
+) -> NativeAuxiliaryPresentationPolicy | None:
+    """Select a bounded presentation task, never establish actuality from morphology."""
+    if (
+        evidence.native_metadata_policy != NATIVE_TOKEN_METADATA_POLICY_ID
+        or len(bound.predicate_auxiliaries) != 1
+    ):
+        return None
+    (auxiliary,) = bound.predicate_auxiliaries
+
+    def exact(span: SourceRange) -> EventEntityLinguisticToken | None:
+        matches = tuple(
+            token
+            for token in evidence.tokens
+            if (token.start, token.end, token.text) == (span.start, span.end, span.text)
+        )
+        return matches[0] if len(matches) == 1 else None
+
+    aux, head = exact(auxiliary), exact(bound.predicate)
+    if aux is None or head is None:
+        return None
+
+    def features_match(token: EventEntityLinguisticToken, **expected: str) -> bool:
+        fields = (token.ud_features or "").split("|")
+        return all(
+            tuple(f for f in fields if f.startswith(key + "=")) == (f"{key}={value}",)
+            for key, value in expected.items()
+        )
+
+    tense = {"VBZ": "Pres", "VBP": "Pres", "VBD": "Past"}.get(aux.xpos or "")
+    if (
+        tense is None
+        or (aux.lemma, aux.part_of_speech, aux.dependency_relation) != ("have", "AUX", "aux")
+        or aux.head_token_id != head.token_id
+        or aux.sentence_id != head.sentence_id
+        or (head.part_of_speech, head.dependency_relation, head.xpos) != ("VERB", "root", "VBN")
+        or not features_match(aux, Mood="Ind", Tense=tense, VerbForm="Fin")
+        or not features_match(head, Tense="Past", VerbForm="Part")
+    ):
+        return None
+    dependents = direct_dependents(head, evidence.tokens)
+    # Another native auxiliary, subordinate marker, or explicit outer
+    # negation is not this narrowly qualified presentation candidate.
+    auxiliary_dependents = direct_dependents(aux, evidence.tokens)
+    if (
+        tuple(t for t in dependents if t.part_of_speech == "AUX") != (aux,)
+        or any(
+            t.part_of_speech == "AUX" or t.dependency_relation == "aux"
+            for t in auxiliary_dependents
+        )
+        or any(
+            t.dependency_relation in {"aux:pass", "cop", "mark", "neg"}
+            or "Polarity=Neg" in (t.ud_features or "").split("|")
+            for t in (head, *dependents, *auxiliary_dependents)
+        )
+    ):
+        return None
+    return NATIVE_AUXILIARY_PRESENTATION_POLICY_ID
+
+
 def _uncovered_tokens(
     tokens: tuple[EventEntityLinguisticToken, ...], parts: tuple[SourceRange, ...]
 ) -> tuple[EventEntityLinguisticToken, ...]:
@@ -195,6 +275,19 @@ def _accounted_citation_markers(
     return tuple(used)
 
 
+def literal_source_coverage(
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    parts: tuple[SourceRange, ...],
+    citation_markers: tuple[SourceCitationMarker, ...],
+) -> tuple[tuple[EventEntityLinguisticToken, ...], tuple[SourceCitationMarker, ...]]:
+    """Carry exact whole source roles and native citation markers, never unknown words."""
+    accounted = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
+    return _uncovered_tokens(
+        tokens, (*parts, *(marker.source_range for marker in accounted))
+    ), accounted
+
+
 def _assemble_literal_event(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
@@ -206,9 +299,11 @@ def _assemble_literal_event(
     *,
     manner: SourceRange | None = None,
     predicate_auxiliaries: tuple[SourceRange, ...] = (),
+    predicate_context_roles: tuple[PredicateArgumentRole, ...] = (),
     time_attachment_token_id: str | None = None,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
     single_line: bool = False,
+    native_object_prefix: SourceRange | None = None,
 ) -> DirectSourceEvent | None:
     """One exact coverage/order invariant for both parser and specialist role sources."""
     predicate = SourceRange(start=head.start, end=head.end, text=head.text)
@@ -218,6 +313,7 @@ def _assemble_literal_event(
                 subject,
                 predicate,
                 *predicate_auxiliaries,
+                *(role.source_range for role in predicate_context_roles),
                 object_range,
                 *((time,) if time else ()),
                 *((manner,) if manner else ()),
@@ -225,13 +321,13 @@ def _assemble_literal_event(
             key=lambda span: span.start,
         )
     )
-    accounted_citations = _accounted_citation_markers(source_text, tokens, parts, citation_markers)
+    uncovered, accounted_citations = literal_source_coverage(
+        source_text, tokens, parts, citation_markers
+    )
     if (
         not subject.end <= predicate.start < predicate.end <= object_range.start
         or any(left.end > right.start for left, right in zip(parts, parts[1:], strict=False))
-        or _uncovered_tokens(
-            tokens, (*parts, *(marker.source_range for marker in accounted_citations))
-        )
+        or uncovered
     ):
         return None
     statement = SourceRange(
@@ -247,9 +343,11 @@ def _assemble_literal_event(
         predicate=predicate,
         predicate_label=head.lemma.casefold(),
         object=object_range,
+        native_object_prefix=native_object_prefix,
         time=time,
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
+        predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=accounted_citations,
         statement=statement,
@@ -287,26 +385,259 @@ def _literal_role_span(
     )
 
 
-def _exact_time_attachment(
+def _predicate_local_context_roles(
     source_text: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     head: EventEntityLinguisticToken,
-    time: SourceRange,
-) -> str | None:
-    """Confirm one native temporal role with the parser's exact outer attachment."""
-    children = children_by_head(tokens)
-    matches: list[str] = []
-    for dependent in direct_dependents(head, tokens):
-        if dependent.dependency_relation not in {"obl", "advmod", "obl:tmod"}:
-            continue
-        subtree = tuple(
-            t
-            for t in dependency_subtree(dependent, children)
-            if t.part_of_speech != "PUNCT" or time.start <= t.start < t.end <= time.end
+    auxiliaries: tuple[SourceRange, ...],
+    roles: tuple[PredicateArgumentRole, ...],
+) -> tuple[PredicateArgumentRole, ...]:
+    """Retain native temporal modifiers in the same exact verbal interval."""
+    if not auxiliaries:
+        return ()
+    adverbial_heads = {
+        token.token_id
+        for token in direct_dependents(head, tokens)
+        if token.part_of_speech == "ADV" and token.dependency_relation == "advmod"
+    }
+    return tuple(
+        role
+        for role in roles
+        if role.label == "ARGM-TMP"
+        and auxiliaries[0].end <= role.source_range.start < role.source_range.end <= head.start
+        and exact_temporal_attachment(
+            source_text, tokens, head, role.source_range, allow_ud_subtypes=True
         )
-        if source_exact_range(source_text, subtree, tokens) == time:
-            matches.append(dependent.token_id)
-    return matches[0] if len(matches) == 1 else None
+        in adverbial_heads
+    )
+
+
+@dataclass(frozen=True)
+class NativeAddressedReportArguments:
+    """Exact subroles of an already qualified literal report, not new claims."""
+
+    recipient: SourceRange
+    content: SourceRange
+    content_predicate: SourceRange
+    modality_expression: SourceRange | None
+    time_expression: SourceRange | None
+
+
+def native_literal_object_participants(
+    *,
+    bound: DirectSourceEvent,
+    receipt: PredicateArgumentReceipt,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    named_occurrences: tuple[SourceRange, ...],
+) -> tuple[SourceRange, ...]:
+    """Carry independently named exact source participants of a qualified literal.
+
+    The native core-role receipt supplies the object boundary. The independent
+    parser supplies direct argument or additive nominal coordination ownership.
+    Neither a nested name nor co-occurrence makes a participant.
+    """
+    head = trigger_head_token(bound.predicate.start, bound.predicate.end, tokens)
+    if (
+        head is None
+        or (head.start, head.end) != (bound.predicate.start, bound.predicate.end)
+        or head.sentence_id != receipt.sentence_id
+    ):
+        return ()
+    frame = complete_predicate_frame(receipt, (head.start, head.end))
+    if frame is None:
+        return ()
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    core = tuple(role for role in frame.roles if role.label in CORE_PREDICATE_ROLES)
+    subjects = tuple(role for role in core if role.source_range == bound.subject)
+    if len(subjects) != 1:
+        return ()
+    object_roles = tuple(role for role in core if role not in subjects)
+    if (
+        _literal_role_span(
+            source_text,
+            tuple(role.source_range for role in object_roles),
+            sentence,
+            allow_punctuation=True,
+        )
+        != bound.object
+    ):
+        return ()
+    object_ids = {token_id for role in object_roles for token_id in role.token_ids}
+    children = children_by_head(sentence)
+    direct = {
+        t.token_id: t
+        for t in direct_dependents(head, sentence)
+        if t.token_id in object_ids
+        and t.dependency_relation in {"obj", "obl"}
+        and t.part_of_speech == "PROPN"
+    }
+    heads: set[str] = set()
+    for root_id in direct:
+        # A nested coordination can change the meaning of the whole connected
+        # component. Visit every conjunct, even when it is not independently
+        # named. Promote only an explicitly additive path inside the core role.
+        component: set[str] = {root_id}
+        additive_heads: set[str] = {root_id}
+        pending = [root_id]
+        ambiguous = False
+        while pending:
+            parent_id = pending.pop()
+            for child in children.get(parent_id, ()):
+                if child.dependency_relation != "conj":
+                    continue
+                connectors = tuple(
+                    c for c in children.get(child.token_id, ()) if c.dependency_relation == "cc"
+                )
+                if (
+                    child.token_id in component
+                    or child.token_id not in object_ids
+                    or len(connectors) > 1
+                    or any(
+                        c.token_id not in object_ids or c.text.casefold() != "and"
+                        for c in connectors
+                    )
+                ):
+                    ambiguous = True
+                    continue
+                component.add(child.token_id)
+                pending.append(child.token_id)
+                if (
+                    parent_id in additive_heads
+                    and len(connectors) == 1
+                    and child.part_of_speech == "PROPN"
+                ):
+                    additive_heads.add(child.token_id)
+        if not ambiguous:
+            heads.update(additive_heads)
+
+    names = tuple(sorted(set(named_occurrences), key=lambda r: (r.start, r.end, r.text)))
+    selected: list[SourceRange] = []
+    for name in names:
+        if not bound.object.start <= name.start < name.end <= bound.object.end or any(
+            other != name and name.start < other.end and other.start < name.end for other in names
+        ):
+            continue
+        binding = exact_named_occurrence(source_text, name, sentence)
+        if binding is None:
+            continue
+        named_head, name_ids = binding
+        if named_head.token_id not in heads or not name_ids <= object_ids:
+            continue
+        # The exact named head must retain all of its proper-name components;
+        # a partial surname/company token cannot become a separate identity.
+        if any(
+            child.part_of_speech == "PROPN"
+            and child.dependency_relation in {"compound", "flat"}
+            and child.token_id not in name_ids
+            for token_id in name_ids
+            for child in children.get(token_id, ())
+        ):
+            continue
+        if any(
+            t.token_id in name_ids
+            and t != named_head
+            and (t.part_of_speech != "PROPN" or t.dependency_relation not in {"compound", "flat"})
+            for t in sentence
+        ):
+            continue
+        selected.append(name)
+    return tuple(selected)
+
+
+def native_addressed_report_arguments(
+    *,
+    bound: DirectSourceEvent,
+    receipt: PredicateArgumentReceipt,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> NativeAddressedReportArguments | None:
+    """Carry a native report recipient and complement without reinterpreting the claim.
+
+    Both native core-role intervals and the independent parser's direct attachment
+    must agree. No role label alone supplies a recipient, and the inner content
+    remains reported wording rather than an independently qualified Event.
+    """
+    head = trigger_head_token(bound.predicate.start, bound.predicate.end, tokens)
+    if (
+        head is None
+        or (head.start, head.end) != (bound.predicate.start, bound.predicate.end)
+        or head.sentence_id != receipt.sentence_id
+        or head.lemma.casefold() not in REPORTING_PREDICATE_LEMMAS
+    ):
+        return None
+    frame = complete_predicate_frame(receipt, (head.start, head.end))
+    if frame is None:
+        return None
+    sentence = tuple(t for t in tokens if t.sentence_id == head.sentence_id)
+    direct = direct_dependents(head, sentence)
+    recipients = tuple(t for t in direct if t.dependency_relation == "iobj")
+    complements = tuple(t for t in direct if t.dependency_relation == "ccomp")
+    if len(recipients) != 1 or len(complements) != 1:
+        return None
+    (recipient_head,), (content_head,) = recipients, complements
+    children = children_by_head(sentence)
+
+    def exact_role(label: str, words: tuple[EventEntityLinguisticToken, ...]) -> SourceRange | None:
+        roles = tuple(role for role in frame.roles if role.label == label)
+        if len(roles) != 1 or roles[0].token_ids != tuple(t.token_id for t in words):
+            return None
+        span = source_exact_range(source_text, words, sentence)
+        return span if span == roles[0].source_range else None
+
+    recipient = exact_role("ARG2", dependency_subtree(recipient_head, children))
+    content = exact_role("ARG1", dependency_subtree(content_head, children))
+    core_roles = tuple(role for role in frame.roles if role.label in CORE_PREDICATE_ROLES)
+    if (
+        recipient is None
+        or content is None
+        or len(core_roles) != 3
+        or sum(role.source_range == bound.subject for role in core_roles) != 1
+        or recipient.start != bound.object.start
+        or recipient.end > content.start
+        or content.end != bound.object.end
+        or source_text[recipient.end : content.start].strip()
+    ):
+        return None
+    predicate = SourceRange(start=content_head.start, end=content_head.end, text=content_head.text)
+    inner = complete_predicate_frame(receipt, (predicate.start, predicate.end))
+
+    def inner_role(label: str) -> PredicateArgumentRole | None:
+        candidates = tuple(role for role in inner.roles if role.label == label) if inner else ()
+        if len(candidates) != 1:
+            return None
+        (candidate,) = candidates
+        span = candidate.source_range
+        if not content.start <= span.start < span.end <= content.end:
+            return None
+        return candidate
+
+    modal = inner_role("ARGM-MOD")
+    auxiliaries = tuple(
+        token
+        for token in direct_dependents(content_head, sentence)
+        if token.part_of_speech == "AUX" and token.dependency_relation == "aux"
+    )
+    modality_expression = (
+        modal.source_range
+        if modal is not None
+        and len(auxiliaries) == 1
+        and modal.token_ids == (auxiliaries[0].token_id,)
+        and modal.source_range == source_exact_range(source_text, auxiliaries, sentence)
+        else None
+    )
+    time = inner_role("ARGM-TMP")
+    time_expression = (
+        time.source_range
+        if time is not None
+        and exact_temporal_attachment(
+            source_text, sentence, content_head, time.source_range, allow_ud_subtypes=True
+        )
+        else None
+    )
+    return NativeAddressedReportArguments(
+        recipient, content, predicate, modality_expression, time_expression
+    )
 
 
 def bind_complete_predicate_arguments(
@@ -316,8 +647,12 @@ def bind_complete_predicate_arguments(
     tokens: tuple[EventEntityLinguisticToken, ...],
     trigger_span: tuple[int, int],
     named_subjects: tuple[SourceRange, ...] | None = None,
+    compatible_nested_names: tuple[tuple[SourceRange, ...], ...] = (),
     missing_object_candidate: bool = False,
     carry_source_context: bool = False,
+    carry_source_bound_time: bool = False,
+    carry_predicate_context: bool = False,
+    complete_owned_object_extent: bool = False,
     citation_markers: tuple[SourceCitationMarker, ...] = (),
 ) -> DirectSourceEvent | None:
     """Bind one exact native literal candidate to a source name, never publish it.
@@ -340,19 +675,10 @@ def bind_complete_predicate_arguments(
     ):
         return None
     sentence = tuple(t for t in tokens if t.sentence_id == receipt.sentence_id)
-    matches = [
-        frame
-        for frame in receipt.frames
-        if frame.status == "complete"
-        and any(
-            role.label == "PRED"
-            and (role.source_range.start, role.source_range.end) == trigger_span
-            for role in frame.roles
-        )
-    ]
-    if len(matches) != 1:
+    frame = complete_predicate_frame(receipt, trigger_span)
+    if frame is None:
         return None
-    roles = matches[0].roles
+    roles = frame.roles
     core = CORE_PREDICATE_ROLES
     labels = {role.label for role in roles}
     allowed = set(core) | {"PRED", "ARGM-TMP"}
@@ -366,10 +692,7 @@ def bind_complete_predicate_arguments(
     if len(subjects) != 1:
         return None
     (subject_head,) = subjects
-    predicates = tuple(role for role in roles if role.label == "PRED")
-    if len(predicates) != 1:
-        return None
-    predicate = predicates[0].source_range
+    predicate = next(role.source_range for role in roles if role.label == "PRED")
     subject_candidates = tuple(
         role
         for role in roles
@@ -397,27 +720,24 @@ def bind_complete_predicate_arguments(
             <= subject.end
             and source_text[name.start : name.end] == name.text
         )
-        if len(exact_names) != 1:
+        if len(exact_names) == 1:
+            (subject_name,) = exact_names
+        elif (
+            exact_names
+            and sum(set(exact_names) <= set(group) for group in compatible_nested_names) == 1
+        ):
+            selected_name = exact_nested_subject_name(
+                source_text, exact_names, subject_head, sentence
+            )
+            if selected_name is None:
+                return None
+            subject_name = selected_name
+        else:
             return None
-        (subject_name,) = exact_names
     # The literal complement preserves every original role separately in the
     # receipt. It is not a decision that distinct role labels mean the same thing.
     objects = tuple(
         role.source_range for role in roles if role.label in core and role is not subject_role
-    )
-    time_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-TMP")
-    manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
-    time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
-    manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
-    if (time_ranges and time is None) or (manner_ranges and manner is None):
-        return None
-    # The native model supplies temporal role semantics; the independent
-    # retained parser can prove its exact attachment to this predicate. Only
-    # agreement on a complete source interval resolves the scope.
-    time_attachment_token_id = (
-        _exact_time_attachment(source_text, sentence, head, time)
-        if current and carry_source_context and time is not None
-        else None
     )
     # Preserve parser-supplied auxiliaries literally, never interpret their
     # tense/modality as semantic fact here. The presentation gate still decides.
@@ -432,6 +752,34 @@ def bind_complete_predicate_arguments(
         if current and carry_source_context
         else ()
     )
+    predicate_context_roles = (
+        _predicate_local_context_roles(source_text, sentence, head, predicate_auxiliaries, roles)
+        if current and carry_source_context and carry_predicate_context
+        else ()
+    )
+    time_ranges = tuple(
+        role.source_range
+        for role in roles
+        if role.label == "ARGM-TMP" and role not in predicate_context_roles
+    )
+    manner_ranges = tuple(role.source_range for role in roles if role.label == "ARGM-MNR")
+    time = _literal_role_span(source_text, time_ranges, sentence, allow_punctuation=current)
+    manner = _literal_role_span(source_text, manner_ranges, sentence, allow_punctuation=current)
+    if (time_ranges and time is None) or (manner_ranges and manner is None):
+        return None
+    # The native model supplies temporal role semantics; the independent
+    # retained parser can prove its exact attachment to this predicate. Only
+    # agreement on a complete source interval resolves the scope.
+    time_attachment_token_id = (
+        exact_temporal_attachment(
+            source_text, sentence, head, time, allow_ud_subtypes=carry_source_bound_time
+        )
+        if current
+        and carry_source_context
+        and time is not None
+        and (not carry_source_bound_time or len(time_ranges) == 1)
+        else None
+    )
     if missing_object_candidate:
         if not current or objects:
             return None
@@ -439,26 +787,41 @@ def bind_complete_predicate_arguments(
             subject,
             predicate,
             *predicate_auxiliaries,
+            *(role.source_range for role in predicate_context_roles),
             *((time,) if time else ()),
             *((manner,) if manner else ()),
         )
         # Only source intervals left uncovered by every supplied role are candidates.
         # The same coverage/order/quotation checks below still apply; do not infer
         # that these words really fill the role until the bounded selector says so.
-        accounted = _accounted_citation_markers(source_text, sentence, known, citation_markers)
-        objects = tuple(
-            SourceRange(start=t.start, end=t.end, text=t.text)
-            for t in _uncovered_tokens(
-                sentence, (*known, *(marker.source_range for marker in accounted))
-            )
-        )
+        uncovered, _ = literal_source_coverage(source_text, sentence, known, citation_markers)
+        objects = tuple(SourceRange(start=t.start, end=t.end, text=t.text) for t in uncovered)
     object_range = _literal_role_span(source_text, objects, sentence, allow_punctuation=current)
     if object_range is None:
         return None
+    native_object_prefix = None
     if current:
         object_range = close_literal_object_quotation(source_text, object_range, tokens)
         if object_range is None:
             return None
+    if current and complete_owned_object_extent:
+        known = (
+            subject,
+            predicate,
+            *predicate_auxiliaries,
+            *(role.source_range for role in predicate_context_roles),
+            object_range,
+            *((time,) if time else ()),
+            *((manner,) if manner else ()),
+        )
+        uncovered, _ = literal_source_coverage(source_text, sentence, known, citation_markers)
+        if uncovered:
+            complete = complete_owned_native_literal(source_text, object_range, predicate, sentence)
+            if complete != object_range:
+                native_object_prefix = object_range
+                object_range = close_literal_object_quotation(source_text, complete, tokens)
+                if object_range is None:
+                    return None
     # A projected native singleton supplies the same exact retained head.
     if (predicate.start, predicate.end) != (head.start, head.end):
         return None
@@ -472,7 +835,9 @@ def bind_complete_predicate_arguments(
         time,
         manner=manner,
         predicate_auxiliaries=predicate_auxiliaries,
+        predicate_context_roles=predicate_context_roles,
         time_attachment_token_id=time_attachment_token_id,
         citation_markers=citation_markers,
         single_line=True,
+        native_object_prefix=native_object_prefix,
     )

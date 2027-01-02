@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,8 @@ from kotekomi_application import (
     ModelTaskResponse,
     UniversalPartOfSpeech,
 )
+from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+from kotekomi_application.held_event_construction import HeldEventChoice, HeldEventChoices
 from kotekomi_application.hybrid_entity_grounding import (
     ContextualType,
     ExternalEntityClass,
@@ -44,7 +46,10 @@ from kotekomi_application.mention_proposer import (
 )
 from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
 from kotekomi_application.source_occurrences import source_occurrences
-from kotekomi_pipelines.hybrid_document_ingestion import _FixtureLinguisticAnalyzer
+from kotekomi_pipelines.hybrid_document_ingestion import (
+    _FixtureLinguisticAnalyzer,
+    _FixtureMentionProposer,
+)
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 from packages.adapters.tests.pdf_press_release_capture import press_release_capture
@@ -279,10 +284,10 @@ def install_ingestion_analysis_fixtures(
     subjects: tuple[str, ...] = (),
 ) -> None:
     """Supply deterministic analyzer and model responses for a fixture ingestion."""
-    from kotekomi_pipelines.hybrid_document_ingestion import _RuntimeResources
+    from kotekomi_pipelines import hybrid_document_ingestion
     from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 
-    monkeypatch.setattr(_RuntimeResources, "linguistic_analyzer", property(lambda self: analyzer))
+    monkeypatch.setattr(hybrid_document_ingestion, "_FixtureLinguisticAnalyzer", lambda: analyzer)
     original = FixtureModelTaskRuntime.run_model_task
     verbs = (event_verb,) if isinstance(event_verb, str) else event_verb
 
@@ -366,13 +371,7 @@ def named_mentions(
     names: tuple[str, ...], proposal_input: MentionProposalInput
 ) -> MentionProposalBatch:
     text = proposal_input.source_segments[0].exact_text
-    return MentionProposalBatch(
-        "fixture:1",
-        "names",
-        "1",
-        (),
-        0,
-        0,
+    return _FixtureMentionProposer.batch(
         tuple(
             MentionProposal(
                 proposal_input.source_segments[0].label,
@@ -385,3 +384,34 @@ def named_mentions(
             for n in names
         ),
     )
+
+
+def choose_held_fixture_subject(
+    choices: HeldEventChoices, decision: EventConstructionDecisionInput
+) -> HeldEventChoice:
+    """Simulate explicit operator selection of the exact offered pending source identity."""
+    matches = tuple(
+        choice
+        for choice in choices.pending_subject_identities
+        if choice.identity_kind == decision.identity_kind
+        and (
+            choice.subject_reference_choice_id is not None
+            and choice.subject_reference_choice_id == decision.subject_reference_choice_id
+            or (choice.start, choice.end, choice.exact_text)
+            == (decision.candidate_start, decision.candidate_end, decision.exact_text)
+        )
+    )
+    assert len(matches) <= 1
+    if matches:
+        (choice,) = matches
+        return HeldEventChoice(
+            packet_sha256=choices.packet_sha256,
+            decision=replace(
+                decision,
+                identity_decision="existing_identity",
+                identity_name=None,
+                existing_identity_id=choice.record_id,
+            ),
+            pending_subject_proposal_id=choice.proposal_id,
+        )
+    return HeldEventChoice(packet_sha256=choices.packet_sha256, decision=decision)

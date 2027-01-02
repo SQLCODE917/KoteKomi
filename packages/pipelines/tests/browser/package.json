@@ -1,0 +1,13 @@
+{
+  "name": "kotekomi-review-browser-contract",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Test-only pinned Chromium browser contract for KoteKomi review",
+  "engines": {
+    "node": "24.22.0"
+  },
+  "packageManager": "npm@11.19.1",
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

@@ -94,6 +94,7 @@ from kotekomi_domain import (
 )
 from PIL import Image
 
+from .pdf_page_accounting_assertions import assert_retained_pdf_accounting
 from .test_pdf_production_path import FixturePdfParser
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "pdf"
@@ -866,9 +867,28 @@ def test_integrated_pdf_gold_matrix(row: dict[str, Any], tmp_path: Path) -> None
             reopened_archive,
         )
         assert rerun.representation_id == first.representation_id
-        assert rerun.preflight_report_id != first.preflight_report_id
         rerun_accounting = repository.get_pdf_page_accounting_bundle(rerun.preflight_report_id)
         assert rerun_accounting is not None
+        if first.representation_id is None:
+            assert rerun.preflight_report_id != first.preflight_report_id
+        elif row["row_id"] == "repairable_degraded_pdf":
+            # The legacy report retains a repair warning that cannot yet be
+            # reconstructed faithfully from the normalized representation.
+            assert accounting.preflight_report.global_issues == (
+                "source_repaired_with_versioned_transformation",
+            )
+            assert rerun.preflight_report_id != first.preflight_report_id
+            assert rerun_accounting.preflight_report.global_issues == (
+                accounting.preflight_report.global_issues
+            )
+            outcome = repository.get_processing_attempt_outcome(
+                rerun_accounting.preflight_report.processing_attempt_id
+            )
+            assert outcome is not None
+            assert outcome.reused_from_attempt_id is None
+        else:
+            assert rerun.preflight_report_id == first.preflight_report_id
+            assert_retained_pdf_accounting(accounting, rerun_accounting, repository)
         _assert_page_accounting(row, rerun_accounting)
         assert repository.get_pdf_page_accounting_bundle(first.preflight_report_id) == accounting
         if first.representation_id is not None:

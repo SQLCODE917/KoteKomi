@@ -149,6 +149,25 @@ def test_review_recipient(
         (before,) = (
             x for x in ledger.list_proposed_changes() if x.proposed_json["record_type"] == "Event"
         )
+    from kotekomi_application.graph_patch_review import ReviewPatchBoard
+
+    def read_board() -> ReviewPatchBoard:
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(j.config),
+                    "review",
+                    "board",
+                    "--run",
+                    j.run_id,
+                ]
+            )
+            == 0
+        )
+        return ReviewPatchBoard.model_validate_json(capsys.readouterr().out)
+
+    original_board = read_board()
     receipt = command("decide", *args, *other)
     assert event_review_readiness(j.packet()).status == "reviewed"
     assert command("decide", *args, *other) == receipt
@@ -166,6 +185,15 @@ def test_review_recipient(
     output = command("recompose")
     assert command("recompose") == output
     assert output["object"] == "a letter" and output["recipient_text"] == "Atlas"
+    changed_board = read_board()
+    original_member = next(m for m in original_board.members if m.proposal_id == before.id)
+    changed_member = next(m for m in changed_board.members if m.proposal_id == before.id)
+    assert changed_board != original_board
+    assert original_member.proposed_body == changed_member.proposed_body == before.proposed_json
+    assert changed_member.current_body_sha256 != original_member.current_body_sha256
+    assert changed_member.current_body != changed_member.proposed_body
+    assert changed_member.current_updated_at != original_member.current_updated_at
+    assert changed_member.held_reason == "current_proposal_body_changed"
     replay_args = ["--state-root", str(j.state), "--ingestion-run", j.run_id, "--plain"]
     assert replay_main(replay_args) == 0
     replay = capsys.readouterr()
@@ -253,6 +281,74 @@ def test_review_recipient(
         )
         assert saved.subject_entity_id == receipt["subject_identity_id"]
         assert saved.object_value == "a letter" and saved.predicate == "gave"
+        assert saved.object_entity_id is None
+        assert not ledger.list_relationships()
+        evidence = tuple(ledger.get_evidence_target(item) for item in saved.evidence_target_ids)
+        assert any(
+            target is not None and target.exact_text == "Maya gave Atlas a letter"
+            for target in evidence
+        )
+
+    # Outcome baseline: both independently reviewed roles reach the SAME
+    # accepted statement and source, not reciprocal or duplicated relations.
+    # The unidentifiable literal remains readable but has no object-side node.
+    graph_args = ["--ledger-path", str(j.ledger), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    for seed, entity_id in (
+        ("Maya", saved.subject_entity_id),
+        ("Atlas", saved.qualifiers["recipient_id"]),
+    ):
+        assert (
+            cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    *graph_args,
+                    "--seed",
+                    seed,
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            == 0
+        )
+        result = json.loads(capsys.readouterr().out)
+        assert result["selected_record_ids"] == [saved.id]
+        (hit,) = result["hits"]
+        assert hit["source_record_id"] == saved.id
+        assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
+        assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
+    assert (
+        cli.main(
+            [
+                "retrieval",
+                "query-graph",
+                *graph_args,
+                "--seed",
+                "a letter",
+                "--maximum-hops",
+                "1",
+                "--maximum-hits",
+                "5",
+                "--context-profile",
+                "retrieval-validation-v1",
+            ]
+        )
+        == 0
+    )
+    unresolved = json.loads(capsys.readouterr().out)
+    # A lexical match to the existing Event label is not object-side
+    # identity or a claim hit.
+    assert [candidate["node_type"] for candidate in unresolved["seed_candidates"]] == ["Event"]
+    assert not unresolved["hits"] and not unresolved["selected_record_ids"]
+    with sqlite_ledger_transaction(j.ledger) as ledger:
+        assert ledger.list_assertions() == (saved,)
+        assert not ledger.list_relationships()
 
     altered = outcome.model_dump()
     altered["assertion"]["qualifiers"]["recipient_start"] += 1

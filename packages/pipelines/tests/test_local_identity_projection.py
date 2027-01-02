@@ -20,7 +20,9 @@ from kotekomi_application import (
 )
 from kotekomi_application.accepted_graph_base import PinnedIdentityReadLedger
 from kotekomi_application.committed_graph_delta import (
+    CommittedGraphArchive,
     CommittedGraphDelta,
+    CommittedGraphDeltaVersion,
     CommittedGraphFold,
     CommittedGraphLedger,
     CommittedGraphPrefix,
@@ -32,6 +34,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
 )
+from kotekomi_application.hybrid_document_references import NamedSourceJudgmentEvidence
 from kotekomi_application.identity_occurrence_acceptance import (
     IdentityOccurrenceHold,
     IdentityOccurrenceProposalInput,
@@ -204,9 +207,20 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
             *,
             source_id: str,
             ledger: CommittedGraphLedger,
+            schema_version: CommittedGraphDeltaVersion | None = None,
+            late_named_evidence: NamedSourceJudgmentEvidence | None = None,
+            archive: CommittedGraphArchive | None = None,
         ) -> CommittedGraphDelta:
             counts[0] += 1
-            return prepare(checkpoint, validated, source_id=source_id, ledger=ledger)
+            return prepare(
+                checkpoint,
+                validated,
+                source_id=source_id,
+                ledger=ledger,
+                schema_version=schema_version,
+                late_named_evidence=late_named_evidence,
+                archive=archive,
+            )
 
         def counted_apply(delta: CommittedGraphDelta, digest: str) -> None:
             counts[1] += 1
@@ -558,7 +572,16 @@ def test_ordinary_explicit_alias_and_homonyms_are_not_global_name_identity(
         fold = open_committed_graph_fold(run.ingestion_run_id, ledger, archive)
         with pytest.raises(ValueError, match="cursor"):
             fold.apply(first_durable.deltas[1], first_durable.delta_sha256s[1])
-        fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        with pytest.raises(ValueError, match="exact prepared receipt"):
+            fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
+        prepared = fold.prepare(
+            first_checkpoint,
+            receipts[0],
+            source_id=first_durable.deltas[0].source_id,
+            ledger=ledger,
+        )
+        assert prepared == first_durable.deltas[0]
+        fold.apply(prepared, first_durable.delta_sha256s[0])
         snapshot = fold.snapshot()
         fold.apply(first_durable.deltas[0], first_durable.delta_sha256s[0])
         assert fold.snapshot() == snapshot

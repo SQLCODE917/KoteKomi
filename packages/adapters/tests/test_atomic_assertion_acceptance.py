@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -21,10 +22,14 @@ from kotekomi_application import (
     processing_task_fingerprint,
     verify_evidence_target,
 )
-from kotekomi_application.proposed_change_review import ProposedChangeReviewLedger
+from kotekomi_application.proposed_change_review import (
+    ProposedChangeReviewLedger,
+    prepare_proposed_change_approval,
+)
 from kotekomi_domain import (
     AssertionEvidenceLink,
     AssertionEvidenceRole,
+    AssertionStatus,
     Document,
     DocumentNode,
     DocumentRepresentation,
@@ -505,3 +510,77 @@ def test_corrupt_representation_digest_rejects_acceptance_without_partial_writes
             )
 
     _assert_no_acceptance_writes(ledger_path)
+
+
+def test_competing_successors_serialize_and_presence_blocks_even_current_predecessor(
+    tmp_path: Path,
+) -> None:
+    """Ordinary acceptance owns both the predecessor and no-successor read."""
+    db = tmp_path / "competing-successors.db"
+    original = _proposed_change(evidence_links=[_link_spec("etg_atomic")])
+    _seed(db, evidence=(_evidence_target("etg_atomic"),), proposed_change=original)
+    inputs = tuple(
+        ReviewProposedChangeInput(
+            f"pcg_successor_{name}", "reviewer", NOW, canonical_predicate="reported_alpha"
+        )
+        for name in ("a", "b")
+    )
+    with sqlite_ledger_transaction(db, immediate=True) as ledger:
+        approve_proposed_change(_review_input(), ledger)
+        for suffix, request in zip(("a", "b"), inputs, strict=True):
+            record = {
+                **_assertion_record(),
+                "id": f"ast_successor_{suffix}",
+                "supersedes_assertion_id": "ast_atomic",
+            }
+            ledger.save_proposed_change(
+                original.model_copy(
+                    update={
+                        "id": request.proposed_change_id,
+                        "proposed_json": {
+                            **original.proposed_json,
+                            "stable_label": f"ast_successor_{suffix}",
+                            "record": record,
+                        },
+                    }
+                )
+            )
+    # A preview of both source-backed attempts was individually valid.
+    for request in inputs:
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            prepared = prepare_proposed_change_approval(request, ledger)
+            assert prepared.superseded_assertion is not None
+            assert prepared.superseded_assertion.id == "ast_atomic"
+
+    def compete(request: ReviewProposedChangeInput) -> bool:
+        try:
+            with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+                approve_proposed_change(request, ledger)
+        except ValueError as error:
+            assert "non-current Assertion" in str(error) or "already has a successor" in str(error)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = tuple(pool.map(compete, inputs))
+    assert sorted(outcomes) == [False, True]
+    losing = inputs[outcomes.index(False)]
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        predecessor = ledger.get_assertion("ast_atomic")
+        assert predecessor is not None and predecessor.status == AssertionStatus.SUPERSEDED
+        assert len(ledger.list_assertions()) == len(ledger.list_assertion_evidence_links()) == 2
+        losing_change = ledger.get_proposed_change(losing.proposed_change_id)
+        assert losing_change is not None and losing_change.review_status == ReviewStatus.PENDING
+        # Isolate the no-successor read: this deliberately inconsistent
+        # disposable fixture restores the predecessor state only, while the
+        # competing accepted successor remains. A predecessor-only check
+        # would now pass; the ordinary owner's independent absence gate must hold.
+        ledger.save_assertion(predecessor.model_copy(update={"status": AssertionStatus.REPORTED}))
+        before = ledger.list_assertions()
+        before_links = ledger.list_assertion_evidence_links()
+        before_proposals = ledger.list_proposed_changes()
+        with pytest.raises(ValueError, match="already has a successor"):
+            prepare_proposed_change_approval(losing, ledger)
+        assert ledger.list_assertions() == before
+        assert ledger.list_assertion_evidence_links() == before_links
+        assert ledger.list_proposed_changes() == before_proposals

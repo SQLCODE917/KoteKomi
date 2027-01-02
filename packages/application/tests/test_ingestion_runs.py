@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import pytest
 from kotekomi_application import (
@@ -11,6 +12,7 @@ from kotekomi_application import (
     list_ingestion_runs,
     start_ingestion_run,
 )
+from kotekomi_application.ingestion_execution import WorkerExit
 from kotekomi_domain import (
     IngestionFailureCode,
     IngestionFailureStage,
@@ -121,6 +123,38 @@ def test_error_completion_preserves_safe_typed_failure() -> None:
     assert completed.failure_code is IngestionFailureCode.FILE_NOT_FOUND
 
 
+@pytest.mark.parametrize("captured", [False, True])
+def test_terminal_completion_after_wall_rollback_uses_durable_start(
+    captured: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    repository = FakeRepository()
+    started_clock = FakeClock()
+    started = _start(repository, FakeIdFactory(), started_clock)
+    terminal_clock = FakeClock()
+    terminal_clock.value = started.started_at - timedelta(seconds=1)
+    if captured:
+        request = _captured_input(started)
+        complete = partial(complete_ingestion_run_as_captured, request, repository, terminal_clock)
+    else:
+        error_request = CompleteIngestionRunErrorInput(
+            ingestion_run_id=started.id,
+            failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
+            failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
+            safe_failure_message="The worker stopped unexpectedly.",
+        )
+        complete = partial(
+            complete_ingestion_run_as_error, error_request, repository, terminal_clock
+        )
+    completed = complete()
+    assert completed.completed_at == started.started_at
+    assert completed.status is (
+        IngestionRunStatus.CAPTURED if captured else IngestionRunStatus.ERROR
+    )
+    assert "rollback_seconds=1.000000" in caplog.text
+    assert complete() == completed
+    assert repository.get_ingestion_run(started.id) == completed
+
+
 def test_conflicting_terminal_completion_fails_and_retries_have_new_ids() -> None:
     repository = FakeRepository()
     ids = FakeIdFactory()
@@ -143,3 +177,27 @@ def test_conflicting_terminal_completion_fails_and_retries_have_new_ids() -> Non
 
     assert first.id != second.id
     assert tuple(run.id for run in list_ingestion_runs(repository)) == (second.id, first.id)
+
+
+@pytest.mark.parametrize(
+    ("raw_code", "posix", "delivered", "attributed", "signal_number", "cli_code"),
+    [
+        (-11, True, frozenset({9, 15}), False, 11, 139),
+        (-9, True, frozenset({9}), True, 9, 137),
+        (1, True, frozenset({15}), False, None, 1),
+        (-1073741819, False, frozenset[int](), False, None, 1),
+    ],
+)
+def test_worker_exit_distinguishes_observed_signal_from_supervisor_attempt(
+    raw_code: int,
+    posix: bool,
+    delivered: frozenset[int],
+    attributed: bool,
+    signal_number: int | None,
+    cli_code: int,
+) -> None:
+    observed = WorkerExit.from_reaped(raw_code, posix_signals=posix, delivered_signals=delivered)
+    assert observed.code == raw_code
+    assert observed.signal == signal_number
+    assert observed.supervisor_terminated is attributed
+    assert observed.cli_code == cli_code

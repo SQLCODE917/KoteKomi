@@ -7,12 +7,14 @@ ingestion and derived Composition sequence.
 from __future__ import annotations
 
 import os
+import signal
 import sqlite3
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import current_thread, main_thread
 from typing import TYPE_CHECKING, TextIO
 
 from kotekomi_adapters import (
@@ -22,6 +24,8 @@ from kotekomi_adapters import (
     SQLiteLedgerInitializer,
     sqlite_ledger_transaction,
 )
+from kotekomi_adapters.docling_pdf_parser import close_docling_workers
+from kotekomi_adapters.ingestion_process import IngestionProcess, IngestionWorkerStopped
 from kotekomi_application import (
     AuthoritativeCaptureOutcome,
     AuthoritativeCaptureRequest,
@@ -44,9 +48,18 @@ from kotekomi_application import (
     start_ingestion_run,
 )
 from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
+from kotekomi_application.document_entity_reconciliation import (
+    GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
+)
 from kotekomi_application.hybrid_document_orchestration import (
     HybridParagraphContextPacket,
     HybridParagraphWork,
+)
+from kotekomi_application.ingestion_execution import (
+    FinishedEvent,
+    StoppedExecutionInput,
+    StoppedExecutionResult,
+    finalize_ingestion_execution,
 )
 from kotekomi_application.ingestion_inspection import (
     HybridParagraphProgress,
@@ -62,20 +75,25 @@ from kotekomi_domain import (
 from kotekomi_pipelines.config import (
     ProcessingConfigurationError,
     load_ingestion_config,
+    load_processing_storage_config,
+    select_config_path,
 )
 from kotekomi_pipelines.hybrid_document_ingestion import (
     HybridDocumentIngestionInput,
+    HybridStageExecutionError,
     build_linguistic_analyzer,
     run_hybrid_document_ingestion,
 )
 from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
+from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 from kotekomi_pipelines.model_resources import (
     inspect_configured_model_resources,
     model_resource_report_text,
 )
-from kotekomi_pipelines.model_runtime import build_model_task_runtime
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from kotekomi_application.ingestion_runs import IngestionRunClock
     from kotekomi_application.inspection_session import InspectionSession
     from kotekomi_domain import IngestionRun
@@ -91,6 +109,88 @@ class IngestionWorkflowResult:
     ingestion_run_id: str | None
     composition_records: tuple[EventCompositionRecord, ...]
     composition_error: str | None
+
+
+def finalize_stopped_ingestion(
+    ledger_path: Path, execution: StoppedExecutionInput
+) -> StoppedExecutionResult:
+    """Close a reaped worker's admitted Run without creating storage."""
+    try:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            return finalize_ingestion_execution(execution, ledger, UtcIngestionRunClock())
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN and not ledger_path.exists():
+            return StoppedExecutionResult("not_started", None)
+        # A worker stopped during initialization may have created the file without the Run table.
+        if error.sqlite_errorcode == sqlite3.SQLITE_ERROR and str(error) == (
+            "no such table: ingestion_runs"
+        ):
+            return StoppedExecutionResult("not_started", None)
+        raise
+
+
+def run_supervised_ingestion(
+    *,
+    config_path: Path | None,
+    source_file_path: Path,
+    source_url: str,
+    stdout: TextIO,
+    stderr: TextIO,
+    named_source_context_requested: bool = False,
+) -> int:
+    """Survive a fatal native worker exit while retaining ordinary ingestion evidence."""
+    selected_config = select_config_path(config_path).expanduser()
+    try:
+        storage = load_processing_storage_config(
+            config_path=selected_config,
+            ledger_path_override=None,
+            archive_path_override=None,
+        ).storage
+    except ProcessingConfigurationError as error:
+        print(str(error), file=stderr)
+        return 1
+    except (OSError, sqlite3.Error) as error:
+        print(f"Unable to open KoteKomi storage: {error}", file=stderr)
+        return 1
+
+    def stopped(execution: StoppedExecutionInput) -> None:
+        finalize_stopped_ingestion(storage.ledger_path, execution)
+
+    process = IngestionProcess(
+        config_path=str(selected_config),
+        source_path=str(source_file_path),
+        source_url=source_url,
+        ledger_path=str(storage.ledger_path),
+        paragraph_ordinal=None,
+        worker=run_ingestion_worker,
+        on_stopped=stopped,
+        inspection_requested=False,
+        named_source_context_requested=named_source_context_requested,
+    )
+    # The ordinary console owns its worker session. A catchable supervisor
+    # termination requests cleanup on the normal run loop, never in a signal handler.
+    previous_handlers: dict[
+        signal.Signals, Callable[[int, FrameType | None], object] | int | signal.Handlers | None
+    ] = {}
+    if current_thread() is main_thread():
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(
+                signum, lambda signum, _frame: process.request_interruption(signum)
+            )
+    try:
+        result = process.run(lambda _snapshot: None, stdout, stderr)
+    except IngestionWorkerStopped as error:
+        detail = f" Observed {error.worker_exit.diagnostic}." if error.worker_exit else ""
+        print(
+            f"{error} Assigned IngestionRun: {process.request.ingestion_run_id}.{detail}",
+            file=stderr,
+        )
+        return error.worker_exit.cli_code if error.worker_exit else 1
+    finally:
+        for signum, handler in previous_handlers.items():
+            if handler is not None:
+                signal.signal(signum, handler)
+    return result.code if isinstance(result, FinishedEvent) else result
 
 
 def run_ingestion_workflow(
@@ -134,9 +234,7 @@ def run_ingestion_workflow(
     if identity is None or config is None:
         raise RuntimeError("Successful ingestion requires a captured Run and its configuration.")
     try:
-        configured_analyzer = analyzer or build_linguistic_analyzer(
-            config, build_model_task_runtime(config.model_execution)
-        )
+        configured_analyzer = analyzer or build_linguistic_analyzer(config)
         records = compose_ingested_run(
             ledger_path=config.ledger_path,
             archive_path=config.archive_path,
@@ -246,6 +344,7 @@ def run_user_ingestion(
                     display_filename=display_filename,
                     requested_source_url=source_url,
                     accepted_graph_base_sha256=accepted_base_sha256,
+                    document_reconciliation_policy_id=GRAPH_IDENTITY_RECONCILIATION_POLICY_ID,
                 ),
                 repository=repository,
                 id_factory=(
@@ -318,6 +417,8 @@ def run_user_ingestion(
 
     text_capture_result: AuthoritativeCaptureOutcome | None = None
     pdf_capture_result: AuthoritativePdfCaptureOutcome | None = None
+    capture_failed = False
+    pdf_cleanup_failure: str | None = None
     try:
         with sqlite_ledger_transaction(config.ledger_path) as repository:
             if source_file_path.suffix.lower() == ".pdf":
@@ -334,6 +435,7 @@ def run_user_ingestion(
                     repository,
                     DoclingPdfParser(DoclingPdfParserConfig()),
                     Uuid4ProcessingAttemptIdFactory(),
+                    ingestion_run=run,
                 )
             else:
                 text_capture_result = commit_authoritative_capture(
@@ -351,7 +453,22 @@ def run_user_ingestion(
                     ingestion_run=run,
                 )
     except Exception:
-        return _record_user_ingestion_error(
+        capture_failed = True
+    finally:
+        # PDF capture owns the native parser, not the subsequent semantic
+        # analysis. Release its cached children after the capture transaction
+        # has exited, even on failure. The worker's terminal cleanup is a
+        # fallback; source add-file and adapter batch reuse stay unchanged.
+        if source_file_path.suffix.lower() == ".pdf":
+            try:
+                close_docling_workers()
+            except Exception as error:
+                pdf_cleanup_failure = (
+                    f"PDF parser resource cleanup failed ({type(error).__name__})."
+                )
+
+    if capture_failed:
+        failure = _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
@@ -361,6 +478,9 @@ def run_user_ingestion(
             safe_failure_message="The deposited source could not be captured.",
             normalized_source_url=normalized_source_url,
         )
+        if pdf_cleanup_failure is not None:
+            print(pdf_cleanup_failure, file=err)
+        return failure
 
     if pdf_capture_result is not None and (
         pdf_capture_result.failed or pdf_capture_result.blocking_reasons
@@ -376,7 +496,7 @@ def run_user_ingestion(
                 f"{' '.join(cached_docling_model_snapshots())}",
                 file=err,
             )
-        return _record_user_ingestion_error(
+        failure = _record_user_ingestion_error(
             ledger_path=config.ledger_path,
             stderr=err,
             run=run,
@@ -398,6 +518,9 @@ def run_user_ingestion(
             representation_id=pdf_capture_result.representation_id,
             provenance_activity_id=pdf_capture_result.provenance_activity_id,
         )
+        if pdf_cleanup_failure is not None:
+            print(pdf_cleanup_failure, file=err)
+        return failure
 
     if pdf_capture_result is not None:
         if (
@@ -437,6 +560,24 @@ def run_user_ingestion(
             normalized_source_url=normalized_source_url,
         )
 
+    if pdf_cleanup_failure is not None:
+        # The representation is already committed. Do not start model work
+        # while the previous resource may still be resident.
+        return _record_user_ingestion_error(
+            ledger_path=config.ledger_path,
+            stderr=err,
+            run=run,
+            clock=clock,
+            failure_stage=IngestionFailureStage.AUTOMATIC_EXTRACTION,
+            failure_code=IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED,
+            safe_failure_message=pdf_cleanup_failure,
+            normalized_source_url=normalized_source_url,
+            source_id=source_id,
+            document_id=document_id,
+            representation_id=representation_id,
+            provenance_activity_id=provenance_activity_id,
+        )
+
     try:
         if prepare_inspection is not None:
             presenter = prepare_inspection(config, run)
@@ -472,7 +613,11 @@ def run_user_ingestion(
         sqlite3.Error,
         ValueError,
     ) as error:
-        diagnostic = error.safe_failure_message if isinstance(error, ModelRuntimeError) else None
+        diagnostic = (
+            error.safe_failure_message
+            if isinstance(error, (ModelRuntimeError, HybridStageExecutionError))
+            else None
+        )
         if isinstance(error, PredicateArgumentUnavailable):
             diagnostic = "Configured predicate-argument specialist could not complete."
         return _record_user_ingestion_error(
@@ -504,6 +649,11 @@ def run_user_ingestion(
         f"proposal plan {extraction.closure.document_proposal_plan.id}",
         file=out,
     )
+    if extraction.resource_cleanup_failure is not None:
+        # The document is captured; a resource failure is an operational error,
+        # not grounds to rewrite its durable successful closure as extraction failure.
+        print(extraction.resource_cleanup_failure, file=err)
+        return UserIngestionResult(1, run=captured, config=config)
     return UserIngestionResult(0, run=captured, config=config)
 
 

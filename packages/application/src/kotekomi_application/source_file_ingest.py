@@ -277,62 +277,18 @@ def commit_authoritative_capture(
         and existing_document is not None
         and existing_representation is not None
     ):
-        capture_request = request
-        capture_path = canonical_local_file_path
-        committed_update = None
-        location_changed = request.request_metadata != existing_capture.request_metadata
-        is_update = existing_document.version_kind is DocumentVersionKind.UPDATE
-        if (
-            ingestion_run is not None
-            and source_url is not None
-            and ingest_input.idempotency_key is None
-            and (location_changed or is_update)
-        ):
-            if (
-                ingestion_run.status is not IngestionRunStatus.RUNNING
-                or ingestion_run.requested_path != ingest_input.local_file_path
-                or ingestion_run.display_filename != ingest_input.filename
-                or normalize_source_url(ingestion_run.requested_source_url) != source_url
-            ):
-                raise ValueError("Capture idempotency conflict.")
-            if is_update:
-                committed_update = _committed_deposited_update(
-                    ledger_repository, identity, existing_capture, existing_document
-                )
-                capture_request = replace(
-                    capture_request,
-                    version_kind=DocumentVersionKind.UPDATE,
-                    revision_of_document_id=committed_update.earlier_document_id,
-                    revision_type=committed_update.relation_type,
-                )
-            if location_changed:
-                original_path = existing_capture.request_metadata.get("local_file_path")
-                original_filename = existing_capture.request_metadata.get("filename")
-                if (
-                    not isinstance(original_path, str)
-                    or not Path(original_path).is_absolute()
-                    or not isinstance(original_filename, str)
-                    or not original_filename
-                ):
-                    raise ValueError("Capture idempotency conflict.")
-                capture_path = original_path
-                capture_request = replace(
-                    capture_request,
-                    request_metadata={
-                        "local_file_path": capture_path,
-                        "filename": original_filename,
-                    },
-                )
-        outcome = capture_source(capture_request, ledger_repository, identity_policy)
-        if outcome.revision_relation != committed_update:
-            raise ValueError("INCOMPLETE_CLOSURE: committed update lineage disagrees.")
-        capture_provenance = _capture_provenance_activity(
-            capture=outcome, local_file_path=capture_path, source_url=source_url
+        outcome = _reconcile_committed_source_capture(
+            ingest_input=ingest_input,
+            request=request,
+            identity=identity,
+            identity_policy=identity_policy,
+            source_url=source_url,
+            canonical_local_file_path=canonical_local_file_path,
+            existing_capture=existing_capture,
+            document=existing_document,
+            ledger_repository=ledger_repository,
+            ingestion_run=ingestion_run,
         )
-        if capture_request is request:
-            ledger_repository.save_provenance_activity(capture_provenance)
-        elif ledger_repository.get_provenance_activity(capture_provenance.id) != capture_provenance:
-            raise ValueError("INCOMPLETE_CLOSURE: original capture provenance disagrees.")
         attempt, _ = execute_processing_task(
             task=task,
             ledger=ledger_repository,
@@ -561,6 +517,8 @@ def commit_authoritative_pdf_capture(
     parser: PdfDocumentParser,
     attempt_id_factory: ProcessingAttemptIdFactory | None = None,
     clock: ProcessingClock | None = None,
+    *,
+    ingestion_run: IngestionRun | None = None,
 ) -> AuthoritativePdfCaptureOutcome:
     """Capture deposited PDF bytes, then create their authoritative PDF representation."""
     if Path(ingest_input.filename).suffix.lower() != ".pdf":
@@ -595,10 +553,11 @@ def commit_authoritative_pdf_capture(
         transaction_time=ingest_input.ingested_at,
         rights_profile_id=None,
         embargo_until=None,
-        request_metadata={
-            "local_file_path": canonical_local_file_path,
-            "filename": ingest_input.filename,
-        },
+        request_metadata=_deposited_request_metadata(
+            local_file_path=canonical_local_file_path,
+            filename=ingest_input.filename,
+            source_url=source_url,
+        ),
         response_metadata={},
     )
     identity_policy = StableSourceIdentityPolicy()
@@ -618,14 +577,29 @@ def commit_authoritative_pdf_capture(
         ingest_input.raw_bytes,
         content_sha256,
     )
-    capture = capture_source(request, ledger_repository, identity_policy)
-    ledger_repository.save_provenance_activity(
-        _capture_provenance_activity(
-            capture=capture,
-            local_file_path=canonical_local_file_path,
+    existing_capture = ledger_repository.get_source_capture(identity.source_capture_id)
+    if existing_capture is not None and existing_document is not None:
+        capture = _reconcile_committed_source_capture(
+            ingest_input=ingest_input,
+            request=request,
+            identity=identity,
+            identity_policy=identity_policy,
             source_url=source_url,
+            canonical_local_file_path=canonical_local_file_path,
+            existing_capture=existing_capture,
+            document=existing_document,
+            ledger_repository=ledger_repository,
+            ingestion_run=ingestion_run,
         )
-    )
+    else:
+        capture = capture_source(request, ledger_repository, identity_policy)
+        ledger_repository.save_provenance_activity(
+            _capture_provenance_activity(
+                capture=capture,
+                local_file_path=canonical_local_file_path,
+                source_url=source_url,
+            )
+        )
     archived_bytes = archive_store.read_raw_source(capture.raw_blob.id)
     try:
         pdf_outcome = ingest_pdf(
@@ -690,6 +664,82 @@ def _pdf_capture_provenance_activity_id(
         pdf_outcome.representation_id,
         policy_id,
     )
+
+
+def _reconcile_committed_source_capture(
+    *,
+    ingest_input: AuthoritativeCaptureRequest | AuthoritativePdfCaptureRequest,
+    request: CaptureRequest,
+    identity: CaptureIdentity,
+    identity_policy: StableSourceIdentityPolicy,
+    source_url: str | None,
+    canonical_local_file_path: str,
+    existing_capture: SourceCapture,
+    document: Document,
+    ledger_repository: SourceFileLedger,
+    ingestion_run: IngestionRun | None,
+) -> CaptureOutcome:
+    """Reuse immutable deposited capture identity only for the matching admitted Run."""
+    capture_request = request
+    capture_path = canonical_local_file_path
+    committed_update = None
+    location_changed = request.request_metadata != existing_capture.request_metadata
+    is_update = document.version_kind is DocumentVersionKind.UPDATE
+    if (
+        ingestion_run is not None
+        and source_url is not None
+        and (
+            not isinstance(ingest_input, AuthoritativeCaptureRequest)
+            or ingest_input.idempotency_key is None
+        )
+        and (location_changed or is_update)
+    ):
+        if (
+            ingestion_run.status is not IngestionRunStatus.RUNNING
+            or ingestion_run.requested_path != ingest_input.local_file_path
+            or ingestion_run.display_filename != ingest_input.filename
+            or normalize_source_url(ingestion_run.requested_source_url) != source_url
+        ):
+            raise ValueError("Capture idempotency conflict.")
+        if is_update:
+            committed_update = _committed_deposited_update(
+                ledger_repository, identity, existing_capture, document
+            )
+            capture_request = replace(
+                capture_request,
+                version_kind=DocumentVersionKind.UPDATE,
+                revision_of_document_id=committed_update.earlier_document_id,
+                revision_type=committed_update.relation_type,
+            )
+        if location_changed:
+            original_path = existing_capture.request_metadata.get("local_file_path")
+            original_filename = existing_capture.request_metadata.get("filename")
+            if (
+                not isinstance(original_path, str)
+                or not Path(original_path).is_absolute()
+                or not isinstance(original_filename, str)
+                or not original_filename
+            ):
+                raise ValueError("Capture idempotency conflict.")
+            capture_path = original_path
+            capture_request = replace(
+                capture_request,
+                request_metadata={
+                    "local_file_path": capture_path,
+                    "filename": original_filename,
+                },
+            )
+    outcome = capture_source(capture_request, ledger_repository, identity_policy)
+    if outcome.revision_relation != committed_update:
+        raise ValueError("INCOMPLETE_CLOSURE: committed update lineage disagrees.")
+    capture_provenance = _capture_provenance_activity(
+        capture=outcome, local_file_path=capture_path, source_url=source_url
+    )
+    if capture_request is request:
+        ledger_repository.save_provenance_activity(capture_provenance)
+    elif ledger_repository.get_provenance_activity(capture_provenance.id) != capture_provenance:
+        raise ValueError("INCOMPLETE_CLOSURE: original capture provenance disagrees.")
+    return outcome
 
 
 def _committed_deposited_update(

@@ -198,6 +198,14 @@ def derive_trigger_arguments(
             source_text=source_text,
             tokens=tokens,
         )
+        if exact_arguments.rule is ExactArgumentRule.NATIVE_REVIEW_LITERAL:
+            return TriggerArguments(
+                time=(
+                    TriggerTimeQualifier(event_id=event_id, exact_range=exact_arguments.native_time)
+                    if exact_arguments.native_time is not None
+                    else None
+                )
+            )
         if exact_arguments.rule is ExactArgumentRule.PREPOSITIONAL_PREDICATE:
             return TriggerArguments(
                 prepositional=PrepositionalPredicateArguments(

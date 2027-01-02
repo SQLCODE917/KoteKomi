@@ -22,6 +22,7 @@ from kotekomi_domain import (
     EvidenceTarget,
     IdentityOccurrence,
     IdentityOccurrenceKind,
+    ProposedChange,
     ProvenanceActivity,
     ReviewStatus,
     SourceAuthority,
@@ -29,6 +30,7 @@ from kotekomi_domain import (
 from kotekomi_domain.models import (
     ReviewedEventParticipant,
     ReviewedRecipient,
+    ReviewedSourceIdentity,
     complete_action_predicate,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -68,6 +70,7 @@ from kotekomi_application.identity_occurrence_acceptance import (
     IngestedGroundingCandidate,
     SourceSubjectReviewOption,
     accept_identity_occurrence,
+    build_identity_occurrence_evidence_target,
     propose_reviewed_identity_occurrence,
 )
 from kotekomi_application.multiword_predicates import reviewed_action_span
@@ -300,6 +303,28 @@ def source_bound_reporting_origin(
     )
 
 
+class NativeLiteralReviewOption(BaseModel):
+    """One exact complete native literal available for an explicit human source choice.
+
+    All ranges are paragraph-relative and bound to the retained role receipt and
+    exact segment support. This is structural evidence, not model qualification.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    predicate_argument_trace_id: str
+    linguistic_trace_id: str
+    support_target_id: str
+    subject: SourceRange
+    subject_name: SourceRange
+    predicate: SourceRange
+    predicate_expression: SourceRange
+    selected_object: SourceRange
+    object: SourceRange
+    time: SourceRange | None
+    statement: SourceRange
+    native_inventory_required: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
 @dataclass(frozen=True)
 class EventReviewPacket:
     """One Event's review packet assembled from stored ingestion records."""
@@ -354,6 +379,12 @@ class EventReviewPacket:
     reporting_carrier: SourceRange | None = None
     reporting_origin_evidence: ReportingOriginEvidence | None = None
     source_subject_option: SourceSubjectReviewOption | None = None
+    native_literal_option: Annotated[
+        NativeLiteralReviewOption | None, Field(exclude_if=lambda value: value is None)
+    ] = None
+    native_literal_participants: Annotated[
+        tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
+    ] = ()
 
     def require_resolved_scope(self) -> None:
         if self.scope_prerequisite is not None:
@@ -559,6 +590,49 @@ def apply_reviewed_object_title(
         object_text=completed.text,
         object_completion=option,
         statement_end=max(packet.statement_end, completed.end),
+    )
+
+
+def native_literal_choice_id(packet: EventReviewPacket) -> str | None:
+    """Bind the explicit complete native source option to the original reviewed packet."""
+    option = packet.native_literal_option
+    if option is None:
+        return None
+    payload = (
+        *_review_choice_source_binding(packet),
+        option.model_dump(mode="json"),
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def exact_native_literal_participants(
+    packet: EventReviewPacket, selected: tuple[ReviewedSourceIdentity, ...]
+) -> bool:
+    """Only exact, source-ordered, independently offered identity roles may be reviewed."""
+    return (
+        len({item.proposal_id for item in selected}) == len(selected)
+        and tuple(item for item in packet.native_literal_participants if item in selected)
+        == selected
+    )
+
+
+def apply_reviewed_native_literal(
+    packet: EventReviewPacket, choice_id: str | None
+) -> EventReviewPacket:
+    if choice_id is None:
+        return packet
+    option = packet.native_literal_option
+    if option is None or choice_id != native_literal_choice_id(packet):
+        raise EventConstructionReviewError(
+            "The selected native literal differs from its exact offer."
+        )
+    return replace(
+        packet,
+        object_start=option.object.start,
+        object_end=option.object.end,
+        object_text=option.object.text,
+        statement_start=option.statement.start,
+        statement_end=option.statement.end,
     )
 
 
@@ -836,6 +910,8 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
 class ParticipantDecision:
     """One exact occurrence and the identity chosen for it."""
 
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
     candidate_start: int
     candidate_end: int
     exact_text: str
@@ -849,6 +925,8 @@ class ParticipantDecision:
 class EventConstructionDecisionInput(ParticipantDecision):
     """One action and every explicitly reviewed subject."""
 
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
     predicate: str
     assertion_type: AssertionType
     source_authority: SourceAuthority
@@ -859,6 +937,18 @@ class EventConstructionDecisionInput(ParticipantDecision):
     subject_reference_choice_id: str | None = None
     object_title_choice_id: str | None = None
     source_subject_option_id: str | None = None
+    source_statement_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    native_literal_choice_id: Annotated[
+        str | None, Field(exclude_if=lambda value: value is None)
+    ] = None
+
+    native_literal_participants: Annotated[
+        tuple[ReviewedSourceIdentity, ...], Field(exclude_if=lambda value: not value)
+    ] = ()
+
+    @property
+    def source_only(self) -> bool:
+        return self.source_statement_only or self.native_literal_choice_id is not None
 
     @property
     def choices(self) -> tuple[ParticipantDecision, ...]:
@@ -905,6 +995,22 @@ def decision_sha256(packet: EventReviewPacket, decision: EventConstructionDecisi
                 if decision.source_subject_option_id is not None
                 else {}
             ),
+            **({"source_statement_only": True} if decision.source_statement_only else {}),
+            **(
+                {"reviewed_native_literal_id": decision.native_literal_choice_id}
+                if decision.native_literal_choice_id is not None
+                else {}
+            ),
+            **(
+                {
+                    "reviewed_native_literal_participants": [
+                        item.model_dump(mode="json")
+                        for item in decision.native_literal_participants
+                    ]
+                }
+                if decision.native_literal_participants
+                else {}
+            ),
             "predicate": decision.predicate,
             **(
                 {"predicate_phrase": phrase}
@@ -935,10 +1041,18 @@ class EventConstructionReviewLedger(IdentityOccurrenceAcceptanceLedger, Protocol
 
 
 def ensure_packet_evidence(
-    packet: EventReviewPacket, start: int, end: int, repository: EventConstructionReviewLedger
+    packet: EventReviewPacket,
+    start: int,
+    end: int,
+    repository: EventConstructionReviewLedger,
+    *,
+    now: datetime | None = None,
 ) -> EvidenceTarget:
     """Persist one source span with the same binding as the review packet."""
-    return _save_packet_evidence(_packet_evidence(packet, start, end), repository)
+    target = _packet_evidence(packet, start, end)
+    if now is not None:
+        target = target.model_copy(update={"created_at": now})
+    return _save_packet_evidence(target, repository)
 
 
 def _packet_evidence(packet: EventReviewPacket, start: int, end: int) -> EvidenceTarget:
@@ -980,6 +1094,89 @@ RENEW_EVENT_OBJECT_TITLE = "renew_event_object_title"
 type RenewalValidator = Callable[[EventConstructionReview, EventConstructionReview], None]
 
 
+def review_decision_binding_sha256(packet: EventReviewPacket, decision_digest: str) -> str:
+    """Bind the human decision to the exact retained token-analysis revision."""
+    return hashlib.sha256(
+        f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
+    ).hexdigest()
+
+
+def verify_direct_statement_decision_binding(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    identity_proposal: ProposedChange,
+) -> None:
+    """Rebind the persisted direct review from its original exact identity decision."""
+    payload = identity_proposal.proposed_json
+    occurrence = payload.get("occurrence")
+    mode = payload.get("decision")
+    name = payload.get("identity_name")
+    existing = payload.get("existing_identity_id")
+    if (
+        not review.direct_single_statement
+        or review.subject_identity_kind is None
+        or identity_proposal.review_status is not ReviewStatus.APPROVED
+        or payload.get("record_type") != "IdentityOccurrence"
+        or payload.get("basis") != "operator"
+        or payload.get("identity_kind") != review.subject_identity_kind.value
+        or not isinstance(occurrence, dict)
+        or mode not in ("new_identity", "existing_identity")
+        or (name is not None and not isinstance(name, str))
+        or (existing is not None and not isinstance(existing, str))
+        or identity_proposal.accepted_json is None
+    ):
+        raise EventConstructionReviewError(
+            "Direct review decision binding lost its identity proof."
+        )
+    target = build_identity_occurrence_evidence_target(occurrence)
+    accepted = IdentityOccurrence.model_validate_json(json.dumps(identity_proposal.accepted_json))
+    start = target.start_char - packet.node_start_char
+    end = target.end_char - packet.node_start_char
+    candidate = packet.select_candidate(target.exact_text, start)
+    if (
+        target.id != review.evidence_target_id
+        or target.source_id != packet.source_id
+        or target.document_id != packet.document_id
+        or target.representation_id != packet.representation_id
+        or target.text_view_id != packet.text_view_id
+        or target.text_view_digest != packet.text_view_digest
+        or target.node_ids != (packet.paragraph_node_id,)
+        or candidate.end != end
+        or accepted.id != review.identity_occurrence_id
+        or accepted.identity_id != review.subject_identity_id
+        or accepted.identity_kind != review.subject_identity_kind
+        or accepted.evidence_target_id != target.id
+        or (mode == "existing_identity" and existing != accepted.identity_id)
+    ):
+        raise EventConstructionReviewError(
+            "Direct review decision binding differs from its source."
+        )
+    decision = EventConstructionDecisionInput(
+        candidate_start=start,
+        candidate_end=end,
+        exact_text=target.exact_text,
+        identity_kind=review.subject_identity_kind,
+        identity_decision="new_identity" if mode == "new_identity" else "existing_identity",
+        identity_name=name,
+        existing_identity_id=existing,
+        predicate=review.predicate,
+        assertion_type=review.assertion_type,
+        source_authority=review.source_authority,
+        attribution_basis=review.attribution_basis,
+        reviewer=review.reviewer,
+        subject_reference_choice_id=review.reviewed_subject_reference_id,
+        object_title_choice_id=review.reviewed_object_title_id,
+        source_statement_only=review.reviewed_source_statement_only,
+    )
+    digest = decision_sha256(packet, decision)
+    if review.token_artifact_sha256 is not None:
+        digest = review_decision_binding_sha256(packet, digest)
+    if digest != review.decision_sha256 or review.id != "ecr_" + digest[:24]:
+        raise EventConstructionReviewError(
+            "Direct review decision binding differs from its authorization."
+        )
+
+
 def bind_review_decision(
     packet: EventReviewPacket,
     decision_digest: str,
@@ -992,9 +1189,7 @@ def bind_review_decision(
     untitled_decision_digest: str | None = None,
 ) -> tuple[str, EventConstructionReview | None]:
     """Bind a decision to analysis, or explicitly renew the same legacy decision."""
-    digest = hashlib.sha256(
-        f"event_construction_analysis_v1:{decision_digest}:{packet.token_artifact_sha256}".encode()
-    ).hexdigest()
+    digest = review_decision_binding_sha256(packet, decision_digest)
     prior = repository.get_event_construction_review_for_event(packet.event_id)
     if prior is None:
         return digest, None
@@ -1009,9 +1204,7 @@ def bind_review_decision(
         and prior.reviewed_object_title_id is None
         and prior.token_artifact_sha256 == packet.token_artifact_sha256
         and prior.decision_sha256
-        == hashlib.sha256(
-            f"event_construction_analysis_v1:{untitled_decision_digest}:{packet.token_artifact_sha256}".encode()
-        ).hexdigest()
+        == review_decision_binding_sha256(packet, untitled_decision_digest)
         and validate_renewal is not None
     )
     historical_rebind = (
@@ -1033,7 +1226,9 @@ def bind_review_decision(
             "An approved review for this Event records a different decision or source binding."
         )
 
-    statement = _packet_evidence(packet, packet.statement_start, packet.statement_end)
+    statement = _packet_evidence(packet, packet.statement_start, packet.statement_end).model_copy(
+        update={"created_at": now}
+    )
     review = EventConstructionReview.model_validate(
         {
             **prior.model_dump(),
@@ -1184,7 +1379,29 @@ def record_event_construction_decision(
             raise EventConstructionReviewError(
                 "Review the exact governed Event's subject and action."
             )
+    if decision.source_statement_only and decision.native_literal_choice_id is not None:
+        raise EventConstructionReviewError("Select one explicit source-statement choice.")
+    if decision.native_literal_choice_id is not None and (
+        len(choices) != 1
+        or not candidates
+        or not candidates[0].subject_role
+        or not exact_reported_action
+        or chosen_phrase is not None
+        or decision.subject_reference_choice_id is not None
+        or decision.object_title_choice_id is not None
+        or decision.source_subject_option_id is not None
+        or decision.recipient is not None
+    ):
+        raise EventConstructionReviewError("Review one exact complete direct source statement.")
+    if decision.native_literal_participants and (
+        decision.native_literal_choice_id is None
+        or not exact_native_literal_participants(packet, decision.native_literal_participants)
+    ):
+        raise EventConstructionReviewError("Select only the exact offered source participants.")
     decision_digest = decision_sha256(packet, decision)
+    if decision.native_literal_choice_id is not None:
+        packet = apply_reviewed_native_literal(packet, decision.native_literal_choice_id)
+        validate_packet_bindings(packet)
     untitled_digest = None
     if decision.object_title_choice_id is not None:
         if len(choices) != 1 or not candidates[0].subject_role or not exact_reported_action:
@@ -1243,7 +1460,7 @@ def record_event_construction_decision(
         raise EventConstructionReviewError("Event participants must have distinct identities.")
     occurrence = occurrences[0]
     statement_target = ensure_packet_evidence(
-        packet, packet.statement_start, packet.statement_end, repository
+        packet, packet.statement_start, packet.statement_end, repository, now=now
     )
 
     review_id = "ecr_" + digest[:24]
@@ -1266,6 +1483,9 @@ def record_event_construction_decision(
         statement_evidence_target_id=statement_target.id,
         reviewed_subject_reference_id=decision.subject_reference_choice_id,
         reviewed_object_title_id=decision.object_title_choice_id,
+        reviewed_source_statement_only=decision.source_statement_only,
+        reviewed_native_literal_id=decision.native_literal_choice_id,
+        reviewed_native_literal_participants=decision.native_literal_participants,
         source_subject_option_id=decision.source_subject_option_id,
         identity_occurrence_id=occurrence.id,
         subject_identity_id=occurrence.identity_id,

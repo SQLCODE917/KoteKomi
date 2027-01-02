@@ -127,6 +127,10 @@ def test_review_commands_expose_optional_canonical_predicate() -> None:
         ]
     )
 
+    ui = parser.parse_args(
+        ["review", "ui", "--ingestion-run", "igr_review", "--reviewer", "analyst"]
+    )
+    assert ui.ingestion_run_id == "igr_review" and ui.reviewer == "analyst"
     assert approve.canonical_predicate == "has_policy_conflict_with"
     assert run_next.canonical_predicate == "has_policy_conflict_with"
     assert edit.canonical_predicate == "has_policy_conflict_with"
@@ -1462,7 +1466,8 @@ def test_entrypoint_reports_application_validation_errors_without_traceback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def failing_main() -> int:
+    def failing_main(*, supervise_ingest: bool) -> int:
+        assert supervise_ingest
         raise ValueError("Assertion review requires canonical_predicate.")
 
     monkeypatch.setattr(cli, "main", failing_main)

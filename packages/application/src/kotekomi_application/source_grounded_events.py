@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from kotekomi_domain import Event, EvidenceTarget
+from kotekomi_domain.models import JsonValue
 
 from kotekomi_application.clause_content import governed_action_controller
 from kotekomi_application.event_entity_connections import (
@@ -143,3 +144,25 @@ def load_event_mention_evidence(
             if target is not None:
                 evidence[target.id] = target
     return evidence
+
+
+def participant_field_for_type(record_type: str) -> str:
+    if record_type not in {"Actor", "Organization"}:
+        raise ValueError("Event participant must be a typed Actor or Organization.")
+    return "participant_actor_ids" if record_type == "Actor" else "participant_organization_ids"
+
+
+def reviewed_event_subject_body(
+    original: dict[str, JsonValue], subject_record_type: str, subject_id: str, *, present: bool
+) -> dict[str, JsonValue]:
+    """Change only the explicit typed subject participant after its source owner validates it."""
+    field = participant_field_for_type(subject_record_type)
+    participants = original.get(field)
+    if not isinstance(participants, list):
+        raise ValueError("Selected Event has no typed participant field.")
+    if not present and subject_id in participants:
+        raise ValueError("Cannot remove a retained source subject connection; recompose it.")
+    revised = list(participants)
+    if present and subject_id not in participants:
+        revised.append(subject_id)
+    return {**original, field: revised}

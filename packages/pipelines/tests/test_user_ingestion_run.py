@@ -5,6 +5,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -36,6 +37,7 @@ from kotekomi_application import (
     ModelTaskRequest,
     ModelTaskResponse,
     PdfParseInput,
+    PdfParseResult,
     PdfProcessingError,
     UniversalPartOfSpeech,
     canonical_hybrid_paragraph_receipt_bytes,
@@ -120,13 +122,33 @@ class SavedPdfCheckpoint:
     stderr: str
 
 
-@pytest.fixture(scope="module")
-def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
-    root = tmp_path_factory.mktemp("saved-pdf-checkpoint")
+def _capture_saved_pdf_checkpoint(root: Path, *, legacy: bool = False) -> SavedPdfCheckpoint:
     config_path = write_fixture_ingestion_config(root)
     stdout = StringIO()
     stderr = StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
+    from kotekomi_application.ingestion_runs import (
+        IngestionRunClock,
+        IngestionRunIdFactory,
+        IngestionRunRepository,
+        StartIngestionRunInput,
+        start_ingestion_run,
+    )
+    from kotekomi_domain import IngestionRun
+    from kotekomi_pipelines import ingestion_workflow
+
+    def old_start(
+        input: StartIngestionRunInput,
+        repository: IngestionRunRepository,
+        id_factory: IngestionRunIdFactory,
+        clock: IngestionRunClock,
+    ) -> IngestionRun:
+        return start_ingestion_run(
+            replace(input, document_reconciliation_policy_id=None), repository, id_factory, clock
+        )
+
+    with pytest.MonkeyPatch.context() as patch, redirect_stdout(stdout), redirect_stderr(stderr):
+        if legacy:
+            patch.setattr(ingestion_workflow, "start_ingestion_run", old_start)
         result = main(
             [
                 "--config",
@@ -145,6 +167,18 @@ def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCh
         ]
         pytest.fail("\n".join(diagnostics) or "Public PDF capture failed.", pytrace=False)
     return SavedPdfCheckpoint(root, result, stdout.getvalue(), stderr.getvalue())
+
+
+@pytest.fixture(scope="module")
+def saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
+    return _capture_saved_pdf_checkpoint(tmp_path_factory.mktemp("saved-pdf-checkpoint"))
+
+
+@pytest.fixture(scope="module")
+def legacy_saved_pdf_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> SavedPdfCheckpoint:
+    return _capture_saved_pdf_checkpoint(
+        tmp_path_factory.mktemp("legacy-saved-pdf-checkpoint"), legacy=True
+    )
 
 
 @pytest.fixture(scope="module")
@@ -201,6 +235,181 @@ def test_ingest_reports_the_first_safe_pdf_parser_failure(
         (run,) = repository.list_ingestion_runs()
     assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
     assert run.ingestion_change_set_id is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child process.")
+@pytest.mark.parametrize(
+    ("capture_failure", "cleanup_failure"),
+    [
+        (None, False),
+        ("parser", False),
+        (None, True),
+        ("parser", True),
+        ("after_capture", False),
+        ("after_capture", True),
+    ],
+)
+def test_pdf_ingestion_releases_owned_parser_before_semantic_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capture_failure: str | None,
+    cleanup_failure: bool,
+) -> None:
+    from kotekomi_adapters.docling_pdf_parser import (
+        _DOCLING_WORKER_CLIENTS,  # pyright: ignore[reportPrivateUsage]
+        close_docling_workers,
+    )
+    from kotekomi_application import (
+        AuthoritativePdfCaptureOutcome,
+        AuthoritativePdfCaptureRequest,
+        commit_authoritative_pdf_capture,
+    )
+    from kotekomi_application.pdf_ingest import PdfDocumentParser
+    from kotekomi_application.processing import ProcessingAttemptIdFactory, ProcessingClock
+    from kotekomi_application.source_file_ingest import PdfSourceFileArchive, PdfSourceFileLedger
+    from kotekomi_domain import IngestionRun
+    from kotekomi_pipelines import ingestion_workflow
+
+    from packages.adapters.tests.test_pdf_production_path import FixturePdfParser
+
+    # Use the actual idle native worker/client, but only a malformed envelope:
+    # no PDF conversion, model load or inference is needed for lifetime proof.
+    close_docling_workers()
+    client = _DOCLING_WORKER_CLIENTS["embedded"]
+    child: subprocess.Popen[bytes] | None = None
+    semantic_started = False
+
+    class RegisteredParser(FixturePdfParser):
+        def __init__(self, _config: object) -> None:
+            super().__init__()
+
+        def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
+            nonlocal child
+            response = json.loads(client.request(b"{}", 10))
+            assert response["error"]["failure_type"] == "KeyError"
+            child = client._process  # pyright: ignore[reportPrivateUsage]
+            assert child is not None and child.poll() is None
+            if cleanup_failure:
+
+                def fail_terminate() -> None:
+                    raise OSError("controlled parser termination failure")
+
+                cleanup_patch.setattr(child, "terminate", fail_terminate)
+            if capture_failure == "parser":
+                raise PdfProcessingError(
+                    code="pdf_parser_failure",
+                    failure_type="ValueError",
+                    retryable=True,
+                    safe_message="controlled parser failure",
+                )
+            return super().parse(parse_input)
+
+    def inspect_stage(_progress: HybridParagraphStageProgress) -> None:
+        nonlocal semantic_started
+        semantic_started = True
+        assert child is not None and child.poll() is not None, (
+            "PDF process is still resident during semantic ingestion"
+        )
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", RegisteredParser)
+    if capture_failure == "after_capture":
+        commit_capture = commit_authoritative_pdf_capture
+
+        def fail_after_parse(
+            ingest_input: AuthoritativePdfCaptureRequest,
+            archive_store: PdfSourceFileArchive,
+            ledger_repository: PdfSourceFileLedger,
+            parser: PdfDocumentParser,
+            attempt_id_factory: ProcessingAttemptIdFactory | None = None,
+            clock: ProcessingClock | None = None,
+            *,
+            ingestion_run: IngestionRun | None = None,
+        ) -> AuthoritativePdfCaptureOutcome:
+            commit_capture(
+                ingest_input,
+                archive_store,
+                ledger_repository,
+                parser,
+                attempt_id_factory,
+                clock,
+                ingestion_run=ingestion_run,
+            )
+            raise RuntimeError("controlled failure after durable capture")
+
+        monkeypatch.setattr(
+            ingestion_workflow, "commit_authoritative_pdf_capture", fail_after_parse
+        )
+    config = write_fixture_ingestion_config(tmp_path)
+    stderr = StringIO()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # Fault at the real teardown owner. The subprocess is intentionally still
+    # alive then; the final cleanup must retain its original responsibility.
+    try:
+        with monkeypatch.context() as cleanup_patch:
+            result = ingest_user_file(
+                config_path=config,
+                source_file_path=PDF_FIXTURE_PATH,
+                source_url=PDF_SOURCE_URL,
+                stage_progress=inspect_stage,
+                stdout=StringIO(),
+                stderr=stderr,
+            )
+            failed = capture_failure is not None or cleanup_failure
+            assert result == int(failed), stderr.getvalue()
+            assert child is not None and (child.poll() is None) == cleanup_failure
+            assert semantic_started is not failed
+            assert other.poll() is None, "Unowned process must not be stopped"
+            with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as ledger:
+                (run,) = ledger.list_ingestion_runs()
+                assert run.status is (
+                    IngestionRunStatus.ERROR if failed else IngestionRunStatus.CAPTURED
+                )
+                if capture_failure == "parser":
+                    assert run.failure_code is IngestionFailureCode.DOCUMENT_REPRESENTATION_FAILED
+                    assert run.ingestion_change_set_id is None
+                    assert "failure_type=ValueError" in stderr.getvalue().splitlines()[0]
+                elif capture_failure == "after_capture":
+                    assert run.failure_code is IngestionFailureCode.SOURCE_CAPTURE_FAILED
+                    assert run.ingestion_change_set_id is None
+                    # The capture use case commits durable source work before
+                    # reporting the result. Preserve it; no semantic closure.
+                    (representation,) = ledger.list_document_representations()
+                    assert ledger.get_document_representation_bundle(representation.id) is not None
+                    assert not ledger.list_ingestion_paragraph_checkpoints(run.id)
+                    assert (
+                        stderr.getvalue().splitlines()[0]
+                        == "The deposited source could not be captured."
+                    )
+                else:
+                    assert run.representation_id is not None
+                    bundle = ledger.get_document_representation_bundle(run.representation_id)
+                    assert bundle is not None
+                    assert any(
+                        "PDF production-path text" in view.text for view in bundle.text_views
+                    )
+                    if cleanup_failure:
+                        assert run.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+                        assert run.ingestion_change_set_id is None
+                        assert not ledger.list_ingestion_paragraph_checkpoints(run.id)
+                    else:
+                        assert run.ingestion_change_set_id is not None
+                        assert ledger.list_ingestion_paragraph_checkpoints(run.id)
+                        assert child.stdout is None or child.stdout.closed
+                if cleanup_failure:
+                    assert (
+                        stderr.getvalue().splitlines()[-1]
+                        == "PDF parser resource cleanup failed (OSError)."
+                    )
+    finally:
+        other.terminate()
+        other.wait(timeout=5)
+        close_docling_workers()
+        if child is not None and child.poll() is None:
+            # Test teardown must never leak the process even on a RED result.
+            child.terminate()
+            child.wait(timeout=5)
+            pytest.fail("Fallback cleanup lost the exact still-owned parser child.")
+    assert child is not None and child.poll() is not None
 
 
 def test_pdf_ingest_closes_valid_processing_attempt_after_wall_clock_rollback(
@@ -412,6 +621,44 @@ def test_cli_routes_held_quote_to_existing_event_beside_an_independent_standing_
 
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
         (ingestion,) = ledger.list_ingestion_runs()
+        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+        from kotekomi_application.hybrid_standing_facts import qualified_standing_fact_members
+
+        (member,) = qualified_standing_fact_members(plan)
+        assert member.draft.id == independent.draft_id
+        assert member.draft.rebound_relation_selector is None
+        assert member.draft.implicit_source_fact is None
+        assertion_lineage = member.assertion.proposed_json["hybrid_lineage"]
+        assert isinstance(assertion_lineage, dict)
+        assert "standing_fact_complete_proposition_id" not in assertion_lineage
+        (neighborhood,) = read_committed_graph_prefix(
+            ingestion.id, ledger, archive
+        ).qualified_standing_fact_neighborhoods
+        assert neighborhood.complete_proposition_id == member.proposition.id
+        assert neighborhood.subject.span.text == "The plan"
+        assert neighborhood.object.span.text == "River Hall"
+        assert (
+            neighborhood.subject.binding_status == neighborhood.object.binding_status == "literal"
+        )
+        assert neighborhood.relation_expression is not None
+        assert neighborhood.relation_expression.text == "is available at"
+        # An explicit non-rebound record must not gain an execution marker
+        # that its historical writer never used, even if it names the right proposition.
+        forged_body = json.loads(json.dumps(member.assertion.proposed_json))
+        forged_body["hybrid_lineage"]["standing_fact_complete_proposition_id"] = (
+            member.proposition.id
+        )
+        forged = member.assertion.model_copy(update={"proposed_json": forged_body})
+        forged_plan = plan.model_copy(
+            update={
+                "proposed_changes": tuple(
+                    forged if item.id == member.assertion.id else item
+                    for item in plan.proposed_changes
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="Standing Fact member differs"):
+            qualified_standing_fact_members(forged_plan)
         preview_reads: list[tuple[str, str]] = []
 
         class ObservedPreviewArchive(LocalArchiveStore):
@@ -1241,15 +1488,21 @@ def test_saved_pdf_checkpoint_supports_bounded_inspection_commands(
 
 @pytest.mark.parametrize(
     "fault",
-    ("missing-preview", "malformed-preview", "missing-parent"),
+    ("legacy-missing-preview", "missing-preview", "malformed-preview", "missing-parent"),
 )
 def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     fault: str,
+    request: pytest.FixtureRequest,
 ) -> None:
-    config = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
+    saved = (
+        cast(SavedPdfCheckpoint, request.getfixturevalue("legacy_saved_pdf_checkpoint"))
+        if fault == "legacy-missing-preview"
+        else saved_pdf_checkpoint
+    )
+    config = _copy_saved_pdf_checkpoint(saved, tmp_path)
     state = tmp_path / "state"
     extraction = state / "archive" / "extraction"
     (preview,) = (extraction / "entity-reconciliation-previews").glob("*.json")
@@ -1257,12 +1510,19 @@ def test_artifact_inspection_distinguishes_legacy_absence_from_invalid_evidence(
     report = hybrid_document_coverage_report_from_bytes(report_path.read_bytes())
     with sqlite_ledger_transaction(state / "kotekomi.db") as repository:
         (run,) = repository.list_ingestion_runs()
+        assert (run.document_reconciliation_policy_id is None) == (
+            fault == "legacy-missing-preview"
+        )
         assert run.ingestion_change_set_id is not None
         change_set = repository.get_ingestion_change_set(run.ingestion_change_set_id)
     assert change_set is not None
     assert change_set.proposed_change_ids == report.proposed_change_ids
 
-    expected_error = None
+    expected_error = (
+        "Ingestion HP-9 reconciliation evidence is missing.\n"
+        if fault == "missing-preview"
+        else None
+    )
     if fault == "malformed-preview":
         preview.write_bytes(b"invalid Preview")
         expected_error = "HP-9 Preview is not valid JSON.\n"
@@ -1938,10 +2198,24 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
     assert binding.receipt_sha256 == a.checkpoint.receipt_sha256
     assert binding.mention_preview_id == a.receipt.stages[0].output_id
     assert binding.mention_preview_sha256 == a.receipt.stages[0].output_sha256
+    from typing import Any
+
+    from kotekomi_application import hybrid_document_orchestration as orchestration
+
+    checked: list[str] = []
+    verify = orchestration.verify_hp1_raw_execution_custody
+
+    def count_verify(*args: Any, **kwargs: Any) -> Any:
+        checked.append(args[1].id)
+        return verify(*args, **kwargs)
+
     with sqlite_ledger_transaction(state / "kotekomi.db") as ledger:
-        original = read_static_mention_receipt(
-            manifest=manifest, work=work, ledger=ledger, archive=archive
-        )
+        with monkeypatch.context() as count:
+            count.setattr(orchestration, "verify_hp1_raw_execution_custody", count_verify)
+            original = read_static_mention_receipt(
+                manifest=manifest, work=work, ledger=ledger, archive=archive
+            )
+        assert checked == [a.receipt.id]
         assert original is not None and original[0].receipt == a.receipt
         hp1 = original[0].stage_outputs[a.receipt.stages[0].stage_id]
         assert isinstance(hp1, HybridExtractionPreview)
@@ -2032,14 +2306,20 @@ def test_fresh_context_variant_pins_first_hp1_and_reuses_even_without_v1(
     assert archive.read_static_mention_receipt_binding(binding_id) == binding_bytes
 
 
+@pytest.mark.parametrize("relocated", [False, True], ids=["same-path", "relocated"])
 def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     saved_pdf_checkpoint: SavedPdfCheckpoint,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relocated: bool,
 ) -> None:
     config_path = _copy_saved_pdf_checkpoint(saved_pdf_checkpoint, tmp_path)
     ledger_path = tmp_path / "state" / "kotekomi.db"
     archive_root = tmp_path / "state" / "archive"
+    retry_path = PDF_FIXTURE_PATH
+    if relocated:
+        retry_path = tmp_path / "moved.pdf"
+        shutil.copyfile(PDF_FIXTURE_PATH, retry_path)
     coverage_path = next((archive_root / "extraction" / "document-coverage").glob("*.json"))
     coverage_bytes = coverage_path.read_bytes()
     report = hybrid_document_coverage_report_from_bytes(coverage_bytes)
@@ -2065,7 +2345,7 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     assert (
         ingest_user_file(
             config_path=config_path,
-            source_file_path=PDF_FIXTURE_PATH,
+            source_file_path=retry_path,
             source_url=PDF_SOURCE_URL,
             stage_progress=stage_events.append,
             stdout=stdout,
@@ -2093,6 +2373,14 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
         assert tuple(item.id for item in repository.list_extraction_tasks()) == first_task_ids
         assert tuple(item.id for item in repository.list_model_runs()) == first_model_run_ids
         runs = repository.list_ingestion_runs()
+        (capture,) = repository.list_source_captures()
+        (capture_provenance,) = (
+            activity
+            for activity in repository.list_provenance_activities()
+            if activity.activity_type == "deposited_source_capture"
+        )
+        (document,) = repository.list_documents()
+        (representation,) = repository.list_document_representations()
         replay_change_sets = tuple(
             repository.get_ingestion_change_set(change_set_id)
             for run in runs
@@ -2108,6 +2396,15 @@ def test_user_ingest_checkpoints_and_reuses_the_complete_hybrid_document(
     }
     assert coverage_path.read_bytes() == coverage_bytes
     assert len(runs) == 2
+    assert all(run.status is IngestionRunStatus.CAPTURED for run in runs)
+    assert {run.requested_path for run in runs} == {str(PDF_FIXTURE_PATH), str(retry_path)}
+    assert capture.request_metadata == {
+        "local_file_path": str(PDF_FIXTURE_PATH.resolve()),
+        "filename": PDF_FIXTURE_PATH.name,
+    }
+    assert capture_provenance.input_ids == (PDF_SOURCE_URL, str(PDF_FIXTURE_PATH.resolve()))
+    assert {run.document_id for run in runs} == {document.id}
+    assert {run.representation_id for run in runs} == {representation.id}
     assert runs[0].analysis_run_id == runs[1].analysis_run_id
 
     paragraph = report.records[0]
@@ -2183,6 +2480,101 @@ def test_user_ingest_rejects_corrupt_hybrid_checkpoint(
         IngestionRunStatus.CAPTURED,
         IngestionRunStatus.ERROR,
     }
+
+
+@pytest.mark.parametrize("known_invariant", [True, False])
+def test_user_ingest_reports_safe_stage_validation_failure_after_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_invariant: bool
+) -> None:
+    from typing import Any
+
+    from kotekomi_application.hybrid_standing_facts import (
+        HybridStandingFactResult,
+        StandingFactDecision,
+        StandingFactEventAlternative,
+        run_hybrid_standing_fact_plan,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion, ingestion_workflow
+
+    from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
+
+    paragraphs = ("The library opens today.", "The report is available at the archive.")
+
+    def parser(_: object) -> QuotationPdfParser:
+        return QuotationPdfParser("\n\n".join(paragraphs), paragraphs)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    config_path = write_fixture_ingestion_config(tmp_path)
+    stderr = StringIO()
+    stage_events: list[HybridParagraphStageProgress] = []
+    rolled_back_runs: list[str] = []
+    failed_ordinal: int | None = None
+    original = run_hybrid_standing_fact_plan
+    private_input = "private fixture model output must not leak"
+
+    def fail_after_response(*args: Any, **kwargs: Any) -> HybridStandingFactResult:
+        nonlocal failed_ordinal
+        result = original(*args, **kwargs)
+        ordinal = stage_events[-1].ordinal
+        if ordinal == 0 or not result.plan.model_run_ids:
+            return result
+        failed_ordinal = ordinal
+        rolled_back_runs.extend(result.plan.model_run_ids)
+        if known_invariant:
+            StandingFactDecision(
+                id="sfdc_" + "a" * 24,
+                draft_id="sfd_" + "b" * 24,
+                disposition=StandingFactDisposition.HELD,
+                reason_codes=(StandingFactHoldReason.AUTHORED_QUOTE_ATTRIBUTION_REQUIRED,),
+                event_alternatives=(
+                    StandingFactEventAlternative(
+                        trigger_id="etd_" + "c" * 24,
+                        event_id="evt_" + "d" * 24,
+                        expression_evidence_target_id="etg_" + "e" * 24,
+                    ),
+                ),
+            )
+        else:
+            StandingFactDecision.model_validate({"id": private_input})
+        pytest.fail("expected typed failure before HP10 commits")
+
+    monkeypatch.setattr(
+        hybrid_document_ingestion, "run_hybrid_standing_fact_plan", fail_after_response
+    )
+    assert (
+        ingest_user_file(
+            config_path=config_path,
+            source_file_path=PDF_FIXTURE_PATH,
+            source_url=PDF_SOURCE_URL,
+            stdout=StringIO(),
+            stderr=stderr,
+            stage_progress=stage_events.append,
+        )
+        == 1
+    )
+    assert failed_ordinal is not None and failed_ordinal > 0
+    assert rolled_back_runs
+    invariant = (
+        "standing_fact_event_alternative_hold_required" if known_invariant else "validation_error"
+    )
+    expected = (
+        f"Automatic extraction could not complete at hp10_standing_facts "
+        f"(paragraph {failed_ordinal + 1}): {invariant}; stage transaction did not commit."
+    )
+    assert stderr.getvalue() == expected + "\n"
+    assert private_input not in stderr.getvalue()
+    archive = LocalArchiveStore(tmp_path / "state" / "archive")
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db") as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.ERROR
+        assert run.safe_failure_message == expected
+        assert run.ingestion_change_set_id is None
+        assert [x.ordinal for x in ledger.list_ingestion_paragraph_checkpoints(run.id)] == list(
+            range(failed_ordinal)
+        )
+        assert all(ledger.get_model_run(run_id) is None for run_id in rolled_back_runs)
+        assert all(archive.read_model_run_output(run_id) for run_id in rolled_back_runs)
+        assert not ledger.list_assertions()
 
 
 def test_user_ingest_finishes_a_paragraph_only_after_receipt_publication(

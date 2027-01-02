@@ -260,6 +260,19 @@
       "default": null,
       "title": "Provenance Activity Id"
     },
+    "reused_from_attempt_id": {
+      "anyOf": [
+        {
+          "pattern": "^pat_[A-Za-z0-9][A-Za-z0-9_-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reused From Attempt Id"
+    },
     "status": {
       "$ref": "#/$defs/ProcessingAttemptStatus"
     }

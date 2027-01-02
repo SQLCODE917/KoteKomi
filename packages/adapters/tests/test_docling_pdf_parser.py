@@ -40,6 +40,42 @@ def test_adapter_package_does_not_eagerly_import_docling() -> None:
     assert "docling.document_converter" not in sys.modules
 
 
+def test_worker_does_not_reuse_a_child_whose_retirement_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_adapters.docling_pdf_parser import _DoclingWorkerClient
+
+    client = _DoclingWorkerClient()
+    first = None
+    try:
+        # Malformed protocol envelope keeps a real idle worker without loading
+        # the parser or doing any model work.
+        assert b"KeyError" in client.request(b"{}", 10)
+        first = client._process
+        assert first is not None and first.poll() is None
+        with monkeypatch.context() as patch:
+
+            def fail_terminate() -> None:
+                raise OSError("controlled termination failure")
+
+            patch.setattr(first, "terminate", fail_terminate)
+            with pytest.raises(OSError, match="controlled termination failure"):
+                client.close()
+            assert first.poll() is None
+        assert b"KeyError" in client.request(b"{}", 10)
+        next_worker = client._process
+        assert first.poll() is not None
+        assert next_worker is not None and next_worker.pid != first.pid
+        client.close()
+        client.close()
+        assert next_worker.poll() is not None
+    finally:
+        client.close()
+        if first is not None and first.poll() is None:
+            first.terminate()
+            first.wait(timeout=5)
+
+
 def test_source_preflight_establishes_the_page_denominator_before_docling() -> None:
     from kotekomi_adapters import docling_pdf_parser
 

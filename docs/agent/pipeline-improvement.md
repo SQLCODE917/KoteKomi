@@ -34,7 +34,9 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
 ## Choose and Deliver Work
 
 1. Name the operator action, current failure, and required visible result.
-   For semantic work, identify a source statement and its complete expected meaning before judging output.
+   Start from the actual command and retained Source or saved state before choosing the implementation.
+   For semantic work, identify a source statement and its complete expected meaning, one adverse case,
+   and the ordinary review/readback that would prove the outcome.
    For maintenance, name the failure or cost and the product path it affects.
 2. Locate the first blocking stage using existing typed observability and retained records.
    Record a suspected cause as a hypothesis until a focused check establishes it.
@@ -42,12 +44,15 @@ Keep this reasoning in the package and TDD; no additional plan, approval sequenc
    Consider affected statements, expected user benefit, effort, risk, dependencies, and confidence in the evidence.
    Compare alternatives outside the last edited component when the observed failures provide them.
    Explain the selection briefly; do not invent precise benefit estimates or alternatives without evidence.
+   For model-dependent corrections, use [Task design and verification](model-runtime.md#task-design-and-verification).
 4. Implement the smallest independently shippable correction that advances the intended operator workflow.
    Name its affected cases, expected production behavior, and stop condition before starting.
    Write a focused TDD when a boundary changes.
    Use the retained production entry points and existing review requirements.
 5. Verify the implementation and assess the complete result separately.
    Trace source content through evidence, the proposed record, persistence, and presentation where those boundaries apply.
+   For a promised graph connection, check the same statement and its evidence from each independently
+   evidenced participant. A readable literal object is not an independently traversable entity.
    Keep failures visible by source statement or Event.
    Apply the [retention decision](#completion-and-retention) at the owning boundary before choosing the next correction.
 6. Reassess priorities after each production cycle.
@@ -80,7 +85,7 @@ Credit semantic progress when the production path yields a result with assessed 
 Label scripted responses and counterfactual counts as fixture or diagnostic evidence.
 Distinct live runs can differ in model outputs and machine load.
 Equal model-call counts do not prove equal outputs or explain a timing difference.
-Use captured-input replay to isolate deterministic behavior changes when a causal claim requires it.
+Replay exact recorded outputs at their owning Source and policy boundary in disposable state without new generation; require the same fault to fail before and pass after the fix before any necessary fresh bounded ordinary run, and label the replay as fixture evidence.
 Finite case evidence does not establish general extraction reliability.
 
 ## Verification and Measurement Scale

@@ -10,6 +10,7 @@ from kotekomi_domain import Assertion, Event
 class AssertionParticipants:
     subject_ids: tuple[str, ...]
     recipient_id: str | None = None
+    object_participant_ids: tuple[str, ...] = ()
 
     def matches(self, event: Event) -> bool:
         members = self.subject_ids
@@ -38,14 +39,35 @@ def _joint_subjects(assertion: Assertion) -> tuple[str, ...]:
     return tuple(members)
 
 
+def require_qualified_event_attachment(assertion: Assertion, event: Event | None) -> None:
+    """One accepted graph attachment rule; never infer roles from an Event name."""
+    event_id = assertion.qualified_event_id
+    if event_id is not None and (
+        event is None
+        or event.id != event_id
+        or assertion.subject_entity_id
+        not in (*event.participant_actor_ids, *event.participant_organization_ids)
+    ):
+        raise ValueError("Qualified Assertion attachment lacks its accepted Event subject.")
+
+
 def assertion_participants(
     assertion: Assertion, events: Mapping[str, Event]
 ) -> AssertionParticipants:
-    """Expose reviewed roles together only when the accepted Event confirms the full group."""
+    """Expose literal participants independently; legacy reviewed groups require their Event."""
     q = assertion.qualifiers
     subject = assertion.subject_entity_id
     if "subject_ids" not in q and "recipient_id" not in q:
-        return AssertionParticipants((subject,) if subject else ())
+        recipient = next(
+            (p.entity_id for p in assertion.object_participants if p.role == "recipient"), None
+        )
+        return AssertionParticipants(
+            (subject,) if subject else (),
+            recipient_id=recipient,
+            object_participant_ids=tuple(
+                sorted({p.entity_id for p in assertion.object_participants if p.role == "object"})
+            ),
+        )
 
     event_id = q.get("event_id")
     if not isinstance(event_id, str) or not event_id.startswith("evt_"):

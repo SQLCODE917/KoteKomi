@@ -401,8 +401,15 @@ class PdfDocumentParser(Protocol):
 
 class PdfIngestLedger(DocumentRepresentationBundleLedger, ProcessingLedger, Protocol):
     def get_document(self, record_id: str) -> Document | None: ...
+    def get_document_representation_bundle(
+        self, record_id: str
+    ) -> DocumentRepresentationBundle | None: ...
     def get_raw_blob(self, record_id: str) -> RawBlob | None: ...
     def save_provenance_activity(self, record: ProvenanceActivity) -> None: ...
+    def get_provenance_activity(self, record_id: str) -> ProvenanceActivity | None: ...
+    def get_pdf_page_accounting_bundle(
+        self, preflight_report_id: str
+    ) -> PdfPageAccountingBundle | None: ...
 
     def commit_pdf_page_accounting(
         self, page_accounting: PdfPageAccountingBundle
@@ -496,6 +503,41 @@ def ingest_pdf(
         invocation_id=f"pdf:{document.id}:{ingest_input.ingested_at.isoformat()}",
         interruption_basis="PDF processing retry found an unclosed attempt",
     )
+    try:
+        retained = _read_successful_pdf_result(
+            task, processor, document, raw_blob, ledger_repository, transformation_archive
+        )
+        if retained is not None:
+            prior_outcome, result, report_id = retained
+            ledger_repository.append_processing_attempt_outcome(
+                processing_attempt_outcome(
+                    attempt=attempt,
+                    status=ProcessingAttemptStatus.SUCCEEDED,
+                    finished_at=processing_clock.now(),
+                    output_artifacts=prior_outcome.output_artifacts,
+                    output_disposition=OutputDisposition.REUSED,
+                    reused_from_attempt_id=prior_outcome.attempt_id,
+                )
+            )
+            return PdfIngestOutcome(
+                document_id=document.id,
+                preflight=result.preflight,
+                representation_id=deterministic_representation_id(task.id),
+                provenance_activity_id=None,
+                blocking_reasons=(),
+                preflight_report_id=report_id,
+            )
+    except Exception as error:
+        _record_pdf_failure(
+            ledger_repository=ledger_repository,
+            attempt=attempt,
+            finished_at=processing_clock.now(),
+            exception=error,
+            code="pdf_retained_result_validation_failure",
+            stage=ProcessingStage.REPRESENTATION_VALIDATION,
+            safe_message="Retained PDF processing authority could not be verified.",
+        )
+        raise
     try:
         parse_result = parser.parse(
             PdfParseInput(
@@ -695,48 +737,16 @@ def ingest_pdf(
     _, page_accounting = _commit_pdf_page_accounting(
         ledger_repository, page_accounting, attempt, processing_clock
     )
-    provenance_activity_id = deterministic_pdf_ingest_activity_id(
-        document.id, bundle.representation.id, ingest_input.policy_id
+    provenance = _pdf_representation_provenance(
+        document,
+        bundle,
+        page_accounting,
+        ingest_input.policy_id,
+        parse_result.preflight.parser_name,
+        ingest_input.ingested_at,
     )
-    provenance = ProvenanceActivity(
-        id=provenance_activity_id,
-        activity_type=PDF_INGEST_ACTIVITY,
-        agent=parse_result.preflight.parser_name,
-        input_ids=(document.id, ingest_input.policy_id),
-        output_ids=(
-            bundle.representation.id,
-            *(view.id for view in bundle.text_views),
-            *(node.id for node in bundle.nodes),
-            *(region.id for region in bundle.source_regions),
-            *(edge.id for edge in bundle.edges),
-            *(table.id for table in bundle.tables),
-            *(fragment.id for fragment in bundle.table_fragments),
-            *(row.id for row in bundle.table_rows),
-            *(cell.id for cell in bundle.table_cells),
-            *(annotation.id for annotation in bundle.table_annotations),
-            *(reference.id for reference in bundle.references),
-            bundle.quality_report.id,
-            page_accounting.preflight_report.id,
-            *(page.id for page in page_accounting.page_inventory),
-            *(status.id for status in page_accounting.page_extraction_statuses),
-            *(artifact.id for artifact in page_accounting.transformation_artifacts),
-            *(blob.id for blob in page_accounting.transformation_blobs),
-        ),
-        occurred_at=ingest_input.ingested_at,
-    )
-    artifact_refs = (
-        ProcessingArtifactRef(
-            kind=ProcessingArtifactKind.DOCUMENT_REPRESENTATION,
-            artifact_id=bundle.representation.id,
-            role="canonical_document_representation",
-            digest=bundle.representation.canonical_output_digest,
-        ),
-        ProcessingArtifactRef(
-            kind=ProcessingArtifactKind.QUALITY_REPORT,
-            artifact_id=bundle.quality_report.id,
-            role="quality_report",
-        ),
-    ) + _page_accounting_artifact_refs(page_accounting)
+    provenance_activity_id = provenance.id
+    artifact_refs = _pdf_representation_artifact_refs(bundle, page_accounting)
     blockers = tuple(
         ProcessingBlocker(
             code="pdf_blocked",
@@ -866,6 +876,270 @@ def _pdf_processor_failure(exception: Exception) -> ProcessingFailure:
         safe_message="PDF processor failed before producing a result.",
         retryable=True,
     )
+
+
+def _pdf_representation_provenance(
+    document: Document,
+    bundle: DocumentRepresentationBundle,
+    page_accounting: PdfPageAccountingBundle,
+    policy_id: str,
+    parser_name: str,
+    occurred_at: datetime,
+) -> ProvenanceActivity:
+    provenance_activity_id = deterministic_pdf_ingest_activity_id(
+        document.id, bundle.representation.id, policy_id
+    )
+    return ProvenanceActivity(
+        id=provenance_activity_id,
+        activity_type=PDF_INGEST_ACTIVITY,
+        agent=parser_name,
+        input_ids=(document.id, policy_id),
+        output_ids=(
+            bundle.representation.id,
+            *(view.id for view in bundle.text_views),
+            *(node.id for node in bundle.nodes),
+            *(region.id for region in bundle.source_regions),
+            *(edge.id for edge in bundle.edges),
+            *(table.id for table in bundle.tables),
+            *(fragment.id for fragment in bundle.table_fragments),
+            *(row.id for row in bundle.table_rows),
+            *(cell.id for cell in bundle.table_cells),
+            *(annotation.id for annotation in bundle.table_annotations),
+            *(reference.id for reference in bundle.references),
+            bundle.quality_report.id,
+            page_accounting.preflight_report.id,
+            *(page.id for page in page_accounting.page_inventory),
+            *(status.id for status in page_accounting.page_extraction_statuses),
+            *(artifact.id for artifact in page_accounting.transformation_artifacts),
+            *(blob.id for blob in page_accounting.transformation_blobs),
+        ),
+        occurred_at=occurred_at,
+    )
+
+
+def _pdf_representation_artifact_refs(
+    bundle: DocumentRepresentationBundle,
+    page_accounting: PdfPageAccountingBundle,
+) -> tuple[ProcessingArtifactRef, ...]:
+    return (
+        ProcessingArtifactRef(
+            kind=ProcessingArtifactKind.DOCUMENT_REPRESENTATION,
+            artifact_id=bundle.representation.id,
+            role="canonical_document_representation",
+            digest=bundle.representation.canonical_output_digest,
+        ),
+        ProcessingArtifactRef(
+            kind=ProcessingArtifactKind.QUALITY_REPORT,
+            artifact_id=bundle.quality_report.id,
+            role="quality_report",
+        ),
+    ) + _page_accounting_artifact_refs(page_accounting)
+
+
+def _read_successful_pdf_result(
+    task: ProcessingTaskFingerprint,
+    processor: PdfProcessorIdentity,
+    document: Document,
+    raw_blob: RawBlob,
+    ledger: PdfIngestLedger,
+    archive: PdfTransformationArchive | None,
+) -> tuple[ProcessingAttemptOutcome, PdfParseResult, str] | None:
+    """Read the canonical successful prior attempt, never invent a new parse."""
+    prior: tuple[ProcessingAttempt, ProcessingAttemptOutcome] | None = None
+    has_success = False
+    after = None
+    while attempts := ledger.list_processing_attempts(task.id, after=after):
+        for previous in attempts:
+            outcome = ledger.get_processing_attempt_outcome(previous.id)
+            if outcome is None or outcome.status is not ProcessingAttemptStatus.SUCCEEDED:
+                continue
+            has_success = True
+            if outcome.output_disposition is OutputDisposition.CREATED:
+                if prior is not None:
+                    raise ValueError(
+                        "PDF task has competing original successful processing receipts."
+                    )
+                prior = (previous, outcome)
+        after = attempts[-1].id
+    bundle = ledger.get_document_representation_bundle(deterministic_representation_id(task.id))
+    if prior is None:
+        if has_success or (
+            bundle is not None
+            and bundle.quality_report.analyzability is not RepresentationAnalyzability.BLOCKED
+        ):
+            raise ValueError("PDF task has no original successful processing receipt.")
+        return None
+    previous, outcome = prior
+    reports = tuple(
+        ref
+        for ref in outcome.output_artifacts
+        if ref.kind is ProcessingArtifactKind.PDF_PREFLIGHT_REPORT
+    )
+    if (
+        bundle is None
+        or len(reports) != 1
+        or previous.task_fingerprint_id != task.id
+        or outcome.attempt_id != previous.id
+        or outcome.finished_at < previous.started_at
+        or bundle.quality_report.analyzability is RepresentationAnalyzability.BLOCKED
+    ):
+        raise ValueError("Successful PDF receipt lacks exact original representation authority.")
+    accounting = ledger.get_pdf_page_accounting_bundle(reports[0].artifact_id)
+    if accounting is None or (
+        accounting.preflight_report.document_id != document.id
+        or accounting.preflight_report.raw_blob_id != raw_blob.id
+        or accounting.preflight_report.processing_task_fingerprint_id != task.id
+        or accounting.preflight_report.processing_attempt_id != previous.id
+        or accounting.preflight_report.page_inventory_disposition
+        is not PdfPageInventoryDisposition.COMPLETE
+    ):
+        raise ValueError("Successful PDF receipt lacks complete exact page accounting.")
+    report = accounting.preflight_report
+    provenance_id = deterministic_pdf_ingest_activity_id(
+        document.id, bundle.representation.id, task.policy_id
+    )
+    provenance = ledger.get_provenance_activity(provenance_id)
+    expected_provenance = (
+        _pdf_representation_provenance(
+            document,
+            bundle,
+            accounting,
+            task.policy_id,
+            processor.processor_name,
+            provenance.occurred_at,
+        )
+        if provenance is not None
+        else None
+    )
+    if (
+        provenance is None
+        or expected_provenance is None
+        or outcome.provenance_activity_id != provenance_id
+        # Bundle readback orders independent rows canonically. Provenance
+        # output membership (including multiplicity) is exact, not row order.
+        or len(set(provenance.output_ids)) != len(provenance.output_ids)
+        or Counter(provenance.output_ids) != Counter(expected_provenance.output_ids)
+        or provenance.model_copy(update={"output_ids": expected_provenance.output_ids})
+        != expected_provenance
+        or outcome.output_artifacts
+        != _pdf_representation_artifact_refs(bundle, accounting)
+        + (
+            ProcessingArtifactRef(
+                kind=ProcessingArtifactKind.PROVENANCE_ACTIVITY,
+                artifact_id=provenance_id,
+                role="production_provenance",
+            ),
+        )
+    ):
+        raise ValueError("Successful PDF receipt lacks exact original artifact provenance.")
+    # The old preflight flattened warnings and blocking reasons into global
+    # issues. Only the known synthetic unknown-version issue is unambiguous.
+    known_issues = ("pdf_version_unknown",) if report.pdf_version == "unknown" else ()
+    result = _retained_pdf_parse_evidence(processor, bundle, accounting, raw_blob, archive)
+    covered_pages = validate_representation_for_processing_task(
+        task=task,
+        processor=processor,
+        document=document,
+        input_digest=raw_blob.digest,
+        parse_result=result,
+    )
+    policy = PdfExtractionPolicy(task.policy_id)
+    reconstructed = _build_pdf_page_accounting(
+        task=task,
+        attempt=previous,
+        document=document,
+        raw_blob=raw_blob,
+        parse_result=result,
+        covered_page_paths=covered_pages,
+        extraction_policy=policy,
+        transformation_blobs=accounting.transformation_blobs,
+    )
+    if reconstructed != accounting:
+        raise ValueError("Successful PDF receipt page accounting differs from retained evidence.")
+    _validate_page_accounting_quality(bundle, accounting)
+    if report.global_issues != known_issues:
+        return None
+    return outcome, result, report.id
+
+
+def _retained_pdf_parse_evidence(
+    processor: PdfProcessorIdentity,
+    bundle: DocumentRepresentationBundle,
+    accounting: PdfPageAccountingBundle,
+    raw_blob: RawBlob,
+    archive: PdfTransformationArchive | None,
+) -> PdfParseResult:
+    """Rehydrate canonical evidence for the existing representation validator."""
+    report = accounting.preflight_report
+    preflight = PdfPreflight(
+        parser_name=processor.processor_name,
+        parser_version=processor.processor_version,
+        preflight_tool=report.preflight_tool,
+        preflight_tool_version=report.tool_version,
+        encrypted=report.encrypted,
+        page_inventory_disposition=report.page_inventory_disposition,
+        page_count=report.page_count,
+        pdf_version=report.pdf_version,
+        permissions=report.permissions,
+        warnings=tuple(
+            issue
+            for issue in report.global_issues
+            if issue != "pdf_version_unknown" or report.pdf_version != "unknown"
+        ),
+        pages=tuple(
+            PdfPagePreflight(
+                page_index=page.page_index,
+                width=page.media_width,
+                height=page.media_height,
+                rotation=page.rotation,
+                embedded_text_character_count=page.embedded_text_character_count,
+                warnings=page.warnings,
+                crop_left=page.crop_left,
+                crop_top=page.crop_top,
+                crop_right=page.crop_right,
+                crop_bottom=page.crop_bottom,
+                image_coverage=page.image_coverage,
+                suspicious_glyph_rate=page.suspicious_glyph_rate,
+                glyph_issue_count=page.glyph_issue_count,
+            )
+            for page in accounting.page_inventory
+        ),
+    )
+    payloads: dict[str, bytes] = {}
+    output_blobs = {blob.id: blob for blob in accounting.transformation_blobs}
+    for blob in accounting.transformation_blobs:
+        if archive is None:
+            raise ValueError("Retained PDF transformation requires its archived bytes.")
+        payload = archive.read_pdf_transformation_blob(blob.id)
+        if len(payload) != blob.byte_length or hashlib.sha256(payload).hexdigest() != blob.digest:
+            raise ValueError("Retained PDF transformation bytes differ from their exact digest.")
+        payloads[blob.id] = payload
+    available = {raw_blob.id: raw_blob}
+    transformations: list[PdfTransformationPayload] = []
+    for artifact in accounting.transformation_artifacts:
+        source = available.get(artifact.input_blob_id)
+        output = output_blobs.get(artifact.output_blob_id)
+        if source is None or output is None:
+            raise ValueError("Retained PDF transformation has a foreign source or output.")
+        transformations.append(
+            PdfTransformationPayload(
+                activity_type=artifact.activity_type,
+                input_digest=source.digest,
+                output_payload=payloads[output.id],
+                output_media_type=output.media_type,
+                tool_name=artifact.tool_name,
+                tool_version=artifact.tool_version,
+                model_name=artifact.model_name,
+                model_version=artifact.model_version,
+                model_digest=artifact.model_digest,
+                configuration_digest=artifact.configuration_digest,
+                page_scope=artifact.page_scope,
+                language_set=artifact.language_set,
+                confidence=artifact.confidence,
+            )
+        )
+        available[output.id] = output
+    return PdfParseResult(preflight, bundle, tuple(transformations))
 
 
 def validate_representation_for_processing_task(

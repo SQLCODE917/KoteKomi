@@ -67,6 +67,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     fuse_mention_observations,
     hybrid_extraction_preview_sha256,
     hybrid_source_segment_id,
+    literal_uri_candidate_exclusions,
     map_occurrence_selections_to_observations,
     observation_from_proposal,
     reconcile_mention_boundaries,
@@ -595,6 +596,7 @@ def run_hybrid_mention_preview(
         source_segments=source_text_by_id,
         observations=ordered_observations,
         candidates=candidates,
+        source_exclusions=literal_uri_candidate_exclusions(bundle, node, candidates),
     )
     reconciliation_trace_by_segment: dict[str, str] = {}
     for segment in segments:

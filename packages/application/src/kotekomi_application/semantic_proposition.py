@@ -11,7 +11,11 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.source_ranges import SourceCitationMarker, SourceRange
+from kotekomi_application.source_ranges import (
+    PredicateArgumentRole,
+    SourceCitationMarker,
+    SourceRange,
+)
 
 
 class PropositionKind(StrEnum):
@@ -86,11 +90,24 @@ class NaturalLanguageInferencePort(Protocol):
     ) -> NaturalLanguageInferenceExecution: ...
 
 
-NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v4"
+NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID = "native_literal_roles_v5"
+NATIVE_LITERAL_ROLE_POLICY_ID = "native_literal_roles_v6"
+NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES = (
+    NATIVE_PREDICATE_CONTEXT_ROLE_POLICY_ID,
+    NATIVE_LITERAL_ROLE_POLICY_ID,
+)
+NATIVE_AUXILIARY_ROLE_POLICIES = (
+    "native_literal_roles_v4",
+    *NATIVE_PREDICATE_CONTEXT_ROLE_POLICIES,
+)
+NativeAuxiliaryPresentationPolicy = Literal["native_finite_perfect_presentation_v1"]
+NATIVE_AUXILIARY_PRESENTATION_POLICY_ID: NativeAuxiliaryPresentationPolicy = (
+    "native_finite_perfect_presentation_v1"
+)
 NATIVE_LITERAL_ROLE_POLICIES = (
     "native_literal_roles_v2",
     "native_literal_roles_v3",
-    NATIVE_LITERAL_ROLE_POLICY_ID,
+    *NATIVE_AUXILIARY_ROLE_POLICIES,
 )
 
 
@@ -104,9 +121,13 @@ class DirectSourceEvent(BaseModel):
     predicate: SourceRange
     predicate_label: Annotated[str, Field(min_length=1)]
     object: SourceRange
+    native_object_prefix: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     time: SourceRange | None = None
     manner: SourceRange | None = Field(default=None, exclude_if=lambda v: v is None)
     predicate_auxiliaries: tuple[SourceRange, ...] = Field(default=(), exclude_if=lambda v: not v)
+    predicate_context_roles: tuple[PredicateArgumentRole, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
     time_attachment_token_id: Annotated[str, Field(pattern=r"^t[1-9][0-9]*$")] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -114,6 +135,21 @@ class DirectSourceEvent(BaseModel):
         default=(), exclude_if=lambda v: not v
     )
     statement: SourceRange
+
+    @property
+    def predicate_expression(self) -> SourceRange:
+        """The exact verbal interval, retaining auxiliaries and intervening source words."""
+        start = (
+            self.predicate_auxiliaries[0].start
+            if self.predicate_auxiliaries
+            else self.predicate.start
+        )
+        end = self.predicate.end
+        return SourceRange(
+            start=start,
+            end=end,
+            text=self.statement.text[start - self.statement.start : end - self.statement.start],
+        )
 
     @model_validator(mode="after")
     def validate_ranges(self) -> Self:
@@ -123,11 +159,20 @@ class DirectSourceEvent(BaseModel):
                 and outer.text[inner.start - outer.start : inner.end - outer.start] == inner.text
             )
 
+        if self.native_object_prefix is not None and (
+            self.native_object_prefix.start != self.object.start
+            or self.native_object_prefix.end >= self.object.end
+            or not contains(self.object, self.native_object_prefix)
+        ):
+            raise ValueError(
+                "Native object completion must retain its exact shorter source prefix."
+            )
         parts = sorted(
             (
                 self.subject,
                 self.predicate,
                 *self.predicate_auxiliaries,
+                *(role.source_range for role in self.predicate_context_roles),
                 self.object,
                 *((self.time,) if self.time else ()),
                 *((self.manner,) if self.manner else ()),
@@ -157,6 +202,18 @@ class DirectSourceEvent(BaseModel):
                 not self.subject.end <= r.start < r.end <= self.predicate.start
                 for r in self.predicate_auxiliaries
             )
+            or self.predicate_context_roles
+            != tuple(sorted(self.predicate_context_roles, key=lambda r: r.source_range.start))
+            or any(
+                role.label != "ARGM-TMP"
+                or not role.token_ids
+                or not self.predicate_auxiliaries
+                or not self.predicate_auxiliaries[0].end
+                <= role.source_range.start
+                < role.source_range.end
+                <= self.predicate.start
+                for role in self.predicate_context_roles
+            )
             or not all(contains(self.statement, part) for part in parts)
             or any(a.end > b.start for a, b in zip(parts, parts[1:], strict=False))
             or self.statement.start != parts[0].start
@@ -175,22 +232,45 @@ class CompleteProposition(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["complete_proposition_v1"] = "complete_proposition_v1"
+    schema_version: Literal["complete_proposition_v1", "complete_proposition_v2"] = (
+        "complete_proposition_v1"
+    )
     id: Annotated[str, Field(pattern=r"^cpr_[a-f0-9]{24}$")]
     kind: PropositionKind
     subject_record_id: Annotated[str, Field(min_length=1)]
     text: Annotated[str, Field(min_length=1)]
     evidence_target_id: Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")]
+    authored_quote_evidence_target_id: (
+        Annotated[str, Field(pattern=r"^etg_[a-f0-9]{24}$")] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_identity(self) -> Self:
-        if self.text != self.text.strip() or "\n" in self.text or "\r" in self.text:
-            raise ValueError("Complete proposition text must be one trimmed line.")
+        composite = self.authored_quote_evidence_target_id is not None
+        if composite != (self.schema_version == "complete_proposition_v2") or (
+            composite
+            and (
+                self.kind is not PropositionKind.EVENT
+                or self.evidence_target_id == self.authored_quote_evidence_target_id
+            )
+        ):
+            raise ValueError(
+                "Complete quote proposition requires distinct reporting and quote targets."
+            )
+        if self.text != self.text.strip() or (
+            not composite and ("\n" in self.text or "\r" in self.text)
+        ):
+            raise ValueError(
+                "Complete proposition text must be one trimmed line."
+                if not composite
+                else "Complete quote proposition must preserve its exact source wording."
+            )
         if self.id != complete_proposition_id(
             kind=self.kind,
             subject_record_id=self.subject_record_id,
             text=self.text,
             evidence_target_id=self.evidence_target_id,
+            authored_quote_evidence_target_id=self.authored_quote_evidence_target_id,
         ):
             raise ValueError("CompleteProposition ID does not match its contents.")
         return self
@@ -274,25 +354,51 @@ class PropositionDecision(BaseModel):
 
 
 def complete_proposition_id(
-    *, kind: PropositionKind, subject_record_id: str, text: str, evidence_target_id: str
+    *,
+    kind: PropositionKind,
+    subject_record_id: str,
+    text: str,
+    evidence_target_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> str:
-    return _id("cpr", kind.value, subject_record_id, text, evidence_target_id)
+    return _id(
+        "cpr",
+        kind.value,
+        subject_record_id,
+        text,
+        evidence_target_id,
+        *(
+            ("authored_quote", authored_quote_evidence_target_id)
+            if authored_quote_evidence_target_id is not None
+            else ()
+        ),
+    )
 
 
 def build_complete_proposition(
-    *, kind: PropositionKind, subject_record_id: str, text: str, evidence_target_id: str
+    *,
+    kind: PropositionKind,
+    subject_record_id: str,
+    text: str,
+    evidence_target_id: str,
+    authored_quote_evidence_target_id: str | None = None,
 ) -> CompleteProposition:
     return CompleteProposition(
+        schema_version="complete_proposition_v2"
+        if authored_quote_evidence_target_id is not None
+        else "complete_proposition_v1",
         id=complete_proposition_id(
             kind=kind,
             subject_record_id=subject_record_id,
             text=text,
             evidence_target_id=evidence_target_id,
+            authored_quote_evidence_target_id=authored_quote_evidence_target_id,
         ),
         kind=kind,
         subject_record_id=subject_record_id,
         text=text,
         evidence_target_id=evidence_target_id,
+        authored_quote_evidence_target_id=authored_quote_evidence_target_id,
     )
 
 

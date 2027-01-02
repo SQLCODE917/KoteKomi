@@ -187,6 +187,77 @@ def test_source_add_file_ingests_fixture_into_ledger_and_archive(
     assert (bundle.nodes[0].start_char, bundle.nodes[0].end_char) == (0, len(text_views[0].text))
 
 
+def test_public_source_add_file_reuses_exact_successful_pdf_task(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_adapters import DoclingPdfParserConfig
+    from kotekomi_pipelines import cli
+
+    from packages.adapters.tests.test_pdf_production_path import FixturePdfParser
+
+    parser = FixturePdfParser()
+
+    def fixture_parser(_: DoclingPdfParserConfig) -> FixturePdfParser:
+        return parser
+
+    monkeypatch.setattr(cli, "DoclingPdfParser", fixture_parser)
+    ledger_path = tmp_path / "ledger" / "kotekomi.db"
+    archive_path = tmp_path / "archive"
+    config_path = processing_config(tmp_path)
+    assert main(ledger_init_args(ledger_path, archive_path)) == 0
+    capsys.readouterr()
+    args = [
+        "--config",
+        str(config_path),
+        "source",
+        "add-file",
+        str(PDF_FIXTURE_PATH),
+        "--source-url",
+        PDF_SOURCE_URL,
+        "--ledger-path",
+        str(ledger_path),
+        "--archive-path",
+        str(archive_path),
+        "--format",
+        "json",
+    ]
+    assert main(args) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["status"] == "created"
+    assert main(args) == 0
+    repeated = json.loads(capsys.readouterr().out)
+    assert (
+        repeated["status"] == "reused"
+        and repeated["representation_id"] == first["representation_id"]
+    )
+    assert parser.parse_calls == 1
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        (representation,) = repository.list_document_representations()
+        attempts = repository.list_processing_attempts(
+            representation.processing_task_fingerprint_id
+        )
+        assert len(attempts) == 2
+        original = repository.get_processing_attempt_outcome(attempts[0].id)
+        reused = repository.get_processing_attempt_outcome(attempts[1].id)
+        assert original is not None and reused is not None
+        assert reused.reused_from_attempt_id == original.attempt_id
+        assert reused.output_artifacts == original.output_artifacts
+        assert len(repository.list_sources()) == len(repository.list_documents()) == 1
+
+    # The build/policy fingerprint changed; the identical raw PDF is not an
+    # exact processing task hit and must go through its existing parser.
+    config_path.write_text('[processing]\nrepresentation_policy_version = "deposited-source-v2"\n')
+    assert main(args) == 0
+    changed = json.loads(capsys.readouterr().out)
+    assert changed["representation_id"] != first["representation_id"]
+    assert parser.parse_calls == 2
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        assert len(repository.list_document_representations()) == 2
+        assert len(repository.list_sources()) == len(repository.list_documents()) == 1
+
+
 def test_source_add_file_ingests_project_pdf_fixture(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

@@ -1,7 +1,10 @@
 import hashlib
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
+from types import UnionType
+from typing import Annotated, Literal, Union, get_args, get_origin
 
 import pytest
 from kotekomi_adapters import (
@@ -40,6 +43,8 @@ from kotekomi_domain import (
     TextViewKind,
     canonical_representation_digest,
 )
+from kotekomi_domain.models import JsonValue
+from pydantic import BaseModel
 
 from .domain_fixtures import sample_domain_records
 
@@ -121,6 +126,7 @@ def bundle(
     task_fingerprint_id: str | None = None,
     created_at: datetime = NOW,
     text: str = "hello",
+    metric_values: dict[str, JsonValue] | None = None,
 ) -> DocumentRepresentationBundle:
     resolved_task_id = task_fingerprint_id or (
         f"ptf_{hashlib.sha256(f'{parser_version}:{parser_config_digest}'.encode()).hexdigest()[:24]}"
@@ -147,7 +153,9 @@ def bundle(
     quality_report = ParseQualityReport(
         id=f"pqr_{representation_key}_quality_v1",
         representation_id=representation_id,
-        metric_values={"text_char_count": len(text)},
+        metric_values=metric_values
+        if metric_values is not None
+        else {"text_char_count": len(text)},
         analyzability=RepresentationAnalyzability.ACCEPTABLE,
     )
     template = DocumentRepresentation(
@@ -300,6 +308,153 @@ def test_representation_bundle_reuses_a_semantic_replay_after_restart(tmp_path: 
     assert original.representation.id == replay.representation.id
     assert stored is not None
     assert stored.representation.created_at == NOW
+
+
+def test_representation_reuse_shares_only_frozen_source_record_types() -> None:
+    def assert_immutable(annotation: object) -> None:
+        origin = get_origin(annotation)
+        args: tuple[object, ...] = get_args(annotation)
+        if origin is Annotated:
+            assert_immutable(args[0])
+        elif origin in (tuple, frozenset, Union, UnionType):
+            for item in args:
+                if item is not Ellipsis:
+                    assert_immutable(item)
+        elif origin is Literal:
+            for item in args:
+                assert_immutable(type(item))
+        elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            assert annotation.model_config.get("frozen")
+            for field in annotation.model_fields.values():
+                assert_immutable(field.annotation)
+        else:
+            assert (
+                annotation in (str, int, float, bool, datetime, type(None))
+                or isinstance(annotation, type)
+                and issubclass(annotation, Enum)
+            ), f"Unisolated mutable or unknown source field: {annotation!r}"
+
+    assert DocumentRepresentationBundle.model_config.get("frozen")
+    for name, field in DocumentRepresentationBundle.model_fields.items():
+        if name != "quality_report":
+            assert_immutable(field.annotation)
+    assert (
+        DocumentRepresentationBundle.model_fields["quality_report"].annotation is ParseQualityReport
+    )
+
+
+def test_verified_representation_reuse_is_owned_by_one_sqlite_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger_path = tmp_path / "ledger.db"
+    initialize_ledger_with_representation_parent(ledger_path)
+    original = bundle(metric_values={"text_char_count": 5, "nested": {"values": ["original"]}})
+    later = bundle(parser_version="2")
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        ensure_bundle_task(repository, original)
+        repository.commit_document_representation_bundle(original)
+
+    with sqlite3.connect(ledger_path) as connection:
+        repository = SQLiteLedgerRepository(connection)
+        with pytest.raises(RuntimeError, match="transaction"):
+            with repository.reuse_verified_document_representation_bundles():
+                pass
+        connection.execute("BEGIN")
+        reads: list[str] = []
+        read_quality = repository.list_parse_quality_reports_for_representation
+
+        def count_materialization(record_id: str):
+            reads.append(record_id)
+            return read_quality(record_id)
+
+        monkeypatch.setattr(
+            repository, "list_parse_quality_reports_for_representation", count_materialization
+        )
+        with repository.reuse_verified_document_representation_bundles():
+            first = repository.get_document_representation_bundle(original.representation.id)
+            assert first == original and first is not None
+            first.quality_report.metric_values["text_char_count"] = 999
+            nested = first.quality_report.metric_values["nested"]
+            assert isinstance(nested, dict) and isinstance(nested["values"], list)
+            nested["values"].append("mutated")
+            second = repository.get_document_representation_bundle(original.representation.id)
+            assert second == original and second is not None
+            second.quality_report.metric_values["text_char_count"] = 998
+            nested = second.quality_report.metric_values["nested"]
+            assert isinstance(nested, dict) and isinstance(nested["values"], list)
+            nested["values"].append("mutated again")
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            assert reads == [original.representation.id]
+
+            assert repository.get_document_representation_bundle(later.representation.id) is None
+            connection.execute("SAVEPOINT temporary_later")
+            ensure_bundle_task(repository, later)
+            repository.commit_document_representation_bundle(later)
+            assert repository.get_document_representation_bundle(later.representation.id) == later
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            assert reads.count(original.representation.id) == 2
+            connection.execute("ROLLBACK TO SAVEPOINT temporary_later")
+            connection.execute("RELEASE SAVEPOINT temporary_later")
+            assert repository.get_document_representation_bundle(later.representation.id) is None
+
+        with repository.reuse_verified_document_representation_bundles():
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            # Deliberate corruption in a disposable transaction: temporarily
+            # remove the immutable-row guard so the content check is reached.
+            connection.execute("DROP TRIGGER immutable_text_views_no_update")
+            view = original.text_views[0]
+            connection.execute(
+                "UPDATE text_views SET payload_json = ? WHERE id = ?",
+                (view.model_copy(update={"text": "tampered"}).model_dump_json(), view.id),
+            )
+            with pytest.raises(ValueError, match="content_digest"):
+                repository.get_document_representation_bundle(original.representation.id)
+        connection.rollback()
+    with sqlite_ledger_transaction(ledger_path) as repository:
+        with repository.reuse_verified_document_representation_bundles():
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            assert repository.get_document_representation_bundle(later.representation.id) is None
+
+    # Concurrent commits cannot reinterpret an existing read snapshot.
+    # A fresh transaction must not reuse that snapshot, even on the same
+    # connection after a deliberately adversarial transaction restart.
+    with sqlite3.connect(ledger_path) as setup:
+        assert setup.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    with sqlite3.connect(ledger_path) as reader:
+        reader.execute("BEGIN")
+        repository = SQLiteLedgerRepository(reader)
+        with repository.reuse_verified_document_representation_bundles():
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            with sqlite3.connect(ledger_path) as writer:
+                writer.execute("DROP TRIGGER immutable_text_views_no_update")
+                view = original.text_views[0]
+                writer.execute(
+                    "UPDATE text_views SET payload_json = ? WHERE id = ?",
+                    (view.model_copy(update={"text": "other snapshot"}).model_dump_json(), view.id),
+                )
+            assert (
+                repository.get_document_representation_bundle(original.representation.id)
+                == original
+            )
+            reader.rollback()
+            reader.execute("BEGIN")
+            with pytest.raises(ValueError, match="content_digest"):
+                repository.get_document_representation_bundle(original.representation.id)
 
 
 def test_representation_bundle_load_uses_representation_ownership_indexes(tmp_path: Path) -> None:

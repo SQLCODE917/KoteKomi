@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
@@ -258,9 +260,18 @@ class _DirectDependencyLinguisticAnalyzer:
 
 
 class _EvaluationDependencyLinguisticAnalyzer:
-    def __init__(self, *, nested_time: bool = False, native_metadata: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        nested_time: bool = False,
+        native_metadata: bool = False,
+        native_object_suffix: str = "",
+        temporal_subtype: bool = False,
+    ) -> None:
         self.nested_time = nested_time
         self.native_metadata = native_metadata
+        self.native_object_suffix = native_object_suffix
+        self.temporal_subtype = temporal_subtype
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         occurrences = source_occurrences(request.source_text)
@@ -283,11 +294,15 @@ class _EvaluationDependencyLinguisticAnalyzer:
                 LinguisticToken(
                     token_id=token_ids[item.text],
                     sentence_id="s1",
-                    text=item.text,
+                    text=item.text
+                    + (self.native_object_suffix if item.text == "regulation" else ""),
                     start=item.start,
-                    end=item.end,
+                    end=item.end
+                    + (len(self.native_object_suffix) if item.text == "regulation" else 0),
                     lemma=("announce" if predicate in ("announced", "announce") else "see")
                     if item.text == predicate
+                    else "have"
+                    if item.text == "has"
                     else item.text.casefold(),
                     part_of_speech=(
                         UniversalPartOfSpeech.VERB
@@ -295,7 +310,7 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         else UniversalPartOfSpeech.NOUN
                         if item.text == "regulation"
                         else UniversalPartOfSpeech.ADVERB
-                        if item.text == "publicly"
+                        if item.text in ("publicly", "already")
                         else UniversalPartOfSpeech.AUXILIARY
                         if item.text in ("has", "would")
                         else UniversalPartOfSpeech.ADPOSITION
@@ -310,14 +325,20 @@ class _EvaluationDependencyLinguisticAnalyzer:
                         else "obj"
                         if item.text == "regulation"
                         else "advmod"
-                        if item.text == "publicly"
+                        if item.text in ("publicly", "already")
                         else "aux"
                         if item.text in ("has", "would")
                         else "case"
                         if item.text == "In"
                         else "nmod:unmarked"
                         if item.text == "2026"
-                        else ("nmod" if self.nested_time else "obl")
+                        else (
+                            "nmod"
+                            if self.nested_time
+                            else "obl:unmarked"
+                            if self.temporal_subtype
+                            else "obl"
+                        )
                         if item.text == "April"
                         else "discourse"
                         if item.text == "1"
@@ -2948,7 +2969,9 @@ def _bundle(document_id: str, text: str) -> DocumentRepresentationBundle:
     )
 
 
-def test_predicate_argument_receipt_replays_through_source_grounding_without_admission() -> None:
+def test_predicate_argument_receipt_replays_through_source_grounding_without_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from kotekomi_application.event_entity_connections import (
         event_entity_linguistic_evidence_from_trace,
     )
@@ -3012,6 +3035,109 @@ def test_predicate_argument_receipt_replays_through_source_grounding_without_adm
     assert retained.output["receipt"] == receipt.model_dump(mode="json")
     loaded = load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
     assert loaded == result.preview
+
+    # Native HP6 and HP7 need the exact same already-checked HP4 parent chain.
+    plan = build_hybrid_proposal_plan(result.preview.id, ledger, archive)
+    publish_hybrid_proposal_plan(plan, archive)
+    reads: Counter[str] = Counter()
+
+    def count_read(name: str, read: Callable[[str], object]) -> Callable[[str], object]:
+        def counted(record_id: str) -> object:
+            reads[name] += 1
+            return read(record_id)
+
+        return counted
+
+    with monkeypatch.context() as counted:
+        for name, read in (
+            ("read_hybrid_extraction_preview", archive.read_hybrid_extraction_preview),
+            ("read_hybrid_reference_preview", archive.read_hybrid_reference_preview),
+            ("read_hybrid_entity_grounding_preview", archive.read_hybrid_entity_grounding_preview),
+            ("read_hybrid_event_trigger_preview", archive.read_hybrid_event_trigger_preview),
+        ):
+            counted.setattr(archive, name, count_read(name, read))
+        assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+    assert reads == {
+        "read_hybrid_extraction_preview": 1,
+        "read_hybrid_reference_preview": 1,
+        "read_hybrid_entity_grounding_preview": 1,
+        "read_hybrid_event_trigger_preview": 1,
+    }
+    # The one-operation carry is not a cache: each independent replay must still
+    # read and verify every original parent, including foreign and missing evidence.
+    foreign_mentions = (("Mira", "person"),)
+    foreign_runtime = _Runtime(
+        mentions=foreign_mentions, trigger_output=b"event: o2 | praised\n", semantic_output=b""
+    )
+    _, foreign_archive, foreign_hp4 = _run_to_triggers(
+        "Events\nMira praised a draft",
+        foreign_mentions,
+        foreign_runtime,
+        linguistic_analyzer=_LinguisticAnalyzer({"praised": UniversalPartOfSpeech.VERB}),
+        source_key="hp4-lineage-foreign",
+    )
+
+    def swap_after_read(
+        read: Callable[[str], object], records: dict[str, bytes], record_id: str, raw: bytes
+    ) -> Callable[[str], object]:
+        def swapped(requested: str) -> object:
+            value = read(requested)
+            assert requested == record_id
+            records[record_id] = raw
+            return value
+
+        return swapped
+
+    for name, read, records, record_id, foreign in (
+        (
+            "read_hybrid_extraction_preview",
+            archive.read_hybrid_extraction_preview,
+            archive.mention_previews,
+            hp4.preview.mention_preview_id,
+            foreign_archive.mention_previews[foreign_hp4.preview.mention_preview_id],
+        ),
+        (
+            "read_hybrid_reference_preview",
+            archive.read_hybrid_reference_preview,
+            archive.reference_previews,
+            hp4.preview.reference_preview_id,
+            foreign_archive.reference_previews[foreign_hp4.preview.reference_preview_id],
+        ),
+        (
+            "read_hybrid_entity_grounding_preview",
+            archive.read_hybrid_entity_grounding_preview,
+            archive.grounding_previews,
+            hp4.preview.parent_preview_id,
+            foreign_archive.grounding_previews[foreign_hp4.preview.parent_preview_id],
+        ),
+        (
+            "read_hybrid_event_trigger_preview",
+            archive.read_hybrid_event_trigger_preview,
+            archive.trigger_previews,
+            hp4.preview.id,
+            foreign_archive.trigger_previews[foreign_hp4.preview.id],
+        ),
+    ):
+        original = records[record_id]
+        assert original != foreign
+        try:
+            with monkeypatch.context() as swapped:
+                swapped.setattr(
+                    archive, name, swap_after_read(read, records, record_id, original + b" ")
+                )
+                assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+            with pytest.raises(ValueError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+            records[record_id] = foreign
+            with pytest.raises(ValueError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+            del records[record_id]
+            with pytest.raises(KeyError):
+                load_hybrid_proposal_plan(plan.id, ledger, archive)
+        finally:
+            records[record_id] = original
+    assert load_hybrid_proposal_plan(plan.id, ledger, archive) == plan
+    assert len(runtime.requests) == before
 
     # Earlier candidates cannot become authoritative under a different parent, raw digest,
     # source geometry or version, even when submitted as immutable model_copy objects.
@@ -3211,25 +3337,125 @@ def test_complete_specialist_roles_use_ordinary_supported_proposition(
 
 
 @pytest.mark.parametrize(
-    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode"),
+    ("suffix", "native_words", "object_text", "selector", "expected"),
     [
-        (False, False, None, None, None),
-        (False, True, None, None, None),
-        (True, False, None, None, None),
-        (False, True, "o4", None, None),
-        (False, True, "o1", None, None),
-        (False, True, "absent", None, None),
-        (False, False, "known", None, None),
-        (False, False, "known_complete", None, None),
-        (False, True, None, "has", None),
-        (False, True, None, "would", None),
-        (False, True, None, "would_wrong_actual", None),
-        (False, True, None, None, "owned"),
-        (False, True, None, None, "unconfirmed_owned"),
-        (False, True, None, None, "nested"),
-        (False, True, None, None, "conflicting"),
-        (False, True, None, None, "malformed"),
-        (False, True, None, "has", "owned"),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme Inc.", "o3-o4", True),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme Inc.", "o3", False),
+        ("Acme Inc.", ("Acme", "Inc", "."), "Acme Inc.", "o3-o4", False),
+        ('Acme Inc."', ("Acme", 'Inc."'), 'Acme Inc."', "o3-o4", False),
+        ("Acme Inc. today", ("Acme", "Inc.", "today"), "Acme Inc.", "o3-o5", False),
+        ("Acme Inc.", ("Acme", "Inc."), "cme Inc.", "o3-o4", False),
+        ("Acme Inc.", ("Acme", "Inc."), "Acme In", "o3-o4", False),
+    ],
+)
+def test_literal_selector_correspondence_preserves_complete_native_scope(
+    suffix: str, native_words: tuple[str, ...], object_text: str, selector: str, expected: bool
+) -> None:
+    from kotekomi_application.context_planning import derive_source_copy_view
+    from kotekomi_application.hybrid_event_semantics import HYBRID_EVENT_SEMANTICS_POLICY_ID
+    from kotekomi_application.hybrid_event_semantics_model_output import (
+        EventSemanticRoleTargetProposal,
+    )
+    from kotekomi_application.hybrid_event_semantics_preview import (
+        _literal_object_selected,  # pyright: ignore[reportPrivateUsage]
+        _LocalInputs,  # pyright: ignore[reportPrivateUsage]
+    )
+    from kotekomi_application.hybrid_event_trigger_preview import (
+        _linguistic_analysis_trace,  # pyright: ignore[reportPrivateUsage]
+    )
+    from kotekomi_application.semantic_proposition import DirectSourceEvent
+    from kotekomi_application.source_ranges import SourceRange
+
+    source = "Pia saw " + suffix
+    tokens: list[LinguisticToken] = []
+    cursor = 0
+    for ordinal, word in enumerate(("Pia", "saw", *native_words), 1):
+        start = source.index(word, cursor)
+        cursor = start + len(word)
+        tokens.append(
+            LinguisticToken(
+                token_id=f"t{ordinal}",
+                sentence_id="s1",
+                text=word,
+                start=start,
+                end=cursor,
+                lemma=word.casefold(),
+                part_of_speech=UniversalPartOfSpeech.VERB
+                if ordinal == 2
+                else UniversalPartOfSpeech.NOUN,
+                dependency_relation="root" if ordinal == 2 else "nsubj" if ordinal == 1 else "obj",
+                head_token_id=None if ordinal == 2 else "t2",
+            )
+        )
+    copy = derive_source_copy_view(source)
+    trace = _linguistic_analysis_trace(
+        trace_run_id="scope-control",
+        source_segment_id="scope",
+        source_text=source,
+        source_copy=copy,
+        input_record_id="scope",
+        analysis=LinguisticAnalysis(
+            hashlib.sha256(source.encode()).hexdigest(),
+            "fixture",
+            "fixture",
+            "1",
+            "a" * 64,
+            tuple(tokens),
+        ),
+    )
+    subject = SourceRange(start=0, end=3, text="Pia")
+    start = source.index(object_text)
+    target = SourceRange(start=start, end=start + len(object_text), text=object_text)
+    bound = DirectSourceEvent(
+        subject=subject,
+        subject_name=subject,
+        predicate=SourceRange(start=4, end=7, text="saw"),
+        predicate_label="see",
+        object=target,
+        statement=SourceRange(start=0, end=target.end, text=source[: target.end]),
+    )
+    local = _LocalInputs(
+        {}, {}, source, copy, {item.occurrence_id: item for item in source_occurrences(copy.text)}
+    )
+    proposal = EventSemanticRoleTargetProposal(selector, "fixture")
+    assert (
+        _literal_object_selected(
+            proposal, bound, local, (trace,), trace.id, policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID
+        )
+        is expected
+    )
+    assert not _literal_object_selected(proposal, bound, local, (trace,), trace.id, policy_id=None)
+    assert not _literal_object_selected(
+        proposal, bound, local, (), trace.id, policy_id=HYBRID_EVENT_SEMANTICS_POLICY_ID
+    )
+
+
+@pytest.mark.parametrize(
+    ("missing_arguments", "manner", "gap_selection", "auxiliary", "time_mode", "native_suffix"),
+    [
+        (False, False, None, None, None, ""),
+        (False, True, None, None, None, ""),
+        (True, False, None, None, None, ""),
+        (False, True, "o4", None, None, ""),
+        (False, True, "o1", None, None, ""),
+        (False, True, "absent", None, None, ""),
+        (False, False, "known", None, None, ""),
+        (False, False, "known_complete", None, None, ""),
+        (False, True, None, "has", None, ""),
+        (False, True, None, "would", None, ""),
+        (False, True, None, "would_wrong_actual", None, ""),
+        (False, True, None, None, "owned", ""),
+        (False, True, None, None, "owned_subtype", ""),
+        (False, True, None, None, "legacy_exact", ""),
+        (False, True, None, None, "unconfirmed_owned", ""),
+        (False, True, None, None, "nested", ""),
+        (False, True, None, None, "conflicting", ""),
+        (False, True, None, None, "malformed", ""),
+        (False, True, None, "has", "owned", ""),
+        (False, True, None, "has", "predicate_context", ""),
+        (False, True, "o4", None, None, "."),
+        (False, True, "o1", None, None, "."),
+        (False, True, "absent", None, None, "."),
     ],
 )
 def test_native_observations_are_carried_once_and_never_invent_participants(
@@ -3238,6 +3464,8 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     gap_selection: str | None,
     auxiliary: str | None,
     time_mode: str | None,
+    native_suffix: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from kotekomi_application.hybrid_event_semantics_preview import (
         load_hybrid_event_semantics_preview,
@@ -3265,6 +3493,9 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     )
     if time_mode is not None:
         source = "In April 2026 " + source
+    if time_mode == "predicate_context":
+        source = source.replace("publicly", "already")
+    source += native_suffix
     mentions = () if missing_arguments else (("Ramos", "person"),)
     runtime = _Runtime(
         mentions=mentions,
@@ -3293,7 +3524,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             + (f"argument: literal.object | {gap_selection}\n".encode() if gap_selection else b"")
             + (
                 b"qualifier: time | at | o1-o3\n"
-                if time_mode == "owned"
+                if time_mode == "legacy_exact"
                 else b"qualifier: time | at | o4\n"
                 if time_mode == "conflicting"
                 else b"qualifier: time | at | April 2026\n"
@@ -3339,7 +3570,9 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                     *(
                         (
                             PredicateRoleInterval(
-                                label="ARGM-MNR",
+                                label="ARGM-TMP"
+                                if time_mode == "predicate_context"
+                                else "ARGM-MNR",
                                 start=prefix + 1 + int(auxiliary is not None),
                                 end=prefix + 2 + int(auxiliary is not None),
                             ),
@@ -3350,7 +3583,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
                 )
             return (PredicateArgumentOutput(token_echo=window, frames=(roles,)),)
 
-    metadata = auxiliary == "has" and time_mode is None
+    metadata = auxiliary == "has" and time_mode in (None, "predicate_context")
     provider = Provider()
     ledger, archive, hp4 = _run_to_triggers(
         "Events\n" + source,
@@ -3359,7 +3592,10 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         linguistic_analyzer=_LinguisticAnalyzer({"postponed": UniversalPartOfSpeech.VERB})
         if missing_arguments
         else _EvaluationDependencyLinguisticAnalyzer(
-            nested_time=time_mode == "nested", native_metadata=metadata
+            nested_time=time_mode == "nested",
+            native_metadata=metadata,
+            native_object_suffix=native_suffix,
+            temporal_subtype=time_mode == "owned_subtype",
         ),
         predicate_argument_proposer=provider,
     )
@@ -3381,10 +3617,10 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     assertions = tuple(
         p for p in plan.proposed_changes if p.proposed_json["record_type"] == "Assertion"
     )
-    expected = (
+    expected = metadata or (
         not missing_arguments
         and auxiliary is None
-        and time_mode in (None, "owned")
+        and time_mode in (None, "owned", "owned_subtype", "unconfirmed_owned", "legacy_exact")
         and gap_selection in (None, "o4", "known", "known_complete")
     )
     assert sum(
@@ -3392,7 +3628,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
     ) == int(gap_selection not in (None, "known", "known_complete"))
     assert len(assertions) == int(expected)
     assert len(result.preview.direct_assessments) == int(expected)
-    if auxiliary is not None:
+    if auxiliary is not None and not metadata:
         # Even a scripted erroneous affirmative/actual presentation must not
         # publish an unproved modal or perfect occurrence. Exact role and
         # parser candidates remain retained; no redundant model call.
@@ -3404,14 +3640,56 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             reason.startswith("direct_auxiliary_actuality_held:")
             for reason in result.preview.diagnostics
         )
+    if time_mode == "predicate_context":
+        (assessment,) = result.preview.direct_assessments
+        assert assessment.bound.time is not None
+        assert assessment.bound.time.text == "In April 2026"
+        assert assessment.bound.predicate_expression.text == "has already announced"
+        (predicate_context,) = assessment.bound.predicate_context_roles
+        assert predicate_context.source_range.text == "already"
+        assert assessment.proposition.text == source
+        assert (
+            load_hybrid_event_semantics_preview(result.preview.id, ledger, archive)
+            == result.preview
+        )
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import (
+            SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+        )
+
+        # Real prior policy holds this noncontiguous pair. Its exact held trace,
+        # if any, cannot be claimed under a different current route.
+        with monkeypatch.context() as old:
+            old.setattr(
+                hp6_owner,
+                "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+                SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID,
+            )
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
+            legacy = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="predicate-context-legacy"
+            ).preview
+        assert not legacy.direct_assessments
+        assert load_hybrid_event_semantics_preview(legacy.id, ledger, archive) == legacy
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "route_policy_id": SOURCE_BOUND_TIME_PRESENTATION_POLICY_ID}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(ValueError, match="literal presentation route policy differs"):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if time_mode is not None and auxiliary is None:
         (request,) = [
             r for r in runtime.requests[before:] if r.task_type == "hybrid_event_presentation"
         ]
-        assert b"fixed outer-event time" not in request.rendered_input
-        assert b"time | In April 2026" in request.rendered_input
+        fixed = time_mode != "nested"
+        assert (b"fixed outer-event time" in request.rendered_input) is fixed
+        assert b"In April 2026" in request.rendered_input
         assert b"source_occurrence_catalog:" in request.rendered_input
-        if time_mode == "owned":
+        if time_mode in ("owned", "owned_subtype", "unconfirmed_owned", "legacy_exact"):
             (assessment,) = result.preview.direct_assessments
             assert (
                 assessment.bound.time is not None and assessment.bound.time.text == "In April 2026"
@@ -3422,6 +3700,33 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             assert isinstance(claim, dict)
             qualifiers = claim["qualifiers"]
             assert isinstance(qualifiers, dict) and qualifiers["time"] == "In April 2026"
+            from kotekomi_application.ingestion_inspection import build_profile, inspection_records
+
+            outputs = {"hp4_event_triggers": hp4.preview, "hp6_event_semantics": result.preview}
+            profile = build_profile(
+                text=source,
+                representation_id=hp4.preview.representation_id,
+                paragraph_node_id=hp4.preview.paragraph_node_id,
+                node_start_char=len("Events\n"),
+                stage_outputs=outputs,
+                bundle=ledger.bundle,
+            )
+            rows = [
+                r
+                for r in inspection_records(outputs, profile)
+                if r.record_type == "PredicateArgumentRoleCandidate"
+                and r.data.get("source_bound_time")
+            ]
+            assert rows
+            for row in rows:
+                assert row.data["source_bound_time"] == [
+                    {
+                        "proposition_id": assessment.proposition.id,
+                        "attachment_token_id": "t2",
+                        "presentation_trace_id": assessment.presentation_trace_id,
+                    }
+                ]
+                assert assessment.presentation_trace_id in row.trace_ids
         else:
             assert not any(
                 r.task_type == "hybrid_semantic_source_support" for r in runtime.requests[before:]
@@ -3469,7 +3774,36 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
         assert isinstance(context, list) and isinstance(context[0], dict)
         assert context[0]["text"] == "has" and context[0]["xpos"] == "VBZ"
         assert context[0]["ud_features"] == "Mood=Ind|Tense=Pres|VerbForm=Fin"
-        assert not assertions
+        (claim,) = assertions
+        record = claim.proposed_json["record"]
+        assert isinstance(record, dict) and record["relation_label"] == "announce"
+        qualifiers = record["qualifiers"]
+        assert isinstance(qualifiers, dict)
+        assert qualifiers["predicate_expression"] == (
+            "has already announced"
+            if time_mode == "predicate_context"
+            else "has publicly announced"
+        )
+        assert qualifiers["modality"] == "actual" and qualifiers["polarity"] == "affirmed"
+        (assessment,) = result.preview.direct_assessments
+        (aux,) = assessment.bound.predicate_auxiliaries
+        from kotekomi_application.source_ranges import SourceRange
+
+        shortened = SourceRange(start=aux.start, end=aux.end - 1, text=aux.text[:-1])
+        forged_bound = assessment.bound.model_copy(update={"predicate_auxiliaries": (shortened,)})
+        altered = assessment.model_copy(update={"bound": forged_bound})
+        fields = {name: getattr(result.preview, name) for name in type(result.preview).model_fields}
+        forged = build_hybrid_event_semantics_preview(
+            **{**fields, "direct_assessments": (altered,)}
+        )
+        payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+        archive.put_hybrid_event_semantics_preview(
+            forged, payload, hashlib.sha256(payload).hexdigest()
+        )
+        with pytest.raises(
+            ValueError, match="Specialist direct assessment differs from retained source roles"
+        ):
+            load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if time_mode == "owned" and auxiliary is None:
         (assessment,) = result.preview.direct_assessments
         changed = {"time_attachment_token_id": "t1"}
@@ -3488,7 +3822,7 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             ValueError, match="Specialist direct assessment differs from retained source roles"
         ):
             load_hybrid_event_semantics_preview(forged.id, ledger, archive)
-    if manner and expected:
+    if manner and expected and time_mode != "predicate_context":
         (assessment,) = result.preview.direct_assessments
         assert assessment.bound.manner is not None
         assert assessment.bound.manner.text == "publicly"
@@ -3503,9 +3837,97 @@ def test_native_observations_are_carried_once_and_never_invent_participants(
             r.task_type in {"hybrid_event_presentation", "hybrid_semantic_source_support"}
             for r in runtime.requests[before:]
         )
+    if time_mode in ("legacy_exact", "conflicting"):
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import (
+            HYBRID_EVENT_SEMANTICS_POLICY_ID,
+            NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
+        )
+
+        with monkeypatch.context() as old:
+            old.setattr(
+                hp6_owner,
+                "HYBRID_EVENT_SEMANTICS_POLICY_ID",
+                NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID,
+            )
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
+            historical = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="time-v20-route"
+            ).preview
+        assert historical.route_policy_id == NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID
+        assert bool(historical.direct_assessments) == (time_mode == "legacy_exact")
+        assert load_hybrid_event_semantics_preview(historical.id, ledger, archive) == historical
+        # Rehash genuinely completed or held presentation with another policy.
+        for held, route in (
+            (historical, HYBRID_EVENT_SEMANTICS_POLICY_ID),
+            (result.preview, NATIVE_OBJECT_CORRESPONDENCE_POLICY_ID),
+        ):
+            fields = {name: getattr(held, name) for name in type(held).model_fields}
+            forged = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": route})
+            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+            archive.put_hybrid_event_semantics_preview(
+                forged, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError,
+                match="Specialist literal presentation route policy differs from retained trace",
+            ):
+                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+    if gap_selection == "o1" and native_suffix:
+        from kotekomi_application import hybrid_event_semantics_preview as hp6_owner
+        from kotekomi_application.hybrid_event_semantics import HYBRID_EVENT_SEMANTICS_POLICY_ID
+
+        # A genuine held old-route operation has no DirectEventAssessment.
+        common = hp6_owner._preview_common  # pyright: ignore[reportPrivateUsage]
+        with monkeypatch.context() as old:
+            old.setattr(hp6_owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v7")
+            old.setattr(hp6_owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v4")
+
+            def old_fields(*args: object, **kwargs: object) -> dict[str, object]:
+                fields = common(*args, **kwargs)  # type: ignore[arg-type]
+                fields.pop("route_policy_id")
+                return fields
+
+            old.setattr(hp6_owner, "_preview_common", old_fields)
+            historical = _run_source_grounding(
+                ledger, archive, hp4, runtime, direct=True, run_id_prefix="held-old-route"
+            ).preview
+        assert not historical.direct_assessments and historical.route_policy_id is None
+        assert load_hybrid_event_semantics_preview(historical.id, ledger, archive) == historical
+        for held, route in (
+            (historical, HYBRID_EVENT_SEMANTICS_POLICY_ID),
+            (result.preview, None),
+        ):
+            fields = {name: getattr(held, name) for name in type(held).model_fields}
+            forged = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": route})
+            payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+            archive.put_hybrid_event_semantics_preview(
+                forged, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError,
+                match="literal (object|presentation) route policy differs",
+            ):
+                load_hybrid_event_semantics_preview(forged.id, ledger, archive)
     if gap_selection == "o4":
         (assessment,) = result.preview.direct_assessments
         assert assessment.literal_object_selection_trace_id is not None
+        assert assessment.bound.object.text == "regulation" + native_suffix
+        if native_suffix:
+            fields = {
+                name: getattr(result.preview, name) for name in type(result.preview).model_fields
+            }
+            # The exact same new assessment cannot be claimed by an old policy.
+            historical = build_hybrid_event_semantics_preview(**{**fields, "route_policy_id": None})
+            payload = canonical_hybrid_event_semantics_preview_bytes(historical)
+            archive.put_hybrid_event_semantics_preview(
+                historical, payload, hashlib.sha256(payload).hexdigest()
+            )
+            with pytest.raises(
+                ValueError,
+                match="literal (object|presentation) route policy differs",
+            ):
+                load_hybrid_event_semantics_preview(historical.id, ledger, archive)
         gap_trace = next(
             t for t in result.preview.traces if t.id == assessment.literal_object_selection_trace_id
         )

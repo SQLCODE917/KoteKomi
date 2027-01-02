@@ -29,6 +29,7 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    VerifiedInspectionCoverage,
     hybrid_document_coverage_report_from_bytes,
     hybrid_paragraph_receipt_from_bytes,
     hybrid_pipeline_policy_manifest_from_bytes,
@@ -219,7 +220,8 @@ def _load_completed_paragraph(
         raise ValueError(
             "No completed receipt yet; use --phase --artifact-id --sha256 from the copied handle."
         )
-    report = _read_inspection_coverage(run, ledger, archive)
+    scope = _read_inspection_coverage(run, ledger, archive)
+    report = scope.report
     coverage = next(
         (r for r in report.records if r.paragraph_node_id == input.paragraph_node_id), None
     )
@@ -227,8 +229,7 @@ def _load_completed_paragraph(
         raise ValueError("Paragraph does not belong to this ingestion.")
     return _load_covered_paragraph(
         coverage,
-        run,
-        report,
+        scope,
         ledger,
         archive,
         state_root=input.state_root,
@@ -264,7 +265,8 @@ def _load_covered_run_paragraphs(
 ) -> tuple[ParagraphInput, ...]:
     if run.ingestion_change_set_id is None:
         raise ValueError(f"IngestionRun {run.id} has no completed Hybrid coverage report.")
-    report = _read_inspection_coverage(run, ledger, archive)
+    scope = _read_inspection_coverage(run, ledger, archive)
+    report = scope.report
     if not report.records:
         return ()
     # Pin the Run's expected policy once. Each receipt still checks the Archive bytes.
@@ -281,8 +283,7 @@ def _load_covered_run_paragraphs(
             raise ValueError("Paragraph does not belong to the ordered policy manifest scope.")
         paragraph = _load_covered_paragraph(
             record,
-            run,
-            report,
+            scope,
             ledger,
             archive,
             state_root=state_root,
@@ -410,7 +411,9 @@ def _load_linked_checkpoint(
     context = InspectionContext(
         ingestion_run_id, state_root, receipt.id, manifest.id, archive_root=archive_root
     )
-    return _paragraph_input(validated, context, work.ordinal, archive), manifest
+    return paragraph_input_from_validated_receipt(
+        validated, context, work.ordinal, archive
+    ), manifest
 
 
 def _validate_linked_checkpoint(
@@ -421,6 +424,7 @@ def _validate_linked_checkpoint(
     *,
     manifest: HybridPipelinePolicyManifest | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
+    verified_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> tuple[ValidatedHybridParagraphReceipt, HybridPipelinePolicyManifest]:
     if checkpoint.ingestion_run_id != ingestion_run_id:
         raise ValueError(
@@ -440,7 +444,13 @@ def _validate_linked_checkpoint(
     if work.paragraph_node_id != checkpoint.paragraph_node_id:
         raise ValueError("Paragraph checkpoint does not match its manifest work.")
     validated = validate_hybrid_paragraph_receipt(
-        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+        receipt,
+        manifest,
+        work,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        verified_predecessor=verified_predecessor,
     )
     return validated, manifest
 
@@ -471,8 +481,15 @@ def load_committed_paragraph_receipt_bindings(
     for ordinal, checkpoint in enumerate(ledger.list_ingestion_paragraph_checkpoints(run.id)):
         if checkpoint.ordinal != ordinal:
             raise ValueError("Committed paragraph checkpoints must form one ordered prefix.")
+        previous = receipts[-1] if receipts else None
         validated, manifest = _validate_linked_checkpoint(
-            checkpoint, run.id, ledger, archive, manifest=manifest, source_bundle=bundle
+            checkpoint,
+            run.id,
+            ledger,
+            archive,
+            manifest=manifest,
+            source_bundle=bundle,
+            verified_predecessor=(previous[1], previous[0].receipt_sha256) if previous else None,
         )
         bundle = validated.bundle
         if (
@@ -496,7 +513,7 @@ def _require_inspection_run(ingestion_run_id: str, ledger: InspectionLedger) -> 
 
 def _read_inspection_coverage(
     run: IngestionRun, ledger: InspectionLedger, archive: IngestionObservabilityArchive
-) -> HybridDocumentCoverageReport:
+) -> VerifiedInspectionCoverage:
     analysis = require_ingestion_analysis(run, ledger)
     change_set = require_ingestion_change_set(run, analysis, ledger)
     coverage = read_ingestion_coverage_bytes(change_set, archive)
@@ -508,13 +525,12 @@ def _read_inspection_coverage(
     report = hybrid_document_coverage_report_from_bytes(raw)
     if report.id != report_id or report.representation_id != change_set.representation_id:
         raise ValueError("Coverage report source identity is invalid.")
-    return report
+    return VerifiedInspectionCoverage(run, change_set, report)
 
 
 def _load_covered_paragraph(
     coverage: HybridDocumentCoverageRecord,
-    run: IngestionRun,
-    report: HybridDocumentCoverageReport,
+    scope: VerifiedInspectionCoverage,
     ledger: InspectionLedger,
     archive: IngestionObservabilityArchive,
     *,
@@ -524,6 +540,7 @@ def _load_covered_paragraph(
     work: HybridParagraphWork | None = None,
     source_bundle: DocumentRepresentationBundle | None = None,
 ) -> ParagraphInput:
+    run, report = scope.run, scope.report
     raw_receipt = archive.read_hybrid_paragraph_receipt(coverage.receipt_id)
     if hashlib.sha256(raw_receipt).hexdigest() != coverage.receipt_sha256:
         raise ValueError("Paragraph receipt digest does not match coverage.")
@@ -544,20 +561,27 @@ def _load_covered_paragraph(
     if work is None:
         raise ValueError("Paragraph does not belong to the policy manifest.")
     validated = validate_hybrid_paragraph_receipt(
-        receipt, manifest, work, ledger, archive, source_bundle=source_bundle
+        receipt,
+        manifest,
+        work,
+        ledger,
+        archive,
+        source_bundle=source_bundle,
+        inspection_scope=scope,
     )
     context = InspectionContext(
         run.id, state_root, receipt.id, manifest.id, report.id, archive_root
     )
-    return _paragraph_input(validated, context, coverage.ordinal, archive)
+    return paragraph_input_from_validated_receipt(validated, context, coverage.ordinal, archive)
 
 
-def _paragraph_input(
+def paragraph_input_from_validated_receipt(
     validated: ValidatedHybridParagraphReceipt,
     context: InspectionContext,
     ordinal: int,
     archive: IngestionObservabilityArchive,
 ) -> ParagraphInput:
+    """Project an already verified paragraph without replaying its lower evidence."""
     receipt = validated.receipt
     artifacts: list[ArtifactHandle] = []
     for stage in receipt.stages:

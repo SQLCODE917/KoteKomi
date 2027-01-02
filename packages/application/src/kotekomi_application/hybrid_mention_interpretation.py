@@ -11,11 +11,25 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self, cast
 
-from kotekomi_domain import ExtractionTask, ModelRun, ModelRunStatus
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain import (
+    DocumentNode,
+    DocumentRepresentationBundle,
+    ExtractionTask,
+    ModelRun,
+    ModelRunStatus,
+)
+from kotekomi_domain.models import (
+    PDF_LITERAL_URI_DISPLAY_EDGE,
+    JsonValue,
+    validate_literal_uri_display_edge,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from kotekomi_application.context_planning import SourceSegment
+from kotekomi_application.context_planning import (
+    PARAGRAPH_SEGMENT_V2,
+    SourceSegment,
+    paragraph_source_segments,
+)
 from kotekomi_application.extraction_stage_trace import (
     ExtractionStageStatus,
     ExtractionStageTrace,
@@ -93,6 +107,7 @@ class MentionBoundaryStatus(StrEnum):
     RESOLVED = "resolved"
     AMBIGUOUS = "ambiguous"
     UNCONTESTED = "uncontested"
+    SOURCE_EXCLUDED = "source_excluded"
 
 
 class HybridPreviewStatus(StrEnum):
@@ -218,10 +233,26 @@ class MentionBoundaryDecision(BaseModel):
             raise ValueError("MentionBoundaryDecision must preserve every candidate.")
         if not set(self.selected_candidate_ids).issubset(self.candidate_ids):
             raise ValueError("MentionBoundaryDecision selected an unknown candidate.")
+        nonselecting = self.status in {
+            MentionBoundaryStatus.AMBIGUOUS,
+            MentionBoundaryStatus.SOURCE_EXCLUDED,
+        }
         if self.status is MentionBoundaryStatus.AMBIGUOUS and self.selected_candidate_ids:
             raise ValueError("An ambiguous MentionBoundaryDecision cannot select a candidate.")
-        if self.status is not MentionBoundaryStatus.AMBIGUOUS and not self.selected_candidate_ids:
+        if self.status is MentionBoundaryStatus.SOURCE_EXCLUDED and self.selected_candidate_ids:
+            raise ValueError("A source-excluded MentionBoundaryDecision cannot select a candidate.")
+        if not nonselecting and not self.selected_candidate_ids:
             raise ValueError("A resolved MentionBoundaryDecision must select a candidate.")
+        if (self.status is MentionBoundaryStatus.SOURCE_EXCLUDED) != self.rule_id.startswith(
+            "source_literal_uri_display_v1:"
+        ):
+            raise ValueError(
+                "Source-excluded MentionBoundaryDecision requires exact URI display provenance."
+            )
+        if self.status is MentionBoundaryStatus.SOURCE_EXCLUDED and (
+            len(self.candidate_ids) != 1 or self.alias_evidence_candidate_ids or self.diagnostics
+        ):
+            raise ValueError("A literal URI source exclusion must preserve one exact candidate.")
         expected = _id(
             "mbd",
             HYBRID_MENTION_BOUNDARY_POLICY_ID,
@@ -822,13 +853,126 @@ def fuse_mention_observations(
     return tuple(candidates)
 
 
+@dataclass(frozen=True)
+class LiteralUriSegmentScope:
+    segment: SourceSegment
+    proof_ranges: tuple[tuple[str, int, int], ...]
+
+    def component_proof(self, start: int, end: int) -> str | None:
+        """A complete URI or a span extending into substantive prose is not excluded."""
+        matching = tuple(
+            edge_id
+            for edge_id, lower, upper in self.proof_ranges
+            if lower <= start < end <= upper and (start, end) != (lower, upper)
+        )
+        return matching[0] if len(matching) == 1 else None
+
+
+def literal_uri_segment_scopes(
+    bundle: DocumentRepresentationBundle,
+    node: DocumentNode,
+) -> dict[str, LiteralUriSegmentScope]:
+    """Carry exact native URI display authority into each source segment's coordinates."""
+    edges = tuple(
+        e
+        for e in bundle.edges
+        if e.edge_type == PDF_LITERAL_URI_DISPLAY_EDGE and e.to_node_id == node.id
+    )
+    if not edges:
+        return {}
+    view = next(v for v in bundle.text_views if v.id == node.text_view_id)
+    text = view.text[node.start_char : node.end_char]
+    proofs = tuple(
+        (
+            edge.id,
+            validate_literal_uri_display_edge(
+                edge, node, view.text, bundle.representation.input_blob_digest
+            ),
+        )
+        for edge in edges
+    )
+    scopes: dict[str, LiteralUriSegmentScope] = {}
+    for segment in paragraph_source_segments(text, PARAGRAPH_SEGMENT_V2):
+        offset = node.start_char + segment.start_char
+        ranges = tuple(
+            (edge_id, proof.start_char - offset, proof.end_char - offset)
+            for edge_id, proof in proofs
+            if proof.start_char < node.start_char + segment.end_char and offset < proof.end_char
+        )
+        scopes[hybrid_source_segment_id(bundle.representation.id, node.id, segment)] = (
+            LiteralUriSegmentScope(segment, ranges)
+        )
+    return scopes
+
+
+def literal_uri_candidate_exclusions(
+    bundle: DocumentRepresentationBundle,
+    node: DocumentNode,
+    candidates: tuple[MentionCandidate, ...],
+) -> dict[str, str]:
+    """Return exact native literal link proofs for proper internal mention components."""
+    return _literal_uri_component_candidates(literal_uri_segment_scopes(bundle, node), candidates)
+
+
+def _literal_uri_component_candidates(
+    scopes: dict[str, LiteralUriSegmentScope],
+    candidates: tuple[MentionCandidate, ...],
+) -> dict[str, str]:
+    if not scopes:
+        return {}
+    result: dict[str, str] = {}
+    for candidate in candidates:
+        scope = scopes.get(candidate.source_segment_id)
+        if (
+            scope is None
+            or scope.segment.exact_text[candidate.start : candidate.end] != candidate.text
+        ):
+            raise ValueError("Literal URI mention candidate differs from its exact source.")
+        proof = scope.component_proof(candidate.start, candidate.end)
+        if proof is not None:
+            result[candidate.id] = proof
+    return result
+
+
+def validate_literal_uri_mention_decisions(
+    preview: HybridExtractionPreview,
+    bundle: DocumentRepresentationBundle,
+) -> dict[str, LiteralUriSegmentScope]:
+    """Verify decisions and carry the same exact scope to subsequent consumers."""
+    recorded = {
+        candidate_id: decision.rule_id
+        for decision in preview.boundary_decisions
+        if decision.status is MentionBoundaryStatus.SOURCE_EXCLUDED
+        for candidate_id in decision.candidate_ids
+    }
+    if not recorded and not any(
+        e.edge_type == PDF_LITERAL_URI_DISPLAY_EDGE and e.to_node_id == preview.paragraph_node_id
+        for e in bundle.edges
+    ):
+        return {}
+    node = next(n for n in bundle.nodes if n.id == preview.paragraph_node_id)
+    scopes = literal_uri_segment_scopes(bundle, node)
+    expected = {
+        candidate_id: f"source_literal_uri_display_v1:{edge_id}"
+        for candidate_id, edge_id in _literal_uri_component_candidates(
+            scopes, preview.candidates
+        ).items()
+    }
+    if recorded != expected:
+        raise ValueError(
+            "Mention boundary source exclusion differs from exact literal URI display proof."
+        )
+    return scopes
+
+
 def reconcile_mention_boundaries(
     *,
     source_segments: dict[str, str],
     observations: tuple[MentionObservation, ...],
     candidates: tuple[MentionCandidate, ...],
+    source_exclusions: dict[str, str] | None = None,
 ) -> tuple[tuple[MentionBoundaryDecision, ...], tuple[MentionCandidate, ...]]:
-    """Apply the sealed ORG-R1 source-literal rules through generic DTOs."""
+    """Apply exact source exclusions before the existing overlapping mention rules."""
     observations_by_id = {item.id: item for item in observations}
     candidates_by_id = {item.id: item for item in candidates}
     decisions: list[MentionBoundaryDecision] = []
@@ -841,6 +985,30 @@ def reconcile_mention_boundaries(
         )
         if not segment_candidates:
             continue
+        excluded = tuple(
+            c for c in segment_candidates if source_exclusions and c.id in source_exclusions
+        )
+        for candidate in excluded:
+            assert source_exclusions is not None
+            rule_id = f"source_literal_uri_display_v1:{source_exclusions[candidate.id]}"
+            decisions.append(
+                MentionBoundaryDecision(
+                    id=_id(
+                        "mbd",
+                        HYBRID_MENTION_BOUNDARY_POLICY_ID,
+                        source_segment_id,
+                        rule_id,
+                        candidate.id,
+                    ),
+                    source_segment_id=source_segment_id,
+                    status=MentionBoundaryStatus.SOURCE_EXCLUDED,
+                    rule_id=rule_id,
+                    candidate_ids=(candidate.id,),
+                    selected_candidate_ids=(),
+                    preserved_candidate_ids=(candidate.id,),
+                )
+            )
+        segment_candidates = tuple(c for c in segment_candidates if c not in excluded)
         reference_marker_candidates = tuple(
             candidate
             for candidate in segment_candidates
@@ -1020,7 +1188,10 @@ def mention_interpretation_schema_bytes() -> bytes:
 def _parse_mention_proposal_line(line: str) -> MentionOccurrenceSelection:
     if not line or line != line.strip():
         raise ValueError("untrimmed_or_empty_line")
-    if not line.startswith("mention: "):
+    if (
+        not line.startswith("mention: ")
+        and re.fullmatch(r"s[1-9][0-9]* \| o[1-9][0-9]* \| o[1-9][0-9]*", line) is None
+    ):
         raise ValueError("unknown_line")
     parts = line.removeprefix("mention: ").split(" | ")
     if len(parts) != 3 or any(not part for part in parts):

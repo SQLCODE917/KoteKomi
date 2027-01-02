@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 STUB_COMMANDS = ("uv", "git", "qpdf", "pdftotext")
+BROWSER_CHECK = "uv run python -B -m packages.pipelines.tests.browser.run_review_browser"
 COLLECTION_ARGUMENTS = (
     "-o",
     "addopts=",
@@ -307,6 +308,7 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     )
     assert "run: ./scripts/verify.sh fast-smoke" in fast_job
     assert "apt-get" not in fast_job, "the fast job must not install PDF tools"
+    assert "ci_pdf_tools.sh" not in fast_job
     assert "ci_docling_assets.py" not in fast_job, "the fast job needs no model snapshots"
 
     shard_job = _job_block(workflow, "shard")
@@ -314,6 +316,7 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
     assert "steps.shard_plan.outputs.needs_pdf_tools == 'true'" in shard_job, (
         "the workflow installs PDF tools only when the shard plan declares them"
     )
+    assert "./scripts/ci_pdf_tools.sh" in shard_job
     assert "ci_docling_assets.py" in shard_job
     assert "unshare --net" in shard_job
     assert (
@@ -322,23 +325,43 @@ def test_ci_matrix_and_aggregate_gate_match_the_shard_plan() -> None:
         '        run: ./scripts/verify.sh shard "${{ matrix.shard }}"'
     ) in shard_job
 
+    browser_job = _job_block(workflow, "browser")
+    assert "actions/setup-node@v4" in browser_job
+    assert 'node-version: "24.22.0"' in browser_job
+    assert "npm ci --prefix packages/pipelines/tests/browser" in browser_job
+    assert "node_modules/.bin/playwright install --with-deps chromium" in browser_job
+    assert "./scripts/ci_pdf_tools.sh" in browser_job
+    assert 'scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" provision' in browser_job
+    assert 'scripts/ci_docling_assets.py "$RUNNER_TEMP/kotekomi-docling" run' in browser_job
+    assert 'KOTEKOMI_QPDF_EXECUTABLE="$KOTEKOMI_QPDF_EXECUTABLE"' in browser_job
+    assert "UV_NO_SYNC=1 UV_OFFLINE=1" in browser_job
+    assert "unshare --net" in browser_job
+    assert "./scripts/verify.sh browser" in browser_job
+
     aggregate_job = _job_block(workflow, "verify")
     assert "name: verify" in aggregate_job, "the aggregate result keeps its stable name"
     assert "if: always()" in aggregate_job
-    assert "needs: [fast, shard]" in aggregate_job
+    assert "needs: [fast, shard, browser]" in aggregate_job
     assert "./scripts/verify.sh aggregate \\" in aggregate_job
     assert '"fast=${{ needs.fast.result }}"' in aggregate_job
     assert '"shard=${{ needs.shard.result }}"' in aggregate_job
+    assert '"browser=${{ needs.browser.result }}"' in aggregate_job
 
 
 def test_aggregate_gate_fails_closed() -> None:
     cases = (
-        (("fast=success", "shard=success"), 0),
-        (("fast=failure", "shard=success"), 1),
-        (("fast=success", "shard=cancelled"), 1),
-        (("fast=success", "shard=skipped"), 1),
-        (("fast=success", "shard="), 1),
-        (("fast=", "shard=success"), 1),
+        (("fast=success", "shard=success", "browser=success"), 0),
+        (("fast=failure", "shard=success", "browser=success"), 1),
+        (("fast=success", "shard=cancelled", "browser=success"), 1),
+        (("fast=success", "shard=skipped", "browser=success"), 1),
+        (("fast=success", "shard=success", "browser=failure"), 1),
+        (("fast=success", "shard=success", "browser=cancelled"), 1),
+        (("fast=success", "shard=success", "browser=skipped"), 1),
+        (("fast=success", "shard=success", "browser="), 1),
+        (("fast=success", "shard=", "browser=success"), 1),
+        (("fast=success", "shard=success"), 2),
+        (("fast=success", "shard=success", "unknown=success"), 2),
+        (("fast=success", "shard=success", "shard=success"), 2),
         (("fast=success",), 2),
     )
 
@@ -347,6 +370,96 @@ def test_aggregate_gate_fails_closed() -> None:
         assert completed.returncode == expected, (
             f"aggregate returned {completed.returncode} for {arguments}: {completed.stderr}"
         )
+
+
+def test_revision_guard_checks_exact_clean_git_checkpoint(tmp_path: Path) -> None:
+    # Exercise actual Git metadata in a disposable repository. Stub uv to
+    # prove this preflight never runs tests, installs, or other verification.
+    root = tmp_path / "checkpoint"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "verify.sh"
+    script.write_bytes(VERIFY_SCRIPT.read_bytes())
+    (root / ".gitignore").write_text("private/\n", encoding="utf-8")
+    state = root / "state.txt"
+    state.write_text("first\n", encoding="utf-8")
+
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "-m",
+        "first",
+    )
+    first = git("rev-parse", "HEAD")
+    first_tree = git("rev-parse", "HEAD^{tree}")
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    _stub_executable(stub, "uv")
+    log = tmp_path / "dispatch.log"
+    log.write_text("", encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": f"{stub}{os.pathsep}{os.environ.get('PATH', '')}",
+        "KOTEKOMI_STUB_LOG": str(log),
+    }
+
+    def verify_revision(pin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(script), "revision", pin],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def exact_revision(pin: str, tree: str) -> None:
+        result = verify_revision(pin)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f"revision: commit={pin} tree={tree}\n"
+
+    exact_revision(first, first_tree)
+    (root / "private").mkdir()
+    (root / "private" / "asset").write_text("ignored private asset", encoding="utf-8")
+    exact_revision(first, first_tree)
+    state.write_text("second\n", encoding="utf-8")
+    dirty = verify_revision(first)
+    assert dirty.returncode == 1 and "clean checkout" in dirty.stderr
+    git("add", "state.txt")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "-m",
+        "second",
+    )
+    second = git("rev-parse", "HEAD")
+    stale = verify_revision(first)
+    assert stale.returncode == 1 and "does not match" in stale.stderr
+    exact_revision(second, git("rev-parse", "HEAD^{tree}"))
+    (root / "untracked.txt").write_text("untracked", encoding="utf-8")
+    assert verify_revision(second).returncode == 1
+    assert verify_revision(second[:8]).returncode == 2
+    assert not log.read_text(encoding="utf-8")
 
 
 def test_no_argument_invocation_runs_the_full_gate(tmp_path: Path) -> None:
@@ -358,15 +471,19 @@ def test_no_argument_invocation_runs_the_full_gate(tmp_path: Path) -> None:
     assert "uv run ruff check" in calls
     assert "uv run pyright" in calls
     assert _pytest_call("--durations=30") in calls
+    assert calls.count(BROWSER_CHECK) == 1
 
 
 def test_explicit_full_mode_runs_the_full_gate(tmp_path: Path) -> None:
-    assert _pytest_call("--durations=30") in _dispatch_calls(tmp_path, "full")
+    calls = _dispatch_calls(tmp_path, "full")
+    assert _pytest_call("--durations=30") in calls
+    assert calls.count(BROWSER_CHECK) == 1
 
 
 def test_pytest_arguments_pass_through_to_the_full_gate(tmp_path: Path) -> None:
     calls = _dispatch_calls(tmp_path, "--junitxml=report.xml")
     assert _pytest_call("--durations=30", "--junitxml=report.xml") in calls
+    assert calls.count(BROWSER_CHECK) == 1
 
 
 def test_fast_mode_and_split_ci_steps_run_the_same_checks_once(tmp_path: Path) -> None:
@@ -376,6 +493,7 @@ def test_fast_mode_and_split_ci_steps_run_the_same_checks_once(tmp_path: Path) -
 
     assert _pytest_call(*smoke_arguments) in calls
     assert _pytest_call("--durations=30") not in calls
+    assert BROWSER_CHECK not in calls
     assert calls.count("uv run pyright") == 1
     assert _dispatch_calls(tmp_path / "typecheck", "typecheck") == ["uv run pyright"]
     assert _dispatch_calls(tmp_path / "smoke", "fast-smoke") == [
@@ -383,8 +501,13 @@ def test_fast_mode_and_split_ci_steps_run_the_same_checks_once(tmp_path: Path) -
     ]
 
 
+def test_browser_mode_runs_the_pinned_browser_driver_once(tmp_path: Path) -> None:
+    assert _dispatch_calls(tmp_path, "browser") == [BROWSER_CHECK]
+
+
 def test_shard_mode_runs_the_planned_selection(tmp_path: Path) -> None:
     for shard in _plan_shards(_shard_plan()):
         name = _string(shard, "name")
         calls = _dispatch_calls(tmp_path / name, "shard", name)
         assert _pytest_call(*_shard_arguments(shard)) in calls
+        assert BROWSER_CHECK not in calls

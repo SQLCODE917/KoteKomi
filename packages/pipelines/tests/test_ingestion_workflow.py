@@ -21,8 +21,8 @@ from typing import Any, cast
 import pytest
 from kotekomi_adapters import sqlite_ledger_transaction
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
-from kotekomi_adapters.extraction_view.execution import send_event
 from kotekomi_adapters.extraction_view.render import render_live_block
+from kotekomi_adapters.ingestion_process import send_event
 from kotekomi_application import (
     EventCompositionRecord,
     EventCompositionStatus,
@@ -36,9 +36,9 @@ from kotekomi_application.ingestion_execution import (
 )
 from kotekomi_application.ingestion_inspection import ParagraphSnapshot
 from kotekomi_domain import IngestionRunStatus
-from kotekomi_pipelines import cli, ingestion_workflow
-from kotekomi_pipelines.replay_reader import ingestion_worker, live, transport
-from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines import cli, ingestion_worker, ingestion_workflow
+from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines.replay_reader import live, transport
 from kotekomi_pipelines.replay_reader.transport import load_paragraph_inputs
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (
@@ -67,6 +67,48 @@ def test_ingestion_workflow_does_not_import_cli() -> None:
             ):
                 cli_imports.append(node.lineno)
     assert not cli_imports, f"{workflow.name} imports the CLI at lines {cli_imports}"
+
+
+def test_ingestion_literal_object_selection_has_one_live_and_cold_owner() -> None:
+    packages = Path(__file__).resolve().parents[2]
+    application = packages / "application/src/kotekomi_application"
+    pipeline = packages / "pipelines/src/kotekomi_pipelines/hybrid_document_ingestion.py"
+    decision = "_literal_object_selected"
+    owners = [
+        path
+        for path in application.rglob("*.py")
+        if f"def {decision}(" in path.read_text(encoding="utf-8")
+    ]
+    assert owners == [application / "hybrid_event_semantics_preview.py"]
+
+    def calls(path: Path, owner: str, callee: str) -> bool:
+        functions = ast.parse(path.read_text(encoding="utf-8")).body
+        function = next(
+            node for node in functions if isinstance(node, ast.FunctionDef) and node.name == owner
+        )
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+            for node in ast.walk(function)
+        )
+
+    assert calls(pipeline, "run_hybrid_paragraph_composition", "run_hybrid_event_semantics_preview")
+    assert calls(owners[0], "run_hybrid_event_semantics_preview", decision)
+    assert calls(
+        owners[0], "load_hybrid_event_semantics_with_trigger", "_verify_literal_object_selection"
+    )
+    assert calls(owners[0], "_verify_literal_object_selection", decision)
+    time_decision = "_source_bound_time_is_fixed"
+    assert [
+        path
+        for path in application.rglob("*.py")
+        if f"def {time_decision}(" in path.read_text(encoding="utf-8")
+    ] == owners
+    assert calls(owners[0], "_literal_presentation_input", time_decision)
+    assert calls(owners[0], "_literal_presentation_supported", time_decision)
+    assert calls(owners[0], "run_hybrid_event_semantics_preview", "_literal_presentation_supported")
+    assert calls(owners[0], "_verify_literal_presentation", "_literal_presentation_supported")
 
 
 class _ChosenAnalyzer(ChosenAnalyzer):
@@ -103,7 +145,7 @@ class _RecordingConnection:
         raise AssertionError("the worker reported no terminal frame")
 
     def text_events(self) -> list[tuple[str, bool]]:
-        from kotekomi_adapters.extraction_view.execution import _EVENT_ADAPTER
+        from kotekomi_adapters.ingestion_process import _EVENT_ADAPTER
         from kotekomi_application.ingestion_execution import TextEvent
 
         return [
@@ -116,7 +158,7 @@ class _RecordingConnection:
         return "\n".join(text for text, is_error in self.text_events() if is_error)
 
     def snapshots(self) -> list[ParagraphSnapshot]:
-        from kotekomi_adapters.extraction_view.execution import _EVENT_ADAPTER
+        from kotekomi_adapters.ingestion_process import _EVENT_ADAPTER
         from kotekomi_application.ingestion_execution import ParagraphEvent
 
         snapshots: list[ParagraphSnapshot] = []
@@ -257,6 +299,260 @@ def fresh_cli_states(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
+def test_review_board_reads_exact_completed_ingestion_without_writes(
+    tmp_path: Path,
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from kotekomi_application.graph_patch_review import ReviewPatchBoard
+
+    original, _ = fresh_worker_capture
+    state = shutil.copytree(original, tmp_path / "state")
+    config_path = write_fixture_ingestion_config(tmp_path)
+    before = hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest()
+    argv = [
+        "--config",
+        str(config_path),
+        "review",
+        "board",
+        "--run",
+        "igr_isc01_worker",
+        "--ledger-path",
+        str(state / "kotekomi.db"),
+        "--archive-path",
+        str(state / "archive"),
+    ]
+    assert cli.main(argv) == 0
+    board = ReviewPatchBoard.model_validate_json(capsys.readouterr().out)
+    assert cli.main(argv) == 0
+    assert ReviewPatchBoard.model_validate_json(capsys.readouterr().out) == board
+    assert board.current_head_sha256 == board.pinned_base_sha256
+    assert all(member.source_receipt_ids for member in board.members)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        run = ledger.get_ingestion_run("igr_isc01_worker")
+        assert run is not None and run.ingestion_change_set_id is not None
+        change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+        assert change_set is not None
+        assert {member.proposal_id for member in board.members} == set(
+            change_set.proposed_change_ids
+        )
+        assert any(
+            member.record_type == "Event" and member.disposition == "held"
+            for member in board.members
+        )
+        assert not ledger.list_assertions()
+    assert hashlib.sha256((state / "kotekomi.db").read_bytes()).hexdigest() == before
+    with pytest.raises(ValueError, match="captured ingestion"):
+        cli.main([*argv[:4], "--run", "igr_missing", *argv[6:]])
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_ingestion_releases_generation_resources_before_deterministic_closure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup_failure: bool,
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import (
+        build_hybrid_document_coverage_report,
+    )
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+
+    _install_fixtures(monkeypatch)
+    ledger_path = tmp_path / "state" / "kotekomi.db"
+    ordering: list[str] = []
+    closed_checkpoints: list[tuple[str, str | None]] = []
+    closed_status: list[IngestionRunStatus] = []
+    close = owner._RuntimeResources.close
+    coverage = build_hybrid_document_coverage_report
+
+    def observe_close(resources: owner._RuntimeResources) -> None:
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            run_id = ledger.latest_ingestion_run_id()
+            assert run_id is not None
+            run = ledger.get_ingestion_run(run_id)
+            assert run is not None
+            closed_status.append(run.status)
+            closed_checkpoints.extend(
+                (checkpoint.receipt_sha256, checkpoint.graph_delta_sha256)
+                for checkpoint in ledger.list_ingestion_paragraph_checkpoints(run_id)
+            )
+        close(resources)
+        ordering.append("released")
+        if cleanup_failure:
+            raise RuntimeError("private fixture diagnosis")
+
+    def observe_coverage(**kwargs: Any):
+        ordering.append("coverage")
+        return coverage(**kwargs)
+
+    monkeypatch.setattr(owner._RuntimeResources, "close", observe_close)
+    monkeypatch.setattr(owner, "build_hybrid_document_coverage_report", observe_coverage)
+    assert _run_cli(tmp_path) == int(cleanup_failure)
+    output = capsys.readouterr()
+    assert ordering == ["released", "coverage"]
+    assert closed_status == [IngestionRunStatus.RUNNING]
+    assert closed_checkpoints and all(digest for _, digest in closed_checkpoints)
+    assert "[CAPTURED]" in output.out
+    if cleanup_failure:
+        assert "Generation resource cleanup failed (RuntimeError)" in output.err
+        assert "private fixture diagnosis" not in output.err
+    else:
+        assert "Generation resource cleanup failed" not in output.err
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+        run = ledger.get_ingestion_run(run_id)
+        assert run is not None and run.status is IngestionRunStatus.CAPTURED
+        assert run.ingestion_change_set_id is not None
+        assert closed_checkpoints == [
+            (checkpoint.receipt_sha256, checkpoint.graph_delta_sha256)
+            for checkpoint in ledger.list_ingestion_paragraph_checkpoints(run_id)
+        ]
+        assert not ledger.list_assertions()
+
+
+def test_generation_resource_owner_attempts_every_close_preserving_first_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.model_runtime import build_model_task_runtime
+
+    config = load_config(
+        config_path=write_fixture_ingestion_config(tmp_path),
+        ledger_path_override=None,
+        archive_path_override=None,
+    )
+    runtime = build_model_task_runtime(config.model_execution)
+    resources = owner._RuntimeResources(config, runtime)
+    calls: list[str] = []
+
+    class CloseProbe:
+        def __init__(self, name: str, failure: Exception | None = None) -> None:
+            self.name, self.failure = name, failure
+
+        def close(self) -> None:
+            calls.append(self.name)
+            if self.failure is not None:
+                raise self.failure
+
+    monkeypatch.setattr(
+        resources, "_predicate_arguments", CloseProbe("predicate", ValueError("first"))
+    )
+    monkeypatch.setattr(resources, "_refined", CloseProbe("identity", RuntimeError("second")))
+    monkeypatch.setattr(resources, "_fcoref", CloseProbe("coreference"))
+    monkeypatch.setattr(runtime, "close", CloseProbe("runtime").close)
+    with pytest.raises(ValueError, match="first") as failure:
+        resources.close()
+    assert calls == ["predicate", "identity", "coreference", "runtime"]
+    assert failure.value.__notes__ == ["Additional resource cleanup failed (RuntimeError)."]
+
+
+def test_ingestion_cleanup_does_not_replace_primary_paragraph_failure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_pipelines import hybrid_document_ingestion as owner
+
+    _install_fixtures(monkeypatch)
+    close = owner._RuntimeResources.close
+    calls: list[str] = []
+
+    def paragraph_failure(**_kwargs: Any):
+        calls.append("paragraph")
+        raise ValueError("primary source failure")
+
+    def cleanup_failure(resources: owner._RuntimeResources) -> None:
+        close(resources)
+        calls.append("released")
+        raise RuntimeError("secondary cleanup failure")
+
+    monkeypatch.setattr(owner, "_run_paragraph", paragraph_failure)
+    monkeypatch.setattr(owner._RuntimeResources, "close", cleanup_failure)
+    assert _run_cli(tmp_path) == 1
+    assert calls == ["paragraph", "released"]
+    assert "Automatic extraction could not complete (ValueError)" in capsys.readouterr().err
+    with sqlite_ledger_transaction(tmp_path / "state" / "kotekomi.db", create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+        run = ledger.get_ingestion_run(run_id)
+        assert run is not None and run.status is IngestionRunStatus.ERROR
+        assert not ledger.list_ingestion_paragraph_checkpoints(run_id)
+        assert not ledger.list_assertions()
+
+
+def test_saved_review_list_reuses_one_verified_source_bundle_per_command(
+    tmp_path: Path,
+    fresh_worker_capture: tuple[Path, _RecordingConnection],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+
+    original, _ = fresh_worker_capture
+    state = shutil.copytree(original, tmp_path / "state")
+    ledger_path = state / "kotekomi.db"
+    archive = state / "archive"
+    config_path = write_fixture_ingestion_config(tmp_path)
+    before = ledger_path.read_bytes()
+    argv = [
+        "--config",
+        str(config_path),
+        "review",
+        "list",
+        "--run",
+        "igr_isc01_worker",
+        "--format",
+        "json",
+    ]
+    source_reads: list[str] = []
+    read_references = SQLiteLedgerRepository.list_document_references_for_representation
+
+    def count_source_reads(repository: SQLiteLedgerRepository, representation_id: str):
+        source_reads.append(representation_id)
+        return read_references(repository, representation_id)
+
+    monkeypatch.setattr(
+        SQLiteLedgerRepository, "list_document_references_for_representation", count_source_reads
+    )
+    assert cli.main(argv) == 0
+    first = capsys.readouterr().out
+    assert json.loads(first)["items"]
+    assert len(source_reads) == 1
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out == first
+    assert source_reads == source_reads[:1] * 2
+    assert ledger_path.read_bytes() == before
+
+    # A fresh command must still check its exact archived receipt and source bytes.
+    receipt = next((archive / "extraction" / "paragraph-receipts").glob("*.json"))
+    payload = receipt.read_bytes()
+    receipt.write_bytes(payload + b"\n")
+    with pytest.raises(ValueError, match="canonical|digest|receipt"):
+        cli.main(argv)
+    receipt.write_bytes(payload)
+    assert ledger_path.read_bytes() == before
+    with sqlite3.connect(ledger_path) as connection:
+        connection.execute("DROP TRIGGER immutable_text_views_no_update")
+        row = connection.execute("SELECT id, payload_json FROM text_views LIMIT 1").fetchone()
+        assert row is not None
+        record_id, raw = row
+        record = json.loads(raw)
+        record["text"] += " tampered"
+        connection.execute(
+            "UPDATE text_views SET payload_json = ? WHERE id = ?",
+            (json.dumps(record), record_id),
+        )
+    tampered = ledger_path.read_bytes()
+    with pytest.raises(ValueError, match="content_digest"):
+        cli.main(argv)
+    assert ledger_path.read_bytes() == tampered
+
+
 def test_ingestion_extraction_is_interface_independent(
     tmp_path: Path, fresh_cli_states: Path, fresh_worker_capture: tuple[Path, _RecordingConnection]
 ) -> None:
@@ -270,6 +566,180 @@ def test_ingestion_extraction_is_interface_independent(
     assert any(labels for _, labels in baseline), "batch CLI must realize an Event"
     for name in ("plain", "worker"):
         assert _extraction_outcomes(tmp_path / name) == baseline, name
+
+
+def test_ordinary_ingestion_uses_one_model_runtime_and_retains_manual_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kotekomi_pipelines.config import ModelExecutionConfig
+    from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
+
+    _install_fixtures(monkeypatch)
+    original = FixtureModelTaskRuntime.__init__
+    constructions: list[ModelExecutionConfig] = []
+
+    def counted(runtime: FixtureModelTaskRuntime, config: ModelExecutionConfig) -> None:
+        constructions.append(config)
+        original(runtime, config)
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "__init__", counted)
+    assert _run_cli(tmp_path) == 0
+    assert _composition_outcomes(tmp_path)
+    assert list((tmp_path / "state" / "token-artifacts").rglob("*.json"))
+    assert len(constructions) == 1
+
+
+def test_exact_whole_paragraph_hp4_replay_carries_the_same_review_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from kotekomi_application.ingestion_event_inputs import ingestion_event_inputs
+    from kotekomi_application.ingestion_token_artifact import replay_whole_paragraph_analysis
+    from kotekomi_application.linguistic_analysis import (
+        LinguisticAnalysisInput,
+        LinguisticAnalyzerIdentity,
+    )
+    from kotekomi_pipelines.ingestion_composition_pass import compose_ingested_run
+
+    from packages.pipelines.tests.test_quoted_subject_review import QuotationPdfParser
+
+    _install_fixtures(monkeypatch)
+    source = "HealthyJoCo share Plan."
+    from kotekomi_adapters import DoclingPdfParserConfig
+
+    def parser(_: DoclingPdfParserConfig) -> QuotationPdfParser:
+        return QuotationPdfParser(source)
+
+    monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
+    assert _run_cli(tmp_path) == 0
+    state = tmp_path / "state"
+    ledger_path, archive = state / "kotekomi.db", state / "archive"
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        run_id = ledger.latest_ingestion_run_id()
+        assert run_id is not None
+    paragraphs = load_paragraph_inputs(ledger_path, archive)
+    (paragraph,) = tuple(item for item in paragraphs if _profile(item).events)
+    event_inputs = ingestion_event_inputs(
+        source_text=paragraph.text,
+        representation_id=paragraph.representation_id,
+        paragraph_node_id=paragraph.paragraph_node_id,
+        node_start_char=paragraph.node_start_char,
+        stage_outputs=paragraph.stage_outputs,
+        bundle=paragraph.bundle,
+    )
+    (artifact_path,) = tuple((state / "token-artifacts").glob("*.json"))
+    retained_bytes = artifact_path.read_bytes()
+    before = _composition_outcomes(tmp_path)
+    original_ledger = ledger_path.read_bytes()
+
+    class CountedAnalyzer(_ChosenAnalyzer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        @property
+        def configured_identity(self) -> LinguisticAnalyzerIdentity:
+            return LinguisticAnalyzerIdentity(
+                self.producer_id, self.model_id, "1", self.resource_identity
+            )
+
+        def analyze(self, request: LinguisticAnalysisInput):
+            self.calls.append(request.source_text)
+            return super().analyze(request)
+
+    from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
+
+    hp4 = paragraph.stage_outputs["hp4_event_triggers"]
+    assert isinstance(hp4, HybridEventTriggerPreview)
+    (trace,) = tuple(t for t in hp4.traces if t.stage_id == "linguistic_analysis")
+    assert trace.input["source_copy_text"] == paragraph.text == source
+    assert trace.source_text_sha256 == hashlib.sha256(source.encode()).hexdigest()
+    analyzer = CountedAnalyzer()
+    compose_ingested_run(
+        ledger_path=ledger_path,
+        archive_path=archive,
+        analyzer=analyzer,
+        ingestion_run_id=run_id,
+    )
+    assert not analyzer.calls, "The exact whole paragraph already ran the same analyzer in HP4."
+    assert artifact_path.read_bytes() == retained_bytes
+    assert _composition_outcomes(tmp_path) == before
+    assert ledger_path.read_bytes() == original_ledger
+
+    segments = frozenset(e.source_segment_id for e in event_inputs)
+    expected = analyzer.configured_identity
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(trace,),
+            event_segment_ids=segments,
+            expected_identity=replace(expected, resource_identity="d" * 64),
+        )
+        is None
+    )
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text + " New sentence.",
+            traces=(trace,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+        is None
+    )
+    normalized = paragraph.text + " "
+    normalized_trace = trace.model_copy(
+        update={"source_text_sha256": hashlib.sha256(normalized.encode()).hexdigest()}
+    )
+    assert (
+        replay_whole_paragraph_analysis(
+            source_text=normalized,
+            traces=(normalized_trace,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="competing whole-source"):
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(trace, trace),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+    wrong = trace.model_copy(update={"input": {**trace.input, "source_copy_text": "tampered"}})
+    with pytest.raises(ValueError, match="linguistic input"):
+        replay_whole_paragraph_analysis(
+            source_text=paragraph.text,
+            traces=(wrong,),
+            event_segment_ids=segments,
+            expected_identity=expected,
+        )
+
+    analyzer.resource_identity = "d" * 64
+    compose_ingested_run(
+        ledger_path=ledger_path,
+        archive_path=archive,
+        analyzer=analyzer,
+        ingestion_run_id=run_id,
+    )
+    assert analyzer.calls == [paragraph.text]
+    # Changed analyzer identity is visible rather than silently reusing a prior parse.
+    assert artifact_path.read_bytes() != retained_bytes
+    assert _composition_outcomes(tmp_path) == before
+    assert ledger_path.read_bytes() == original_ledger
+
+    # The same command on a fresh source uses the exact HP4 call once, not
+    # one call in HP4 and a second identical call after capture.
+    fresh_analyzer = CountedAnalyzer()
+    with monkeypatch.context() as local:
+        install_ingestion_analysis_fixtures(local, analyzer=fresh_analyzer)
+        assert _run_cli(tmp_path / "fresh") == 0
+    assert fresh_analyzer.calls == [source]
+    (fresh_artifact,) = tuple((tmp_path / "fresh/state/token-artifacts").glob("*.json"))
+    assert fresh_artifact.read_bytes() == retained_bytes
+    assert _composition_outcomes(tmp_path / "fresh") == before
 
 
 def test_all_fresh_interfaces_persist_the_same_composition_outcomes(
@@ -555,20 +1025,49 @@ def test_composition_failure_requires_the_captured_exit_code() -> None:
         )
 
 
-def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "legacy_policy",
+    (
+        "hybrid_standing_fact_v7",
+        "hybrid_standing_fact_v8",
+        "hybrid_standing_fact_v9",
+        "hybrid_event_semantics_v7",
+        "hybrid_event_semantics_v20",
+    ),
+)
+def test_stage_route_policy_invalidates_only_new_ingestion_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_policy: str
 ) -> None:
     from kotekomi_adapters import LocalArchiveStore
-    from kotekomi_application import hybrid_standing_facts
+    from kotekomi_application import (
+        hybrid_event_semantics,
+        hybrid_event_semantics_preview,
+        hybrid_standing_facts,
+    )
     from kotekomi_application.hybrid_document_orchestration import (
+        HybridPolicyPin,
+        HybridStageId,
         hybrid_paragraph_receipt_from_bytes,
+        load_hybrid_pipeline_policy_manifest,
+        validate_event_semantics_route_policy,
+        validate_hybrid_paragraph_receipt,
+        validate_standing_fact_route_policy,
     )
     from kotekomi_pipelines import hybrid_document_ingestion
+
+    event = legacy_policy.startswith("hybrid_event_semantics_")
+    stage_id = HybridStageId.HP6_EVENT_SEMANTICS if event else HybridStageId.HP10_STANDING_FACTS
+    policy_prefix = legacy_policy.rsplit("v", 1)[0] + "v"
+    current_policy = (
+        hybrid_event_semantics.HYBRID_EVENT_SEMANTICS_POLICY_ID
+        if event
+        else hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
+    )
+    error = "Event semantics route policy" if event else "Standing Fact route policy"
 
     _install_fixtures(monkeypatch)
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
-    legacy_policy = "hybrid_standing_fact_v7"
 
     def retained(run_id: str) -> tuple[tuple[str, str, bytes], ...]:
         with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
@@ -579,21 +1078,58 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
                 receipt = hybrid_paragraph_receipt_from_bytes(
                     archive.read_hybrid_paragraph_receipt(checkpoint.receipt_id)
                 )
-                (stage,) = [
-                    record for record in receipt.stages if record.stage_id == "hp10_standing_facts"
-                ]
+                (stage,) = [record for record in receipt.stages if record.stage_id == stage_id]
                 assert stage.output_id is not None
-                raw = archive.read_standing_fact_plan(stage.output_id)
-                plan = hybrid_standing_facts.load_standing_fact_plan(
-                    stage.output_id, ledger, archive
-                )
-                assert hybrid_standing_facts.canonical_standing_fact_plan_bytes(plan) == raw
-                records.append((receipt.id, plan.policy_id, raw))
+                if event:
+                    raw, preview = archive.read_hybrid_event_semantics_preview(stage.output_id)
+                    assert (
+                        hybrid_event_semantics_preview.load_hybrid_event_semantics_preview(
+                            stage.output_id, ledger, archive
+                        )
+                        == preview
+                    )
+                    assert (
+                        hybrid_event_semantics.canonical_hybrid_event_semantics_preview_bytes(
+                            preview
+                        )
+                        == raw
+                    )
+                    policy = preview.route_policy_id or legacy_policy
+                else:
+                    raw = archive.read_standing_fact_plan(stage.output_id)
+                    plan = hybrid_standing_facts.load_standing_fact_plan(
+                        stage.output_id, ledger, archive
+                    )
+                    assert hybrid_standing_facts.canonical_standing_fact_plan_bytes(plan) == raw
+                    policy = plan.policy_id
+                records.append((receipt.id, policy, raw))
         return tuple(records)
 
     with monkeypatch.context() as legacy:
-        legacy.setattr(hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
-        legacy.setattr(hybrid_standing_facts, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
+        if event:
+            legacy.setattr(
+                hybrid_document_ingestion, "HYBRID_EVENT_SEMANTICS_POLICY_ID", legacy_policy
+            )
+            legacy.setattr(
+                hybrid_event_semantics_preview, "HYBRID_EVENT_SEMANTICS_POLICY_ID", legacy_policy
+            )
+            common = hybrid_event_semantics_preview._preview_common
+
+            def historical_preview_fields(*args: object, **kwargs: object) -> dict[str, object]:
+                # v7 persisted no explicit route-policy field.
+                fields = common(*args, **kwargs)  # type: ignore[arg-type]
+                fields.pop("route_policy_id")
+                return fields
+
+            if legacy_policy == "hybrid_event_semantics_v7":
+                legacy.setattr(
+                    hybrid_event_semantics_preview, "_preview_common", historical_preview_fields
+                )
+        else:
+            legacy.setattr(
+                hybrid_document_ingestion, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy
+            )
+            legacy.setattr(hybrid_standing_facts, "HYBRID_STANDING_FACT_POLICY_ID", legacy_policy)
         first = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_before")
     assert first.code() == 0
     original = retained("igr_policy_before")
@@ -605,10 +1141,76 @@ def test_standing_fact_policy_invalidates_only_new_ingestion_receipts(
         snapshot.receipt_reused for snapshot in second.snapshots()
     )
     current = retained("igr_policy_after")
-    assert {policy for _, policy, _ in current} == {
-        hybrid_standing_facts.HYBRID_STANDING_FACT_POLICY_ID
-    }
+    assert {policy for _, policy, _ in current} == {current_policy}
     assert {receipt for receipt, _, _ in original}.isdisjoint(receipt for receipt, _, _ in current)
+
+    # Splice genuine persisted stage bytes between ordinary manifests in both directions.
+    # The receipt identity and stage digest are valid; Work must still reject another policy.
+    old_receipt, new_receipt = (
+        hybrid_paragraph_receipt_from_bytes(archive.read_hybrid_paragraph_receipt(rows[0][0]))
+        for rows in (original, current)
+    )
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        for receiving, supplying in ((new_receipt, old_receipt), (old_receipt, new_receipt)):
+            manifest = load_hybrid_pipeline_policy_manifest(receiving.policy_manifest_id, archive)
+            work = next(
+                w for w in manifest.work_items if w.paragraph_node_id == receiving.paragraph_node_id
+            )
+            replacement = next(stage for stage in supplying.stages if stage.stage_id == stage_id)
+            assert replacement.output_id is not None
+            changes = receiving.proposed_change_ids
+            if not event:
+                supplying_plan = hybrid_standing_facts.load_standing_fact_plan(
+                    replacement.output_id, ledger, archive
+                )
+                changes = tuple(sorted(c.id for c in supplying_plan.proposed_changes))
+            forged = receiving.model_copy(
+                update={
+                    "stages": tuple(
+                        replacement if stage.stage_id == replacement.stage_id else stage
+                        for stage in receiving.stages
+                    ),
+                    "proposed_change_ids": changes,
+                }
+            )
+            with pytest.raises(ValueError, match=error):
+                validate_hybrid_paragraph_receipt(forged, manifest, work, ledger, archive)
+
+        manifest = load_hybrid_pipeline_policy_manifest(new_receipt.policy_manifest_id, archive)
+        stage = next(stage for stage in new_receipt.stages if stage.stage_id == stage_id)
+        assert stage.output_id is not None
+        if event:
+            hp6 = hybrid_event_semantics_preview.load_hybrid_event_semantics_preview(
+                stage.output_id, ledger, archive
+            )
+
+            def validate(pins: tuple[HybridPolicyPin, ...]) -> None:
+                validate_event_semantics_route_policy(pins, hp6)
+        else:
+            hp10 = hybrid_standing_facts.load_standing_fact_plan(stage.output_id, ledger, archive)
+
+            def validate(pins: tuple[HybridPolicyPin, ...]) -> None:
+                validate_standing_fact_route_policy(pins, hp10)
+
+        pins = tuple(
+            pin
+            for pin in manifest.pins
+            if pin.identity.startswith(policy_prefix) and pin.kind != "ontology"
+        )
+        (pin,) = pins
+        validate(manifest.pins)
+        for altered in (
+            (),
+            (pin, pin),
+            (pin.model_copy(update={"kind": "model_resource"}),),
+            (pin.model_copy(update={"sha256": "0" * 64}),),
+            (
+                *pins,
+                HybridPolicyPin(kind="policy", identity=policy_prefix + "99", sha256="1" * 64),
+            ),
+        ):
+            with pytest.raises(ValueError, match=error):
+                validate(altered)
 
     third = _run_worker(tmp_path, monkeypatch, run_id="igr_policy_again")
     assert third.code() == 0

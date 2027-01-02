@@ -24,8 +24,9 @@ Do not run two orchestration listeners against the same agent conversation.
 
 Start with the operator action and follow its actual callers through the visible result and finalization.
 Identify the typed inputs and results, who decides, and what the Ledger or Archive retains.
-Follow consumers that reopen the saved state and callers that finalize the operation.
-Check affected interfaces and a failure that could invalidate the change, such as a failed write or cancellation.
+Follow consumers that reopen the saved state or rescue previously held or excluded candidates, and callers that finalize the operation.
+Check affected interfaces and a failure that could invalidate the change, such as cancellation.
+For an atomic write, inject a late failure and verify that all its effects roll back.
 Stop when the affected owners, contracts, and next safe step are clear.
 Record any consequential unknowns with the verification result.
 No separate codebase map or investigation report is required.
@@ -33,7 +34,11 @@ No separate codebase map or investigation report is required.
 Make the smallest behavior-preserving refactor along the affected command path whenever code is touched.
 Keep a focused executable architecture check proving that an exact command/domain search key locates one semantic owner and that the actual callers reach it.
 Reuse an existing check when it already protects the feature; test discoverability and ownership, not total grep matches, file counts or arbitrary line limits.
-Carry forward a typed value already verified within the same operation and keep independent checks at trust boundaries.
+When a command prepares then applies a decision, keep pure typed preparation in one owner and effects in another.
+Carry verified values forward and reuse the exact preparation when applying it.
+Revalidate that preparation inside the owning write transaction and at other trust boundaries.
+A changed versioned decision must bind the manifest pin, retained outcome and actual originating trace, including held or failed outcomes.
+Preserve exact historical replay.
 Reuse [fixture setup](testing.md#purpose) for cases with the same starting state and keep each case isolated.
 Retain checks for distinct failures. Compare repeated reads, calls, or fixture setup time before and after.
 Leave already-aligned code alone and record larger or riskier corrections in the existing tracker.
@@ -71,6 +76,7 @@ When a Domain Core record changes, regenerate and stage its generated schema wit
 Use the additional checks in [Check Plan](../CHECK_PLAN.md) that exercise the changed behavior.
 For local Python checks, give the checkout its own editable environment and synchronize it with `uv sync --frozen`.
 Record the tested commit or working-tree diff, the `uv.lock` digest, and the actual tool versions in the check evidence.
+For a final exact multi-shard candidate, check `./scripts/verify.sh revision <full SHA>` before and after the gate.
 Confirm and record that affected imports resolve inside that checkout using the modules' `__file__` paths.
 When a binding differs, correct the environment and rerun the affected check before using the result.
 Keep the tested checkout frozen during a running binding-sensitive check; continue edits in another checkout.
@@ -94,8 +100,9 @@ Use the GitHub integration if the local CLI lacks access.
 Inspect failed jobs and logs, fix defects on the same branch and verify the new head.
 Retry only failed jobs for a confirmed transient failure within budget.
 Treat missing, cancelled, stale or unfinished required checks as unverified.
-Before recommending merge, recheck the PR head and require successful current CI, including `verify`.
-Retain the run link in the review summary.
+Before recommending merge, recheck the PR head, target base and current protection rules; require successful current CI, including `verify`, for the intended combination.
+Record the local head, tested checkout/merge tree and base beside the run link. If only the base moves, even same-head green CI or a rerun of the old event leaves the intended combination unverified until it is tested.
+Record the actual adopted commit separately.
 
 ## UAT and completion
 

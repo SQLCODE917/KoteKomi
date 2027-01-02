@@ -31,6 +31,15 @@ class SourceRange(BaseModel):
         return self
 
 
+class PredicateArgumentRole(BaseModel):
+    """One role candidate bound to the original, unrenumbered parser tokens."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    label: str
+    source_range: SourceRange
+    token_ids: tuple[str, ...]
+
+
 class SourceCitationMarker(BaseModel):
     """One exact local marker from a validated named/page/printed-label source link."""
 

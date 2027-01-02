@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,7 +53,7 @@ from kotekomi_adapters.refined_entity_linking import (
     RefinedEntityLinkingAdapter,
     RefinedEntityLinkingConfig,
 )
-from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
+from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository, sqlite_ledger_transaction
 from kotekomi_application.committed_graph_delta import (
     bind_committed_graph_delta,
     open_committed_graph_fold,
@@ -60,6 +61,7 @@ from kotekomi_application.committed_graph_delta import (
 from kotekomi_application.context_planning import ContextModelProfile
 from kotekomi_application.hybrid_document_orchestration import (
     HYBRID_STAGE_ORDER,
+    QUALIFIED_ROLE_IDENTITY_POLICY_ID,
     HybridDocumentClosureInput,
     HybridDocumentClosureResult,
     HybridDocumentPlan,
@@ -73,6 +75,10 @@ from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
     IngestionParagraphCheckpoint,
     ValidatedHybridParagraphReceipt,
+    authored_quote_attribution_enabled,
+    authored_quote_context_enabled,
+    authored_quote_context_for_work,
+    bind_paragraph_context,
     bind_static_mention_receipt,
     build_hybrid_document_coverage_report,
     build_hybrid_paragraph_receipt,
@@ -86,8 +92,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     HYBRID_REFERENCE_POLICY_ID,
+    LATE_NAMED_SOURCE_IDENTITY_POLICY_ID,
     NAMED_SOURCE_CONTEXT_POLICY_ID,
     NAMED_SOURCE_CONTEXT_PROMPT_ID,
+    HybridReferencePreview,
     NamedSourceContextPacket,
 )
 from kotekomi_application.hybrid_entity_grounding import (
@@ -108,6 +116,7 @@ from kotekomi_application.hybrid_event_semantics import (
     HYBRID_EVENT_ROLE_SELECTION_SCHEMA_ID,
     HYBRID_EVENT_SEMANTICS_POLICY_ID,
     HYBRID_SEMANTIC_SUPPORT_SCHEMA_ID,
+    AuthoredQuoteContextPacket,
 )
 from kotekomi_application.hybrid_event_semantics_model_output import (
     event_frame_selection_schema_bytes,
@@ -167,6 +176,7 @@ from kotekomi_application.hybrid_reference_preview import (
     HybridReferencePreviewCommand,
     HybridReferencePreviewResult,
     run_hybrid_reference_preview,
+    run_late_named_source_judgments,
 )
 from kotekomi_application.hybrid_standing_fact_model_output import standing_fact_schema_bytes
 from kotekomi_application.hybrid_standing_fact_qualification_model_output import (
@@ -176,6 +186,7 @@ from kotekomi_application.hybrid_standing_facts import (
     HYBRID_STANDING_FACT_POLICY_ID,
     HYBRID_STANDING_FACT_QUALIFICATION_SCHEMA_ID,
     HYBRID_STANDING_FACT_SCHEMA_ID,
+    STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED,
     STANDING_FACT_PROPOSAL_CONTEXT_VERSION,
     HybridStandingFactCommand,
     HybridStandingFactResult,
@@ -195,6 +206,7 @@ from kotekomi_application.linguistic_analysis import (
     UniversalPartOfSpeech,
 )
 from kotekomi_application.mention_proposer import (
+    MentionProposal,
     MentionProposalBatch,
     MentionProposalInput,
     MentionProposer,
@@ -213,6 +225,7 @@ from kotekomi_application.predicate_argument_receipt import (
     PredicateArgumentUnavailable,
 )
 from kotekomi_application.semantic_proposition import (
+    NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
     NATIVE_LITERAL_ROLE_POLICY_ID,
     NaturalLanguageInferenceExecution,
     NaturalLanguageInferenceInput,
@@ -245,7 +258,8 @@ from kotekomi_domain import (
     hybrid_event_ontology_slice_sha256,
     hybrid_event_semantics_profile_sha256,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import PDF_TAGGED_BLOCKQUOTE_EDGE, JsonValue
+from pydantic import ValidationError
 
 from kotekomi_pipelines.config import PipelineConfig
 from kotekomi_pipelines.model_runtime import (
@@ -301,6 +315,7 @@ class HybridDocumentIngestionInput:
 class HybridDocumentIngestionResult:
     closure: HybridDocumentClosureResult
     reused_paragraph_count: int
+    resource_cleanup_failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -325,17 +340,34 @@ class _UnavailableMentionProposer:
 class _FixtureMentionProposer:
     """Deterministic empty proposer used only by the explicit fixture runtime."""
 
-    def propose(self, proposal_input: MentionProposalInput) -> MentionProposalBatch:
-        del proposal_input
+    producer_id = "fixture:1"
+    model_id = "fixture-empty-mention-proposer"
+    model_revision = "1"
+
+    @classmethod
+    def policy_identity(cls) -> dict[str, JsonValue]:
+        return {
+            "producer_id": cls.producer_id,
+            "model_id": cls.model_id,
+            "model_revision": cls.model_revision,
+            "requested_kinds": cast(JsonValue, list(PROPOSER_CONTEXTUAL_KINDS)),
+        }
+
+    @classmethod
+    def batch(cls, proposals: tuple[MentionProposal, ...] = ()) -> MentionProposalBatch:
         return MentionProposalBatch(
-            proposer_id="fixture:1",
-            model_id="fixture-empty-mention-proposer",
-            model_revision="1",
+            proposer_id=cls.producer_id,
+            model_id=cls.model_id,
+            model_revision=cls.model_revision,
             configuration=(),
             load_elapsed_milliseconds=0,
             inference_elapsed_milliseconds=0,
-            proposals=(),
+            proposals=proposals,
         )
+
+    def propose(self, proposal_input: MentionProposalInput) -> MentionProposalBatch:
+        del proposal_input
+        return self.batch()
 
 
 @dataclass(frozen=True)
@@ -531,13 +563,7 @@ class _RuntimeResources:
     @property
     def linguistic_analyzer(self) -> LinguisticAnalyzer:
         if self._linguistic_analyzer is None:
-            if self._config.model_execution.adapter == "fixture":
-                self._linguistic_analyzer = _FixtureLinguisticAnalyzer()
-            else:
-                self._linguistic_analyzer = StanzaLinguisticAnalyzer(
-                    model_directory=stanza_model_path(self._config.model_resource_root),
-                    resource_identity=stanza_expected_resource_identity(),
-                )
+            self._linguistic_analyzer = build_linguistic_analyzer(self._config)
         return self._linguistic_analyzer
 
     @property
@@ -576,15 +602,27 @@ class _RuntimeResources:
         return self._predicate_arguments
 
     def close(self) -> None:
-        if self._predicate_arguments is not None:
-            self._predicate_arguments.close()
-        if self._refined is not None:
-            self._refined.close()
-        if self._fcoref is not None:
-            self._fcoref.close()
+        callbacks = [
+            adapter.close
+            for adapter in (self._predicate_arguments, self._refined, self._fcoref)
+            if adapter is not None
+        ]
         close_runtime = getattr(self.runtime, "close", None)
         if close_runtime is not None:
-            close_runtime()
+            callbacks.append(close_runtime)
+        first_failure: Exception | None = None
+        for close in callbacks:
+            try:
+                close()
+            except Exception as error:
+                if first_failure is None:
+                    first_failure = error
+                else:
+                    first_failure.add_note(
+                        f"Additional resource cleanup failed ({type(error).__name__})."
+                    )
+        if first_failure is not None:
+            raise first_failure
 
     def _build_linker(self) -> EntityLinkingPort:
         identity = _entity_linker_identity(self._config)
@@ -605,11 +643,14 @@ class _RuntimeResources:
         return self._refined
 
 
-def build_linguistic_analyzer(
-    config: PipelineConfig, runtime: ModelTaskRuntime
-) -> LinguisticAnalyzer:
-    """Build the configured linguistic analyzer for a derived composition pass."""
-    return _RuntimeResources(config, runtime).linguistic_analyzer
+def build_linguistic_analyzer(config: PipelineConfig) -> LinguisticAnalyzer:
+    """Select the configured source analyzer without constructing a generative runtime."""
+    if config.model_execution.adapter == "fixture":
+        return _FixtureLinguisticAnalyzer()
+    return StanzaLinguisticAnalyzer(
+        model_directory=stanza_model_path(config.model_resource_root),
+        resource_identity=stanza_expected_resource_identity(),
+    )
 
 
 def run_hybrid_document_ingestion(
@@ -636,6 +677,8 @@ def run_hybrid_document_ingestion(
     )
     generation = generation_parameters(config.model_execution)
     resources = _RuntimeResources(config, runtime)
+    primary_failure: BaseException | None = None
+    cleanup_failure: str | None = None
     try:
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
             graph_fold = open_committed_graph_fold(input.ingestion_run_id, ledger, archive)
@@ -665,6 +708,25 @@ def run_hybrid_document_ingestion(
                     raise ValueError(
                         "Named source context requires the exact Source representation."
                     )
+            quote_bundle = None
+            if authored_quote_context_enabled(plan.manifest):
+                quote_bundle = named_bundle or ledger.get_document_representation_bundle(
+                    plan.manifest.representation_id
+                )
+                if quote_bundle is None:
+                    raise ValueError(
+                        "Authored quote context requires the exact Source representation."
+                    )
+        quote_nodes: set[str] = (
+            {
+                edge.to_node_id
+                for edge in quote_bundle.edges
+                if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE
+            }
+            if quote_bundle is not None
+            else set()
+        )
+        previous_checked: tuple[ValidatedHybridParagraphReceipt, str] | None = None
         reused_count = 0
         total = len(plan.manifest.work_items)
         for work in plan.manifest.work_items:
@@ -706,9 +768,26 @@ def run_hybrid_document_ingestion(
                         hp1, hp1_digest, named_bundle, work.ordinal, input.source_id
                     )
                 if named_source_context is not None:
-                    context_packet = HybridParagraphContextPacket(
-                        work_input_fingerprint=work.input_fingerprint,
-                        semantic_packet_sha256=named_source_context.semantic_packet_sha256,
+                    context_packet = bind_paragraph_context(
+                        work.input_fingerprint, named_source_context.semantic_packet_sha256, None
+                    )
+            if work.paragraph_node_id in quote_nodes:
+                assert quote_bundle is not None
+                with sqlite_ledger_transaction(config.ledger_path) as ledger:
+                    quote_context = authored_quote_context_for_work(
+                        plan.manifest, work, quote_bundle, previous_checked, ledger
+                    )
+                if quote_context is not None:
+                    if paragraph_context_packet is not None and context_packet is not None:
+                        raise ValueError(
+                            "Authored quote context owns its paragraph variant selection."
+                        )
+                    context_packet = bind_paragraph_context(
+                        work.input_fingerprint,
+                        named_source_context.semantic_packet_sha256
+                        if named_source_context is not None
+                        else None,
+                        quote_context,
                     )
             if (
                 static_mention_receipt is not None
@@ -723,6 +802,7 @@ def run_hybrid_document_ingestion(
                         ledger=ledger,
                         archive=archive,
                         context_packet=context_packet,
+                        verified_predecessor=previous_checked,
                     )
             reused = checked is not None
             published_digest = None
@@ -752,6 +832,7 @@ def run_hybrid_document_ingestion(
                     prior_mentions=static_mention_receipt[0] if static_mention_receipt else None,
                     prepared_mentions=prepared_mentions,
                     named_source_context=named_source_context,
+                    verified_quote_predecessor=previous_checked,
                 )
                 published_digest, _ = publish_hybrid_paragraph_receipt(receipt, archive)
             with sqlite_ledger_transaction(config.ledger_path) as ledger:
@@ -762,6 +843,7 @@ def run_hybrid_document_ingestion(
                         ledger=ledger,
                         archive=archive,
                         context_packet=context_packet,
+                        verified_predecessor=previous_checked,
                     )
                     if checked is None or checked[1] != published_digest:
                         raise ValueError(
@@ -771,9 +853,7 @@ def run_hybrid_document_ingestion(
                 receipt = validated.receipt
                 if not reused and context_packet is not None:
                     if static_mention_receipt is None:
-                        verify_static_mention_execution(
-                            plan.manifest, work, validated, ledger, archive
-                        )
+                        verify_static_mention_execution(plan.manifest, work, validated, ledger)
                     bind_static_mention_receipt(validated, receipt_digest, archive)
                 checkpoint = IngestionParagraphCheckpoint(
                     input.ingestion_run_id,
@@ -782,6 +862,31 @@ def run_hybrid_document_ingestion(
                     receipt.id,
                     receipt_digest,
                 )
+                late_named_evidence = None
+                if validated.late_named_identity_enabled:
+                    late_packet = graph_fold.prepare_late_named_identity(
+                        checkpoint, validated, input.source_id
+                    )
+                    if late_packet is not None:
+                        hp1 = validated.stage_outputs.get(HybridStageId.HP1_MENTIONS)
+                        hp2 = validated.stage_outputs.get(HybridStageId.HP2_REFERENCES)
+                        if not isinstance(hp1, HybridExtractionPreview) or not isinstance(
+                            hp2, HybridReferencePreview
+                        ):
+                            raise ValueError("Late named-source packet lacks verified HP1/HP2.")
+                        late_named_evidence = run_late_named_source_judgments(
+                            late_packet,
+                            hp2,
+                            validated.bundle,
+                            hp1.context_manifest_id,
+                            profile,
+                            generation,
+                            prompts[f"{NAMED_SOURCE_CONTEXT_PROMPT_ID}.md"],
+                            ledger,
+                            archive,
+                            resources.runtime,
+                            model_run_id_factory,
+                        )
                 checkpoint, delta = bind_committed_graph_delta(
                     fold=graph_fold,
                     checkpoint=checkpoint,
@@ -789,12 +894,14 @@ def run_hybrid_document_ingestion(
                     source_id=input.source_id,
                     ledger=ledger,
                     archive=archive,
+                    late_named_evidence=late_named_evidence,
                 )
             # The immutable checkpoint and delta become visible together. No
             # in-memory prefix change until the SQLite transaction committed.
             if checkpoint.graph_delta_sha256 is None:
                 raise ValueError("New committed paragraph requires its graph delta.")
             graph_fold.apply(delta, checkpoint.graph_delta_sha256)
+            previous_checked = checked
             if reused:
                 reused_count += 1
                 _emit_stage_progress(
@@ -834,6 +941,20 @@ def run_hybrid_document_ingestion(
                         receipt_reused=reused,
                     )
                 )
+    except BaseException as error:
+        primary_failure = error
+        raise
+    finally:
+        # No more model work after the last paragraph checkpoint. Release the
+        # owned generation resources before deterministic document reconciliation.
+        try:
+            resources.close()
+        except Exception as error:
+            cleanup_failure = f"Generation resource cleanup failed ({type(error).__name__})."
+            if primary_failure is not None:
+                primary_failure.add_note(cleanup_failure)
+    del resources, runtime
+    try:
         with sqlite_ledger_transaction(config.ledger_path) as ledger:
             report = build_hybrid_document_coverage_report(
                 ingestion_run_id=input.ingestion_run_id,
@@ -860,9 +981,11 @@ def run_hybrid_document_ingestion(
                 ledger=ledger,
                 archive=archive,
             )
-    finally:
-        resources.close()
-    return HybridDocumentIngestionResult(closure, reused_count)
+    except BaseException as error:
+        if cleanup_failure is not None:
+            error.add_note(cleanup_failure)
+        raise
+    return HybridDocumentIngestionResult(closure, reused_count, cleanup_failure)
 
 
 def _emit_stage_progress(
@@ -892,6 +1015,42 @@ def _emit_stage_progress(
     )
 
 
+class HybridStageExecutionError(ValueError):
+    """A known stage transaction failed without disclosing validation input."""
+
+    def __init__(self, stage: HybridStageId, ordinal: int, invariant: str) -> None:
+        self.safe_failure_message = (
+            f"Automatic extraction could not complete at {stage.value} "
+            f"(paragraph {ordinal + 1}): {invariant}; stage transaction did not commit."
+        )
+        super().__init__(self.safe_failure_message)
+
+
+@contextmanager
+def _hybrid_stage_transaction(
+    ledger_path: Path, stage: HybridStageId, ordinal: int
+) -> Generator[SQLiteLedgerRepository]:
+    try:
+        with sqlite_ledger_transaction(ledger_path) as ledger:
+            yield ledger
+    except ValidationError as error:
+        # The transaction has already unwound. Do not serialize error input,
+        # context, location, or messages (which may contain source/model text).
+        known = STANDING_FACT_EVENT_ALTERNATIVE_HOLD_REQUIRED
+        invariant = (
+            known
+            if stage is HybridStageId.HP10_STANDING_FACTS
+            and any(
+                item["type"] == known
+                for item in error.errors(
+                    include_url=False, include_context=False, include_input=False
+                )
+            )
+            else "validation_error"
+        )
+        raise HybridStageExecutionError(stage, ordinal, invariant) from error
+
+
 def _prepare_paragraph_mentions(
     *,
     config: PipelineConfig,
@@ -905,7 +1064,9 @@ def _prepare_paragraph_mentions(
     generation: tuple[ExecutionSetting, ...],
 ) -> HybridMentionPreviewResult:
     manifest = plan.manifest
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP1_MENTIONS, work.ordinal
+    ) as ledger:
         return run_hybrid_mention_preview(
             command=HybridMentionPreviewCommand(
                 representation_id=manifest.representation_id,
@@ -945,6 +1106,7 @@ def _run_paragraph(
     prior_mentions: ValidatedHybridParagraphReceipt | None = None,
     prepared_mentions: HybridMentionPreviewResult | None = None,
     named_source_context: NamedSourceContextPacket | None = None,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
 ) -> HybridParagraphReceipt:
     manifest = plan.manifest
     work = manifest.work_items[work_ordinal]
@@ -999,7 +1161,9 @@ def _run_paragraph(
             stages=tuple(stages),
         )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP2_REFERENCES, work_ordinal
+    ) as ledger:
         hp2 = run_hybrid_reference_preview(
             command=HybridReferencePreviewCommand(hp1_preview.id, profile, generation),
             ledger=ledger,
@@ -1024,7 +1188,9 @@ def _run_paragraph(
         stage_output=hp2.preview,
     )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP3_GROUNDING, work_ordinal
+    ) as ledger:
         hp3 = run_hybrid_entity_grounding_preview(
             command=HybridEntityGroundingCommand(hp2.preview.id),
             ledger=ledger,
@@ -1042,7 +1208,9 @@ def _run_paragraph(
         stage_output=hp3.preview,
     )
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP4_EVENT_TRIGGERS, work_ordinal
+    ) as ledger:
         hp4 = run_hybrid_event_trigger_preview(
             command=HybridEventTriggerCommand(
                 hp3.preview.id,
@@ -1095,6 +1263,7 @@ def _run_paragraph(
     hp10 = run_hybrid_paragraph_composition(
         config=config,
         parent_preview_id=hp4.preview.id,
+        work_ordinal=work_ordinal,
         archive=archive,
         resources=resources,
         model_run_id_factory=model_run_id_factory,
@@ -1102,6 +1271,13 @@ def _run_paragraph(
         profile=profile,
         generation=generation,
         stage_completed=record_stage,
+        authored_quote_context=context_packet.authored_quote if context_packet else None,
+        authored_quote_attribution_requested=(
+            context_packet is not None
+            and context_packet.authored_quote is not None
+            and authored_quote_attribution_enabled(manifest)
+        ),
+        verified_quote_predecessor=verified_quote_predecessor,
     )
     return build_hybrid_paragraph_receipt(
         plan=plan,
@@ -1117,6 +1293,7 @@ def run_hybrid_paragraph_composition(
     *,
     config: PipelineConfig,
     parent_preview_id: str,
+    work_ordinal: int,
     archive: LocalArchiveStore,
     resources: _RuntimeResources,
     model_run_id_factory: ModelRunIdFactory,
@@ -1124,6 +1301,9 @@ def run_hybrid_paragraph_composition(
     profile: ContextModelProfile,
     generation: tuple[ExecutionSetting, ...],
     predicate_argument_receipts: tuple[PredicateArgumentReceipt, ...] = (),
+    authored_quote_context: AuthoredQuoteContextPacket | None = None,
+    authored_quote_attribution_requested: bool = False,
+    verified_quote_predecessor: tuple[ValidatedHybridParagraphReceipt, str] | None = None,
     stage_completed: Callable[[HybridParagraphStageRecord, object], None] | None = None,
 ) -> HybridStandingFactResult:
     """Compose one complete HP7/HP10 Paragraph Plan from the retained HP4 parent.
@@ -1136,7 +1316,9 @@ def run_hybrid_paragraph_composition(
         if stage_completed is not None:
             stage_completed(stage, output)
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP6_EVENT_SEMANTICS, work_ordinal
+    ) as ledger:
         hp6 = run_hybrid_event_semantics_preview(
             command=HybridEventSemanticsCommand(
                 parent_preview_id,
@@ -1145,6 +1327,9 @@ def run_hybrid_paragraph_composition(
                 governed_enrichment_requested=False,
                 direct_source_assertions_requested=True,
                 predicate_argument_receipts=predicate_argument_receipts,
+                authored_quote_context=authored_quote_context,
+                authored_quote_attribution_requested=authored_quote_attribution_requested,
+                verified_quote_predecessor=verified_quote_predecessor,
             ),
             ledger=ledger,
             archive=archive,
@@ -1161,8 +1346,12 @@ def run_hybrid_paragraph_composition(
     publish_hybrid_event_semantics_preview(hp6, archive)
     emit(_stage(HybridStageId.HP6_EVENT_SEMANTICS, hp6), hp6.preview)
 
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
-        hp7 = build_hybrid_proposal_plan(hp6.preview.id, ledger, archive)
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP7_PROPOSAL_PLAN, work_ordinal
+    ) as ledger:
+        hp7 = build_hybrid_proposal_plan(
+            hp6.preview.id, ledger, archive, verified_quote_predecessor=verified_quote_predecessor
+        )
     hp7_sha256, _ = publish_hybrid_proposal_plan(hp7, archive)
     emit(
         HybridParagraphStageRecord(
@@ -1175,7 +1364,9 @@ def run_hybrid_paragraph_composition(
         ),
         hp7,
     )
-    with sqlite_ledger_transaction(config.ledger_path) as ledger:
+    with _hybrid_stage_transaction(
+        config.ledger_path, HybridStageId.HP10_STANDING_FACTS, work_ordinal
+    ) as ledger:
         hp10 = run_hybrid_standing_fact_plan(
             command=HybridStandingFactCommand(
                 hp7.id,
@@ -1336,6 +1527,13 @@ def _policy_input(
                 sha256=_sha(NAMED_SOURCE_CONTEXT_POLICY_ID.encode()),
             )
         )
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=LATE_NAMED_SOURCE_IDENTITY_POLICY_ID,
+                sha256=_sha(LATE_NAMED_SOURCE_IDENTITY_POLICY_ID.encode()),
+            )
+        )
     if native_metadata_policy is not None:
         pins.append(
             HybridPolicyPin(
@@ -1345,6 +1543,13 @@ def _policy_input(
             )
         )
     if config.hanlp is not None:
+        pins.append(
+            HybridPolicyPin(
+                kind="policy",
+                identity=NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+                sha256=_sha(NATIVE_AUXILIARY_PRESENTATION_POLICY_ID.encode()),
+            )
+        )
         pins.append(
             HybridPolicyPin(
                 kind="policy",
@@ -1379,6 +1584,7 @@ def _policy_input(
         HYBRID_EVENT_SEMANTICS_POLICY_ID,
         HYBRID_PROPOSAL_POLICY_ID,
         HYBRID_STANDING_FACT_POLICY_ID,
+        QUALIFIED_ROLE_IDENTITY_POLICY_ID,
     ):
         pins.append(
             HybridPolicyPin(
@@ -1401,12 +1607,7 @@ def _policy_input(
     }
     proposer_identity: dict[str, JsonValue]
     if config.model_execution.adapter == "fixture":
-        proposer_identity = {
-            "producer_id": "fixture:1",
-            "model_id": "fixture-empty-mention-proposer",
-            "model_revision": "1",
-            "requested_kinds": cast(JsonValue, list(PROPOSER_CONTEXTUAL_KINDS)),
-        }
+        proposer_identity = _FixtureMentionProposer.policy_identity()
     else:
         proposer_identity = {
             "producer_id": f"gliner:{GLINER_PACKAGE_VERSION}",

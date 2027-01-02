@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -52,9 +53,6 @@ from kotekomi_application.decontextualization_composition import (
     derive_unrepresented_governed_actions,
     signing_title_trigger,
 )
-from kotekomi_application.document_entity_reconciliation import (
-    validate_reconciled_direct_event_assertion,
-)
 from kotekomi_application.event_construction_review import (
     RECORD_EVENT_CONSTRUCTION_REVIEW,
     RENEW_EVENT_CONSTRUCTION_REVIEW,
@@ -63,11 +61,18 @@ from kotekomi_application.event_construction_review import (
     GovernedActionEvidence,
     RenewalValidator,
     ReportingOriginEvidence,
+    apply_reviewed_native_literal,
     apply_reviewed_object_title,
     controller_reference_evidence,
+    decision_sha256,
+    exact_native_literal_participants,
+    native_literal_choice_id,
+    object_title_choice_id,
     offer_source_subject_review,
+    review_decision_binding_sha256,
     source_bound_reporting_origin,
     subject_reference_choice_id,
+    verify_direct_statement_decision_binding,
 )
 from kotekomi_application.event_entity_connections import (
     event_entity_linguistic_evidence_from_trace,
@@ -84,6 +89,36 @@ from kotekomi_application.evidence_targets import (
     validate_evidence_target,
     verify_evidence_target,
 )
+from kotekomi_application.graph_patch_review import (
+    ReviewPatchAcceptanceValidator,
+    VerifiedAssertionPublication,
+    read_verified_review_source,
+)
+from kotekomi_application.graph_patch_review_commit import review_patch_decision_receipt_id
+from kotekomi_application.graph_patch_review_held import (
+    VerifiedHeldEventSource,
+    has_exact_held_event_source,
+    held_native_literal_participant_choices,
+    held_pending_subject_identities,
+    native_held_literal_packet,
+    native_review_subject_choice_available,
+    native_review_subject_identity,
+    offered_held_subject_candidates,
+    require_native_review_subject_choice,
+    stage_held_pending_subject_identity,
+    stage_native_literal_participant_operations,
+)
+from kotekomi_application.held_event_construction import (
+    HeldAcceptedIdentity,
+    HeldEventChoices,
+    HeldEventConstruction,
+    HeldNativeLiteralChoice,
+    HeldObjectTitleChoice,
+    HeldSubjectChoice,
+    HeldSubjectReferenceChoice,
+    held_event_packet_sha256,
+    held_event_scope_blocker,
+)
 from kotekomi_application.hybrid_document_references import HybridReferencePreview
 from kotekomi_application.hybrid_entity_grounding import (
     EntityGroundingEligibilityStatus,
@@ -98,8 +133,11 @@ from kotekomi_application.hybrid_event_semantics_preview import load_hybrid_even
 from kotekomi_application.hybrid_event_trigger_preview import load_hybrid_event_trigger_preview
 from kotekomi_application.hybrid_event_triggers import HybridEventTriggerPreview
 from kotekomi_application.hybrid_mention_interpretation import HybridExtractionPreview
-from kotekomi_application.hybrid_standing_facts import validate_standing_fact_publication
-from kotekomi_application.identity_occurrence_acceptance import source_local_actor_id
+from kotekomi_application.hybrid_standing_facts import validate_assertion_publications
+from kotekomi_application.identity_occurrence_acceptance import (
+    new_reviewed_identity_id,
+    source_local_actor_id,
+)
 from kotekomi_application.ingestion_event_inputs import (
     IngestionEventInput,
     ingestion_event_inputs,
@@ -113,6 +151,11 @@ from kotekomi_application.multiword_predicates import (
 from kotekomi_application.nominal_predicate import supporting_verb_spans
 from kotekomi_application.proposed_change_review import (
     ProposalAcceptanceValidator,
+    QualifiedSourceConnection,
+    ReviewProposedChangeInput,
+    prepare_proposed_change_approval,
+    require_pending_record_absence,
+    require_prepared_effect_absence,
     supersede_pending_proposed_change,
 )
 from kotekomi_application.quoted_subject_review import (
@@ -128,17 +171,25 @@ from kotekomi_application.subject_names import name_after_subject_title
 from kotekomi_application.trigger_dependencies import direct_dependents, trigger_head_token
 from kotekomi_application.trigger_time_qualifier import TriggerArguments, derive_trigger_arguments
 from kotekomi_domain import (
+    Actor,
     Assertion,
+    AssertionType,
+    AttributionBasis,
     EventConstructionReview,
     EvidenceTarget,
+    IdentityOccurrenceKind,
     ProposedChange,
     ReviewStatus,
     TextView,
 )
+from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource
 from pydantic import ValidationError
 
 from kotekomi_pipelines.ingestion_composition_stage import compose_ingested_event
-from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
+from kotekomi_pipelines.ingestion_run_inputs import (
+    inspection_archive_root,
+    load_ingestion_run_inputs,
+)
 from kotekomi_pipelines.ingestion_token_artifact import (
     IngestionTokenArtifact,
     ingestion_token_artifact_digest,
@@ -277,8 +328,9 @@ def _packet_from_evidence(
     include_saved_hold: bool,
     include_source_review_evidence: bool = False,
     ledger: SQLiteLedgerRepository | None = None,
+    context: _EventReviewContext | None = None,
 ) -> EventReviewPacket:
-    context = _build_event_review_context(evidence)
+    context = context or _build_event_review_context(evidence)
     saved_hold = (
         _read_saved_hold(
             ledger_path,
@@ -304,12 +356,38 @@ def _load_event_review_evidence(
     ingestion_run_id: str,
     event_id: str,
     ledger: SQLiteLedgerRepository | None = None,
+    verified_source: VerifiedHeldEventSource | None = None,
+    initial_verified_binding: bool = False,
 ) -> _EventReviewEvidence:
     """Resolve the Event and Source without deriving any review recommendations."""
     try:
-        paragraphs = load_ingestion_run_inputs(
-            ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
-        )
+        if verified_source is None:
+            paragraphs = load_ingestion_run_inputs(
+                ledger_path, archive_path, ingestion_run_id=ingestion_run_id, ledger=ledger
+            )
+        else:
+            archive = verified_source.source.archive
+            if (
+                ledger is None
+                or ledger is not verified_source.source.ledger
+                or ingestion_run_id != verified_source.source.run.id
+                or event_id != verified_source.event_id
+                or not isinstance(archive, LocalArchiveStore)
+                or archive.archive_root.resolve() != archive_path.resolve()
+            ):
+                raise ValueError("Verified held Event source belongs to another review command.")
+            state_root = str(ledger_path.parent)
+            archive_root = inspection_archive_root(ledger_path, archive_path)
+            paragraph = (
+                verified_source.project_verified_paragraph(
+                    ledger, state_root=state_root, archive_root=archive_root
+                )
+                if initial_verified_binding
+                else verified_source.load_paragraph(
+                    ledger, state_root=state_root, archive_root=archive_root
+                )
+            )
+            paragraphs = (paragraph,)
     except (OSError, ValueError, sqlite3.Error) as error:
         raise EventConstructionReviewError(
             f"Ingestion run {ingestion_run_id} is not replayable: {error}"
@@ -534,6 +612,7 @@ def _controller_reference(
         mention_preview=mentions,
         reference_preview=references,
         grounding_preview=grounding,
+        source_bundle=paragraph.bundle,
     )
     return controller_reference_evidence(
         selection, paragraph, context.view.id, support, controller, candidates
@@ -1000,33 +1079,541 @@ def record_review_decision(
                 raise EventConstructionReviewError(
                     "Event review evidence changed while preparing the decision. Reload the packet."
                 )
-        if isinstance(decision, QuotedSubjectDecision):
-            assert context is not None
-            return record_quoted_subject_decision(
-                packet,
-                decision,
-                repository,
-                now=now,
-                validate_renewal=_validate_quoted_renewal(context, packet, repository, now=now),
-            )
+        assert context is not None
+        return _record_review_packet_decision(context, packet, decision, repository, now=now)
 
-        def validate_title_renewal(
-            prior: EventConstructionReview, _: EventConstructionReview
-        ) -> None:
-            assert context is not None and packet is not None
-            historical = _prior_untitled_proposal(context, packet, prior, repository, now=now)
-            if historical is not None and historical.review_status is not ReviewStatus.PENDING:
-                raise EventConstructionReviewError(
-                    "The earlier signing proposal is already closed."
-                )
 
-        return record_event_construction_decision(
+def _record_review_packet_decision(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    decision: ReviewDecision,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> EventConstructionReview:
+    if isinstance(decision, QuotedSubjectDecision):
+        return record_quoted_subject_decision(
             packet,
             decision,
             repository,
             now=now,
-            validate_renewal=validate_title_renewal if decision.object_title_choice_id else None,
+            validate_renewal=_validate_quoted_renewal(context, packet, repository, now=now),
         )
+
+    def validate_title_renewal(prior: EventConstructionReview, _: EventConstructionReview) -> None:
+        historical = _prior_untitled_proposal(context, packet, prior, repository, now=now)
+        if historical is not None and historical.review_status is not ReviewStatus.PENDING:
+            raise EventConstructionReviewError("The earlier signing proposal is already closed.")
+
+    return record_event_construction_decision(
+        packet,
+        decision,
+        repository,
+        now=now,
+        validate_renewal=validate_title_renewal if decision.object_title_choice_id else None,
+    )
+
+
+def read_held_event_choices(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    ingestion_run_id: str,
+    event_id: str,
+    repository: SQLiteLedgerRepository,
+    verified_source: VerifiedHeldEventSource | None = None,
+) -> HeldEventChoices:
+    evidence = _load_event_review_evidence(
+        ledger_path=ledger_path,
+        archive_path=archive_path,
+        ingestion_run_id=ingestion_run_id,
+        event_id=event_id,
+        ledger=repository,
+        verified_source=verified_source,
+    )
+    return _held_event_choices_from_evidence(
+        ledger_path, ingestion_run_id, evidence, repository, verified_source
+    )
+
+
+def read_held_event_choices_batch(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    sources: tuple[VerifiedHeldEventSource, ...],
+) -> Iterator[tuple[str, HeldEventChoices]]:
+    """Read each exact retained paragraph once in this owned review snapshot."""
+    if not sources:
+        return
+    source = sources[0].source
+    if any(
+        item.source is not source
+        or source.ledger is not repository
+        or item.member not in source.board.members
+        or not has_exact_held_event_source(item.member)
+        for item in sources
+    ):
+        raise ValueError("Held choice scan differs from its exact verified board.")
+    source.verify_retained_pins()
+    ordered = sorted(sources, key=lambda item: item.member.source_receipt_ids[0])
+    for _, group in groupby(ordered, key=lambda item: item.member.source_receipt_ids[0]):
+        first, *remaining = group
+        evidence = _load_event_review_evidence(
+            ledger_path=ledger_path,
+            archive_path=archive_path,
+            ingestion_run_id=source.run.id,
+            event_id=first.event_id,
+            ledger=repository,
+            verified_source=first,
+        )
+        yield (
+            first.member.proposal_id,
+            _held_event_choices_from_evidence(
+                ledger_path, source.run.id, evidence, repository, first
+            ),
+        )
+        for item in remaining:
+            event = next(
+                (event for event in evidence.events if event.event_id == item.event_id), None
+            )
+            if event is None:
+                raise ValueError("Held choice Event differs from its verified paragraph.")
+            selected = _bind_review_evidence(
+                evidence.paragraph, evidence.events, event, evidence.artifact
+            )
+            yield (
+                item.member.proposal_id,
+                _held_event_choices_from_evidence(
+                    ledger_path, source.run.id, selected, repository, item
+                ),
+            )
+    source.verify_retained_pins()
+
+
+def _held_event_choices_from_evidence(
+    ledger_path: Path,
+    ingestion_run_id: str,
+    evidence: _EventReviewEvidence,
+    repository: SQLiteLedgerRepository,
+    verified_source: VerifiedHeldEventSource | None,
+) -> HeldEventChoices:
+    context = _build_event_review_context(evidence)
+    packet = _packet_from_evidence(
+        ledger_path,
+        ingestion_run_id,
+        evidence,
+        include_saved_hold=True,
+        include_source_review_evidence=True,
+        ledger=repository,
+        context=context,
+    )
+    if verified_source is not None:
+        packet = native_held_literal_packet(
+            packet, verified_source, context.inventory, context.artifact.tokens
+        )
+    native_choice_id = native_literal_choice_id(packet)
+    native_choice = (
+        HeldNativeLiteralChoice(
+            choice_id=native_choice_id,
+            option=packet.native_literal_option,
+            participants=held_native_literal_participant_choices(
+                packet, verified_source, repository
+            )
+            if verified_source is not None
+            else (),
+        )
+        if native_choice_id is not None and packet.native_literal_option is not None
+        else None
+    )
+    blocker = held_event_scope_blocker(packet)
+    if (
+        blocker is None
+        and packet.native_literal_option is not None
+        and packet.native_literal_option.native_inventory_required
+        and verified_source is not None
+        and not native_review_subject_choice_available(packet, verified_source, repository)
+    ):
+        blocker = "Complete native source requires its exact retained subject identity."
+    reference_choice = subject_reference_choice_id(packet)
+    subject_reference = None
+    if reference_choice is not None:
+        if (
+            packet.subject_reference is None
+            or packet.subject_start is None
+            or packet.subject_end is None
+            or packet.subject_text is None
+        ):
+            raise EventConstructionReviewError(
+                "The exact controller reference has incomplete Source."
+            )
+        subject_reference = HeldSubjectReferenceChoice(
+            choice_id=reference_choice,
+            controller=SourceRange(
+                start=packet.subject_start, end=packet.subject_end, text=packet.subject_text
+            ),
+            evidence=packet.subject_reference,
+        )
+    title_choice = None
+    if packet.object_title_option is not None:
+        choice_id = object_title_choice_id(packet)
+        if choice_id is None or packet.object_title_option.quoted_title is None:
+            raise EventConstructionReviewError("The offered title has no exact Source choice.")
+        title_choice = HeldObjectTitleChoice(
+            choice_id=choice_id, evidence=packet.object_title_option
+        )
+    identities = tuple(
+        HeldAcceptedIdentity(
+            id=identity.id,
+            name=identity.name,
+            identity_kind=IdentityOccurrenceKind.ACTOR
+            if isinstance(identity, Actor)
+            else IdentityOccurrenceKind.ORGANIZATION,
+        )
+        for identity in (*repository.list_actors(), *repository.list_organizations())
+    )
+    return HeldEventChoices(
+        event_id=evidence.event.event_id,
+        packet_sha256=held_event_packet_sha256(packet),
+        hold_reason=blocker or packet.hold_reason,
+        supported=blocker is None,
+        subject_choices=tuple(
+            HeldSubjectChoice(
+                start=c.start, end=c.end, exact_text=c.exact_text, identity_name=c.identity_name
+            )
+            for c in offered_held_subject_candidates(packet)
+        ),
+        accepted_identities=identities,
+        pending_subject_identities=(
+            held_pending_subject_identities(packet, verified_source, repository)
+            if verified_source is not None
+            else ()
+        ),
+        source_subject=packet.subject_text,
+        source_relation=packet.relation_label,
+        source_object=packet.object_text,
+        source_time=packet.time_qualifier_text,
+        subject_reference_choice=subject_reference,
+        object_title_choice=title_choice,
+        native_literal_choice=native_choice,
+    )
+
+
+def _reviewed_source_statement_connection(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    statement: EvidenceTarget,
+    composition: EventCompositionRecord,
+) -> QualifiedSourceConnection | None:
+    """One exact reviewed source proof, independent of optional Event acceptance."""
+    if review.reviewed_native_literal_id is None:
+        if not review.reviewed_source_statement_only:
+            return None
+        expression = composition.supporting_relation_span
+        literal = None
+        selected = ()
+    else:
+        option = packet.native_literal_option
+        selected = review.reviewed_native_literal_participants
+        if (
+            option is None
+            or native_literal_choice_id(packet) != review.reviewed_native_literal_id
+            or not exact_native_literal_participants(packet, selected)
+        ):
+            raise EventConstructionReviewError(
+                "Complete native source choice no longer matches the review."
+            )
+        expression = option.predicate_expression
+        literal = option.object
+    if (
+        expression is None
+        or review.subject_identity_id is None
+        or composition.assertion is None
+        or composition.assertion.subject_entity_id != review.subject_identity_id
+    ):
+        raise EventConstructionReviewError("Reviewed statement lacks its exact source relation.")
+    relation = AssertionRelationSource(
+        evidence_target_id=statement.id,
+        start_char=packet.node_start_char + expression.start,
+        end_char=packet.node_start_char + expression.end,
+        exact_text=expression.text,
+    )
+    if not relation.matches(statement):
+        raise EventConstructionReviewError("Reviewed statement relation differs from its evidence.")
+    return QualifiedSourceConnection(
+        relation=relation,
+        subject_id=review.subject_identity_id,
+        event_id=None,
+        literal_object_source=AssertionRelationSource(
+            evidence_target_id=statement.id,
+            start_char=packet.node_start_char + literal.start,
+            end_char=packet.node_start_char + literal.end,
+            exact_text=literal.text,
+        )
+        if selected and literal is not None
+        else None,
+        object_participants=tuple(
+            AssertionObjectParticipant(
+                evidence_target_id=statement.id,
+                start_char=packet.node_start_char + choice.start,
+                end_char=packet.node_start_char + choice.end,
+                exact_text=choice.exact_text,
+                entity_id=choice.record_id,
+            )
+            for choice in selected
+        ),
+    )
+
+
+def stage_held_event_construction(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    ingestion_run_id: str,
+    event_id: str,
+    decision: EventConstructionDecisionInput,
+    expected_packet_sha256: str,
+    repository: SQLiteLedgerRepository,
+    now: datetime,
+    verified_source: VerifiedHeldEventSource | None = None,
+    pending_subject_proposal_id: str | None = None,
+) -> HeldEventConstruction:
+    """Stage the existing effects in the caller-owned transaction.
+
+    Handle fresh direct single-subject literal statements, including explicitly
+    reviewed exact controller references and offered titles. Other scopes remain held.
+    """
+    evidence = _load_event_review_evidence(
+        ledger_path=ledger_path,
+        archive_path=archive_path,
+        ingestion_run_id=ingestion_run_id,
+        event_id=event_id,
+        ledger=repository,
+        verified_source=verified_source,
+        initial_verified_binding=verified_source is not None,
+    )
+    context = _build_event_review_context(evidence)
+    packet = _build_event_review_packet(
+        ledger_path=ledger_path,
+        ingestion_run_id=ingestion_run_id,
+        context=context,
+        ledger=repository,
+        include_source_review_evidence=True,
+        saved_hold=_read_saved_hold(
+            ledger_path, EventCompositionBinding(event_id, context.artifact.source_text_sha256)
+        ),
+    )
+    if verified_source is not None:
+        packet = native_held_literal_packet(
+            packet, verified_source, context.inventory, context.artifact.tokens
+        )
+    if held_event_packet_sha256(packet) != expected_packet_sha256:
+        raise EventConstructionReviewError("The displayed Event review packet has changed.")
+    packet.require_resolved_scope()
+    blocker = held_event_scope_blocker(packet)
+    if blocker is not None:
+        raise EventConstructionReviewError(blocker)
+    if (
+        decision.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        or decision.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+        or decision.additional_subjects
+        or decision.recipient is not None
+        or decision.source_subject_option_id is not None
+    ):
+        raise EventConstructionReviewError("Choose the exact direct single subject.")
+    if decision.source_statement_only and verified_source is None:
+        raise EventConstructionReviewError("Source-only approval requires an exact graph patch.")
+    if (
+        packet.native_literal_option is not None
+        and packet.native_literal_option.native_inventory_required
+    ):
+        if decision.native_literal_choice_id is None:
+            raise EventConstructionReviewError(
+                "Confirm the complete native source statement explicitly."
+            )
+        if verified_source is None or decision.native_literal_choice_id != native_literal_choice_id(
+            packet
+        ):
+            raise EventConstructionReviewError(
+                "The selected native literal differs from its exact offer."
+            )
+        require_native_review_subject_choice(
+            packet, decision, pending_subject_proposal_id, verified_source, repository
+        )
+    if packet.object_title_option is not None and decision.object_title_choice_id is None:
+        raise EventConstructionReviewError("Confirm the exact offered object title explicitly.")
+    if decision.identity_decision == "new_identity" and decision.identity_name is not None:
+        identity_id = new_reviewed_identity_id(decision.identity_kind, decision.identity_name)
+        existing = (
+            repository.get_actor(identity_id)
+            if decision.identity_kind is IdentityOccurrenceKind.ACTOR
+            else repository.get_organization(identity_id)
+        )
+        if existing is not None:
+            raise EventConstructionReviewError("Select the existing accepted identity explicitly.")
+    if pending_subject_proposal_id is not None and verified_source is None:
+        raise EventConstructionReviewError(
+            "Pending identity requires the exact verified graph patch."
+        )
+    validate_acceptance = validate_event_proposal_acceptance(
+        ledger_path, archive_path, repository, verified_held_source=verified_source
+    )
+    pending_subject_acceptance = (
+        stage_held_pending_subject_identity(
+            packet,
+            decision,
+            pending_subject_proposal_id,
+            verified_source,
+            repository,
+            reviewed_at=now,
+            validate_acceptance=validate_acceptance,
+        )
+        if verified_source is not None
+        else None
+    )
+    if decision.native_literal_participants and verified_source is None:
+        raise EventConstructionReviewError(
+            "Source participants require the exact verified graph patch."
+        )
+    participant_operations = (
+        stage_native_literal_participant_operations(
+            packet,
+            decision,
+            verified_source,
+            repository,
+            reviewed_at=now,
+            validate_acceptance=validate_acceptance,
+        )
+        if verified_source is not None
+        else ()
+    )
+    review = _record_review_packet_decision(context, packet, decision, repository, now=now)
+    current_packet = _build_event_review_packet(
+        ledger_path=ledger_path,
+        ingestion_run_id=ingestion_run_id,
+        context=context,
+        ledger=repository,
+    )
+    if review.reviewed_native_literal_id is not None:
+        if (
+            packet.native_literal_option is not None
+            and packet.native_literal_option.native_inventory_required
+        ):
+            current_packet = replace(
+                packet,
+                existing_review_id=current_packet.existing_review_id,
+                evidence_target_id=current_packet.evidence_target_id,
+                accepted_identity_ids=current_packet.accepted_identity_ids,
+            )
+        else:
+            current_packet = replace(
+                current_packet,
+                native_literal_option=packet.native_literal_option,
+                native_literal_participants=packet.native_literal_participants,
+            )
+    composition = _recompose_review_packet(context, current_packet, repository, now=now).record
+    if composition.assertion is None:
+        raise EventConstructionReviewError(f"Event remains held: {composition.hold_reason}")
+    require_pending_record_absence(repository.get_assertion(composition.assertion.id))
+    if review.identity_occurrence_id is None or review.subject_identity_id is None:
+        raise EventConstructionReviewError("The staged Event has no exact reviewed identity.")
+    identity_proposal = repository.get_proposed_change("pcg_" + review.decision_sha256[:24])
+    occurrence = repository.get_identity_occurrence(review.identity_occurrence_id)
+    identity = (
+        repository.get_actor(review.subject_identity_id)
+        if review.subject_identity_kind is IdentityOccurrenceKind.ACTOR
+        else repository.get_organization(review.subject_identity_id)
+    )
+    identity_evidence = repository.get_evidence_target(review.evidence_target_id)
+    occurrence_provenance = (
+        repository.get_provenance_activity(occurrence.provenance_activity_id)
+        if occurrence
+        else None
+    )
+    construction_provenance = repository.get_provenance_activity(review.provenance_activity_id)
+    statement_evidence = repository.get_evidence_target(review.statement_evidence_target_id)
+    statement_validation = repository.get_evidence_validation_attempt(
+        _statement_validation_attempt_id(review.statement_evidence_target_id)
+    )
+    assertion_proposal = repository.get_proposed_change(
+        _assertion_proposal_id(composition.assertion.id, review)
+    )
+    if (
+        identity_proposal is None
+        or occurrence is None
+        or identity is None
+        or identity_evidence is None
+        or occurrence_provenance is None
+        or construction_provenance is None
+        or statement_evidence is None
+        or statement_validation is None
+        or assertion_proposal is None
+    ):
+        raise EventConstructionReviewError(
+            "The staged Event construction has incomplete exact effects."
+        )
+    connection = _reviewed_source_statement_connection(
+        packet, review, statement_evidence, composition
+    )
+    prepared = prepare_proposed_change_approval(
+        ReviewProposedChangeInput(
+            assertion_proposal.id,
+            decision.reviewer,
+            now,
+            canonical_predicate=decision.predicate,
+            qualified_connection=connection,
+            validate_acceptance=validate_acceptance,
+        ),
+        repository,
+    )
+    require_prepared_effect_absence(
+        prepared, repository.get_provenance_activity, repository.get_assertion_evidence_link
+    )
+    return HeldEventConstruction(
+        expected_packet_sha256,
+        decision,
+        review,
+        identity_proposal,
+        identity,
+        occurrence,
+        identity_evidence,
+        occurrence_provenance,
+        construction_provenance,
+        statement_evidence,
+        statement_validation,
+        composition,
+        assertion_proposal,
+        prepared,
+        pending_subject_acceptance,
+        participant_operations,
+    )
+
+
+def preview_held_event_construction(
+    *,
+    ledger_path: Path,
+    archive_path: Path,
+    ingestion_run_id: str,
+    event_id: str,
+    decision: EventConstructionDecisionInput,
+    expected_packet_sha256: str,
+    now: datetime,
+) -> HeldEventConstruction:
+    """Prepare a construction with no durable Ledger or derived artifact writes."""
+    with sqlite_ledger_transaction(
+        ledger_path, create=False, immediate=True, rollback_only=True
+    ) as repository:
+        with repository.preview_event_construction():
+            return stage_held_event_construction(
+                ledger_path=ledger_path,
+                archive_path=archive_path,
+                ingestion_run_id=ingestion_run_id,
+                event_id=event_id,
+                decision=decision,
+                expected_packet_sha256=expected_packet_sha256,
+                repository=repository,
+                now=now,
+            )
 
 
 def _require_reviewed_subject_choice(
@@ -1075,6 +1662,13 @@ def _compose_review_packet(
     paragraph = context.paragraph
     artifact = context.artifact
     event_id = packet.event_id
+    if (
+        review.reviewed_native_literal_id is not None
+        and native_literal_choice_id(packet) != review.reviewed_native_literal_id
+    ):
+        raise EventConstructionReviewError(
+            "Reviewed native statement lacks its exact source offer."
+        )
     _require_reviewed_subject_choice(packet, review, repository)
     if review.predicate_phrase is not None and review.predicate_phrase != packet.chosen_phrase(
         review.predicate
@@ -1110,7 +1704,54 @@ def _compose_review_packet(
         object_completion=packet.object_completion,
         covered_by_nominal=context.covered_by_nominal,
         reviewed_quotation=reviewed_quotation,
+        reviewed_native_literal=(
+            packet.native_literal_option if review.reviewed_native_literal_id is not None else None
+        ),
+        capture_source_relation=review.reviewed_source_statement_only,
     )
+
+
+def _verified_held_source_for_review(
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    archive_path: Path,
+    verified_held_source: VerifiedHeldEventSource | None = None,
+) -> VerifiedHeldEventSource:
+    if verified_held_source is not None:
+        return verified_held_source
+    verified = read_verified_review_source(
+        review.ingestion_run_id, repository, LocalArchiveStore(archive_path)
+    )
+    members = tuple(
+        member
+        for member in verified.board.members
+        if member.record_type == "Event"
+        and isinstance(lineage := member.proposed_body.get("hybrid_lineage"), dict)
+        and lineage.get("source_grounded_event_id") == review.event_id
+    )
+    if len(members) != 1:
+        raise EventConstructionReviewError(
+            "Reviewed source statement lacks its exact retained source Event."
+        )
+    return VerifiedHeldEventSource(verified, members[0])
+
+
+def _attach_reviewed_native_option(
+    packet: EventReviewPacket,
+    review: EventConstructionReview,
+    repository: SQLiteLedgerRepository,
+    archive_path: Path,
+    context: _EventReviewContext,
+    verified_held_source: VerifiedHeldEventSource | None = None,
+) -> tuple[EventReviewPacket, VerifiedHeldEventSource | None]:
+    if review.reviewed_native_literal_id is None:
+        return packet, None
+    source = _verified_held_source_for_review(
+        review, repository, archive_path, verified_held_source
+    )
+    return native_held_literal_packet(
+        packet, source, context.inventory, context.artifact.tokens
+    ), source
 
 
 def recompose_reviewed_event(
@@ -1136,74 +1777,101 @@ def recompose_reviewed_event(
     packet = _build_event_review_packet(
         ledger_path=ledger_path, ingestion_run_id=ingestion_run_id, context=context
     )
-    artifact = context.artifact
     with sqlite_ledger_transaction(ledger_path) as repository:
         review = repository.get_event_construction_review_for_event(event_id)
-        if review is None:
-            raise EventConstructionReviewError(
-                "The Event has no approved construction review; record the decisions first."
+        if review is not None:
+            packet, _ = _attach_reviewed_native_option(
+                packet, review, repository, archive_path, context
             )
-        if review.source_text_sha256 != artifact.source_text_sha256:
-            raise EventConstructionReviewError(
-                "The approved review belongs to a different source revision."
-            )
-        if review.ingestion_run_id != ingestion_run_id:
-            raise EventConstructionReviewError(
-                "The approved review belongs to a different ingestion run. "
-                f"Recompose with --run {review.ingestion_run_id}."
-            )
-        if review.token_artifact_sha256 is None:
-            raise EventConstructionReviewError(
-                "This review predates token analysis binding. Open the current event packet "
-                "and repeat review decide with the same choices before recomposing."
-            )
-        if review.token_artifact_sha256 != packet.token_artifact_sha256:
-            raise EventConstructionReviewError(
-                "Reviewed token analysis has changed. Restore the reviewed analysis "
-                "before recomposing."
-            )
-        if context.inventory.unrepresented_governed_quotation:
-            return EventCompositionRecord.held(
+        recomposed = _recompose_review_packet(context, packet, repository, now=now)
+    # The transaction commits the canonical proposal before any eligible derived outcome.
+    if recomposed.publish_derived_outcome:
+        CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(recomposed.record)
+    return recomposed.record
+
+
+@dataclass(frozen=True)
+class _RecomposedReview:
+    record: EventCompositionRecord
+    publish_derived_outcome: bool
+
+
+def _recompose_review_packet(
+    context: _EventReviewContext,
+    packet: EventReviewPacket,
+    repository: SQLiteLedgerRepository,
+    *,
+    now: datetime,
+) -> _RecomposedReview:
+    """Recompose and carry the existing outcome publication decision without writing an artifact."""
+    event_id = packet.event_id
+    ingestion_run_id = packet.ingestion_run_id
+    artifact = context.artifact
+    review = repository.get_event_construction_review_for_event(event_id)
+    if review is None:
+        raise EventConstructionReviewError(
+            "The Event has no approved construction review; record the decisions first."
+        )
+    if review.source_text_sha256 != artifact.source_text_sha256:
+        raise EventConstructionReviewError(
+            "The approved review belongs to a different source revision."
+        )
+    if review.ingestion_run_id != ingestion_run_id:
+        raise EventConstructionReviewError(
+            "The approved review belongs to a different ingestion run. "
+            f"Recompose with --run {review.ingestion_run_id}."
+        )
+    if review.token_artifact_sha256 is None:
+        raise EventConstructionReviewError(
+            "This review predates token analysis binding. Open the current event packet "
+            "and repeat review decide with the same choices before recomposing."
+        )
+    if review.token_artifact_sha256 != packet.token_artifact_sha256:
+        raise EventConstructionReviewError(
+            "Reviewed token analysis has changed. Restore the reviewed analysis before recomposing."
+        )
+    if context.inventory.unrepresented_governed_quotation:
+        return _RecomposedReview(
+            EventCompositionRecord.held(
                 event_id,
                 artifact.source_text_sha256,
                 DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION.value,
-            )
-        title_predecessor = _title_predecessor_proposal(
-            context, packet, review, repository, now=now
+            ),
+            publish_derived_outcome=False,
         )
-        packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
-        record = _compose_review_packet(context, packet, review, repository, now=now)
-        historical = _legacy_quote_proposal(review, repository)
-        if historical is not None:
-            duplicate = _check_legacy_quote_replacement(historical, record, review, repository)
-            if duplicate is not None:
-                predecessor, closed = historical
-                if duplicate.review_status is ReviewStatus.PENDING:
-                    _verify_historical_quote_evidence(predecessor, repository)
-                    supersede_pending_proposed_change(
-                        duplicate, closed, now=now, ledger_repository=repository
-                    )
-                record = EventCompositionRecord.held(
-                    event_id, artifact.source_text_sha256, "historical_proposal_already_closed"
-                )
-        if record.assertion is not None:
-            if review.quoted_subject_value is None:
-                _require_reviewed_statement(packet, review, repository)
-            if review.additional_subjects or review.recipient:
-                bind_event_participants(packet, review, record.assertion, repository, now)
-            elif review.subject_identity_id is not None:
-                validate_reviewed_subject_occurrence(
-                    packet, review.subjects[0], record.supporting_subject_span, repository
-                )
-            proposal = _upsert_assertion_proposal(record.assertion, review, repository, now)
-            prior_proposal = historical[1] if historical is not None else title_predecessor
-            if prior_proposal is not None and prior_proposal.review_status is ReviewStatus.PENDING:
+    title_predecessor = _title_predecessor_proposal(context, packet, review, repository, now=now)
+    packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
+    packet = apply_reviewed_native_literal(packet, review.reviewed_native_literal_id)
+    record = _compose_review_packet(context, packet, review, repository, now=now)
+    historical = _legacy_quote_proposal(review, repository)
+    if historical is not None:
+        duplicate = _check_legacy_quote_replacement(historical, record, review, repository)
+        if duplicate is not None:
+            predecessor, closed = historical
+            if duplicate.review_status is ReviewStatus.PENDING:
+                _verify_historical_quote_evidence(predecessor, repository)
                 supersede_pending_proposed_change(
-                    prior_proposal, proposal, now=now, ledger_repository=repository
+                    duplicate, closed, now=now, ledger_repository=repository
                 )
-    # The transaction commits the canonical proposal before the derived outcome.
-    CompositionOutcomeStore(ledger_path.parent / "composition-outcomes").save(record)
-    return record
+            record = EventCompositionRecord.held(
+                event_id, artifact.source_text_sha256, "historical_proposal_already_closed"
+            )
+    if record.assertion is not None:
+        if review.quoted_subject_value is None:
+            _require_reviewed_statement(packet, review, repository)
+        if review.additional_subjects or review.recipient:
+            bind_event_participants(packet, review, record.assertion, repository, now)
+        elif review.subject_identity_id is not None:
+            validate_reviewed_subject_occurrence(
+                packet, review.subjects[0], record.supporting_subject_span, repository
+            )
+        proposal = _upsert_assertion_proposal(record.assertion, review, repository, now)
+        prior_proposal = historical[1] if historical is not None else title_predecessor
+        if prior_proposal is not None and prior_proposal.review_status is ReviewStatus.PENDING:
+            supersede_pending_proposed_change(
+                prior_proposal, proposal, now=now, ledger_repository=repository
+            )
+    return _RecomposedReview(record, publish_derived_outcome=True)
 
 
 def _require_reviewed_statement(
@@ -1481,10 +2149,106 @@ def _assertion_proposal_id(assertion_id: str, review: EventConstructionReview) -
     return "pcg_" + hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
+def validate_event_proposals_acceptance(
+    ledger_path: Path, archive_path: Path, proposal_ids: Sequence[str]
+) -> None:
+    """Verify stored proposals together in one read-only Ledger snapshot."""
+    with closing(
+        sqlite3.connect(f"{ledger_path.absolute().as_uri()}?mode=ro", uri=True)
+    ) as connection:
+        connection.execute("BEGIN")
+        repository = SQLiteLedgerRepository(connection)
+        proposals: list[ProposedChange] = []
+        for proposal_id in proposal_ids:
+            proposal = repository.get_proposed_change(proposal_id)
+            if proposal is None:
+                raise ValueError("The requested proposal is absent from the Ledger.")
+            proposals.append(proposal)
+        validate_assertion_publications(
+            tuple(proposals), repository, LocalArchiveStore(archive_path)
+        )
+        validate = _event_proposal_scope_validator(ledger_path, archive_path, repository)
+        for proposal in proposals:
+            validate(proposal)
+
+
 def validate_event_proposal_acceptance(
-    ledger_path: Path, archive_path: Path, repository: SQLiteLedgerRepository
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    *,
+    verified_held_source: VerifiedHeldEventSource | None = None,
+) -> ReviewPatchAcceptanceValidator:
+    """Recheck the exact proposal, using a carried source only in its owned review command."""
+    validate_scope = _event_proposal_scope_validator(
+        ledger_path, archive_path, repository, verified_held_source=verified_held_source
+    )
+
+    def validate(
+        proposal: ProposedChange,
+        *,
+        verified_publication: VerifiedAssertionPublication | None = None,
+    ) -> None:
+        archive = (
+            verified_publication.archive
+            if verified_publication is not None
+            else LocalArchiveStore(archive_path)
+        )
+        if verified_publication is not None and (
+            not isinstance(archive, LocalArchiveStore)
+            or archive.archive_root.resolve() != archive_path.resolve()
+        ):
+            raise ValueError("Verified review publication uses a foreign local Archive.")
+        validate_assertion_publications(
+            (proposal,), repository, archive, verified_publication=verified_publication
+        )
+        validate_scope(proposal)
+
+    return validate
+
+
+def _original_review_identity_proposal(
+    review: EventConstructionReview, repository: SQLiteLedgerRepository
+) -> ProposedChange:
+    """Follow existing title/analysis renewals back to the same accepted source occurrence."""
+    origin = review
+    seen: set[str] = set()
+    while origin.id not in seen:
+        seen.add(origin.id)
+        proposal = repository.get_proposed_change("pcg_" + origin.decision_sha256[:24])
+        if proposal is not None:
+            return proposal
+        activity = repository.get_provenance_activity(origin.provenance_activity_id)
+        if (
+            activity is None
+            or activity.activity_type
+            not in (RENEW_EVENT_CONSTRUCTION_REVIEW, RENEW_EVENT_OBJECT_TITLE)
+            or len(activity.input_ids) != 1
+            or origin.id not in activity.output_ids
+        ):
+            break
+        prior = repository.get_event_construction_review(activity.input_ids[0])
+        if (
+            prior is None
+            or prior.event_id != review.event_id
+            or prior.ingestion_run_id != review.ingestion_run_id
+            or prior.evidence_target_id != review.evidence_target_id
+            or prior.identity_occurrence_id != review.identity_occurrence_id
+            or prior.subject_identity_id != review.subject_identity_id
+        ):
+            break
+        origin = prior
+    raise EventConstructionReviewError("Direct review decision binding lost its original proposal.")
+
+
+def _event_proposal_scope_validator(
+    ledger_path: Path,
+    archive_path: Path,
+    repository: SQLiteLedgerRepository,
+    *,
+    verified_held_source: VerifiedHeldEventSource | None = None,
 ) -> ProposalAcceptanceValidator:
-    """Recheck source-bound Event proposals against their retained dependency evidence."""
+    """Recheck lexical Event scope and exact historical Event review bindings."""
 
     def validate(proposal: ProposedChange) -> None:
         if proposal.proposed_json.get("record_type") == "Event":
@@ -1492,9 +2256,6 @@ def validate_event_proposal_acceptance(
             return
         if proposal.proposed_json.get("record_type") != "Assertion":
             return
-        archive = LocalArchiveStore(archive_path)
-        validate_reconciled_direct_event_assertion(proposal, repository, archive)
-        validate_standing_fact_publication(proposal, repository, archive)
         links = proposal.proposed_json.get("evidence_links")
         if not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict):
             return
@@ -1532,6 +2293,7 @@ def validate_event_proposal_acceptance(
             ingestion_run_id=review.ingestion_run_id,
             event_id=review.event_id,
             ledger=repository,
+            verified_source=verified_held_source,
         )
         artifact = evidence.artifact
         if evidence.event.scope_prerequisite is not None:
@@ -1550,13 +2312,158 @@ def validate_event_proposal_acceptance(
             raise EventConstructionReviewError(
                 "The proposal omits a governed quotation outside its exact reviewed object."
             )
-        if (
+        bound_packet = None
+        if review.direct_single_statement:
+            bound_packet = _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            verify_direct_statement_decision_binding(
+                bound_packet, review, _original_review_identity_proposal(review, repository)
+            )
+        if review.reviewed_native_literal_id is not None or review.reviewed_source_statement_only:
+            packet = bound_packet or _build_event_review_packet(
+                ledger_path=ledger_path,
+                ingestion_run_id=review.ingestion_run_id,
+                context=context,
+                ledger=repository,
+            )
+            packet, native_source = _attach_reviewed_native_option(
+                packet, review, repository, archive_path, context, verified_held_source
+            )
+            packet = apply_reviewed_object_title(packet, review.reviewed_object_title_id)
+            packet = apply_reviewed_native_literal(packet, review.reviewed_native_literal_id)
+            _require_reviewed_statement(packet, review, repository)
+            target = repository.get_evidence_target(review.statement_evidence_target_id)
+            if target is None:
+                raise EventConstructionReviewError("Reviewed statement lost its source evidence.")
+            replay = _compose_review_packet(
+                context, packet, review, repository, now=proposal.created_at
+            )
+            expected_proposal = (
+                _proposal_payload(
+                    replay.assertion, review, _statement_validation_attempt_id(target_id)
+                )
+                if replay.assertion is not None
+                else None
+            )
+            if replay.assertion is None or proposal.proposed_json != expected_proposal:
+                raise EventConstructionReviewError(
+                    "Proposed source statement differs from the exact human-reviewed statement."
+                )
+            connection = _reviewed_source_statement_connection(packet, review, target, replay)
+            if connection is None:
+                raise EventConstructionReviewError("Reviewed statement lost its exact connection.")
+            native_first = (
+                packet.native_literal_option is not None
+                and packet.native_literal_option.native_inventory_required
+            )
+            if proposal.accepted_json is not None:
+                if (
+                    review.reviewed_source_statement_only
+                    or review.reviewed_native_literal_participants
+                    or native_first
+                ):
+                    source = native_source or _verified_held_source_for_review(
+                        review, repository, archive_path, verified_held_source
+                    )
+                    root = source.member.proposal_id
+                    receipt = repository.get_review_patch_decision_receipt(
+                        review_patch_decision_receipt_id(review.ingestion_run_id, root, root)
+                    )
+                    choice = receipt.review_request.held_choice if receipt is not None else None
+                    subject = (
+                        native_review_subject_identity(packet, source) if native_first else None
+                    )
+                    if (
+                        receipt is None
+                        or receipt.commit_input.decision != "approve"
+                        or receipt.results[-1].proposal_id != proposal.id
+                        or receipt.results[-1].record_id != replay.assertion.id
+                        or choice is None
+                        or choice.decision.source_statement_only
+                        != review.reviewed_source_statement_only
+                        or (
+                            native_first
+                            and (
+                                subject is None
+                                or subject.record_id != review.subject_identity_id
+                                or choice.decision.existing_identity_id != subject.record_id
+                            )
+                        )
+                        or choice.decision.native_literal_participants
+                        != review.reviewed_native_literal_participants
+                        or review_decision_binding_sha256(
+                            packet, decision_sha256(packet, choice.decision)
+                        )
+                        != review.decision_sha256
+                    ):
+                        raise EventConstructionReviewError(
+                            "Accepted source statement lacks its exact human decision receipt."
+                        )
+                expected = {
+                    "source_relation": connection.relation.model_dump(mode="json"),
+                    "literal_object_source": connection.literal_object_source.model_dump(
+                        mode="json"
+                    )
+                    if connection.literal_object_source is not None
+                    else None,
+                    "object_participants": [
+                        item.model_dump(mode="json") for item in connection.object_participants
+                    ],
+                }
+                if any(
+                    proposal.accepted_json.get(key, [] if key == "object_participants" else None)
+                    != value
+                    for key, value in expected.items()
+                ):
+                    raise EventConstructionReviewError(
+                        "Accepted source roles differ from the exact reviewed proof."
+                    )
+                if native_first or review.reviewed_source_statement_only:
+                    # Acceptance persists the canonical ProposedAssertion record,
+                    # not the bare composition Assertion's omitted relation label.
+                    replayed = replay.assertion.model_dump(mode="json")
+                    core_fields = (
+                        "subject_entity_id",
+                        "object_entity_id",
+                        "object_value",
+                        "qualifiers",
+                        "assertion_type",
+                        "epistemic_scope",
+                        "source_authority",
+                        "attribution_basis",
+                    )
+                    if review.reviewed_source_statement_only:
+                        assert expected_proposal is not None
+                        replayed = expected_proposal["record"]
+                        core_fields += (
+                            "id",
+                            "relation_label",
+                            "subject_value",
+                            "attributed_to_id",
+                            "source_ids",
+                            "evidence_target_ids",
+                        )
+                    if (
+                        review.reviewed_source_statement_only
+                        and proposal.accepted_json.get("predicate") != review.predicate
+                    ) or any(
+                        proposal.accepted_json.get(field) != replayed.get(field)
+                        for field in core_fields
+                    ):
+                        raise EventConstructionReviewError(
+                            "Accepted literal differs from the exact human-reviewed statement."
+                        )
+        if not review.reviewed_source_statement_only and (
             review.source_subject_option_id is not None
             or review.reviewed_subject_reference_id is not None
             or review.reviewed_object_title_id is not None
             or signing_title_trigger(context.argument_span, artifact.tokens) is not None
         ):
-            packet = _build_event_review_packet(
+            packet = bound_packet or _build_event_review_packet(
                 ledger_path=ledger_path,
                 ingestion_run_id=review.ingestion_run_id,
                 context=context,

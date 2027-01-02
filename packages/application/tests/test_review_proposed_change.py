@@ -1288,9 +1288,10 @@ def test_approve_proposed_assertion_marks_it_reported_and_adds_review_provenance
     proposed_record = cast(dict[str, JsonValue], reviewed_change.proposed_json["record"])
     assert proposed_record["relation_label"] == "postponed rollout"
     assert reviewed_change.accepted_json["predicate"] == "postponed_rollout"
+    assert reviewed_change.accepted_json["relation_label"] == "postponed rollout"
 
 
-def test_approve_proposed_assertion_requires_canonical_predicate_without_writes() -> None:
+def test_approve_proposed_assertion_preserves_source_relation_without_mapping() -> None:
     record_id = "pcg_assertion"
     ledger = FakeReviewLedger(
         (
@@ -1316,15 +1317,20 @@ def test_approve_proposed_assertion_requires_canonical_predicate_without_writes(
     )
     seed_reference_records(ledger)
 
-    with pytest.raises(ValueError, match="requires canonical_predicate"):
-        approve_proposed_change(
-            ReviewProposedChangeInput(record_id, "analyst", NOW),
-            ledger,
-        )
-
-    assert "ast_pending" not in ledger.assertions
-    assert set(ledger.provenance_activities) == {"prv_model_run"}
-    assert ledger.proposed_changes[record_id].review_status is ReviewStatus.PENDING
+    result = approve_proposed_change(
+        ReviewProposedChangeInput(record_id, "analyst", NOW),
+        ledger,
+    )
+    assertion = ledger.assertions["ast_delay"]
+    assert assertion.relation_label == "reports a delayed rollout"
+    assert assertion.predicate is None
+    assert assertion.object_value == "late June"
+    assert assertion.status is AssertionStatus.REPORTED
+    assert assertion.provenance_activity_ids == (result.provenance_activity_id,)
+    accepted = ledger.proposed_changes[record_id].accepted_json
+    assert accepted is not None and accepted["relation_label"] == assertion.relation_label
+    assert "predicate" not in accepted
+    assert ledger.proposed_changes[record_id].review_status is ReviewStatus.APPROVED
 
 
 def test_edit_proposed_assertion_requires_matching_canonical_predicate() -> None:
@@ -1379,6 +1385,43 @@ def test_edit_proposed_assertion_requires_matching_canonical_predicate() -> None
             ledger,
         )
 
+    with pytest.raises(ValueError, match="cannot replace its original source relation label"):
+        edit_proposed_change(
+            ReviewProposedChangeInput(
+                record_id,
+                "analyst",
+                NOW,
+                canonical_predicate="reported_delay",
+                accepted_record_json={**accepted_record, "relation_label": "invented relation"},
+            ),
+            ledger,
+        )
+    forged_cases: tuple[tuple[dict[str, JsonValue], str], ...] = (
+        (
+            {
+                "source_relation": {
+                    "evidence_target_id": "etg_delay",
+                    "start_char": 0,
+                    "end_char": 8,
+                    "exact_text": "invented",
+                }
+            },
+            "exact qualified review proof",
+        ),
+        ({"qualifiers": {"event_id": "evt_foreign"}}, "Event attachment requires"),
+    )
+    for forged, message in forged_cases:
+        with pytest.raises(ValueError, match=message):
+            edit_proposed_change(
+                ReviewProposedChangeInput(
+                    record_id,
+                    "analyst",
+                    NOW,
+                    canonical_predicate="reported_delay",
+                    accepted_record_json={**accepted_record, **forged},
+                ),
+                ledger,
+            )
     assert "ast_pending" not in ledger.assertions
     assert set(ledger.provenance_activities) == {"prv_model_run"}
     assert ledger.proposed_changes[record_id].review_status is ReviewStatus.PENDING

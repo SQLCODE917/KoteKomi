@@ -425,7 +425,9 @@ class FixtureProposer:
         include_invalid: bool = False,
         empty: bool = False,
         proposal_spans: tuple[str, ...] | None = None,
+        proposer_id: str = "fixture-gliner",
     ) -> None:
+        self.proposer_id = proposer_id
         self.fail = fail
         self.include_invalid = include_invalid
         self.empty = empty
@@ -474,7 +476,7 @@ class FixtureProposer:
                 )
             )
         return MentionProposalBatch(
-            proposer_id="fixture-gliner",
+            proposer_id=self.proposer_id,
             model_id="fixture-gliner-model",
             model_revision="fixture-revision",
             configuration=(("threshold", 0.5),),
@@ -605,11 +607,15 @@ class FixtureRunIdFactory:
         return f"mrn_{self.prefix}_{self.ordinal}"
 
 
-def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change() -> None:
+@pytest.mark.parametrize("prefix", [b"mention: ", b""])
+def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change(
+    prefix: bytes,
+) -> None:
     ledger = FixtureLedger()
     archive = FixtureArchive()
     proposer = FixtureProposer()
-    runtime = FixtureModelRuntime()
+    raw = prefix + b"s1 | o2 | o3\n"
+    runtime = FixtureModelRuntime(proposal_output=raw)
 
     result = _run(ledger, archive, proposer, runtime)
 
@@ -670,7 +676,7 @@ def test_hybrid_preview_runs_complete_source_grounded_path_without_state_change(
         "selection_unit": "source_occurrence_range",
     }
     qwen_output = archive.model_outputs[str(qwen_trace.output["model_run_id"])]
-    assert qwen_output == b"mention: s1 | o2 | o3\n"
+    assert qwen_output == raw
     assert b"European Union" not in qwen_output
     assert b"organization" not in qwen_output
 
@@ -796,6 +802,7 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
     assert gliner_trace.diagnostics == tuple(invalid)
 
 
+@pytest.mark.parametrize("prefix", [b"mention: ", b""])
 @pytest.mark.parametrize(
     ("invalid_selection", "segment_bound"),
     [
@@ -806,11 +813,11 @@ def test_invalid_observation_is_reported_without_losing_valid_source_evidence() 
     ids=["unknown-segment", "unknown-endpoint", "reversed-range"],
 )
 def test_source_invalid_qwen_selection_keeps_valid_observations_in_partial_preview(
-    invalid_selection: bytes, segment_bound: bool
+    invalid_selection: bytes, segment_bound: bool, prefix: bytes
 ) -> None:
     archive = FixtureArchive()
     ledger = FixtureLedger()
-    raw = b"mention: s1 | o2 | o3\n" + invalid_selection
+    raw = prefix + b"s1 | o2 | o3\n" + prefix + invalid_selection.removeprefix(b"mention: ")
     runtime = FixtureModelRuntime(proposal_output=raw)
 
     result = _run(ledger, archive, FixtureProposer(), runtime)
@@ -1523,3 +1530,206 @@ def _bundle(
         nodes=(root, heading, paragraph),
         quality_report=quality,
     )
+
+
+def test_native_literal_uri_display_excludes_only_proven_internal_candidate() -> None:
+    from kotekomi_domain import PdfExtractionPath, SourceRegion
+    from kotekomi_domain.models import (
+        PdfLiteralUriDisplayEvidence,
+        SourceCoordinateSystem,
+        pdf_literal_uri_display_edge,
+    )
+
+    uri = "https://example.org/Rival/Northstar_Labs"
+    text = f"Rival met through {uri} today"
+    ledger = FixtureLedger(paragraph_text=text)
+    bundle = ledger.bundle
+    view = bundle.text_views[0]
+    original_node = bundle.nodes[-1]
+    node = original_node.model_copy(
+        update={
+            "extraction_path": PdfExtractionPath.EMBEDDED,
+            "source_page_numbers": (1,),
+            "source_region_ids": ("srg_uri",),
+            "source_text_digest": hashlib.sha256(text.encode()).hexdigest(),
+        }
+    )
+    region = SourceRegion(
+        id="srg_uri",
+        representation_id=node.representation_id,
+        page_number=1,
+        page_width=200,
+        page_height=200,
+        left=10,
+        top=10,
+        right=180,
+        bottom=30,
+        coordinate_system=SourceCoordinateSystem.PDF_POINTS_TOP_LEFT_V1,
+        rotation_applied=0,
+    )
+    start = view.text.index(uri)
+    proof = PdfLiteralUriDisplayEvidence(
+        source_sha256=bundle.representation.input_blob_digest,
+        page=1,
+        object_id="10 0",
+        mcids=(1,),
+        annotation_objects=("11 0 R",),
+        fragments=((start, start + len(uri)),),
+        uri=uri,
+        visible_sha256="a" * 64,
+    )
+    edge = pdf_literal_uri_display_edge(
+        node, view.text, proof, bundle.representation.input_blob_digest
+    )
+    nodes = (*bundle.nodes[:-1], node)
+    digest = canonical_representation_digest(
+        bundle.representation,
+        text_views=bundle.text_views,
+        nodes=nodes,
+        edges=(edge,),
+        source_regions=(region,),
+        quality_report=bundle.quality_report,
+    )
+    ledger.bundle = DocumentRepresentationBundle(
+        representation=bundle.representation.model_copy(update={"canonical_output_digest": digest}),
+        text_views=bundle.text_views,
+        nodes=nodes,
+        edges=(edge,),
+        source_regions=(region,),
+        quality_report=bundle.quality_report,
+    )
+    archive = FixtureArchive()
+    runtime = FixtureModelRuntime(proposal_abstains=True)
+    result = _run(
+        ledger,
+        archive,
+        FixtureProposer(proposal_spans=("Rival", "Northstar_Labs"), proposer_id="gliner:fixture"),
+        runtime,
+    )
+    preview = result.preview
+    assert preview.terminal_status is HybridPreviewStatus.COMPLETE
+    assert {c.text for c in preview.candidates} == {"Rival", "Northstar_Labs"}
+    selected = set(
+        effective_mention_candidate_ids(preview.boundary_decisions, preview.boundary_adjudications)
+    )
+    assert {c.text for c in preview.candidates if c.id in selected} == {"Rival"}
+    assert len(runtime.requests) == 2
+    from kotekomi_application.hybrid_mention_interpretation import (
+        fuse_mention_observations,
+        hybrid_extraction_preview_from_bytes,
+        literal_uri_candidate_exclusions,
+        observation_from_proposal,
+        validate_literal_uri_mention_decisions,
+    )
+
+    loaded = hybrid_extraction_preview_from_bytes(archive.previews[preview.id])
+    validate_literal_uri_mention_decisions(loaded, ledger.bundle)
+    with pytest.raises(ValueError, match="exact literal URI display proof"):
+        validate_literal_uri_mention_decisions(loaded, bundle)
+    exclusion = next(d for d in loaded.boundary_decisions if d.status.value == "source_excluded")
+    assert exclusion.rule_id == f"source_literal_uri_display_v1:{edge.id}"
+    with pytest.raises(ValueError, match="exact literal URI display proof"):
+        validate_literal_uri_mention_decisions(
+            loaded.model_copy(
+                update={
+                    "boundary_decisions": tuple(
+                        d for d in loaded.boundary_decisions if d != exclusion
+                    )
+                }
+            ),
+            ledger.bundle,
+        )
+    # The full linked resource and a candidate spanning its surrounding prose
+    # remain eligible for normal semantic judgment. Only an internal component
+    # obtains the exact source exclusion, regardless of lexical spelling.
+    candidate = next(c for c in preview.candidates if c.text == "Northstar_Labs")
+    assert candidate.start == text.index(candidate.text)
+    source_segment_id = candidate.source_segment_id
+    observations = tuple(
+        observation_from_proposal(
+            proposal=MentionProposal(
+                "s1", span, text.index(span), text.index(span) + len(span), ("organization",)
+            ),
+            source_segment_id=source_segment_id,
+            producer_id="fixture",
+            execution_record_id="mrn_fixture",
+        )
+        for span in (uri, "through " + uri)
+    )
+    full_and_partial = fuse_mention_observations(
+        source_segments={source_segment_id: text},
+        observations=observations,
+    )
+    assert literal_uri_candidate_exclusions(
+        ledger.bundle, node, (candidate, *full_and_partial)
+    ) == {candidate.id: edge.id}
+
+    from kotekomi_application.event_entity_connections import select_event_entity_mentions
+    from kotekomi_application.hybrid_document_references import build_hybrid_reference_preview
+    from kotekomi_application.hybrid_entity_grounding import (
+        HybridEntityGroundingPreview,
+        evaluate_entity_grounding_eligibility,
+    )
+    from kotekomi_application.hybrid_event_semantics import build_source_grounded_event_draft
+    from kotekomi_application.ingestion_inspection import build_profile, inspection_records
+
+    references = build_hybrid_reference_preview(
+        parent_preview=loaded,
+        parent_preview_sha256=hashlib.sha256(archive.previews[preview.id]).hexdigest(),
+        bundle=ledger.bundle,
+    )
+    eligibility = evaluate_entity_grounding_eligibility(loaded, references)
+    assert (
+        next(x for x in eligibility if x.candidate_id == candidate.id).reason.value
+        == "boundary_not_selected"
+    )
+    grounding = HybridEntityGroundingPreview.model_construct(
+        id="hgp_" + "a" * 24,
+        parent_preview_id=references.id,
+        mention_preview_id=loaded.id,
+        link_evidence=(),
+    )
+    event = build_source_grounded_event_draft(
+        event_subject_id="esd_" + "1" * 24,
+        trigger_id="etd_" + "2" * 24,
+        source_segment_id=source_segment_id,
+        source_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        expression_text="met",
+        head_text="met",
+        head_evidence_target_id="etg_" + "1" * 24,
+        expression_evidence_target_id="etg_" + "2" * 24,
+        support_evidence_target_id="etg_" + "3" * 24,
+    )
+    selection = select_event_entity_mentions(
+        source_text=text,
+        event=event,
+        mention_preview=loaded,
+        reference_preview=references,
+        grounding_preview=grounding,
+        source_bundle=ledger.bundle,
+    )
+    assert [(m.source_span.start, m.source_span.text) for m in selection.mentions] == [(0, "Rival")]
+    with pytest.raises(ValueError, match="requires its exact source bundle"):
+        select_event_entity_mentions(
+            source_text=text,
+            event=event,
+            mention_preview=loaded,
+            reference_preview=references,
+            grounding_preview=grounding,
+        )
+    outputs = {"hp1_mentions": loaded}
+    profile = build_profile(
+        text=text,
+        representation_id=node.representation_id,
+        paragraph_node_id=node.id,
+        node_start_char=node.start_char,
+        stage_outputs=outputs,
+        bundle=ledger.bundle,
+    )
+    inspection = next(
+        record
+        for record in inspection_records(outputs, profile)
+        if record.record_id == candidate.id
+    )
+    assert inspection.data["boundary_status"] == "source_excluded"
+    assert inspection.data["boundary_source_rule"] == exclusion.rule_id

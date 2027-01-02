@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kotekomi_application.context_planning import (
     PARAGRAPH_SEGMENT_V2,
+    PARAGRAPH_SEGMENT_V3,
     SourceSegment,
     paragraph_source_segments,
 )
@@ -34,6 +35,7 @@ from kotekomi_application.hybrid_mention_interpretation import (
     MentionInterpretation,
     Referentiality,
     hybrid_source_segment_id,
+    validate_literal_uri_mention_decisions,
 )
 from kotekomi_application.semantic_reference_validation_model_output import (
     SemanticReferenceCandidateVerdict,
@@ -138,6 +140,7 @@ def named_source_prompt_id(policy_id: NamedSourceContextPolicyId) -> str:
 
 
 NAMED_SOURCE_CONTEXT_TASK_TYPE = "named_source_context_validation"
+LATE_NAMED_SOURCE_IDENTITY_POLICY_ID = "late_named_source_identity_v1"
 
 
 class QualifiedNamedRoleWitness(BaseModel):
@@ -184,6 +187,19 @@ class NamedSourceContextTarget(BaseModel):
     candidate_digest: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     candidates: tuple[NamedSourceContextCandidate, ...] = ()
     selected_prior_mention_id: str | None = None
+    hold_reason: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class LateNamedSourceScope(BaseModel):
+    """Current exact terminal receipt and pre-judgment committed graph authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    receipt_id: str
+    receipt_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    pre_identity_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    accepted_base_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
+    previous_delta_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)] | None
+    remaining_judgments: Annotated[int, Field(ge=0, le=MAX_NAMED_SOURCE_JUDGMENTS)]
 
 
 class NamedSourceContextPacket(BaseModel):
@@ -195,6 +211,17 @@ class NamedSourceContextPacket(BaseModel):
     hp1_preview_sha256: Annotated[str, Field(pattern=_SHA256_PATTERN)]
     paragraph_ordinal: Annotated[int, Field(ge=0)]
     targets: tuple[NamedSourceContextTarget, ...]
+    late_scope: LateNamedSourceScope | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_late_scope(self) -> Self:
+        if self.late_scope is not None and self.policy_id != NAMED_SOURCE_CONTEXT_POLICY_ID:
+            raise ValueError(
+                "Late named-source context requires the current existing judgment policy."
+            )
+        if self.late_scope is None and any(t.hold_reason is not None for t in self.targets):
+            raise ValueError("Late named-source target holds require the exact late scope.")
+        return self
 
     @property
     def semantic_packet_sha256(self) -> str:
@@ -214,6 +241,16 @@ class NamedSourceContextDecision(BaseModel):
     reason: str | None
     raw_output_sha256: str | None
     trace_id: str
+
+
+class NamedSourceJudgmentEvidence(BaseModel):
+    """One exact packet and all retained outcomes, including held/failed judgments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    packet: NamedSourceContextPacket
+    decisions: tuple[NamedSourceContextDecision, ...]
+    traces: tuple[ExtractionStageTrace, ...]
+    overflow_mention_ids: tuple[str, ...]
 
 
 def named_source_judgment_targets(
@@ -237,10 +274,53 @@ def named_source_judgment_targets(
             key=lambda target: (target.span.start_char, target.span.end_char, target.mention_id),
         )
     )
-    return (
-        ordered[:MAX_NAMED_SOURCE_JUDGMENTS],
-        tuple(target.mention_id for target in ordered[MAX_NAMED_SOURCE_JUDGMENTS:]),
+    remaining = (
+        packet.late_scope.remaining_judgments
+        if packet.late_scope is not None
+        else MAX_NAMED_SOURCE_JUDGMENTS
     )
+    return (ordered[:remaining], tuple(target.mention_id for target in ordered[remaining:]))
+
+
+def exact_earlier_named_role_segment(
+    prior: NamedSourceContextCandidate,
+    target_span: ReferenceSpan,
+    target_segment: SourceSegment,
+    node: DocumentNode,
+    view: TextView,
+    segments: tuple[SourceSegment, ...],
+    v3_segments: tuple[SourceSegment, ...],
+) -> SourceSegment | None:
+    """One earlier distinct exact role/source owner for admission and retained task input."""
+    earlier = tuple(
+        s
+        for s in segments
+        if node.start_char + s.start_char
+        <= prior.span.start_char
+        < prior.span.end_char
+        <= node.start_char + s.end_char
+    )
+    if (
+        len(earlier) != 1
+        or prior.span.node_id != node.id
+        or prior.span.representation_id != target_span.representation_id
+        or prior.span.text_view_id != node.text_view_id
+        or prior.span.end_char >= target_span.start_char
+        or earlier[0].end_char > target_segment.start_char
+        or earlier[0] not in v3_segments
+        or target_segment not in v3_segments
+        or view.text[prior.span.start_char : prior.span.end_char] != prior.span.text
+    ):
+        return None
+    segment = earlier[0]
+    if not any(
+        role.source_segment_id
+        == hybrid_source_segment_id(target_span.representation_id, node.id, segment)
+        and role.source_text_sha256 == hashlib.sha256(segment.exact_text.encode()).hexdigest()
+        for role in prior.qualified_roles
+    ):
+        return None
+    return segment
 
 
 def named_source_context_task_input(
@@ -249,6 +329,7 @@ def named_source_context_task_input(
     *,
     policy_id: NamedSourceContextPolicyId,
     bundle: DocumentRepresentationBundle,
+    late_scope: LateNamedSourceScope | None = None,
 ) -> bytes:
     """Give the existing judge a visibly marked exact occurrence, never ask for selectors."""
     payload: dict[str, JsonValue] = {
@@ -301,6 +382,20 @@ def named_source_context_task_input(
                 "source_context_after_target": source[end:],
             }
         )
+        if late_scope is not None:
+            v3_segments = paragraph_source_segments(paragraph, PARAGRAPH_SEGMENT_V3)
+            earlier = exact_earlier_named_role_segment(
+                prior, target.span, segment, node, view, segments, v3_segments
+            )
+            if earlier is None:
+                raise ValueError(
+                    "Late named source judgment lacks its earlier exact qualified role segment."
+                )
+            payload["prior_exact_source_segment"] = earlier.exact_text
+            # Bind the actual task execution to this exact pre-judgment authority.
+            payload["late_source_scope_sha256"] = hashlib.sha256(
+                _canonical_json(late_scope.model_dump(mode="json")).encode()
+            ).hexdigest()
     return _canonical_json(payload).encode()
 
 
@@ -554,7 +649,8 @@ class HybridReferencePreview(BaseModel):
         for trace_run in traces_by_run.values():
             validate_extraction_stage_trace_chain(tuple(trace_run))
         if self.named_source_context is not None and (
-            self.named_source_context.hp1_preview_id != self.parent_preview_id
+            self.named_source_context.late_scope is not None
+            or self.named_source_context.hp1_preview_id != self.parent_preview_id
             or self.named_source_context.hp1_preview_sha256 != self.parent_preview_sha256
             or any(
                 target.span.representation_id != self.representation_id
@@ -607,6 +703,7 @@ def build_hybrid_reference_preview(
         raise ValueError("HP-2 cannot consume a blocked HybridExtractionPreview.")
     if bundle.representation.id != parent_preview.representation_id:
         raise ValueError("HP-2 representation does not match its parent Preview.")
+    validate_literal_uri_mention_decisions(parent_preview, bundle)
     paragraph_node = _node(bundle, parent_preview.paragraph_node_id)
     if paragraph_node.node_type != "paragraph":
         raise ValueError("HP-2 parent Preview node is not a paragraph.")

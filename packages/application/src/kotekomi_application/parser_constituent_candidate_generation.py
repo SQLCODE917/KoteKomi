@@ -28,13 +28,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.exact_argument_interpretation import (
     ExactArgumentInterpretation,
+    ExactArgumentRule,
     interpret_exact_arguments,
+    validate_exact_argument_interpretation,
 )
 from kotekomi_application.quoted_reporting import has_unrepresented_governed_quotation
 from kotekomi_application.recipient_roles import recipient_arguments
 from kotekomi_application.source_ranges import SourceRange
 from kotekomi_application.trigger_containment_candidate_split import CorrectedAttachmentGold
-from kotekomi_application.trigger_dependencies import children_by_head, trigger_head_token
+from kotekomi_application.trigger_dependencies import (
+    children_by_head,
+    direct_dependents,
+    exact_temporal_attachment,
+    native_literal_extent_owned,
+    trigger_head_token,
+)
 
 _SHA256 = r"^[a-f0-9]{64}$"
 type _EventId = Annotated[
@@ -106,6 +114,106 @@ class ConstituentCandidateInventory(BaseModel):
             if not expected <= available:
                 raise ValueError("Inventory omits an exact interpreted role.")
         return self
+
+
+def with_verified_native_literal_roles(
+    inventory: ConstituentCandidateInventory,
+    source_text: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    predicate: SourceRange,
+    subject: SourceRange,
+    literal: SourceRange,
+    *,
+    time: SourceRange | None = None,
+) -> ConstituentCandidateInventory | None:
+    """Carry verified exact native roles into the existing constituent selector.
+
+    This is an explicit human source-choice preparation, not another extractor.
+    The retained native argument may supply an exact omitted constituent.
+    """
+    if (
+        inventory.unrepresented_governed_quotation
+        or inventory.exact_arguments is not None
+        or not any(c.constituent_range == subject for c in inventory.constituents)
+        or not native_literal_extent_owned(literal, literal, predicate, tokens)
+    ):
+        return None
+    if inventory.source_text_sha256 != hashlib.sha256(source_text.encode()).hexdigest():
+        raise ValueError("Native review inventory differs from its exact source.")
+    head = trigger_head_token(predicate.start, predicate.end, tokens)
+    if head is None or (head.part_of_speech, head.dependency_relation) != ("VERB", "root"):
+        return None
+    dependents = direct_dependents(head, tokens)
+    subjects = tuple(t for t in dependents if t.dependency_relation == "nsubj")
+    objects = tuple(
+        t
+        for t in dependents
+        if t.dependency_relation in {"obj", "obl", "ccomp"}
+        and literal.start <= t.start < t.end <= literal.end
+    )
+    if (
+        len(subjects) != 1
+        or len(objects) != 1
+        or (
+            time is not None
+            and exact_temporal_attachment(source_text, tokens, head, time, allow_ud_subtypes=True)
+            is None
+        )
+    ):
+        return None
+    exact = ExactArgumentInterpretation(
+        rule=ExactArgumentRule.NATIVE_REVIEW_LITERAL,
+        predicate_head_token_id=head.token_id,
+        relation_label=head.lemma.casefold(),
+        relation_range=predicate,
+        subject=subject,
+        subject_head_token_id=subjects[0].token_id,
+        object=literal,
+        object_head_token_id=objects[0].token_id,
+        native_time=time,
+    )
+    validate_exact_argument_interpretation(
+        interpretation=exact, source_text=source_text, tokens=tokens
+    )
+    constituents = inventory.constituents
+    if not any(c.constituent_range == literal for c in constituents):
+        constituents = tuple(
+            sorted(
+                (
+                    *constituents,
+                    _source_constituent(
+                        inventory.event_id, inventory.source_text_sha256, literal, tokens
+                    ),
+                ),
+                key=lambda c: (c.constituent_range.start, c.constituent_range.end),
+            )
+        )
+    return ConstituentCandidateInventory.model_validate_json(
+        inventory.model_copy(
+            update={"exact_arguments": exact, "constituents": constituents}
+        ).model_dump_json()
+    )
+
+
+def _source_constituent(
+    event_id: str,
+    source_text_sha256: str,
+    source_range: SourceRange,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> ParserConstituent:
+    return ParserConstituent(
+        constituent_id=parser_constituent_id(
+            source_text_sha256, source_range.start, source_range.end
+        ),
+        event_id=event_id,
+        source_text_sha256=source_text_sha256,
+        constituent_range=source_range,
+        token_ids=tuple(
+            token.token_id
+            for token in tokens
+            if source_range.start <= token.start < token.end <= source_range.end
+        ),
+    )
 
 
 class ConstituentSelectionStatus(StrEnum):
@@ -306,16 +414,14 @@ def _head_phrase_projection_spans(
     return tuple(sorted(spans))
 
 
-def build_constituent_candidate_inventory(
+def validate_constituent_inventory_inputs(
     *,
     source_text: str,
-    event_id: str,
     tokens: tuple[EventEntityLinguisticToken, ...],
     event_expression_start: int,
     event_expression_end: int,
-) -> ConstituentCandidateInventory:
-    """Derive one Event inventory without reading Gold."""
-    source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
+) -> None:
+    """Check source and trigger availability without deriving constituent candidates."""
     if not tokens:
         raise ValueError("Constituent derivation requires dependency tokens.")
     if tuple(item.token_id for item in tokens) != tuple(
@@ -332,6 +438,29 @@ def build_constituent_candidate_inventory(
         if source_text[token.start : token.end] != token.text:
             raise ValueError("Dependency token does not match exact source characters.")
 
+    if not any(
+        event_expression_start <= token.start < token.end <= event_expression_end
+        for token in tokens
+    ):
+        raise ValueError("A Parser Constituent requires one dependency token.")
+
+
+def build_constituent_candidate_inventory(
+    *,
+    source_text: str,
+    event_id: str,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+    event_expression_start: int,
+    event_expression_end: int,
+) -> ConstituentCandidateInventory:
+    """Derive one Event inventory without reading Gold."""
+    validate_constituent_inventory_inputs(
+        source_text=source_text,
+        tokens=tokens,
+        event_expression_start=event_expression_start,
+        event_expression_end=event_expression_end,
+    )
+    source_text_sha256 = hashlib.sha256(source_text.encode()).hexdigest()
     spans = set(_clause_local_constituent_spans(source_text=source_text, tokens=tokens))
     spans.add((event_expression_start, event_expression_end))
     spans.update(_token_sub_span_spans(tokens))
@@ -366,16 +495,12 @@ def build_constituent_candidate_inventory(
         text = source_text[start:end]
         if not text.strip():
             continue
-        token_ids = tuple(
-            item.token_id for item in tokens if item.start >= start and item.end <= end
-        )
         constituents.append(
-            ParserConstituent(
-                constituent_id=parser_constituent_id(source_text_sha256, start, end),
-                event_id=event_id,
-                source_text_sha256=source_text_sha256,
-                constituent_range=SourceRange(start=start, end=end, text=text),
-                token_ids=token_ids,
+            _source_constituent(
+                event_id,
+                source_text_sha256,
+                SourceRange(start=start, end=end, text=text),
+                tokens,
             )
         )
     return ConstituentCandidateInventory(

@@ -134,7 +134,7 @@ def composition_review_evidence(
     """Attach only review evidence for this precise claim and document."""
     if document_id is None or assertion.source_ids != (source_id,):
         return CompositionReviewEvidence()
-    expected = composition_assertion_proposal(assertion, assertion.predicate).model_dump(
+    expected = composition_assertion_proposal(assertion, assertion.relation_text).model_dump(
         mode="json"
     )
     matches = tuple(
@@ -247,6 +247,8 @@ def composition_inspections(
             tail = profile.text[item.span.end :]
             action_start = len(profile.text) - len(tail.lstrip())
             verb = item.assertion.predicate
+            if verb is None:
+                raise CompositionSourceMismatchError("Reviewed recipient requires its predicate.")
             action_end = action_start + len(verb)
             if (
                 action_start == item.span.end

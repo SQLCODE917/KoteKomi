@@ -31,6 +31,7 @@ from kotekomi_domain import (
 )
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from kotekomi_application.assertion_participants import require_qualified_event_attachment
 from kotekomi_application.evidence_targets import (
     EvidenceTargetReferenceLedger,
     deterministic_assertion_evidence_link_id,
@@ -66,6 +67,22 @@ class AcceptedGraphBaseArchive(Protocol):
         self, base: AcceptedGraphBase, payload: bytes, expected_sha256: str
     ) -> ArchivePutOutcome: ...
     def read_accepted_graph_base(self, sha256: str) -> bytes: ...
+
+
+class AcceptedGraphHeadReader(Protocol):
+    def read_current_accepted_graph_base(self) -> AcceptedGraphBase: ...
+
+
+def read_accepted_graph_head_revision(
+    ledger: AcceptedGraphHeadReader,
+) -> tuple[str | None, Literal["available", "validation_failed", "storage_unavailable"]]:
+    """Current revision is a separate hint, never a fallback for a pinned base."""
+    try:
+        return accepted_graph_base_sha256(ledger.read_current_accepted_graph_base()), "available"
+    except ValueError:
+        return None, "validation_failed"
+    except OSError:
+        return None, "storage_unavailable"
 
 
 class AcceptedGraphBase(BaseModel):
@@ -104,6 +121,12 @@ class AcceptedGraphBase(BaseModel):
         for edge_id in edges:
             if edge_id not in records:
                 raise ValueError("Accepted graph base has a dangling graph reference.")
+        for record in self.records:
+            if isinstance(record, Assertion) and record.qualified_event_id is not None:
+                event = records[record.qualified_event_id]
+                require_qualified_event_attachment(
+                    record, event if isinstance(event, Event) else None
+                )
         targets = _ordered_records(self.evidence_targets)
         activities = _ordered_records(self.provenance_activities)
         validations = _ordered_records(self.validation_attempts)
@@ -204,7 +227,9 @@ def _graph_references(
                     (
                         row.subject_entity_id,
                         row.object_entity_id,
+                        *(participant.entity_id for participant in row.object_participants),
                         row.attributed_to_id,
+                        row.qualified_event_id,
                         row.supersedes_assertion_id,
                         *row.supporting_assertion_ids,
                     )

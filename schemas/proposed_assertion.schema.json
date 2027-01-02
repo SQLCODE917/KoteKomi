@@ -82,7 +82,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A model-proposed Assertion before a reviewer assigns canonical ontology meaning.",
+  "description": "A source-backed proposed Assertion, independent of optional canonical classification.",
   "properties": {
     "assertion_type": {
       "$ref": "#/$defs/AssertionType"

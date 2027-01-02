@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="kotekomi-review-session" content="__REVIEW_SESSION_TOKEN__">
+  <title>KoteKomi · Graph review</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div><h1>KoteKomi <span>Graph review</span></h1><p id="counts">Verifying retained proposals…</p></div>
+    <div class="reviewer"><span id="reviewer"></span><button type="button" id="refresh">Refresh workspace</button></div>
+  </header>
+  <main class="workspace">
+    <nav class="queue panel" aria-label="Review patch queue">
+      <h2>Decision groups</h2>
+      <label class="check"><input type="checkbox" id="show-held"> Include held / history</label>
+      <label class="check"><input type="checkbox" id="show-held-choices"> Held with source choices</label>
+      <div id="queue-items"></div>
+    </nav>
+    <section class="panel evidence" aria-labelledby="selection-title">
+      <div class="panel-title">
+        <h2 id="selection-title">Source evidence</h2>
+        <div id="proof-choice"></div>
+      </div>
+      <div id="source-pane" class="pane" tabindex="0"><p>Loading source evidence…</p></div>
+    </section>
+    <section class="panel graph" aria-labelledby="graph-title">
+      <div class="panel-title"><h2 id="graph-title">Graph changes</h2><p id="plan-revision"></p></div>
+      <div id="graph-pane" class="pane" tabindex="0"><div id="graph-diff"></div></div>
+    </section>
+  </main>
+  <footer class="decision-bar" aria-label="Review decision">
+    <div class="messages">
+      <p id="status" role="status" aria-live="polite">Connecting to the local review workspace…</p>
+      <p id="last-receipt" role="status" hidden></p>
+    </div>
+    <div id="prepare-controls" class="action-row" hidden>
+      <label class="mapping">Canonical classification (optional for qualified source facts) <input id="predicate" type="text" autocomplete="off"></label>
+      <p class="hint">Source-label spelling suggestion; choose the canonical mapping (lowercase words with underscores).</p>
+      <button id="prepare" class="primary" type="button">Prepare decision</button>
+      <button id="cancel-held-edit" type="button" hidden>Discard choice edits</button>
+    </div>
+    <div id="edit-controls" class="edit-box" hidden>
+      <div id="edit-fields"></div>
+      <label>Reason for edit <input id="edit-reason" type="text" autocomplete="off"></label>
+      <button id="preview-edit" class="primary" type="button">Preview revised plan</button>
+      <button id="cancel-edit" type="button">Close editing</button>
+    </div>
+    <div id="decision-controls" class="action-row" hidden>
+      <button id="edit-toggle" type="button">Edit plan</button>
+      <label class="reject-label">Reject reason <input id="reject-reason" type="text" autocomplete="off" placeholder="Required to reject"></label>
+      <button id="reject" type="button" class="danger">Reject selected proof</button>
+      <button id="approve" type="button" class="primary">Approve shown plan</button>
+    </div>
+    <div id="retry-controls" class="action-row" hidden>
+      <button id="retry" type="button" class="primary">Retry exact decision</button>
+    </div>
+  </footer>
+</body>
+</html>

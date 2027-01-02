@@ -23,16 +23,19 @@ from kotekomi_application.assertion_construction import (
 from kotekomi_application.decontextualization_composition import (
     DecontextualizationHoldReason,
     DecontextualizationStatus,
+    DecontextualizedProposition,
     DecontextualizedRole,
     ObjectContentCompletion,
     ReviewedQuotedSubject,
     build_decontextualized_proposition,
 )
+from kotekomi_application.event_construction_review import NativeLiteralReviewOption
 from kotekomi_application.event_entity_connections import EventEntityLinguisticToken
 from kotekomi_application.event_entity_reference_provider import EventEntityReferences
 from kotekomi_application.ingestion_inspection import CompositionAnnotation, Span
 from kotekomi_application.parser_constituent_candidate_generation import (
     ConstituentCandidateInventory,
+    with_verified_native_literal_roles,
 )
 from kotekomi_application.source_grounded_selection import (
     SourceGroundedSelectionStatus,
@@ -97,6 +100,9 @@ class EventCompositionRecord(BaseModel):
     assertion: Assertion | None = None
     supporting_subject_span: SourceRange | None = None
     supporting_object_span: SourceRange | None = None
+    supporting_relation_span: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     hold_reason: Annotated[str, Field(min_length=1)] | None = None
     unavailable_reference: Annotated[str, Field(min_length=1)] | None = None
 
@@ -141,6 +147,8 @@ def compose_event_from_resolution(
     assertion_inputs: AssertionConstructionInputs,
     object_completion: ObjectContentCompletion | None = None,
     reviewed_quotation: ReviewedQuotedSubject | None = None,
+    reviewed_native_literal: NativeLiteralReviewOption | None = None,
+    capture_source_relation: bool = False,
 ) -> EventCompositionRecord:
     """Compose one ingested Event, turning reference diagnostics into holds."""
     quoted_review = assertion_inputs.quoted_value_review
@@ -153,6 +161,19 @@ def compose_event_from_resolution(
         )
     ):
         return EventCompositionRecord.held(event_id, source_text_sha256, "attribution_ambiguous")
+    if reviewed_native_literal is not None:
+        native_inventory = with_verified_native_literal_roles(
+            inventory,
+            source_text,
+            tokens,
+            reviewed_native_literal.predicate,
+            reviewed_native_literal.subject,
+            reviewed_native_literal.object,
+            time=reviewed_native_literal.time,
+        )
+        if native_inventory is None:
+            return EventCompositionRecord.held(event_id, source_text_sha256, "selection_gap")
+        inventory = native_inventory
     selection = select_source_grounded_constituents(
         review_recipient=assertion_inputs.recipient_review is not None,
         event_id=event_id,
@@ -188,6 +209,8 @@ def compose_event_from_resolution(
     )
 
     if proposition.status is DecontextualizationStatus.PROPOSITION:
+        if reviewed_native_literal is not None:
+            _require_reviewed_native_literal(proposition, reviewed_native_literal, source_text)
         construction = construct_inspectable_assertion(proposition, assertion_inputs)
         if construction.status is AssertionConstructionStatus.CONSTRUCTED:
             return EventCompositionRecord(
@@ -203,6 +226,11 @@ def compose_event_from_resolution(
                 ),
                 supporting_object_span=(
                     proposition.object.exact_fragment if proposition.object else None
+                ),
+                supporting_relation_span=(
+                    proposition.predicate_phrase or proposition.relation_range
+                    if capture_source_relation
+                    else None
                 ),
             )
         reason = construction.block_reason.value if construction.block_reason else "assertion"
@@ -222,6 +250,31 @@ def compose_event_from_resolution(
     return EventCompositionRecord.held(
         event_id, source_text_sha256, reason, unavailable_reference=unavailable
     )
+
+
+def _require_reviewed_native_literal(
+    proposition: DecontextualizedProposition, option: NativeLiteralReviewOption, source_text: str
+) -> None:
+    """Verify that composition retained the already selected complete native statement."""
+    obj = proposition.object
+    if (
+        proposition.subject is None
+        or proposition.subject.exact_fragment != option.subject
+        or proposition.relation_range != option.predicate
+        or proposition.recipient is not None
+        or proposition.predicate_phrase is not None
+        or obj is None
+        or obj.exact_fragment != option.object
+        or obj.object_value != option.object.text
+        or obj.entity_ref is not None
+        or (proposition.adjunct_qualifier.exact_range if proposition.adjunct_qualifier else None)
+        != option.time
+        or any(
+            source_text[r.start : r.end] != r.text
+            for r in (option.subject, option.predicate_expression, option.object, option.statement)
+        )
+    ):
+        raise ValueError("Complete native literal differs from the exact reviewed statement scope.")
 
 
 def _role_text(role: DecontextualizedRole | None) -> str | None:

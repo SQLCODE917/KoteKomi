@@ -1,6 +1,7 @@
 """Assertions for attempt-distinct but semantically identical PDF accounting."""
 
-from kotekomi_domain import PdfPageAccountingBundle
+from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+from kotekomi_domain import OutputDisposition, PdfPageAccountingBundle, ProcessingAttemptStatus
 
 
 def assert_equivalent_pdf_page_accounting(
@@ -60,3 +61,28 @@ def assert_equivalent_pdf_page_accounting(
         for artifact in second.transformation_artifacts
     )
     assert first.transformation_blobs == second.transformation_blobs
+
+
+def assert_retained_pdf_accounting(
+    first: PdfPageAccountingBundle,
+    second: PdfPageAccountingBundle,
+    ledger: SQLiteLedgerRepository,
+) -> None:
+    """A successful ordinary retry reuses the original immutable report and artifacts."""
+    assert second == first
+    report = first.preflight_report
+    attempts = ledger.list_processing_attempts(report.processing_task_fingerprint_id)
+    assert len(attempts) == 2
+    outcomes = tuple(ledger.get_processing_attempt_outcome(attempt.id) for attempt in attempts)
+    assert all(outcome is not None for outcome in outcomes)
+    original = ledger.get_processing_attempt_outcome(report.processing_attempt_id)
+    assert original is not None
+    assert original.status is ProcessingAttemptStatus.SUCCEEDED
+    assert original.output_disposition is OutputDisposition.CREATED
+    (retry,) = tuple(outcome for outcome in outcomes if outcome != original)
+    assert retry is not None
+    assert retry.status is ProcessingAttemptStatus.SUCCEEDED
+    assert retry.output_disposition is OutputDisposition.REUSED
+    assert retry.reused_from_attempt_id == original.attempt_id
+    assert retry.output_artifacts == original.output_artifacts
+    assert retry.provenance_activity_id is None

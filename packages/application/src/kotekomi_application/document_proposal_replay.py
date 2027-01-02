@@ -101,6 +101,37 @@ def _source_lineage(value: JsonValue) -> JsonValue:
         selection_trace = value.get("literal_object_selection_trace_id")
         if isinstance(selection_trace, str) and re.fullmatch(r"xst_[a-f0-9]{24}", selection_trace):
             wrappers = wrappers | {"literal_object_selection_trace_id"}
+    # Quote support retains two exact source roles and a verified source-bound
+    # proof. Prior receipt/execution wrappers can vary without reopening review.
+    quote_proof = value.get("authored_quote_semantic_proof_sha256")
+    quote_context = value.get("authored_quote_context_sha256")
+    quote_proposition = value.get("authored_quote_complete_proposition_id")
+    if (
+        isinstance(quote_proof, str)
+        and re.fullmatch(r"[a-f0-9]{64}", quote_proof)
+        and isinstance(quote_context, str)
+        and re.fullmatch(r"[a-f0-9]{64}", quote_context)
+        and isinstance(quote_proposition, str)
+        and re.fullmatch(r"cpr_[a-f0-9]{24}", quote_proposition)
+    ):
+        quote_prior = value.get("authored_quote_prior_plan_id")
+        quote_speaker = value.get("authored_quote_prior_subject_proposal_id")
+        quote_event = value.get("authored_quote_prior_event_proposal_id")
+        if (
+            isinstance(quote_prior, str)
+            and re.fullmatch(r"sfp_[a-f0-9]{24}", quote_prior)
+            and isinstance(quote_speaker, str)
+            and re.fullmatch(r"pcg_[a-f0-9]{24}", quote_speaker)
+            and isinstance(quote_event, str)
+            and re.fullmatch(r"pcg_[a-f0-9]{24}", quote_event)
+        ):
+            wrappers = wrappers | {
+                "authored_quote_context_sha256",
+                "authored_quote_complete_proposition_id",
+                "authored_quote_prior_plan_id",
+                "authored_quote_prior_subject_proposal_id",
+                "authored_quote_prior_event_proposal_id",
+            }
     return {k: v for k, v in value.items() if k not in wrappers}
 
 

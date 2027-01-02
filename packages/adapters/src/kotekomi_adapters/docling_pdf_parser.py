@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unicodedata
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
@@ -49,7 +50,9 @@ if TYPE_CHECKING:
     from docling_parse.pdf_parser import PdfMarkedContentTag
 
     from kotekomi_adapters.docling_pdf_tagged_scope import (
+        AuthoredBlockQuoteProof,
         TaggedBlockEvidence,
+        TaggedParagraphGlyphPage,
         TaggedRow,
         TaggedTablePage,
     )
@@ -143,6 +146,7 @@ class _LayoutItem:
     source_heading_parent_key: str | None = None
     source_page_header: bool = False
     reading_column_left: float | None = None
+    authored_blockquote: AuthoredBlockQuoteProof | None = None
 
 
 @dataclass(frozen=True)
@@ -228,7 +232,7 @@ class DoclingPdfParser(PdfDocumentParser):
         config_digest = hashlib.sha256(
             json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        return PdfProcessorIdentity("docling", parser_version, config_digest, "9")
+        return PdfProcessorIdentity("docling", parser_version, config_digest, "10")
 
     def parse(self, parse_input: PdfParseInput) -> PdfParseResult:
         if os.environ.get("KOTEKOMI_DOCLING_WORKER") != "1":
@@ -351,6 +355,7 @@ class DoclingPdfParser(PdfDocumentParser):
             page_geometry = _page_geometry_from_preflight(source_preflight)
             table_fragments: tuple[_TableFragmentSpec, ...] = ()
             reference_table_groups: tuple[_ReferenceTableGroup, ...] = ()
+            tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] = {}
             tagged_scope_pages: tuple[
                 tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
             ] = ()
@@ -425,6 +430,13 @@ class DoclingPdfParser(PdfDocumentParser):
                 if _conversion_failed(conversion):
                     raise RuntimeError("Docling conversion returned a processor failure status.")
                 if not self._config.enable_table_structure:
+                    tagged_paragraph_glyph_pages = {
+                        page: evidence
+                        for page, evidence in getattr(
+                            conversion.input._backend, "tagged_paragraph_glyph_pages", {}
+                        ).items()
+                        if page not in selected_ocr_pages
+                    }
                     tagged_scope_pages = tuple(
                         (page, rows, tags)
                         for page, rows, tags in getattr(
@@ -518,6 +530,7 @@ class DoclingPdfParser(PdfDocumentParser):
             layout_items = _finalize_layout_items(
                 (*embedded_items, *ocr_items),
                 page_geometry,
+                tagged_paragraph_glyph_pages=tagged_paragraph_glyph_pages,
             )
         except PdfOcrNoUsableTextError as exc:
             reason = str(exc)
@@ -558,6 +571,7 @@ class DoclingPdfParser(PdfDocumentParser):
             table_fragments=table_fragments,
             reference_table_groups=reference_table_groups,
             tagged_scope_pages=tagged_scope_pages,
+            tagged_uri_pages=tagged_paragraph_glyph_pages,
             native_named_links=(
                 capture_pdf_named_links(
                     prepared.working_bytes,
@@ -671,6 +685,7 @@ class _DoclingWorkerClient:
 
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
+        self._retiring = False
         self._lock = threading.Lock()
 
     def request(self, request_bytes: bytes, timeout_seconds: float) -> bytes:
@@ -707,7 +722,7 @@ class _DoclingWorkerClient:
             self._discard_process()
 
     def _require_process(self) -> subprocess.Popen[bytes]:
-        if self._process is not None and self._process.poll() is None:
+        if self._process is not None and not self._retiring and self._process.poll() is None:
             return self._process
         self._discard_process()
         environment = {
@@ -739,9 +754,11 @@ class _DoclingWorkerClient:
 
     def _discard_process(self) -> None:
         process = self._process
-        self._process = None
         if process is None:
             return
+        # Until reaped, this is still our child even when terminate/wait
+        # fails. Keep its handle for cleanup, never for another request.
+        self._retiring = True
         if process.poll() is None:
             process.terminate()
             try:
@@ -752,6 +769,8 @@ class _DoclingWorkerClient:
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 stream.close()
+        self._process = None
+        self._retiring = False
 
 
 def _worker_exit_error(return_code: int | None) -> PdfProcessingError:
@@ -773,8 +792,16 @@ _DOCLING_WORKER_CLIENTS = {
     "ocr": _DoclingWorkerClient(),
     "table": _DoclingWorkerClient(),
 }
-for _worker_client in _DOCLING_WORKER_CLIENTS.values():
-    atexit.register(_worker_client.close)
+
+
+def close_docling_workers() -> None:
+    """Close the cached native PDF subprocesses owned by this process."""
+    with ExitStack() as cleanup:
+        for client in _DOCLING_WORKER_CLIENTS.values():
+            cleanup.callback(client.close)
+
+
+atexit.register(close_docling_workers)
 
 
 def _one_shot_worker_request(request_bytes: bytes, timeout_seconds: float) -> bytes:
@@ -1156,7 +1183,7 @@ def _parser_configuration(
         ),
         "page_selection_policy_version": PdfExtractionPolicy.policy_version,
         "policy_id": policy_id,
-        "layout_contract_version": "canonical_pdf_layout_v18",
+        "layout_contract_version": "canonical_pdf_layout_v20",
         "native_named_citation_contract": {
             "version": "pdf_named_citation_v2",
             "pdfium_version": version("pypdfium2"),
@@ -1911,12 +1938,22 @@ def _preserve_standalone_paragraph(
 def _finalize_layout_items(
     layout_items: tuple[_LayoutItem, ...],
     page_geometry: tuple[_PageGeometry, ...],
+    *,
+    tagged_paragraph_glyph_pages: dict[int, TaggedParagraphGlyphPage] | None = None,
 ) -> tuple[_LayoutItem, ...]:
     if not layout_items:
         raise ValueError("PDF processing produced no usable text items.")
     # Only exact corroborating native furniture can repair a missing
     # embedded label; text recurrence never demotes body.
     items = _corroborate_native_furniture(layout_items)
+    if tagged_paragraph_glyph_pages:
+        from kotekomi_adapters.docling_pdf_tagged_scope import (
+            bind_authored_blockquotes,
+            restore_authored_paragraphs,
+        )
+
+        items = restore_authored_paragraphs(items, tagged_paragraph_glyph_pages)
+        items = bind_authored_blockquotes(items, tagged_paragraph_glyph_pages)
     leveled_items = _assign_heading_levels(_restore_corroborated_headings(items))
     return _order_layout_items(leveled_items, page_geometry)
 
@@ -3149,6 +3186,7 @@ def build_docling_representation_bundle(
         tuple[int, tuple[TaggedRow, ...], tuple[PdfMarkedContentTag, ...]], ...
     ] = (),
     native_named_links: NativeNamedLinkCapture | None = None,
+    tagged_uri_pages: dict[int, TaggedParagraphGlyphPage] | None = None,
 ) -> DocumentRepresentationBundle:
     input_digest = hashlib.sha256(parse_input.raw_bytes).hexdigest()
     configuration = _parser_configuration(config, parse_input.policy_id)
@@ -3269,12 +3307,29 @@ def build_docling_representation_bundle(
         )
     )
     edges = (*contains_edges, *reading_order_edges)
+    if any(item.authored_blockquote is not None for item in layout_items):
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_blockquote_edges
+
+        edges = (*edges, *tagged_blockquote_edges(layout_items, nodes[1:]))
     if tagged_scope_pages:
         from kotekomi_adapters.docling_pdf_tagged_scope import tagged_header_edges
 
         edges = (
             *edges,
             *tagged_header_edges(tagged_scope_pages, layout_items, nodes[1:], representation_id),
+        )
+    if tagged_uri_pages and native_named_links is not None:
+        from kotekomi_adapters.docling_pdf_tagged_scope import tagged_literal_uri_display_edges
+
+        edges = (
+            *edges,
+            *tagged_literal_uri_display_edges(
+                tagged_uri_pages,
+                layout_items,
+                nodes[1:],
+                logical_text,
+                native_named_links,
+            ),
         )
     quality_report = _quality_report(
         quality_id=quality_id,

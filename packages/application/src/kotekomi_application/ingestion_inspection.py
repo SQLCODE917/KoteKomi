@@ -48,7 +48,10 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import HybridReferencePreview, ReferenceSpan
 from kotekomi_application.hybrid_entity_grounding import HybridEntityGroundingPreview
-from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+from kotekomi_application.hybrid_event_semantics import (
+    SOURCE_BOUND_TIME_PRESENTATION_POLICIES,
+    HybridEventSemanticsPreview,
+)
 from kotekomi_application.hybrid_event_triggers import (
     HybridEventTriggerPreview,
     event_trigger_paragraph_ranges,
@@ -58,6 +61,7 @@ from kotekomi_application.hybrid_mention_boundary_adjudication import (
 )
 from kotekomi_application.hybrid_mention_interpretation import (
     HybridExtractionPreview,
+    MentionBoundaryStatus,
     hybrid_source_segment_id,
 )
 from kotekomi_application.hybrid_proposed_changes import HybridProposalPlan, PlannedProposedChange
@@ -965,6 +969,18 @@ def _native_role_records(
                     for t in local_tokens
                     if role.label == "PRED" and (t.xpos is not None or t.ud_features is not None)
                 )
+                carried_time = tuple(
+                    a
+                    for a in assessments
+                    if semantics is not None
+                    and semantics.route_policy_id in SOURCE_BOUND_TIME_PRESENTATION_POLICIES
+                    and role.label == "ARGM-TMP"
+                    and a.bound.time == role.source_range
+                    and a.bound.time_attachment_token_id is not None
+                )
+                carried_context = tuple(
+                    a for a in assessments if role in a.bound.predicate_context_roles
+                )
                 data: dict[str, JsonValue] = {
                     "authority": "source_candidate_only",
                     "frame_id": frame_id,
@@ -1026,6 +1042,33 @@ def _native_role_records(
                         }
                         for a in assessments
                     ],
+                    **(
+                        {
+                            "source_bound_time": [
+                                {
+                                    "proposition_id": a.proposition.id,
+                                    "attachment_token_id": a.bound.time_attachment_token_id,
+                                    "presentation_trace_id": a.presentation_trace_id,
+                                }
+                                for a in carried_time
+                            ],
+                        }
+                        if carried_time
+                        else {}
+                    ),
+                    **(
+                        {
+                            "predicate_context_role": [
+                                {
+                                    "proposition_id": a.proposition.id,
+                                    "presentation_trace_id": a.presentation_trace_id,
+                                }
+                                for a in carried_context
+                            ]
+                        }
+                        if carried_context
+                        else {}
+                    ),
                     **({"source_observation_trace_id": observation.id} if observation else {}),
                     **({"derived_receipt_trace_id": derived.id} if observation and derived else {}),
                     "model_fingerprint": receipt.model_fingerprint,
@@ -1063,6 +1106,11 @@ def _native_role_records(
                             trace.id,
                             receipt.linguistic_trace_id,
                             *((derived.id,) if observation and derived else ()),
+                            *(
+                                a.presentation_trace_id
+                                for a in carried_time
+                                if a.presentation_trace_id is not None
+                            ),
                         ),
                     )
                 )
@@ -1098,6 +1146,12 @@ def inspection_records(
         judgments = {
             j.candidate_id: j.status.value for a in hp1.boundary_adjudications for j in a.judgments
         }
+        source_exclusions = {
+            candidate_id: d.rule_id
+            for d in hp1.boundary_decisions
+            if d.status is MentionBoundaryStatus.SOURCE_EXCLUDED
+            for candidate_id in d.candidate_ids
+        }
         for c, item in zip(hp1.candidates, profile.mentions, strict=True):
             related = tuple(d.id for d in hp1.boundary_decisions if c.id in d.candidate_ids)
             adjudications = tuple(
@@ -1113,6 +1167,10 @@ def inspection_records(
                     c.id, "selected" if item.selected else "unresolved"
                 ),
             }
+            if c.id in source_exclusions:
+                data.update(
+                    boundary_status="source_excluded", boundary_source_rule=source_exclusions[c.id]
+                )
             if interpretation is not None:
                 data.update(
                     contextual_kind=interpretation.contextual_kind.value,
@@ -1305,6 +1363,7 @@ def inspection_records(
                 + (["object"] if item.object_span is not None else [])
             )
             role = draft.role_assignment
+            binding = draft.native_literal_role_binding
             if role is not None:
                 segment = next(
                     s for s in profile.segments if s.segment_id == draft.source_segment_id
@@ -1339,6 +1398,15 @@ def inspection_records(
                         if role
                         else {}
                     ),
+                    **(
+                        {
+                            "native_literal_role_binding": cast(
+                                JsonValue, binding.model_dump(mode="json")
+                            )
+                        }
+                        if binding
+                        else {}
+                    ),
                 },
                 (decision.id,)
                 + tuple(
@@ -1350,7 +1418,12 @@ def inspection_records(
                     t.id
                     for t in hp10.traces
                     if draft.model_run_id in t.execution_record_ids
-                    or (draft.implicit_source_fact is not None and draft.id in t.input_record_ids)
+                    or (draft.source_derived and draft.id in t.input_record_ids)
+                )
+                + (
+                    (binding.linguistic_trace_id, binding.predicate_argument_trace_id)
+                    if binding is not None
+                    else ()
                 ),
             )
     return tuple(rows)

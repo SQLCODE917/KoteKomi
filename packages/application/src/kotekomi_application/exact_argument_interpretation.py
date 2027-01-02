@@ -14,7 +14,7 @@ from kotekomi_application.quoted_reporting import (
     quoted_reporting_arguments,
 )
 from kotekomi_application.source_ranges import SourceRange
-from kotekomi_application.trigger_dependencies import children_by_head
+from kotekomi_application.trigger_dependencies import children_by_head, exact_temporal_attachment
 
 _SUBJECT_CONTENT_RELATIONS = frozenset(
     {"amod", "case", "compound", "det", "flat", "nmod", "nmod:poss"}
@@ -39,6 +39,7 @@ class ExactArgumentRule(StrEnum):
     COPULAR_ABOUT_GERUND = "copular_about_gerund"
     COPULAR_EXCITED_XCOMP = "copular_excited_xcomp"
     COMMUNITY_INVITATION = "community_invitation"
+    NATIVE_REVIEW_LITERAL = "native_review_literal"
 
 
 class ExactArgumentInterpretation(BaseModel):
@@ -55,6 +56,7 @@ class ExactArgumentInterpretation(BaseModel):
     object: SourceRange
     object_head_token_id: str = Field(pattern=r"^t[1-9][0-9]*$")
     continued_attribution: ContinuedQuotationAttribution | None = None
+    native_time: SourceRange | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def interpret_exact_arguments(
@@ -375,6 +377,26 @@ def validate_exact_argument_interpretation(
         or relation_tokens[0].sentence_id != predicate_head.sentence_id
     ):
         raise ValueError("Stored exact relation disagrees with its linguistic evidence.")
+
+    if interpretation.native_time is not None:
+        time = interpretation.native_time
+        _validate_source_range(source_text, time)
+        if (
+            interpretation.rule is not ExactArgumentRule.NATIVE_REVIEW_LITERAL
+            or any(
+                time.start < role.end and role.start < time.end
+                for role in (
+                    interpretation.subject,
+                    interpretation.relation_range,
+                    interpretation.object,
+                )
+            )
+            or exact_temporal_attachment(
+                source_text, tokens, predicate_head, time, allow_ud_subtypes=True
+            )
+            is None
+        ):
+            raise ValueError("Stored native time differs from its exact outer attachment.")
 
     continued = interpretation.continued_attribution
     if continued is None:

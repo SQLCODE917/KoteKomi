@@ -49,8 +49,12 @@ and projected ranges in HP-6's existing ExtractionStageTrace. Cold inspection
 reprojects the retained candidate evidence and refuses changed lineage or
 geometry. Complete geometry is not a supported Proposition. When ordinary
 direct-source admission has no candidate, a complete literal specialist
-packet can supply its ranges. Missing or ambiguous roles remain held. The
-existing presentation task must independently confirm an affirmed, actual,
+packet can supply its ranges. Missing or ambiguous roles remain held.
+A native temporal role inside the exact auxiliary–predicate interval stays
+distinct from a separately bound outer time. The parser must prove its exact
+attachment to that same main predicate; the original role and tokens remain
+in the bound packet. Scope and actuality still require judgment.
+The existing presentation task must independently confirm an affirmed, actual,
 source-narrated outer Event, then the same Source-support and NLI gates must
 qualify the complete Proposition. HP-2 reference decisions travel with the
 literal roles without becoming named-entity authority. Other presentations

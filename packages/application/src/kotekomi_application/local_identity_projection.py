@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections import ChainMap
+from collections import ChainMap, defaultdict
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
@@ -22,12 +22,15 @@ from kotekomi_application.accepted_graph_base import (
     AcceptedGraphBase,
     AcceptedGraphBaseArchive,
     PinnedIdentityReadLedger,
-    accepted_graph_base_sha256,
     load_accepted_graph_base,
+    read_accepted_graph_head_revision,
 )
+from kotekomi_application.context_planning import PARAGRAPH_SEGMENT_V2, paragraph_source_segments
 from kotekomi_application.document_entity_reconciliation import (
     EntityIdentityDecision,
     EntityMentionEvidence,
+    VerifiedGraphIdentityAuthority,
+    build_document_entity_reconciliation_preview,
     document_entity_reconciliation_preview_from_bytes,
     document_proposed_change_id,
     entity_mention_evidence,
@@ -42,12 +45,21 @@ from kotekomi_application.hybrid_document_orchestration import (
 )
 from kotekomi_application.hybrid_document_references import (
     HybridReferencePreview,
+    NamedSourceContextDecision,
+    NamedSourceContextPacket,
+    NamedSourceJudgmentEvidence,
+    QualifiedNamedRoleWitness,
     ReferenceDecision,
     ReferenceKind,
     ReferenceSpan,
     ReferenceStatus,
 )
-from kotekomi_application.hybrid_standing_facts import StandingFactPlan
+from kotekomi_application.hybrid_mention_interpretation import hybrid_source_segment_id
+from kotekomi_application.hybrid_standing_facts import (
+    QualifiedStandingFactMember,
+    StandingFactPlan,
+    qualified_standing_fact_members,
+)
 from kotekomi_application.identity_occurrence_acceptance import (
     IDENTITY_OCCURRENCE_NORMALIZATION_POLICY,
     IdentityOccurrenceHold,
@@ -64,6 +76,7 @@ from kotekomi_application.ingestion_observability import (
     require_ingestion_analysis,
     require_ingestion_change_set,
 )
+from kotekomi_application.source_ranges import SourceRange
 
 
 class LocalIdentityLedger(RunningInspectionLedger, IdentityOccurrenceReadLedger, Protocol):
@@ -85,6 +98,7 @@ class LocalIdentityAuthority(StrEnum):
     ACCEPTED_OCCURRENCE = "accepted_occurrence"
     EXPLICIT_SOURCE_ALIAS = "explicit_source_alias"
     CONTEXTUAL_NAMED_REFERENCE = "contextual_named_reference"
+    QUALIFIED_ROLE_SOURCE_ALIAS = "qualified_role_source_alias"
     HELD = "held"
 
 
@@ -102,12 +116,73 @@ class LocalIdentityMention(BaseModel):
     hold_reason: str | None = None
 
 
+def source_local_named_ranges(
+    mentions: tuple[LocalIdentityMention, ...], support: EvidenceTarget
+) -> tuple[SourceRange, ...]:
+    """Exact support-relative occurrence ranges, shared by native role consumers."""
+    return tuple(
+        SourceRange(
+            start=selector.location.start_char - support.start_char,
+            end=selector.location.end_char - support.start_char,
+            text=selector.exact_text,
+        )
+        for row in mentions
+        if (selector := row.occurrence.evidence).source_id == support.source_id
+        and selector.document_id == support.document_id
+        and selector.location.representation_id == support.representation_id
+        and selector.location.text_view_id == support.text_view_id
+        and support.start_char
+        <= selector.location.start_char
+        < selector.location.end_char
+        <= support.end_char
+    )
+
+
+def exact_source_local_mention(
+    mentions: tuple[LocalIdentityMention, ...],
+    *,
+    source_id: str,
+    document_id: str,
+    representation_id: str,
+    text_view_id: str,
+    span: SourceRange,
+) -> LocalIdentityMention | None:
+    """A unique exact named occurrence, never a name-text or proximity guess."""
+    matches = tuple(
+        row
+        for row in mentions
+        if (selector := row.occurrence.evidence).source_id == source_id
+        and selector.document_id == document_id
+        and selector.location.representation_id == representation_id
+        and selector.location.text_view_id == text_view_id
+        and (selector.location.start_char, selector.location.end_char, selector.exact_text)
+        == (span.start, span.end, span.text)
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
+class LocalQualifiedRoleAliasWitness(BaseModel):
+    """Exact two source-local Actor mentions of one already qualified titled role."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    witness: QualifiedNamedRoleWitness
+    role_mention_id: str
+    subject_mention_id: str
+    source_role: SourceRange
+    subject: SourceRange
+
+
 class LocalIdentityRedirect(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     from_entity_id: str
     to_entity_id: str
-    basis: Literal["accepted_occurrence", "explicit_source_alias", "contextual_named_reference"]
+    basis: Literal[
+        "accepted_occurrence",
+        "explicit_source_alias",
+        "contextual_named_reference",
+        "qualified_role_source_alias",
+    ]
     evidence_target_id: str | None = None
     accepted_occurrence_id: str | None = None
     authority_activity_id: str | None = None
@@ -118,6 +193,36 @@ class LocalIdentityRedirect(BaseModel):
     contextual_named_trace_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    qualified_role_alias: LocalQualifiedRoleAliasWitness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_qualified_role_alias(self) -> Self:
+        if (self.basis == "qualified_role_source_alias") != (self.qualified_role_alias is not None):
+            raise ValueError("Qualified role identity redirect requires its exact role witness.")
+        if self.qualified_role_alias is not None and (
+            self.from_entity_id == self.to_entity_id
+            or self.available_by_paragraph_ordinal is None
+            or self.qualified_role_alias.role_mention_id
+            == self.qualified_role_alias.subject_mention_id
+            or any(
+                value is not None
+                for value in (
+                    self.evidence_target_id,
+                    self.accepted_occurrence_id,
+                    self.authority_activity_id,
+                    self.authority_occurred_at,
+                    self.reference_decision_id,
+                    self.alias_declaration_id,
+                    self.contextual_named_trace_id,
+                )
+            )
+        ):
+            raise ValueError(
+                "Qualified role identity redirect conflicts with another identity authority."
+            )
+        return self
 
 
 class LocalRoleReferenceWitness(BaseModel):
@@ -210,15 +315,7 @@ def project_working_graph(
     identities = _project_local_identity_authority(
         ingestion_run_id, ledger, archive, PinnedIdentityReadLedger(base), "pinned_accepted_base"
     )
-    # Current head is a separate revision indicator, never an identity/body fallback.
-    head = None
-    status: Literal["available", "validation_failed", "storage_unavailable"] = "available"
-    try:
-        head = accepted_graph_base_sha256(ledger.read_current_accepted_graph_base())
-    except ValueError:
-        status = "validation_failed"
-    except OSError:
-        status = "storage_unavailable"
+    head, status = read_accepted_graph_head_revision(ledger)
     return WorkingGraphProjection(
         base_sha256=run.accepted_graph_base_sha256,
         base=base,
@@ -244,26 +341,42 @@ def _project_local_identity_authority(
         )
         is not None
     )
-    if named:
-        if authority_view != "pinned_accepted_base":
-            raise ValueError("The latest-state named source identity view is not yet supported.")
-        # Same already validated receipt chain; no second cold semantic replay.
+    if named and authority_view != "pinned_accepted_base":
+        raise ValueError("The latest-state named source identity view is not yet supported.")
+    run = ledger.get_ingestion_run(ingestion_run_id)
+    if run is None:
+        raise ValueError("Local identity projection lacks its exact IngestionRun.")
+    graph_authority = None
+    prefix = None
+    if named or run.document_reconciliation_policy_id is not None:
+        # Same already validated receipts, pinned graph and existing HP9 authority.
         from kotekomi_application.committed_graph_delta import (
             CommittedGraphArchive,
             CommittedGraphLedger,
             _replay_committed_graph_bindings,  # pyright: ignore[reportPrivateUsage]
+            read_graph_identity_reconciliation_authority,
         )
 
-        projection = _replay_committed_graph_bindings(
-            ingestion_run_id,
-            cast(CommittedGraphLedger, ledger),
-            cast(CommittedGraphArchive, archive),
-            bindings,
-        ).identities
-    else:
-        projection = _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+        graph_ledger = cast(CommittedGraphLedger, ledger)
+        graph_archive = cast(CommittedGraphArchive, archive)
+        prefix = _replay_committed_graph_bindings(
+            ingestion_run_id, graph_ledger, graph_archive, bindings
+        )
+        graph_authority = read_graph_identity_reconciliation_authority(
+            ingestion_run_id, graph_ledger, graph_archive, bindings=bindings, prefix=prefix
+        )
+    projection = (
+        prefix.identities
+        if prefix is not None and authority_view == "pinned_accepted_base"
+        else _fold_local_identity_receipts(ingestion_run_id, receipts, identity_ledger)
+    )
     preview_id, legacy = _read_legacy_candidate_mappings(
-        ingestion_run_id, receipts, projection, ledger, archive
+        ingestion_run_id,
+        receipts,
+        projection,
+        ledger,
+        archive,
+        graph_authority=graph_authority,
     )
     return projection.model_copy(
         update={
@@ -280,6 +393,8 @@ def _read_legacy_candidate_mappings(
     projection: LocalIdentityProjection,
     ledger: LocalIdentityLedger,
     archive: IngestionObservabilityArchive,
+    *,
+    graph_authority: VerifiedGraphIdentityAuthority | None = None,
 ) -> tuple[str | None, tuple[LegacyLocalCandidateMapping, ...]]:
     """Read completed batch compatibility evidence, without recomputing a prefix cluster."""
     run = ledger.get_ingestion_run(ingestion_run_id)
@@ -318,6 +433,24 @@ def _read_legacy_candidate_mappings(
         or {(p.plan_id, p.sha256, p.paragraph_node_id) for p in preview.parent_plans} != parent_refs
     ):
         raise ValueError("Legacy identity candidates do not match the committed receipt parents.")
+    if run.document_reconciliation_policy_id is not None:
+        if graph_authority is None or preview != build_document_entity_reconciliation_preview(
+            tuple(
+                plan
+                for r in receipts
+                if isinstance(
+                    plan := r.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS), StandingFactPlan
+                )
+            ),
+            ledger,
+            representation_id=change_set.representation_id,
+            graph_authority=graph_authority,
+        ):
+            raise ValueError(
+                "HP9 identity mapping differs from its exact committed graph authority."
+            )
+    elif preview.graph_identity_proof is not None:
+        raise ValueError("Historical Run cannot carry current HP9 graph identity proof.")
     mentions_by_proposal = {row.occurrence.proposed_change_id: row for row in projection.mentions}
     members = {item.proposed_change_id: item for j in preview.justifications for item in j.evidence}
     if members != {key: row.occurrence for key, row in mentions_by_proposal.items()}:
@@ -449,6 +582,7 @@ class LocalIdentityFold:
         *,
         ordinal: int | None = None,
         named_context_verified: bool = False,
+        qualified_facts: tuple[QualifiedStandingFactMember, ...] | None = None,
     ) -> LocalIdentityAppend:
         receipt = validated.receipt
         prior = self._seen.get(receipt.id)
@@ -603,49 +737,13 @@ class LocalIdentityFold:
                         }
                     )
             if named_context_verified and references.named_source_context is not None:
-                targets = {
-                    entry.mention_id: entry for entry in references.named_source_context.targets
-                }
-                for decision in references.named_source_decisions:
-                    if decision.verdict is None or decision.verdict.value != "supported":
-                        continue
-                    row = mentions.get(decision.target_mention_id)
-                    if row is None or row.authority is not LocalIdentityAuthority.PROVISIONAL:
-                        continue
-                    target = targets[decision.target_mention_id]
-                    prior = next(
-                        entry
-                        for entry in target.candidates
-                        if entry.mention_id == decision.prior_mention_id
-                    )
-                    earlier = self._mentions.get(prior.mention_id)
-                    if (
-                        row.occurrence.record_type != "Actor"
-                        or earlier is None
-                        or earlier.occurrence.record_type != "Actor"
-                        or earlier.provisional_entity_id != prior.provisional_entity_id
-                        or earlier.current_entity_id != prior.current_entity_id
-                        or earlier.paragraph_ordinal >= row.paragraph_ordinal
-                        or _mention_span_key(row) != _span_key(target.span)
-                        or _mention_span_key(earlier) != _span_key(prior.span)
-                    ):
-                        raise ValueError(
-                            "Named context does not bind exact prior/current source occurrences."
-                        )
-                    redirects[row.provisional_entity_id] = LocalIdentityRedirect(
-                        from_entity_id=row.provisional_entity_id,
-                        to_entity_id=earlier.provisional_entity_id,
-                        basis="contextual_named_reference",
-                        contextual_named_trace_id=decision.trace_id,
-                        available_by_paragraph_ordinal=row.paragraph_ordinal,
-                    )
-                    mentions[row.mention_id] = row.model_copy(
-                        update={
-                            "authority": LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
-                            "current_entity_id": earlier.current_entity_id,
-                            "display_name": earlier.display_name,
-                        }
-                    )
+                _apply_contextual_named_references(
+                    mentions,
+                    self._mentions,
+                    redirects,
+                    references.named_source_context,
+                    references.named_source_decisions,
+                )
             # Existing exact qualified outer proposition context, never a new
             # named participant, coreference guess or inner action.
             decision_by_id = {d.id: d for d in references.reference_decisions}
@@ -692,6 +790,29 @@ class LocalIdentityFold:
                         )
                     )
 
+        if validated.qualified_role_identity_enabled:
+            members = (
+                qualified_facts
+                if qualified_facts is not None
+                else qualified_standing_fact_members(plan)
+            )
+            for row, target, witness in qualified_role_source_aliases(
+                validated, mentions, members, redirects
+            ):
+                redirects[row.provisional_entity_id] = LocalIdentityRedirect(
+                    from_entity_id=row.provisional_entity_id,
+                    to_entity_id=target.provisional_entity_id,
+                    basis="qualified_role_source_alias",
+                    available_by_paragraph_ordinal=ordinal,
+                    qualified_role_alias=witness,
+                )
+                mentions[row.mention_id] = row.model_copy(
+                    update={
+                        "authority": LocalIdentityAuthority.QUALIFIED_ROLE_SOURCE_ALIAS,
+                        "current_entity_id": target.current_entity_id,
+                        "display_name": target.display_name,
+                    }
+                )
         return header.model_copy(
             update={
                 "mentions": tuple(mentions.values()),
@@ -735,9 +856,206 @@ class LocalIdentityFold:
             mentions=tuple(self._mentions.values()),
             redirects=tuple(r for r in redirects if r.basis == "accepted_occurrence")
             + tuple(r for r in redirects if r.basis == "explicit_source_alias")
-            + tuple(r for r in redirects if r.basis == "contextual_named_reference"),
+            + tuple(r for r in redirects if r.basis == "contextual_named_reference")
+            + tuple(r for r in redirects if r.basis == "qualified_role_source_alias"),
             role_reference_witnesses=tuple(self._witnesses),
         )
+
+
+def _apply_contextual_named_references(
+    mentions: dict[str, LocalIdentityMention],
+    earlier_mentions: Mapping[str, LocalIdentityMention],
+    redirects: dict[str, LocalIdentityRedirect],
+    packet: NamedSourceContextPacket,
+    decisions: tuple[NamedSourceContextDecision, ...],
+) -> None:
+    """Carry an actual supported named-source judgment into the same identity owner."""
+    targets = {entry.mention_id: entry for entry in packet.targets}
+    for decision in decisions:
+        if decision.verdict is None or decision.verdict.value != "supported":
+            continue
+        row = mentions.get(decision.target_mention_id)
+        if row is None or row.authority is not LocalIdentityAuthority.PROVISIONAL:
+            continue
+        target = targets[decision.target_mention_id]
+        prior = next(
+            entry for entry in target.candidates if entry.mention_id == decision.prior_mention_id
+        )
+        earlier = earlier_mentions.get(prior.mention_id)
+        if earlier is None:
+            raise ValueError("Named context does not bind exact prior/current source occurrences.")
+        earlier_ordered = (
+            earlier.paragraph_ordinal < row.paragraph_ordinal
+            if packet.late_scope is None
+            else earlier.paragraph_ordinal == row.paragraph_ordinal
+            and prior.span.node_id == target.span.node_id
+            and prior.span.end_char < target.span.start_char
+        )
+        if (
+            row.occurrence.record_type != "Actor"
+            or earlier.occurrence.record_type != "Actor"
+            or earlier.provisional_entity_id != prior.provisional_entity_id
+            or earlier.current_entity_id != prior.current_entity_id
+            or not earlier_ordered
+            or _mention_span_key(row) != _span_key(target.span)
+            or _mention_span_key(earlier) != _span_key(prior.span)
+        ):
+            raise ValueError("Named context does not bind exact prior/current source occurrences.")
+        redirects[row.provisional_entity_id] = LocalIdentityRedirect(
+            from_entity_id=row.provisional_entity_id,
+            to_entity_id=earlier.provisional_entity_id,
+            basis="contextual_named_reference",
+            contextual_named_trace_id=decision.trace_id,
+            available_by_paragraph_ordinal=row.paragraph_ordinal,
+        )
+        mentions[row.mention_id] = row.model_copy(
+            update={
+                "authority": LocalIdentityAuthority.CONTEXTUAL_NAMED_REFERENCE,
+                "current_entity_id": earlier.current_entity_id,
+                "display_name": earlier.display_name,
+            }
+        )
+
+
+def apply_late_named_identity(
+    append: LocalIdentityAppend,
+    evidence: NamedSourceJudgmentEvidence,
+) -> LocalIdentityAppend:
+    """Use the same redirect preparation for the retained, verified late judgment."""
+    if evidence.packet.late_scope is None:
+        raise ValueError("Late named identity lacks its exact current receipt scope.")
+    original = {row.mention_id: row for row in append.mentions}
+    mentions = dict(original)
+    redirects = {r.from_entity_id: r for r in append.redirects}
+    _apply_contextual_named_references(
+        mentions, original, redirects, evidence.packet, evidence.decisions
+    )
+    return append.model_copy(
+        update={"mentions": tuple(mentions.values()), "redirects": tuple(redirects.values())}
+    )
+
+
+def _role_actor_occurrence_matches(
+    row: LocalIdentityMention,
+    validated: ValidatedHybridParagraphReceipt,
+    offset: int,
+    span: SourceRange,
+) -> bool:
+    node = validated.node
+    loc = row.occurrence.evidence.location
+    return (
+        row.occurrence.record_type == "Actor"
+        and loc.representation_id == validated.bundle.representation.id
+        and loc.node_ids == (node.id,)
+        and loc.text_view_id == node.text_view_id
+        and (loc.start_char, loc.end_char, row.occurrence.evidence.exact_text)
+        == (offset + span.start, offset + span.end, span.text)
+    )
+
+
+def qualified_role_source_aliases(
+    validated: ValidatedHybridParagraphReceipt,
+    mentions: Mapping[str, LocalIdentityMention],
+    members: tuple[QualifiedStandingFactMember, ...],
+    existing_redirects: Mapping[str, LocalIdentityRedirect],
+) -> tuple[tuple[LocalIdentityMention, LocalIdentityMention, LocalQualifiedRoleAliasWitness], ...]:
+    """Use exact native qualified role geometry, not a terminal-name matching rule."""
+    plan = validated.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS)
+    if not isinstance(plan, StandingFactPlan) or not members:
+        return ()
+    node = validated.node
+    segments = {
+        hybrid_source_segment_id(validated.bundle.representation.id, node.id, segment): segment
+        for segment in paragraph_source_segments(validated.source_text, PARAGRAPH_SEGMENT_V2)
+    }
+    proposed: dict[
+        str, list[tuple[LocalIdentityMention, LocalIdentityMention, LocalQualifiedRoleAliasWitness]]
+    ] = defaultdict(list)
+    for member in members:
+        draft = member.draft
+        role = draft.role_assignment
+        witness = member.named_role_witness()
+        if role is None or witness is None or draft.subject_candidate_id is None:
+            continue
+        if (
+            member.plan_id != plan.id
+            or draft not in plan.drafts
+            or member.assertion not in plan.proposed_changes
+            or member.qualification not in plan.qualifications
+            or member.proposition not in plan.propositions
+            or member.proposition_decision not in plan.proposition_decisions
+        ):
+            raise ValueError("Qualified role identity member differs from its exact HP10 plan.")
+        segment = segments.get(draft.source_segment_id)
+        if draft.subject_start is None or draft.subject_end is None or draft.subject_text is None:
+            raise ValueError("Qualified role identity member lacks its exact named subject.")
+        subject = SourceRange(
+            start=draft.subject_start, end=draft.subject_end, text=draft.subject_text
+        )
+        if (
+            segment is None
+            or hashlib.sha256(segment.exact_text.encode()).hexdigest() != role.source_text_sha256
+        ):
+            raise ValueError("Qualified role identity member differs from its exact source.")
+        if any(
+            segment.exact_text[span.start : span.end] != span.text
+            for span in (role.source_role, role.description, subject)
+        ):
+            raise ValueError("Qualified role identity span differs from its exact source.")
+        # Only the exact native role span consisting of a preposed title description
+        # and its independently qualified named subject is considered.
+        if (
+            role.source_role.start != role.description.start
+            or role.source_role.end != subject.end
+            or role.description.end >= subject.start
+            or not segment.exact_text[role.description.end : subject.start].isspace()
+        ):
+            continue
+        offset = node.start_char + segment.start_char
+
+        plain = mentions.get(draft.subject_candidate_id)
+        full_rows = tuple(
+            row
+            for row in mentions.values()
+            if _role_actor_occurrence_matches(row, validated, offset, role.source_role)
+        )
+        if (
+            plain is None
+            or not _role_actor_occurrence_matches(plain, validated, offset, subject)
+            or len(full_rows) != 1
+        ):
+            continue
+        (full,) = full_rows
+        if (
+            full.mention_id == plain.mention_id
+            or full.authority is not LocalIdentityAuthority.PROVISIONAL
+            or plain.authority is not LocalIdentityAuthority.PROVISIONAL
+            or full.current_entity_id != full.provisional_entity_id
+            or plain.current_entity_id != plain.provisional_entity_id
+            or any(
+                redir.to_entity_id == full.provisional_entity_id
+                for redir in existing_redirects.values()
+            )
+        ):
+            continue
+        proposed[full.mention_id].append(
+            (
+                full,
+                plain,
+                LocalQualifiedRoleAliasWitness(
+                    witness=witness,
+                    role_mention_id=full.mention_id,
+                    subject_mention_id=plain.mention_id,
+                    source_role=role.source_role,
+                    subject=subject,
+                ),
+            )
+        )
+    return tuple(
+        rows[0]
+        for rows in proposed.values()
+        if len(rows) == 1 and rows[0][1].mention_id not in proposed
+    )
 
 
 def _source_occurrence_target(

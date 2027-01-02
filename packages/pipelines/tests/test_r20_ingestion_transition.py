@@ -49,7 +49,7 @@ from kotekomi_pipelines.ingestion_composition_command import (
 from kotekomi_pipelines.ingestion_token_artifact import (
     load_ingestion_token_artifact,
 )
-from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 from pytest import MonkeyPatch
 
 from packages.pipelines.tests.support.operator_journey_fixtures import (

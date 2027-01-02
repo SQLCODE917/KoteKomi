@@ -11,17 +11,27 @@ Canonical full verification entry point: run `./scripts/verify.sh` from the
 repository root. This single script is what CI (`.github/workflows/ci.yml`)
 invokes, and it runs the complete gate — JSON Schema generation, the
 `git diff --exit-code -- schemas` drift check, `ruff format --check .`, `ruff check`, `pyright`, and
-`uv run pytest --durations=30` — so a local pass runs the same checks as CI.
+`uv run pytest --durations=30`, and the pinned review browser contract — so a local pass runs the same checks as CI.
 Additional arguments to `./scripts/verify.sh` pass through to pytest for JUnit output or focused diagnostics.
 
 `./scripts/verify.sh fast` runs the same static checks plus the smoke selection
 and installs no platform tooling. The smoke selection covers `packages/briefing/tests`,
 `packages/devtools/tests/unit`, `packages/domain/tests`, and `packages/exporters/tests`; it needs no
 PDF tooling and no live inference, so it returns the first useful CI signal.
+`./scripts/verify.sh browser` runs the review browser contract against deterministic ordinary fixtures.
+Provision it with Node 24.22.0, `npm ci --prefix packages/pipelines/tests/browser --include=dev --ignore-scripts --no-audit --no-fund`
+and `packages/pipelines/tests/browser/node_modules/.bin/playwright install chromium` (on Ubuntu CI,
+`install --with-deps chromium`). Playwright 1.63.0 and its Chromium revision are pinned by the test package lock.
+The held and title fixtures perform ordinary PDF capture; use the same pinned PDF tools and Docling snapshots as the PDF shards.
+No production browser runtime dependency, private source, live extraction inference or external network is needed during verification.
 `./scripts/verify.sh shard <name>` runs one full-suite shard.
 `./scripts/verify.sh shard-plan` prints the shard plan and smoke selection as JSON.
 `./scripts/verify.sh shard-needs-pdf-tools <name>` prints the plan's PDF tooling requirement.
+`./scripts/verify.sh revision <full SHA>` checks an exact clean Git checkpoint and prints its commit and tree.
+Use it before and after final multi-shard local verification; keep ordinary editing checks bound to their tested diff.
+Ignored private assets and logs are not part of the tracked tree.
 `./scripts/verify.sh aggregate <job>=<result> [...]` fails unless every required CI job reports `success`.
+The aggregate is not revision evidence; use only job results independently bound to the same final checkpoint.
 
 The shard plan partitions the complete pytest collection: every node ID that
 pytest collects from `testpaths` runs in exactly one shard. The `pipelines`
@@ -31,28 +41,59 @@ that the `journeys` shard selects: `test_operator_journey.py`,
 The smoke selection overlaps the shards on purpose. Each shard installs Poppler
 and qpdf only when its plan entry declares `needs_pdf_tools=true`.
 
-CI runs three jobs. `fast` runs `typecheck` in the **Check Intelligence Viewer compatibility
+CI runs four jobs. `fast` runs `typecheck` in the **Check Intelligence Viewer compatibility
 and repository types** step. It runs schema checks, Ruff and the smoke selection with
 `fast-smoke`. Together these run the same checks as the local `fast` command.
 `shard` runs the matrix `[core, pipelines, journeys]` through `./scripts/verify.sh shard`.
 The `pipelines` shard exercises the installed terminal Viewer and its live evidence.
+The separate `browser` job provisions the locked browser and shared PDF tools and snapshots, then runs the deterministic review
+source, exact approval/edit/rejection, responsive geometry and lost-response contracts with loopback only.
 `verify`
 is the single stable aggregate result: it runs with `if: always()`, needs every
 other job, and fails when a required job is red, cancelled, skipped, missing, or
 unknown to the gate.
 
-CI provisions platform tooling before each shard whose plan entry declares `needs_pdf_tools=true` and before a local full gate (Ubuntu `poppler-utils` + `qpdf`, Python 3.12, `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`). The `fast` job installs no platform tooling.
-CI installs PDF tools using explicit Ubuntu Noble archive and security sources with the Ubuntu archive signing key.
+CI provisions platform tooling before each shard whose plan entry declares `needs_pdf_tools=true`, the browser job, and a local full gate (Ubuntu `poppler-utils` + `qpdf`, Python 3.12, `KOTEKOMI_QPDF_EXECUTABLE=/usr/bin/qpdf`). The `fast` job installs no platform tooling.
+The shared `scripts/ci_pdf_tools.sh` installs PDF tools using explicit Ubuntu Noble archive and security sources with the Ubuntu archive signing key.
 Fresh package indexes and an empty additional-source directory keep the runner's Azure mirror configuration out of this installation.
-Each PDF shard provisions fresh Heron and TableFormer snapshots at the commits in
+Each PDF shard and the browser job provision fresh Heron and TableFormer snapshots at the commits in
 [`scripts/ci_docling_snapshots.json`](../scripts/ci_docling_snapshots.json).
 The setup verifies the full file inventory and SHA-256 values, keeps Docling's revision aliases local,
-and checks the assets again before pytest. The shard runs with Hugging Face offline and a network namespace
+and checks the assets again before verification. The PDF shards and browser run with Hugging Face offline and a network namespace
 with loopback only. A snapshot mismatch stops the job before conversion. Update the inventory together with
 any model revision change and verify both the Johnson County release and the NIST table checks.
 The fast smoke selection and local CLI continue to use their existing setup.
 APT update and installation use the same source options, bounded retries, and connection timeouts.
 An index download failure stops the job before installation or verification.
+
+## Affected consumers before the full gate
+
+Select the actual callers and read/write boundaries of the changed owner; do not run a new fixed suite.
+For Assertion approval/edit preparation, include the existing manual recipient review and attempted
+unproved Event attachment, not only the new graph patch path:
+
+```sh
+uv run pytest packages/application/tests/test_review_proposed_change.py packages/pipelines/tests/test_recipient_review.py
+```
+
+For IngestionRun completion, exercise the application transition and the real child-supervisor error,
+missing-terminal, and wall-clock rollback cases:
+
+```sh
+uv run pytest packages/application/tests/test_ingestion_runs.py packages/application/tests/test_operation_clock.py
+uv run pytest packages/pipelines/tests/test_replay_cancellation.py -k unexpected_worker_failure
+```
+
+For PDF processing task/restart or retained-result changes, distinguish true independent parser
+consistency from same-task immutable report and artifact reuse, including blocked and repaired-source retries.
+Use the existing offline Docling assets with the affected adapter consumers:
+
+```sh
+uv run pytest packages/adapters/tests/test_docling_pdf_layout.py packages/adapters/tests/test_docling_pdf_ocr.py packages/adapters/tests/test_docling_pdf_r1a.py packages/adapters/tests/test_pdf_integrated_gold_matrix.py
+```
+
+These are examples of consumer selection for those owners, not required checks for unrelated changes.
+The full gate remains unchanged.
 
 ## Reviewed quotations in Briefings
 
@@ -294,7 +335,7 @@ The accepted Assertion retains its statement EvidenceTarget.
 - Run `uv run pytest packages/application/tests/test_trigger_time_qualifier.py packages/application/tests/test_decontextualization_composition.py -q`; require direct and JSON rejection of whitespace-only time, explicit source-binding errors, foreign-Event rejection, exact dates and relative time, unsupported-oblique holds, and preserved no-time identity from `7dc9a44`.
 - Run `uv run pytest packages/application/tests/test_r19_regression_composition.py packages/application/tests/test_production_composition_ownership.py packages/adapters/tests/test_composition_outcome_store.py packages/adapters/tests/test_replay_composition_display.py -q`; preserve construction, persistence, no-time composition, and replay contracts.
 - Run the captured-input checks with `uv run pytest packages/pipelines/tests/test_ipi_production_promotion.py packages/pipelines/tests/test_operator_journey.py -q`; use durable logs and JUnit XML, then inspect the terminal result under [Long-Running Operations](agent/long-running-operations.md).
-- The portable captures seed ingestion inputs, not accepted review prerequisites or composition outcomes; require supported packet, decision, recomposition, one matching pending Assertion ProposedChange, no accepted Assertion, replay-valid statement evidence including time, idempotent retry, and preserved transaction failures.
+- The portable captures seed ingestion inputs, not accepted review prerequisites or composition outcomes; require supported packet, decision, recomposition, one matching pending Assertion ProposedChange, no accepted Assertion, replay-valid statement evidence including time, idempotent retry, and preserved transaction failures. The reduced historical v1 coverage omits its full execution package. Verify exact scoped inspection, and refuse fabricated scope, partially present execution, or an omitted package under current Run or committed checkpoint authority.
 - Use the [current PR checks](agent/implement-tdd-workflow.md#long-checks-and-ci) for whole-tree verification.
 - Captured-input regression success verifies these development inputs only; IPI's recorded development result was 0/8 to 3/8, reserved remained 0/8, and delegated assessment established no human-effort reduction.
 - Retain **Target not met** for the IPI package; a new improvement cycle, live ingestion, reserved tuning, push, or merge requires a separate scope or authorization.
@@ -354,7 +395,7 @@ The accepted Assertion retains its statement EvidenceTarget.
 - run `./scripts/verify.sh fast` to prove the static and smoke gate passes with no PDF tooling
 - run `./scripts/verify.sh` with no arguments to prove the local full gate still runs schema drift, Ruff, Pyright, and the complete pytest collection
 - run `./scripts/verify.sh shard-plan` to inspect the shard plan and smoke selection
-- run `./scripts/verify.sh aggregate fast=success shard=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
+- run `./scripts/verify.sh aggregate fast=success shard=success browser=success` to prove the aggregate accepts a green gate, and repeat it with a missing, red, cancelled, or skipped job to prove the gate fails closed
 - compare summed passed, failed, and skipped counts from each shard log against the baseline run; `-rs` prints every skip reason so execution parity is visible
 
 ## ReFinED contextual type evidence

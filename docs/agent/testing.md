@@ -42,15 +42,20 @@ Keep separate responsibilities in complementary tests; use an assembled test whe
 Substitute external responses at existing Ports or tool boundaries without replacing the connection being claimed.
 Assert observable meaning, state, and effects rather than private decomposition or incidental ordering.
 An unchanged function can still be affected by changed imports, initialization, shared state, or cleanup ownership.
+Before the full gate, follow changed shared preparation and transition owners into their real consumers,
+including existing refusal and teardown paths, and run the corresponding focused checks.
+Use the [Check Plan](../CHECK_PLAN.md#affected-consumers-before-the-full-gate); do not add a duplicate suite.
 
 For changes to ingestion coverage or its validation, pair two checks in the first focused run.
 Replay a valid policy-ordered subset of retained paragraphs through the real reader.
 Exercise closure separately and verify it rejects incomplete coverage.
 
-Ask: what plausible incorrect implementation could pass this test while violating its acceptance claim?
+Ask: what reachable implementation fault could pass this test while violating its acceptance claim?
 Strengthen the proof only when that counterexample defeats the claim.
 An unrelated timeout must not satisfy a provider-failure assertion, and a fresh export must not stand in for rebuilding existing output.
-Inspect which path and failure the assertion reaches; use a focused negative control when reading leaves that uncertain.
+Confirm that a defect regression reaches the affected boundary and fails its intended observable postcondition.
+Fixture setup failures do not establish that defect.
+Use a focused negative control when reading leaves that uncertain.
 This reasoning belongs beside the existing criterion or test, not in another report or mandatory mutation framework.
 
 When touching a feature or adding a regression, map the tests that reach the changed behavior if their overlap could affect what you keep.

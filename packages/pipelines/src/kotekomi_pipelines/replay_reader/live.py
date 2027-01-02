@@ -25,24 +25,20 @@ from typing import TextIO
 
 from kotekomi_adapters import LocalArchiveStore
 from kotekomi_adapters.composition_outcome_store import CompositionOutcomeStore
-from kotekomi_adapters.extraction_view.execution import IngestionProcess
 from kotekomi_adapters.extraction_view.render import render_live_block
 from kotekomi_adapters.extraction_view.source import (
     InspectionArtifactLoader,
     InspectionSourceLoader,
 )
 from kotekomi_adapters.extraction_view.tui import ReplayApp, SavedParagraphView
+from kotekomi_adapters.ingestion_process import IngestionProcess
 from kotekomi_adapters.sqlite_ledger import sqlite_ledger_transaction
 from kotekomi_application.composition_inspection import (
     CompositionSourceMismatchError,
     enrich_composition_annotation,
 )
 from kotekomi_application.ingestion_debug_summary import DebugSummary, resolve_copied_witness
-from kotekomi_application.ingestion_execution import (
-    StoppedExecutionInput,
-    StoppedExecutionResult,
-    finalize_inspection_execution,
-)
+from kotekomi_application.ingestion_execution import StoppedExecutionInput
 from kotekomi_application.ingestion_inspection import (
     CompositionAnnotation,
     InspectionContext,
@@ -50,7 +46,6 @@ from kotekomi_application.ingestion_inspection import (
     ParagraphInput,
     ParagraphSnapshot,
 )
-from kotekomi_application.ingestion_runs import UtcIngestionRunClock
 from kotekomi_application.inspection_session import InspectionSession
 from kotekomi_domain import IngestionRun
 
@@ -60,8 +55,8 @@ from kotekomi_pipelines.ingestion_run_inputs import (
     inspection_archive_root,
     load_selected_ingestion_paragraphs,
 )
-from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
-from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+from kotekomi_pipelines.ingestion_workflow import finalize_stopped_ingestion, run_ingestion_workflow
 from kotekomi_pipelines.replay_reader.transport import (
     load_paragraph_inputs,
     resolve_replay_storage,
@@ -185,26 +180,6 @@ class LiveIngestionInspection:
     def refresh_composition(self) -> None:
         if self._session is not None:
             self._session.refresh_composition()
-
-
-def finalize_stopped_ingestion(
-    ledger_path: Path, record_id: str, interrupted: bool
-) -> StoppedExecutionResult:
-    """Close an admitted run without creating storage after a pre-admission stop."""
-    try:
-        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
-            return finalize_inspection_execution(
-                StoppedExecutionInput(record_id, interrupted), ledger, UtcIngestionRunClock()
-            )
-    except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN and not ledger_path.exists():
-            return StoppedExecutionResult("not_started", None)
-        # A worker stopped during initialization may have created the file without the Run table.
-        if error.sqlite_errorcode == sqlite3.SQLITE_ERROR and str(error) == (
-            "no such table: ingestion_runs"
-        ):
-            return StoppedExecutionResult("not_started", None)
-        raise
 
 
 def _project_saved_paragraphs(
@@ -600,8 +575,8 @@ def main(argv: list[str] | None = None) -> int:
                 on_composed=lambda _records: inspection.refresh_composition(),
             ).ingestion_code
 
-        def stopped(record_id: str, interrupted: bool) -> None:
-            finalize_stopped_ingestion(ledger_path, record_id, interrupted)
+        def stopped(execution: StoppedExecutionInput) -> None:
+            finalize_stopped_ingestion(ledger_path, execution)
 
         process = IngestionProcess(
             config_path=str(config_path),

@@ -10,8 +10,8 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated, Self, cast
-from urllib.parse import urlsplit
+from typing import Annotated, Literal, Self, cast
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -1193,6 +1193,177 @@ class DocumentEdge(DomainModel):
     provenance_id: NonEmptyStr
 
 
+PDF_TAGGED_BLOCKQUOTE_EDGE = "pdf_tagged_blockquote"
+
+
+def pdf_tagged_blockquote_edge(
+    node: DocumentNode, *, object_id: str, mcids: tuple[int, ...], visible_sha256: str
+) -> DocumentEdge:
+    """Bind an already verified authored PDF BlockQuote to its source paragraph."""
+    if (
+        node.node_type != "paragraph"
+        or node.parent_node_id is None
+        or node.extraction_path is not PdfExtractionPath.EMBEDDED
+        or len(node.source_page_numbers) != 1
+        or len(node.source_region_ids) != 1
+        or node.source_text_digest is None
+        or re.fullmatch(r"[1-9][0-9]* [0-9]+", object_id) is None
+        or not mcids
+        or len(set(mcids)) != len(mcids)
+        or min(mcids) < 0
+        or re.fullmatch(r"[a-f0-9]{64}", visible_sha256) is None
+    ):
+        raise ValueError("Invalid authored BlockQuote source proof.")
+    provenance = (
+        f"docling_tagged_blockquote_v1:page_{node.source_page_numbers[0]}:object_{object_id}"
+        f":mcids_{','.join(str(mcid) for mcid in mcids)}:visible_sha256_{visible_sha256}"
+    )
+    key = "\x1f".join(
+        (
+            node.id,
+            node.parent_node_id,
+            node.source_text_digest,
+            node.source_region_ids[0],
+            provenance,
+        )
+    )
+    return DocumentEdge(
+        id=f"deg_{hashlib.sha256(key.encode()).hexdigest()[:24]}",
+        representation_id=node.representation_id,
+        from_node_id=node.parent_node_id,
+        to_node_id=node.id,
+        edge_type=PDF_TAGGED_BLOCKQUOTE_EDGE,
+        provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+        provenance_id=provenance,
+    )
+
+
+def validate_authored_blockquote_edge(edge: DocumentEdge, node: DocumentNode) -> tuple[int, str]:
+    parsed = re.fullmatch(
+        r"docling_tagged_blockquote_v1:page_([1-9][0-9]*):object_([1-9][0-9]* [0-9]+)"
+        r":mcids_([0-9]+(?:,[0-9]+)*):visible_sha256_([a-f0-9]{64})",
+        edge.provenance_id,
+    )
+    if parsed is None:
+        raise ValueError("Invalid authored BlockQuote edge provenance.")
+    page, object_id, raw_mcids, digest = parsed.groups()
+    expected = pdf_tagged_blockquote_edge(
+        node,
+        object_id=object_id,
+        mcids=tuple(int(x) for x in raw_mcids.split(",")),
+        visible_sha256=digest,
+    )
+    if edge != expected:
+        raise ValueError("The authored BlockQuote edge differs from its exact Source binding.")
+    return int(page), object_id
+
+
+PDF_LITERAL_URI_DISPLAY_EDGE = "pdf_literal_uri_display"
+_LITERAL_URI_PROVENANCE = "docling_tagged_literal_uri_v1:"
+
+
+class PdfLiteralUriDisplayEvidence(DomainModel):
+    """One authored Link's exact rendered URI, not a descriptive hyperlink label."""
+
+    source_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    page: Annotated[int, Field(gt=0)]
+    object_id: Annotated[str, Field(pattern=r"^[1-9][0-9]* [0-9]+$")]
+    mcids: tuple[int, ...]
+    annotation_objects: tuple[str, ...]
+    fragments: tuple[tuple[int, int], ...]
+    uri: NonEmptyStr
+    visible_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+    @property
+    def start_char(self) -> int:
+        return self.fragments[0][0]
+
+    @property
+    def end_char(self) -> int:
+        return self.fragments[-1][1]
+
+    @model_validator(mode="after")
+    def validate_membership(self) -> Self:
+        if (
+            not self.mcids
+            or min(self.mcids) < 0
+            or len(set(self.mcids)) != len(self.mcids)
+            or not self.fragments
+            or len(self.fragments) != len(self.annotation_objects)
+            or len(set(self.annotation_objects)) != len(self.annotation_objects)
+            or any(
+                re.fullmatch(r"[1-9][0-9]* [0-9]+ R", ref) is None
+                for ref in self.annotation_objects
+            )
+            or any(start < 0 or start >= end for start, end in self.fragments)
+            or any(a[1] > b[0] for a, b in zip(self.fragments, self.fragments[1:], strict=False))
+            or not supported_pdf_uri(self.uri)
+        ):
+            raise ValueError("Invalid literal URI display source proof.")
+        return self
+
+
+def pdf_literal_uri_display_edge(
+    node: DocumentNode,
+    text: str,
+    proof: PdfLiteralUriDisplayEvidence,
+    source_sha256: str,
+) -> DocumentEdge:
+    """Bind exact literal URI display to the canonical node and original source."""
+    if (
+        node.node_type not in {"paragraph", "list_item", "caption", "heading"}
+        or node.parent_node_id is None
+        or node.extraction_path is not PdfExtractionPath.EMBEDDED
+        or node.source_page_numbers != (proof.page,)
+        or len(node.source_region_ids) != 1
+        or node.source_text_digest is None
+        or source_sha256 != proof.source_sha256
+        or not node.start_char <= proof.start_char < proof.end_char <= node.end_char
+        or any(
+            text[a[1] : b[0]].strip()
+            for a, b in zip(proof.fragments, proof.fragments[1:], strict=False)
+        )
+        or "".join(text[start:end] for start, end in proof.fragments)
+        not in {proof.uri, unquote(proof.uri)}
+    ):
+        raise ValueError("The literal URI display differs from its exact Source binding.")
+    provenance = _LITERAL_URI_PROVENANCE + proof.model_dump_json()
+    key = "\x1f".join(
+        (
+            node.id,
+            node.parent_node_id,
+            node.source_text_digest,
+            node.source_region_ids[0],
+            provenance,
+        )
+    )
+    return DocumentEdge(
+        id=f"deg_{hashlib.sha256(key.encode()).hexdigest()[:24]}",
+        representation_id=node.representation_id,
+        from_node_id=node.parent_node_id,
+        to_node_id=node.id,
+        edge_type=PDF_LITERAL_URI_DISPLAY_EDGE,
+        provenance_kind=DocumentEdgeProvenanceKind.PARSER,
+        provenance_id=provenance,
+    )
+
+
+def validate_literal_uri_display_edge(
+    edge: DocumentEdge,
+    node: DocumentNode,
+    text: str,
+    source_sha256: str,
+) -> PdfLiteralUriDisplayEvidence:
+    if not edge.provenance_id.startswith(_LITERAL_URI_PROVENANCE):
+        raise ValueError("Invalid literal URI display provenance.")
+    proof = PdfLiteralUriDisplayEvidence.model_validate_json(
+        edge.provenance_id.removeprefix(_LITERAL_URI_PROVENANCE)
+    )
+    if edge != pdf_literal_uri_display_edge(node, text, proof, source_sha256):
+        raise ValueError("The literal URI display edge differs from its exact Source binding.")
+    return proof
+
+
 class DocumentTable(DomainModel):
     """One logical table, potentially assembled from multiple page fragments."""
 
@@ -1647,6 +1818,11 @@ class DocumentRepresentationBundle(DomainModel):
                     "DocumentNode must not reference duplicate contradictory SourceRegions."
                 )
         _validate_document_node_tree(tuple(nodes.values()))
+        quote_nodes: set[str] = set()
+        quote_objects: set[tuple[int, str]] = set()
+        uri_objects: set[tuple[int, str]] = set()
+        uri_annotations: set[str] = set()
+        uri_ranges: dict[str, list[tuple[int, int]]] = {}
         for edge in self.edges:
             if edge.representation_id != representation_id:
                 raise ValueError("DocumentEdge must belong to the representation.")
@@ -1654,6 +1830,37 @@ class DocumentRepresentationBundle(DomainModel):
                 raise ValueError("DocumentEdge endpoints must exist in its representation.")
             if edge.from_node_id == edge.to_node_id:
                 raise ValueError("DocumentEdge must not be a self-edge.")
+            if edge.edge_type == PDF_TAGGED_BLOCKQUOTE_EDGE:
+                quote_node = nodes[edge.to_node_id]
+                object_key = validate_authored_blockquote_edge(edge, quote_node)
+                if (
+                    quote_node.id in quote_nodes
+                    or object_key in quote_objects
+                    or text_views[quote_node.text_view_id].kind is not TextViewKind.LOGICAL
+                ):
+                    raise ValueError("Duplicate or foreign authored BlockQuote source proof.")
+                quote_nodes.add(quote_node.id)
+                quote_objects.add(object_key)
+            elif edge.edge_type == PDF_LITERAL_URI_DISPLAY_EDGE:
+                node = nodes[edge.to_node_id]
+                view = text_views[node.text_view_id]
+                proof = validate_literal_uri_display_edge(
+                    edge, node, view.text, self.representation.input_blob_digest
+                )
+                object_key = (proof.page, proof.object_id)
+                ranges = uri_ranges.setdefault(node.id, [])
+                if (
+                    view.kind is not TextViewKind.LOGICAL
+                    or object_key in uri_objects
+                    or not uri_annotations.isdisjoint(proof.annotation_objects)
+                    or any(
+                        start < proof.end_char and proof.start_char < end for start, end in ranges
+                    )
+                ):
+                    raise ValueError("Duplicate or foreign literal URI display source proof.")
+                uri_objects.add(object_key)
+                uri_annotations.update(proof.annotation_objects)
+                ranges.append((proof.start_char, proof.end_char))
         for selector in self.source_selectors:
             if selector.representation_id != representation_id:
                 raise ValueError("DocumentSourceSelector must belong to the representation.")
@@ -2172,6 +2379,19 @@ class IdentityOccurrence(DomainModel):
         return self
 
 
+class ReviewedSourceIdentity(DomainModel):
+    """Exact source-local named occurrence and its retained HP9 identity proposal."""
+
+    proposal_id: str
+    record_id: str
+    mention_id: str
+    identity_kind: IdentityOccurrenceKind
+    name: str
+    start: int
+    end: int
+    exact_text: str
+
+
 class ReviewedEventParticipant(DomainModel):
     """The accepted identity occurrence and its exact evidence for a named participant."""
 
@@ -2240,6 +2460,13 @@ class EventConstructionReview(DomainModel):
     reviewed_object_title_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reviewed_source_statement_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    reviewed_native_literal_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reviewed_native_literal_participants: tuple[ReviewedSourceIdentity, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     source_subject_option_id: Annotated[str, Field(pattern=r"^sro_[a-f0-9]{24}$")] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -2279,6 +2506,19 @@ class EventConstructionReview(DomainModel):
     def participant_organization_ids(self) -> tuple[str, ...]:
         return tuple(p.identity_id for p in self.participants if p.identity_id.startswith("org_"))
 
+    @property
+    def direct_single_statement(self) -> bool:
+        return (
+            self.reviewed_native_literal_id is None
+            and self.source_subject_option_id is None
+            and self.subject_identity_id is not None
+            and self.quoted_subject_value is None
+            and not self.additional_subjects
+            and self.recipient is None
+            and self.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+            and self.assertion_type is AssertionType.REPORTED_OBSERVATION
+        )
+
     @model_validator(mode="after")
     def validate_review(self) -> Self:
         identity = (
@@ -2288,7 +2528,28 @@ class EventConstructionReview(DomainModel):
         )
         if self.review_status is not ReviewStatus.APPROVED:
             raise ValueError("An event construction review must record an approved decision.")
+        if self.reviewed_native_literal_participants and self.reviewed_native_literal_id is None:
+            raise ValueError(
+                "Native object participants require their reviewed complete source statement."
+            )
+        if self.reviewed_source_statement_only and (
+            not self.direct_single_statement or self.token_artifact_sha256 is None
+        ):
+            raise ValueError("A source-statement-only review requires one exact direct statement.")
         title_or_reference = self.reviewed_subject_reference_id or self.reviewed_object_title_id
+        if self.reviewed_native_literal_id is not None and (
+            title_or_reference is not None
+            or self.source_subject_option_id is not None
+            or self.token_artifact_sha256 is None
+            or self.subject_identity_id is None
+            or self.quoted_subject_value is not None
+            or self.additional_subjects
+            or self.recipient is not None
+            or self.predicate_phrase is not None
+            or self.attribution_basis is not AttributionBasis.DIRECT_DOCUMENT
+            or self.assertion_type is not AssertionType.REPORTED_OBSERVATION
+        ):
+            raise ValueError("A reviewed native literal requires one exact direct statement.")
         if self.source_subject_option_id is not None and (
             title_or_reference is not None
             or self.token_artifact_sha256 is None
@@ -2438,6 +2699,9 @@ class IngestionRun(DomainModel):
     analysis_run_id: AnalysisRunId | None = None
     ingestion_change_set_id: IngestionChangeSetId | None = None
     accepted_graph_base_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+    document_reconciliation_policy_id: (
+        Literal["committed_graph_identity_reconciliation_v1"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     failure_stage: IngestionFailureStage | None = None
     failure_code: IngestionFailureCode | None = None
     safe_failure_message: NonEmptyStr | None = None
@@ -2527,9 +2791,21 @@ class ProcessingAttemptOutcome(DomainModel):
     cancellation_reason: NonEmptyStr | None = None
     interruption_basis: NonEmptyStr | None = None
     provenance_activity_id: ProvenanceActivityId | None = None
+    reused_from_attempt_id: ProcessingAttemptId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_result_shape(self) -> Self:
+        if self.reused_from_attempt_id is not None and (
+            self.status is not ProcessingAttemptStatus.SUCCEEDED
+            or self.output_disposition is not OutputDisposition.REUSED
+            or self.reused_from_attempt_id == self.attempt_id
+            or self.provenance_activity_id is not None
+        ):
+            raise ValueError(
+                "A retained-result reuse must name its distinct prior successful attempt."
+            )
         if self.status is ProcessingAttemptStatus.SUCCEEDED:
             if not self.output_artifacts or self.output_disposition is None:
                 raise ValueError(
@@ -2638,15 +2914,64 @@ def canonical_evidence_target_digest(evidence_target: EvidenceTarget) -> str:
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
+class AssertionRelationSource(DomainModel):
+    """Exact absolute subspan of an Assertion's existing EvidenceTarget."""
+
+    evidence_target_id: EvidenceTargetId
+    start_char: Annotated[int, Field(ge=0)]
+    end_char: Annotated[int, Field(gt=0)]
+    exact_text: Annotated[str, Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def validate_span(self) -> Self:
+        if self.end_char - self.start_char != len(self.exact_text):
+            raise ValueError("Assertion source relation range does not match its text.")
+        return self
+
+    def matches(self, target: EvidenceTarget) -> bool:
+        return (
+            self.evidence_target_id == target.id
+            and target.start_char <= self.start_char < self.end_char <= target.end_char
+            and target.exact_text[
+                self.start_char - target.start_char : self.end_char - target.start_char
+            ]
+            == self.exact_text
+        )
+
+
+class AssertionObjectParticipant(AssertionRelationSource):
+    """An independently resolved source role within a literal complement.
+
+    A recipient is not the literal object or an independently asserted claim.
+    """
+
+    entity_id: ActorId | OrganizationId
+    role: Literal["object", "recipient"] = Field(
+        default="object", exclude_if=lambda value: value == "object"
+    )
+
+
 class Assertion(DomainModel):
     id: AssertionId
     assertion_type: AssertionType
     epistemic_scope: EpistemicScope
     subject_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     subject_value: JsonValue = None
-    predicate: CanonicalPredicate
+    predicate: CanonicalPredicate | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    relation_label: NonEmptyStr | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_relation: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     object_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     object_value: JsonValue = None
+    literal_object_source: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    object_participants: tuple[AssertionObjectParticipant, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     status: AssertionStatus
     source_authority: SourceAuthority
     attribution_basis: AttributionBasis
@@ -2667,8 +2992,88 @@ class Assertion(DomainModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def relation_text(self) -> str:
+        """Exact source expression, retained label, then historical classification."""
+        if self.source_relation is not None:
+            return self.source_relation.exact_text
+        if self.relation_label is not None:
+            return self.relation_label
+        if self.predicate is None:
+            raise ValueError("Assertion has no relation.")
+        return self.predicate
+
+    @property
+    def qualified_event_id(self) -> str | None:
+        """Existing Event qualifier, when certified by this source-qualified relation."""
+        if self.source_relation is None:
+            return None
+        value = self.qualifiers.get("event_id")
+        return value if isinstance(value, str) else None
+
     @model_validator(mode="after")
     def validate_assertion_rules(self) -> Self:
+        if self.source_relation is not None and (
+            self.relation_label is None
+            or self.source_relation.evidence_target_id not in self.evidence_target_ids
+            or (
+                "event_id" in self.qualifiers
+                and (
+                    self.qualified_event_id is None
+                    or not re.fullmatch(r"evt_[A-Za-z0-9][A-Za-z0-9_-]*", self.qualified_event_id)
+                    or self.subject_entity_id is None
+                    or not self.subject_entity_id.startswith(("act_", "org_"))
+                )
+            )
+        ):
+            raise ValueError(
+                "Qualified source relation requires its exact evidence and typed optional Event."
+            )
+        if self.relation_label is None and self.predicate is None:
+            raise ValueError("Assertion requires a source relation label or canonical predicate.")
+        if self.relation_label is not None and (
+            (self.relation_label == "role assignment") != ("role_title" in self.qualifiers)
+        ):
+            raise ValueError("A role assignment must retain its typed role title.")
+        literal = self.literal_object_source
+        if self.object_participants:
+            recipients = tuple(p for p in self.object_participants if p.role == "recipient")
+            if recipients and (
+                len(recipients) != 1
+                or self.subject_entity_id is None
+                or not self.subject_entity_id.startswith(("act_", "org_"))
+                or "recipient_id" in self.qualifiers
+                or "subject_ids" in self.qualifiers
+            ):
+                raise ValueError("A source recipient requires one explicit named subject and role.")
+            if (
+                literal is None
+                or self.source_relation is None
+                or self.object_entity_id is not None
+                or self.object_value != literal.exact_text
+                or literal.evidence_target_id != self.source_relation.evidence_target_id
+            ):
+                raise ValueError("Object participants require their exact literal source object.")
+            previous_end = literal.start_char
+            for participant in self.object_participants:
+                if (
+                    participant.evidence_target_id != literal.evidence_target_id
+                    or not previous_end
+                    <= participant.start_char
+                    < participant.end_char
+                    <= literal.end_char
+                    or participant.exact_text
+                    != literal.exact_text[
+                        participant.start_char - literal.start_char : participant.end_char
+                        - literal.start_char
+                    ]
+                ):
+                    raise ValueError(
+                        "Object participant differs from its exact literal source span."
+                    )
+                previous_end = participant.end_char
+        elif literal is not None:
+            raise ValueError("Literal object source requires a qualified participant.")
         has_subject_entity = self.subject_entity_id is not None
         has_subject_value = self.subject_value is not None
         if has_subject_entity == has_subject_value:
@@ -2836,7 +3241,7 @@ class Assertion(DomainModel):
 
 
 class ProposedAssertion(DomainModel):
-    """A model-proposed Assertion before a reviewer assigns canonical ontology meaning."""
+    """A source-backed proposed Assertion, independent of optional canonical classification."""
 
     id: AssertionId
     assertion_type: AssertionType
@@ -2866,17 +3271,14 @@ class ProposedAssertion(DomainModel):
     def validate_proposed_assertion_rules(self) -> Self:
         """Apply Assertion's intrinsic rules without inventing accepted-state metadata."""
 
-        if (self.relation_label == "role assignment") != ("role_title" in self.qualifiers):
-            raise ValueError("A role assignment must retain its typed role title.")
         Assertion(
             id=self.id,
             assertion_type=self.assertion_type,
             epistemic_scope=self.epistemic_scope,
             subject_entity_id=self.subject_entity_id,
             subject_value=self.subject_value,
-            predicate=self.relation_label
-            if "predicate_review_id" in self.qualifiers
-            else "proposed_relation",
+            relation_label=self.relation_label,
+            predicate=self.relation_label if "predicate_review_id" in self.qualifiers else None,
             object_entity_id=self.object_entity_id,
             object_value=self.object_value,
             status=AssertionStatus.PROPOSED,

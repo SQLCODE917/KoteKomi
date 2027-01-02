@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from multiprocessing import get_context
 from multiprocessing.connection import Connection
@@ -22,11 +25,14 @@ from typing import TextIO
 
 import pytest
 from kotekomi_adapters import LocalArchiveStore, SQLiteLedgerInitializer, sqlite_ledger_transaction
-from kotekomi_adapters.extraction_view.execution import IngestionProcess, send_event
 from kotekomi_adapters.extraction_view.tui import ReplayApp, StatusChanged
+from kotekomi_adapters.ingestion_process import IngestionProcess, IngestionWorkerStopped, send_event
 from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
 from kotekomi_application import StartIngestionRunInput, UtcIngestionRunClock, start_ingestion_run
-from kotekomi_application.accepted_graph_base import pin_accepted_graph_base
+from kotekomi_application.accepted_graph_base import (
+    build_accepted_graph_base,
+    pin_accepted_graph_base,
+)
 from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
 from kotekomi_application.hybrid_document_orchestration import (
     HybridStageId,
@@ -39,9 +45,11 @@ from kotekomi_application.ingestion_execution import (
     FinishedEvent,
     IngestionProcessRequest,
     ParagraphEvent,
+    StoppedExecutionInput,
     TextEvent,
 )
 from kotekomi_application.ingestion_inspection import (
+    HybridParagraphProgress,
     HybridParagraphStageProgress,
     InspectionContext,
     ParagraphInput,
@@ -53,13 +61,11 @@ from kotekomi_domain import (
     IngestionFailureStage,
     IngestionRunStatus,
 )
+from kotekomi_pipelines import ingestion_workflow
 from kotekomi_pipelines.config import load_config
 from kotekomi_pipelines.ingestion_run_inputs import load_ingestion_run_inputs
-from kotekomi_pipelines.ingestion_workflow import ingest_user_file
-from kotekomi_pipelines.replay_reader.live import (
-    LiveIngestionInspection,
-    finalize_stopped_ingestion,
-)
+from kotekomi_pipelines.ingestion_workflow import finalize_stopped_ingestion, ingest_user_file
+from kotekomi_pipelines.replay_reader.live import LiveIngestionInspection
 from textual.pilot import Pilot
 
 from packages.pipelines.tests.support.replay_fixtures import example_profile
@@ -116,7 +122,7 @@ def blocked_worker(request: IngestionProcessRequest, connection: Connection) -> 
 def pause_before_receipt_binding(
     reached: ProcessGate, request: IngestionProcessRequest, connection: Connection
 ) -> None:
-    from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     def before_binding(
         _ledger: SQLiteLedgerRepository,
@@ -203,6 +209,130 @@ def missing_terminal_worker(request: IngestionProcessRequest, connection: Connec
     connection.close()
 
 
+def fatal_after_first_checkpoint_worker(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    """Crash an actual ordinary ingestion after its first durable paragraph."""
+    import resource
+
+    from kotekomi_pipelines.ingestion_workflow import run_ingestion_workflow
+
+    os.setsid()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    def fatal(progress: HybridParagraphProgress) -> None:
+        assert progress.checkpoint.ordinal == 0
+        os.kill(os.getpid(), signal.SIGSEGV)
+
+    run_ingestion_workflow(
+        config_path=Path(request.config_path),
+        source_file_path=Path(request.source_path),
+        source_url=request.source_url,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        ingestion_run_id_factory=AssignedIngestionRunIdFactory(request.ingestion_run_id),
+        inspection_ledger_path=Path(request.ledger_path),
+        paragraph_progress=fatal,
+    )
+    connection.close()
+
+
+def fatal_worker_before_admission(request: IngestionProcessRequest, connection: Connection) -> None:
+    del request, connection
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def fatal_worker_after_terminal(request: IngestionProcessRequest, connection: Connection) -> None:
+    import faulthandler
+    import resource
+
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Exercise the ordinary owned worker even when the caller did not enable diagnostics.
+    faulthandler.disable()
+    run_ingestion_worker(request, connection)
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def stuck_worker_after_terminal(request: IngestionProcessRequest, connection: Connection) -> None:
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    # Real multiprocessing bootstrap must wait for this non-daemon thread.
+    Thread(target=Event().wait).start()
+
+
+def native_gil_worker_after_terminal(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    import ctypes
+
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    # A genuine native sleep under the GIL prevents the Python watchdog.
+    ctypes.PyDLL(None).sleep(10)
+
+
+def slow_clean_worker_after_terminal(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    run_ingestion_worker(request, connection)
+    Thread(target=Event().wait, args=(1.35,)).start()
+
+
+def worker_with_slow_docling_cleanup(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_adapters.docling_pdf_parser import (
+        _DOCLING_WORKER_CLIENTS,  # pyright: ignore[reportPrivateUsage]
+    )
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
+
+    # Exercise the actual registered process client, without loading Docling or a model.
+    # Its graceful subprocess exit exceeds the supervisor's post-terminal allowance.
+    marker = Path(request.ledger_path).parent / "docling-cleanup-finished"
+    child_code = (
+        "import signal,sys,time; from pathlib import Path\n"
+        "def finish(_signum, _frame):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    time.sleep(3)\n"
+        "    Path(sys.argv[1]).write_text('closed')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM,finish)\n"
+        "print('ready',flush=True)\n"
+        "while True: time.sleep(.1)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(marker)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+    client = _DOCLING_WORKER_CLIENTS["embedded"]
+    assert client._process is None  # pyright: ignore[reportPrivateUsage]
+    client._process = child  # pyright: ignore[reportPrivateUsage]
+    run_ingestion_worker(request, connection)
+
+
+def worker_with_failed_docling_cleanup(
+    request: IngestionProcessRequest, connection: Connection
+) -> None:
+    from kotekomi_pipelines import ingestion_worker
+
+    def fail_cleanup() -> None:
+        raise OSError("controlled close failure")
+
+    ingestion_worker.close_docling_workers = fail_cleanup  # pyright: ignore[reportPrivateImportUsage]
+    ingestion_worker.run_ingestion_worker(request, connection)
+
+
 def _write_process_inputs(root: Path) -> Path:
     config = root / "kotekomi.toml"
     config.write_text(
@@ -256,12 +386,12 @@ def controller(
     source_path: Path | None = None,
     source_url: str = "https://example.test/source",
 ) -> IngestionProcess:
-    from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     ledger_path = ledger_path or (root / "kotekomi.db")
 
-    def stopped(run_id: str, interrupted: bool) -> None:
-        finalize_stopped_ingestion(Path(process.request.ledger_path), run_id, interrupted)
+    def stopped(execution: StoppedExecutionInput) -> None:
+        finalize_stopped_ingestion(Path(process.request.ledger_path), execution)
 
     process = IngestionProcess(
         config_path=str(root / "kotekomi.toml"),
@@ -416,7 +546,7 @@ def test_worker_reads_stage_evidence_only_from_configured_archive(fresh_process_
 def test_worker_refuses_ledger_mismatch_before_writes(
     tmp_path: Path, existing_ledgers: bool
 ) -> None:
-    from kotekomi_pipelines.replay_reader.ingestion_worker import run_ingestion_worker
+    from kotekomi_pipelines.ingestion_worker import run_ingestion_worker
 
     requested = tmp_path / "requested" / "kotekomi.db"
     configured = tmp_path / "configured" / "kotekomi.db"
@@ -434,7 +564,7 @@ def test_worker_refuses_ledger_mismatch_before_writes(
         for ledger_path in (requested, configured):
             SQLiteLedgerInitializer(ledger_path).initialize()
             prior[ledger_path] = ledger_path.read_bytes()
-    stopped: list[tuple[str, bool]] = []
+    stopped: list[StoppedExecutionInput] = []
     snapshots: list[ParagraphSnapshot] = []
     process = IngestionProcess(
         config_path=str(config),
@@ -443,7 +573,7 @@ def test_worker_refuses_ledger_mismatch_before_writes(
         ledger_path=str(requested),
         paragraph_ordinal=None,
         worker=run_ingestion_worker,
-        on_stopped=lambda record_id, interrupted: stopped.append((record_id, interrupted)),
+        on_stopped=stopped.append,
     )
     out, err = io.StringIO(), io.StringIO()
     result = process.run(snapshots.append, out, err)
@@ -458,11 +588,33 @@ def test_worker_refuses_ledger_mismatch_before_writes(
         assert not requested.parent.exists() and not configured.parent.exists()
 
 
-@pytest.mark.parametrize("reports_terminal", [True, False], ids=["error-status", "missing-status"])
+@pytest.mark.parametrize(
+    ("reports_terminal", "rollback"),
+    [(True, False), (False, False), (True, True)],
+    ids=["error-status", "missing-status", "supervisor-clock-rollback"],
+)
 def test_unexpected_worker_failure_closes_its_running_ingestion_record(
     initialized_process_root: Path,
     reports_terminal: bool,
+    rollback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    if rollback:
+        # The worker uses its own ordinary UTC clock. The independently
+        # started supervisor clock can regress behind that durable timestamp.
+        from kotekomi_application.operation_clock import OperationClock
+
+        earlier = datetime.now(UTC) - timedelta(seconds=1)
+        monkeypatch.setattr(
+            ingestion_workflow,
+            "UtcIngestionRunClock",
+            lambda: OperationClock(
+                read_wall_time=lambda: earlier,
+                read_monotonic=monotonic,
+                on_rollback=lambda: None,
+            ),
+        )
     process = controller(initialized_process_root)
     process.worker = terminal_failure_worker if reports_terminal else missing_terminal_worker
     out, err = io.StringIO(), io.StringIO()
@@ -470,13 +622,437 @@ def test_unexpected_worker_failure_closes_its_running_ingestion_record(
         assert process.run(lambda snapshot: None, out, err) == FinishedEvent(code=1)
         assert err.getvalue() == "Unexpected runtime failure\n"
     else:
-        with pytest.raises(RuntimeError, match="without a terminal result|closed unexpectedly"):
+        with pytest.raises(
+            IngestionWorkerStopped, match="without a terminal result|closed unexpectedly"
+        ) as stopped:
             process.run(lambda snapshot: None, out, err)
+        assert stopped.value.worker_exit is not None
+        assert stopped.value.worker_exit.code == 0
     assert process.process is None
     with sqlite_ledger_transaction(initialized_process_root / "kotekomi.db") as ledger:
         run = ledger.get_ingestion_run(process.request.ingestion_run_id)
         assert run is not None and run.status is IngestionRunStatus.ERROR
         assert run.failure_code is IngestionFailureCode.AUTOMATIC_EXTRACTION_FAILED
+        assert run.completed_at is not None and run.completed_at >= run.started_at
+        if rollback:
+            assert run.completed_at == run.started_at
+            assert "IngestionRun completion wall clock precedes durable start" in caplog.text
+            assert run.safe_failure_message is not None
+            assert "Observed worker exit code 0." in run.safe_failure_message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+def test_fatal_worker_signal_preserves_committed_prefix_and_exact_exit(
+    retained_process_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = retained_process_root
+    source = Path(__file__).parent / "fixtures" / "source_files" / "took-charge.pdf"
+    ledger_path = root / "kotekomi.db"
+    archive = LocalArchiveStore(root / "archive")
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (prior,) = ledger.list_ingestion_runs()
+        accepted = build_accepted_graph_base(ledger)
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", fatal_after_first_checkpoint_worker
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=source,
+            source_url="https://example.test/fatal",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 139
+    )
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (run,) = tuple(item for item in ledger.list_ingestion_runs() if item.id != prior.id)
+        assert run.status is IngestionRunStatus.ERROR
+        assert run.ingestion_change_set_id is None
+        assert run.safe_failure_message is not None
+        assert "signal 11" in run.safe_failure_message and "-11" in run.safe_failure_message
+        assert run.id in err.getvalue() and "signal 11" in err.getvalue()
+        assert ledger.get_ingestion_run(prior.id) == prior
+        assert build_accepted_graph_base(ledger) == accepted
+        (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(run.id)
+        prefix = read_committed_graph_prefix(run.id, ledger, archive)
+        assert checkpoint.ordinal == 0
+        assert prefix.delta_sha256s == (checkpoint.graph_delta_sha256,)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+@pytest.mark.parametrize("source_missing", [False, True])
+def test_ordinary_worker_closes_owned_docling_before_terminal(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, source_missing: bool
+) -> None:
+    root = fresh_process_root
+    source_path = root / ("missing.md" if source_missing else "source.md")
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", worker_with_slow_docling_cleanup
+    )
+    err = io.StringIO()
+    assert ingestion_workflow.run_supervised_ingestion(
+        config_path=root / "kotekomi.toml",
+        source_file_path=source_path,
+        source_url="https://example.test/source",
+        stdout=io.StringIO(),
+        stderr=err,
+    ) == int(source_missing), err.getvalue()
+    assert (root / "docling-cleanup-finished").read_text() == "closed"
+    assert "signal" not in err.getvalue()
+    with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is (
+            IngestionRunStatus.ERROR if source_missing else IngestionRunStatus.CAPTURED
+        )
+        if source_missing:
+            assert run.failure_code is IngestionFailureCode.FILE_NOT_FOUND
+            assert run.safe_failure_message == "The requested deposited file was not found."
+        else:
+            assert run.safe_failure_message is None
+
+
+def test_ordinary_worker_cleanup_error_is_not_hidden_by_capture(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    root = fresh_process_root
+    monkeypatch.delenv("KOTEKOMI_POST_TERMINAL_MILESTONES", raising=False)
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", worker_with_failed_docling_cleanup
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 1
+    )
+    child_stderr = capfd.readouterr().err
+    assert "Ingestion worker resource cleanup failed (OSError)." in child_stderr
+    assert not terminal_milestones(child_stderr)
+    assert "signal" not in err.getvalue()
+    # This is a controlled cleanup failure, not a fabricated child signal.
+    with sqlite_ledger_transaction(root / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.status is IngestionRunStatus.CAPTURED
+        assert run.safe_failure_message is None
+
+
+def terminal_milestones(stderr: str) -> list[str]:
+    """Only fixed metadata is allowed on the inherited private diagnostic stream."""
+    rows = [line.split() for line in stderr.splitlines() if line.startswith("INGESTION_TERMINAL ")]
+    assert all(len(row) == 4 and row[1].isdigit() and row[2].isdigit() for row in rows)
+    return [row[3] for row in rows]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+@pytest.mark.parametrize(
+    ("worker", "admitted", "exit_code", "signal_number"),
+    [
+        (fatal_worker_before_admission, False, 139, 11),
+        (fatal_worker_after_terminal, True, 139, 11),
+        (stuck_worker_after_terminal, True, 143, 15),
+        pytest.param(
+            native_gil_worker_after_terminal,
+            True,
+            143,
+            15,
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="Linux owned process wait state."
+            ),
+        ),
+    ],
+    ids=["before-admission", "after-terminal", "cleanup-after-terminal", "native-gil-wait"],
+)
+def test_ordinary_fatal_signal_respects_absent_or_terminal_run(
+    fresh_process_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: Callable[[IngestionProcessRequest, Connection], None],
+    admitted: bool,
+    exit_code: int,
+    signal_number: int,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    root = fresh_process_root
+    monkeypatch.setenv("KOTEKOMI_POST_TERMINAL_MILESTONES", "1")
+    monkeypatch.setattr(ingestion_workflow, "run_ingestion_worker", worker)
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == exit_code
+    )
+    assert f"signal {signal_number}" in err.getvalue()
+    assert ("after supervisor cleanup" in err.getvalue()) == (
+        worker in (stuck_worker_after_terminal, native_gil_worker_after_terminal)
+    )
+    child_stderr = capfd.readouterr().err
+    milestones = terminal_milestones(child_stderr)
+    if admitted:
+        worker_path = [
+            "worker_finished_send_attempt",
+            "worker_finished_send_returned",
+            "worker_arm_attempt",
+            "worker_timer_start_attempt",
+            "worker_timer_started",
+        ]
+        parent_path = ["parent_terminal_received", "parent_wait_entered", "parent_reaped"]
+        assert [name for name in milestones if name in worker_path] == worker_path
+        assert [name for name in milestones if name in parent_path] == parent_path
+    else:
+        assert not milestones
+    if worker is fatal_worker_after_terminal:
+        assert "Fatal Python error: Segmentation fault" in child_stderr
+        assert "fatal_worker_after_terminal" in child_stderr
+        assert "Fatal Python error" not in err.getvalue()
+    if worker is stuck_worker_after_terminal:
+        assert err.getvalue().count("Post-terminal worker diagnostic:") == 1
+        assert "threading._shutdown" in err.getvalue()
+        assert "threading.wait" in err.getvalue()
+        assert "docling_cleanup_succeeded=true" in err.getvalue()
+        assert "worker_callback_entered" in milestones
+        assert "worker_sample_send_returned" in milestones
+        assert "parent_diagnostic_read_sample" in milestones
+        assert str(root) not in err.getvalue()
+    else:
+        assert "Post-terminal worker diagnostic:" not in err.getvalue()
+    if worker is native_gil_worker_after_terminal:
+        assert err.getvalue().count("Post-terminal worker OS wait state:") == 1
+        assert "leader:S/" in err.getvalue()
+        assert "worker_callback_entered" not in milestones
+        assert "worker_sample_send_attempt" not in milestones
+        assert "parent_diagnostic_read_eof" in milestones
+        assert str(root) not in err.getvalue()
+    else:
+        assert "Post-terminal worker OS wait state:" not in err.getvalue()
+    path = root / "kotekomi.db"
+    if admitted:
+        with sqlite_ledger_transaction(path, create=False) as ledger:
+            (run,) = ledger.list_ingestion_runs()
+            assert run.status is IngestionRunStatus.CAPTURED
+            assert run.safe_failure_message is None
+            assert run.id in err.getvalue()
+    else:
+        assert not path.exists() and not (root / "archive").exists()
+
+
+def test_clean_slow_worker_shutdown_does_not_report_a_failure_diagnostic(
+    fresh_process_root: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    root = fresh_process_root
+    monkeypatch.setenv("KOTEKOMI_POST_TERMINAL_MILESTONES", "1")
+    monkeypatch.setattr(
+        ingestion_workflow, "run_ingestion_worker", slow_clean_worker_after_terminal
+    )
+    err = io.StringIO()
+    assert (
+        ingestion_workflow.run_supervised_ingestion(
+            config_path=root / "kotekomi.toml",
+            source_file_path=root / "source.md",
+            source_url="https://example.test/source",
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        == 0
+    )
+    assert err.getvalue() == ""
+    milestones = terminal_milestones(capfd.readouterr().err)
+    assert "worker_sample_send_returned" in milestones
+    assert "parent_reaped" in milestones
+    assert not any(name.startswith("parent_diagnostic_") for name in milestones)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a native POSIX child signal.")
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_shutdown_diagnostic_stream_failure_cannot_replace_reaped_outcome(
+    fresh_process_root: Path, error_type: type[OSError] | type[ValueError]
+) -> None:
+    process = controller(fresh_process_root)
+    process.worker = stuck_worker_after_terminal
+    stopped: list[StoppedExecutionInput] = []
+    finalize = process.on_stopped
+
+    def record(execution: StoppedExecutionInput) -> None:
+        stopped.append(execution)
+        finalize(execution)
+
+    process.on_stopped = record
+
+    class RejectDiagnostic(io.StringIO):
+        def write(self, text: str) -> int:
+            if text.startswith(
+                ("Post-terminal worker diagnostic:", "Post-terminal worker OS wait state:")
+            ):
+                raise error_type("controlled diagnostic stream failure")
+            return super().write(text)
+
+    with pytest.raises(IngestionWorkerStopped) as failure:
+        process.run(lambda snapshot: None, io.StringIO(), RejectDiagnostic())
+    assert failure.value.worker_exit is not None
+    assert failure.value.worker_exit.code == -15
+    assert failure.value.worker_exit.cli_code == 143
+    assert failure.value.worker_exit.supervisor_terminated
+    assert len(stopped) == 1 and stopped[0].worker_exit == failure.value.worker_exit
+    with sqlite_ledger_transaction(fresh_process_root / "kotekomi.db", create=False) as ledger:
+        run = ledger.get_ingestion_run(process.request.ingestion_run_id)
+        assert run is not None and run.status is IngestionRunStatus.CAPTURED
+        assert run.safe_failure_message is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux owned process wait state.")
+def test_owned_worker_wait_state_refuses_foreign_unavailable_and_denied_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kotekomi_adapters.ingestion_process import (
+        _owned_child_wait_state,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(10)"],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        genuine = _owned_child_wait_state(child.pid)
+        assert genuine is not None and "leader:" in genuine
+        assert _owned_child_wait_state(os.getpid()) is None
+        original = Path.read_text
+
+        def denied(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if path == Path("/proc") / str(child.pid) / "stat":
+                raise PermissionError("controlled proc permission")
+            return original(path, encoding=encoding, errors=errors)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", denied)
+            assert _owned_child_wait_state(child.pid) is None
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    assert _owned_child_wait_state(child.pid) is None
+
+
+def test_installed_cli_supervises_named_context_and_reuses_exact_receipts(
+    fresh_process_root: Path,
+) -> None:
+    root = fresh_process_root
+    source = Path(__file__).parent / "fixtures" / "source_files" / "took-charge.pdf"
+    command = [
+        str(Path(sys.executable).with_name("kotekomi")),
+        "--config",
+        str(root / "kotekomi.toml"),
+        "ingest",
+        str(source),
+        "--url",
+        "https://example.test/named",
+        "--named-source-context",
+    ]
+    first = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
+    assert first.returncode == 0, first.stderr
+    path = root / "kotekomi.db"
+    with sqlite_ledger_transaction(path, create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        assert run.id in first.stdout and run.status is IngestionRunStatus.CAPTURED
+        old_tasks = tuple(x.id for x in ledger.list_extraction_tasks())
+        old_models = tuple(x.id for x in ledger.list_model_runs())
+        old_checkpoints = ledger.list_ingestion_paragraph_checkpoints(run.id)
+        assert old_checkpoints
+        archive = LocalArchiveStore(root / "archive")
+        receipt = hybrid_paragraph_receipt_from_bytes(
+            archive.read_hybrid_paragraph_receipt(old_checkpoints[0].receipt_id)
+        )
+        from kotekomi_application.hybrid_document_orchestration import (
+            load_hybrid_pipeline_policy_manifest,
+        )
+
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
+        assert any(pin.identity == "named_source_context_v2" for pin in manifest.pins)
+    second = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+        env={**os.environ, "KOTEKOMI_POST_TERMINAL_MILESTONES": "1"},
+    )
+    assert second.returncode == 0, second.stderr
+    assert "(reused)" in second.stdout
+    assert not terminal_milestones(second.stderr)  # Pipe is not a private regular-file sink.
+    with sqlite_ledger_transaction(path, create=False) as ledger:
+        (retry,) = tuple(item for item in ledger.list_ingestion_runs() if item.id != run.id)
+        assert retry.id in second.stdout and retry.status is IngestionRunStatus.CAPTURED
+        assert tuple(x.id for x in ledger.list_extraction_tasks()) == old_tasks
+        assert tuple(x.id for x in ledger.list_model_runs()) == old_models
+        assert [
+            (c.ordinal, c.receipt_id, c.receipt_sha256)
+            for c in ledger.list_ingestion_paragraph_checkpoints(retry.id)
+        ] == [(c.ordinal, c.receipt_id, c.receipt_sha256) for c in old_checkpoints]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires a POSIX supervisor signal.")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["ctrl-c", "sigterm"])
+def test_ordinary_parent_signal_reaps_owned_worker_and_records_interruption(
+    retained_process_root: Path,
+    signum: signal.Signals,
+) -> None:
+    root = retained_process_root
+    # Execute the real installed CLI dispatcher with an existing controlled
+    # blocked worker. The signal is delivered to the supervisor, not its child.
+    script = (
+        "from kotekomi_pipelines import ingestion_workflow; "
+        "from kotekomi_pipelines.cli import entrypoint; "
+        "from packages.pipelines.tests.test_replay_cancellation import blocked_worker; "
+        "ingestion_workflow.run_ingestion_worker = blocked_worker; entrypoint()"
+    )
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        script,
+        "--config",
+        str(root / "kotekomi.toml"),
+        "ingest",
+        str(root / "source.md"),
+        "--url",
+        "https://example.test/signal",
+    ]
+    ledger_path = root / "kotekomi.db"
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (prior,) = ledger.list_ingestion_runs()
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout is not None
+        assert select.select([proc.stdout], [], [], 15)[0], "Worker never reached the gate."
+        assert proc.stdout.readline() == "blocked\n"
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            (active,) = tuple(item for item in ledger.list_ingestion_runs() if item.id != prior.id)
+            assert active.status is IngestionRunStatus.RUNNING
+        proc.send_signal(signum)
+        _, error = proc.communicate(timeout=10)
+        assert proc.returncode == 128 + signum, error
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            run = ledger.get_ingestion_run(active.id)
+            assert run is not None and run.status is IngestionRunStatus.ERROR
+            assert run.failure_code is IngestionFailureCode.USER_INTERRUPTED
+            assert run.safe_failure_message is not None
+            assert f"supervisor signal {int(signum)}" in run.safe_failure_message
+            assert "worker exit code -9" in run.safe_failure_message
+            assert ledger.get_ingestion_run(active.id + "_uncommitted") is None
+            assert ledger.get_ingestion_run(prior.id) == prior
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
 
 
 @pytest.mark.parametrize("descendant", [False, True])
@@ -517,6 +1093,13 @@ def test_cancellation_reaps_worker_preserves_evidence_and_records_interruption(
     thread.start()
     try:
         assert ready.wait(5)
+        with pytest.raises(ValueError, match="observed reaped worker exit"):
+            finalize_stopped_ingestion(
+                ledger_path, StoppedExecutionInput(process.request.ingestion_run_id, False)
+            )
+        with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+            still_running = ledger.get_ingestion_run(process.request.ingestion_run_id)
+            assert still_running is not None and still_running.status is IngestionRunStatus.RUNNING
         started = monotonic()
         process.cancel()
         thread.join(timeout=2)
@@ -705,7 +1288,7 @@ def test_stop_before_admission_preserves_uninitialized_storage(
     if empty_ledger:
         sqlite3.connect(ledger).close()
 
-    stopped = finalize_stopped_ingestion(ledger, "igr_not_started", interrupted=True)
+    stopped = finalize_stopped_ingestion(ledger, StoppedExecutionInput("igr_not_started", True))
 
     assert stopped.disposition == "not_started"
     assert stopped.run is None

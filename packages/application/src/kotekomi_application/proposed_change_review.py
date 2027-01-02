@@ -36,8 +36,10 @@ from kotekomi_domain import (
     Source,
     SourceLineageRelation,
 )
-from kotekomi_domain.models import JsonValue
+from kotekomi_domain.models import AssertionObjectParticipant, AssertionRelationSource, JsonValue
+from pydantic import ConfigDict
 
+from kotekomi_application.assertion_participants import require_qualified_event_attachment
 from kotekomi_application.evidence_targets import (
     EvidenceTargetLedger,
     deterministic_assertion_evidence_link_id,
@@ -59,6 +61,7 @@ from kotekomi_application.review_queue_packet import (
 )
 from kotekomi_application.source_grounded_events import (
     load_event_mention_evidence,
+    reviewed_event_subject_body,
     validate_source_grounded_event,
 )
 
@@ -150,6 +153,17 @@ type ProposalAcceptanceValidator = Callable[[ProposedChange], None]
 
 
 @dataclass(frozen=True)
+class QualifiedSourceConnection:
+    """Exact selected graph proof, prepared only by the graph-patch owner."""
+
+    relation: AssertionRelationSource
+    subject_id: str | None
+    event_id: str | None
+    literal_object_source: AssertionRelationSource | None = None
+    object_participants: tuple[AssertionObjectParticipant, ...] = ()
+
+
+@dataclass(frozen=True)
 class ReviewProposedChangeInput:
     proposed_change_id: str
     reviewer: str
@@ -158,6 +172,8 @@ class ReviewProposedChangeInput:
     canonical_predicate: str | None = None
     accepted_record_json: dict[str, JsonValue] | None = None
     validate_acceptance: ProposalAcceptanceValidator | None = None
+    # Internal prepared graph proof, not a CLI edit field.
+    qualified_connection: QualifiedSourceConnection | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +274,7 @@ def run_review_next_decision(
             dry_run=True,
             review_result=None,
         )
+    _require_legacy_blind_reviewable(next_result.item.proposed_change_id, ledger_repository)
     result = _run_review_decision(
         review_input=review_input,
         proposed_change_id=next_result.item.proposed_change_id,
@@ -428,13 +445,38 @@ def _validate_review_drain_input(review_input: ReviewDrainInput) -> None:
         raise ValueError("Review Drain limit must be zero or greater.")
 
 
+def _require_legacy_blind_reviewable(
+    proposal_id: str, ledger_repository: ReviewNextDecisionLedger
+) -> None:
+    # Import the existing HP9 publication owner lazily: that module already
+    # uses review acceptance provenance. No second membership or source graph.
+    from kotekomi_application.document_entity_reconciliation import DOCUMENT_PROPOSAL_ACTIVITY_TYPE
+
+    change = ledger_repository.get_proposed_change(proposal_id)
+    if change is None:
+        raise ValueError("Selected legacy proposal is no longer available.")
+    activity = (
+        ledger_repository.get_provenance_activity(change.provenance_activity_id)
+        if change.provenance_activity_id
+        else None
+    )
+    lineage = change.proposed_json.get("identity_reconciliation")
+    if (activity is not None and activity.activity_type == DOCUMENT_PROPOSAL_ACTIVITY_TYPE) or (
+        isinstance(lineage, dict) and isinstance(lineage.get("preview_id"), str)
+    ):
+        raise ValueError(
+            "An exact displayed graph patch is required; use review board, plan and commit. "
+            "Legacy manual held review requires an explicit proposal ID."
+        )
+
+
 def validate_review_drain_selection(
     review_input: ReviewDrainInput,
     ledger_repository: ReviewNextDecisionLedger,
 ) -> None:
-    """Reject bulk approval before any selected Assertion can be mutated."""
+    """Reject blind graph mutations before any selected row can be changed."""
 
-    if review_input.decision is not ReviewNextDecision.APPROVE:
+    if review_input.dry_run and review_input.decision is not ReviewNextDecision.APPROVE:
         return
     queue = list_review_queue(
         ReviewQueueInput(
@@ -445,7 +487,12 @@ def validate_review_drain_selection(
         ledger_repository,
     )
     selected = queue.items if review_input.limit is None else queue.items[: review_input.limit]
-    if any(item.record_type == "Assertion" for item in selected):
+    if not review_input.dry_run:
+        for item in selected:
+            _require_legacy_blind_reviewable(item.proposed_change_id, ledger_repository)
+    if review_input.decision is ReviewNextDecision.APPROVE and any(
+        item.record_type == "Assertion" for item in selected
+    ):
         raise ValueError(
             "Review Drain approval requires individual canonical predicate decisions for Assertion."
         )
@@ -536,14 +583,44 @@ def _review_proposed_change_result_to_json(
     }
 
 
-def approve_proposed_change(
+@dataclass(frozen=True)
+class PreparedProposedChangeAcceptance:
+    __pydantic_config__ = ConfigDict(extra="forbid", strict=True)
+
+    accepted_record: AcceptedReviewRecord
+    evidence_links: tuple[AssertionEvidenceLink, ...]
+    provenance_activity: ProvenanceActivity
+    reviewed_change: ProposedChange
+    superseded_assertion: Assertion | None
+
+
+def require_pending_record_absence(before: object) -> None:
+    """A pending patch cannot overwrite a separately accepted record."""
+    if before is not None:
+        raise ValueError("Pending member already has an accepted record; reconciliation required.")
+
+
+def require_prepared_effect_absence(
+    prepared: PreparedProposedChangeAcceptance,
+    get_provenance: Callable[[str], object],
+    get_evidence_link: Callable[[str], object],
+) -> None:
+    """A new approval must not overwrite existing provenance or evidence links."""
+    if get_provenance(prepared.provenance_activity.id) is not None:
+        raise ValueError("Prepared approval provenance already exists.")
+    for link in prepared.evidence_links:
+        if get_evidence_link(link.id) is not None:
+            raise ValueError("Prepared assertion evidence link already exists.")
+
+
+def prepare_proposed_change_approval(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
-) -> ReviewProposedChangeResult:
+) -> PreparedProposedChangeAcceptance:
+    """Validate and build the exact existing approval without writing."""
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
     if review_input.validate_acceptance is not None:
         review_input.validate_acceptance(proposed_change)
-    record_type = _proposal_record_type(proposed_change)
     provenance_activity_id = deterministic_review_provenance_activity_id(
         proposed_change_id=proposed_change.id,
         activity_type=APPROVED_ACTIVITY_TYPE,
@@ -555,6 +632,7 @@ def approve_proposed_change(
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
     )
+    accepted_record = _carry_qualified_source_connection(accepted_record, review_input)
     accepted_record_id = _record_id(accepted_record)
     evidence_links = _prepared_assertion_evidence_links(
         proposed_change,
@@ -593,6 +671,31 @@ def approve_proposed_change(
             update={"output_ids": (*provenance_activity.output_ids, superseded_assertion.id)}
         )
 
+    return PreparedProposedChangeAcceptance(
+        accepted_record, evidence_links, provenance_activity, reviewed_change, superseded_assertion
+    )
+
+
+def approve_proposed_change(
+    review_input: ReviewProposedChangeInput,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> ReviewProposedChangeResult:
+    prepared = prepare_proposed_change_approval(review_input, ledger_repository)
+    return apply_prepared_proposed_change_acceptance(prepared, ledger_repository)
+
+
+def apply_prepared_proposed_change_acceptance(
+    prepared: PreparedProposedChangeAcceptance,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> ReviewProposedChangeResult:
+    """Apply once in the owning transaction after exact approval/edit preparation."""
+    if prepared.reviewed_change.review_status not in {ReviewStatus.APPROVED, ReviewStatus.EDITED}:
+        raise ValueError("Prepared acceptance has no approved or edited transition.")
+    accepted_record = prepared.accepted_record
+    evidence_links = prepared.evidence_links
+    provenance_activity = prepared.provenance_activity
+    reviewed_change = prepared.reviewed_change
+    superseded_assertion = prepared.superseded_assertion
     if isinstance(accepted_record, Assertion):
         ledger_repository.commit_reviewed_assertion_acceptance(
             assertion=accepted_record,
@@ -606,13 +709,23 @@ def approve_proposed_change(
         _save_accepted_record(accepted_record, ledger_repository)
         ledger_repository.save_proposed_change(reviewed_change)
 
+    return prepared_proposed_change_result(prepared)
+
+
+def prepared_proposed_change_result(
+    prepared: PreparedProposedChangeAcceptance,
+) -> ReviewProposedChangeResult:
+    """The exact result fields of an existing prepared acceptance, without a second write."""
+    accepted_record = prepared.accepted_record
+    reviewed_change = prepared.reviewed_change
+    superseded_assertion = prepared.superseded_assertion
     return ReviewProposedChangeResult(
-        proposed_change_id=proposed_change.id,
-        review_status=ReviewStatus.APPROVED,
-        provenance_activity_id=provenance_activity.id,
-        accepted_record_id=accepted_record_id,
-        accepted_record_type=record_type,
-        assertion_evidence_link_ids=tuple(link.id for link in evidence_links),
+        proposed_change_id=reviewed_change.id,
+        review_status=reviewed_change.review_status,
+        provenance_activity_id=prepared.provenance_activity.id,
+        accepted_record_id=accepted_record.id,
+        accepted_record_type=_proposal_record_type(reviewed_change),
+        assertion_evidence_link_ids=tuple(link.id for link in prepared.evidence_links),
         superseded_assertion_id=(
             superseded_assertion.id if superseded_assertion is not None else None
         ),
@@ -721,6 +834,15 @@ def edit_proposed_change(
     review_input: ReviewProposedChangeInput,
     ledger_repository: ProposedChangeReviewLedger,
 ) -> ReviewProposedChangeResult:
+    prepared = prepare_proposed_change_edit(review_input, ledger_repository)
+    return apply_prepared_proposed_change_acceptance(prepared, ledger_repository)
+
+
+def prepare_proposed_change_edit(
+    review_input: ReviewProposedChangeInput,
+    ledger_repository: ProposedChangeReviewLedger,
+) -> PreparedProposedChangeAcceptance:
+    """Build and validate the existing typed edit without changing the Ledger."""
     proposed_change = _get_pending_proposed_change(review_input, ledger_repository)
     if review_input.validate_acceptance is not None:
         review_input.validate_acceptance(proposed_change)
@@ -732,13 +854,63 @@ def edit_proposed_change(
         activity_type=EDITED_ACTIVITY_TYPE,
         reviewer=review_input.reviewer,
     )
+    record_json = dict(review_input.accepted_record_json)
+    if record_type == "Assertion":
+        source_relation = ProposedAssertion.model_validate_json(
+            json.dumps(_proposal_record_json(proposed_change))
+        ).relation_label
+        if record_json.get("relation_label", source_relation) != source_relation:
+            raise ValueError("Assertion edit cannot replace its original source relation label.")
+        record_json["relation_label"] = source_relation
+        given_relation = record_json.pop("source_relation", None)
+        connection = review_input.qualified_connection
+        if given_relation is not None and (
+            connection is None or given_relation != connection.relation.model_dump(mode="json")
+        ):
+            raise ValueError("Source relation requires its exact qualified review proof.")
+        for field in ("literal_object_source", "object_participants"):
+            given = record_json.pop(field, None)
+            if given is not None:
+                expected = (
+                    connection.literal_object_source.model_dump(mode="json")
+                    if connection
+                    and connection.literal_object_source
+                    and field == "literal_object_source"
+                    else [p.model_dump(mode="json") for p in connection.object_participants]
+                    if connection and field == "object_participants"
+                    else None
+                )
+                if given != expected:
+                    raise ValueError(
+                        "Source object participants require their exact qualified review proof."
+                    )
     accepted_record = _accepted_record_from_json(
         record_type=record_type,
-        record_json=review_input.accepted_record_json,
+        record_json=record_json,
         provenance_activity_id=provenance_activity_id,
         reviewed_at=review_input.reviewed_at,
         canonical_predicate=review_input.canonical_predicate,
     )
+    # Preserve existing manual role review invariants before checking the
+    # separate proof required for a newly qualified Event attachment.
+    if isinstance(accepted_record, Assertion):
+        _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
+        proposed_qualifiers = _proposal_record_json(proposed_change).get("qualifiers")
+        original_event_id = (
+            proposed_qualifiers.get("event_id") if isinstance(proposed_qualifiers, dict) else None
+        )
+        edited_event_id = accepted_record.qualifiers.get("event_id")
+        if edited_event_id != original_event_id:
+            connection = review_input.qualified_connection
+            if (
+                connection is None
+                or connection.event_id is None
+                or edited_event_id != connection.event_id
+            ):
+                raise ValueError("Event attachment requires its exact qualified review proof.")
+    accepted_record = _carry_qualified_source_connection(accepted_record, review_input)
+    if isinstance(accepted_record, Event):
+        _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     accepted_record_id = _record_id(accepted_record)
     evidence_links = _prepared_assertion_evidence_links(
         proposed_change,
@@ -760,9 +932,10 @@ def edit_proposed_change(
         review_status=ReviewStatus.EDITED,
         reviewed_at=review_input.reviewed_at,
         accepted_record=accepted_record,
-        original_proposed_json=proposed_change.proposed_json,
+        original_proposed_json=(
+            proposed_change.original_proposed_json or proposed_change.proposed_json
+        ),
     )
-    _validate_reviewed_roles_on_edit(proposed_change, accepted_record)
     _validate_accepted_record_references(
         accepted_record=accepted_record,
         pending_provenance_activity=provenance_activity,
@@ -779,29 +952,8 @@ def edit_proposed_change(
             update={"output_ids": (*provenance_activity.output_ids, superseded_assertion.id)}
         )
 
-    if isinstance(accepted_record, Assertion):
-        ledger_repository.commit_reviewed_assertion_acceptance(
-            assertion=accepted_record,
-            evidence_links=evidence_links,
-            review_provenance=provenance_activity,
-            proposed_change_transition=reviewed_change,
-            superseded_assertion=superseded_assertion,
-        )
-    else:
-        ledger_repository.save_provenance_activity(provenance_activity)
-        _save_accepted_record(accepted_record, ledger_repository)
-        ledger_repository.save_proposed_change(reviewed_change)
-
-    return ReviewProposedChangeResult(
-        proposed_change_id=proposed_change.id,
-        review_status=ReviewStatus.EDITED,
-        provenance_activity_id=provenance_activity.id,
-        accepted_record_id=accepted_record_id,
-        accepted_record_type=record_type,
-        assertion_evidence_link_ids=tuple(link.id for link in evidence_links),
-        superseded_assertion_id=(
-            superseded_assertion.id if superseded_assertion is not None else None
-        ),
+    return PreparedProposedChangeAcceptance(
+        accepted_record, evidence_links, provenance_activity, reviewed_change, superseded_assertion
     )
 
 
@@ -870,6 +1022,45 @@ def _proposal_record_json(proposed_change: ProposedChange) -> dict[str, JsonValu
     return cast(dict[str, JsonValue], record)
 
 
+def _carry_qualified_source_connection(
+    record: AcceptedReviewRecord, input: ReviewProposedChangeInput
+) -> AcceptedReviewRecord:
+    connection = input.qualified_connection
+    if connection is None:
+        return record
+    relation = connection.relation
+    subject = connection.subject_id
+    event_id = connection.event_id
+    if isinstance(record, Assertion):
+        if subject != record.subject_entity_id:
+            raise ValueError("Qualified relation differs from its retained subject.")
+        body = record.model_dump(mode="json")
+        body["source_relation"] = relation.model_dump(mode="json")
+        if connection.literal_object_source is not None:
+            body["literal_object_source"] = connection.literal_object_source.model_dump(mode="json")
+            body["object_participants"] = [
+                p.model_dump(mode="json") for p in connection.object_participants
+            ]
+        if event_id is not None:
+            existing = record.qualifiers.get("event_id")
+            if existing is not None and existing != event_id:
+                raise ValueError("Qualified relation differs from its retained Event.")
+            body["qualifiers"] = {**record.qualifiers, "event_id": event_id}
+        return Assertion.model_validate_json(json.dumps(body))
+    if isinstance(record, Event) and record.id == event_id and subject is not None:
+        return Event.model_validate_json(
+            json.dumps(
+                reviewed_event_subject_body(
+                    record.model_dump(mode="json"),
+                    "Actor" if subject.startswith("act_") else "Organization",
+                    subject,
+                    present=True,
+                )
+            )
+        )
+    raise ValueError("Qualified source connection has a mismatched record.")
+
+
 def _accepted_record_from_proposed_change(
     *,
     proposed_change: ProposedChange,
@@ -904,6 +1095,13 @@ def _accepted_record_from_json(
     reviewed_at: datetime,
     canonical_predicate: str | None,
 ) -> AcceptedReviewRecord:
+    # Source-bound proposals often omit bookkeeping timestamps. The human
+    # decision time owns them, not an incidental wall-clock parse during replay.
+    if record_type in {"Actor", "Organization", "Event", "Relationship", "Outcome", "ArgumentEdge"}:
+        record_json = dict(record_json)
+        record_json.setdefault("created_at", reviewed_at.isoformat())
+        if record_type != "ArgumentEdge":
+            record_json.setdefault("updated_at", reviewed_at.isoformat())
     if record_type == "Actor":
         return Actor.model_validate_json(json.dumps(record_json))
     if record_type == "Organization":
@@ -913,9 +1111,8 @@ def _accepted_record_from_json(
     if record_type == "EvidenceTarget":
         return EvidenceTarget.model_validate_json(json.dumps(record_json))
     if record_type == "Assertion":
-        required_predicate = _required_canonical_predicate(canonical_predicate)
         record_predicate = record_json.get("predicate")
-        if record_predicate != required_predicate:
+        if record_predicate != canonical_predicate:
             raise ValueError(
                 "Assertion edit canonical_predicate must match accepted record predicate."
             )
@@ -939,8 +1136,7 @@ def _accepted_assertion_from_proposal(
     reviewed_at: datetime,
 ) -> Assertion:
     assertion_json = proposed_assertion.model_dump(mode="json")
-    assertion_json.pop("relation_label")
-    assertion_json["predicate"] = _required_canonical_predicate(canonical_predicate)
+    assertion_json["predicate"] = canonical_predicate
     assertion_json["status"] = (
         AssertionStatus.CORROBORATED.value
         if proposed_assertion.assertion_type is AssertionType.ANALYTIC_INFERENCE
@@ -950,12 +1146,6 @@ def _accepted_assertion_from_proposal(
     assertion_json["created_at"] = reviewed_at.isoformat()
     assertion_json["updated_at"] = reviewed_at.isoformat()
     return Assertion.model_validate_json(json.dumps(assertion_json))
-
-
-def _required_canonical_predicate(canonical_predicate: str | None) -> str:
-    if canonical_predicate is None or not canonical_predicate.strip():
-        raise ValueError("Assertion review requires canonical_predicate.")
-    return canonical_predicate
 
 
 def _accepted_assertion(
@@ -999,6 +1189,13 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         or target.id not in assertion.evidence_target_ids
     ):
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
+    for span in (
+        assertion.source_relation,
+        assertion.literal_object_source,
+        *assertion.object_participants,
+    ):
+        if span is not None and span.evidence_target_id == target.id and not span.matches(target):
+            raise ValueError("Assertion source relation differs from its exact EvidenceTarget.")
 
 
 def require_reviewed_assertion_link_activity(
@@ -1209,6 +1406,11 @@ def _validate_accepted_record_references(
         _require_source(ledger_repository, accepted_record.source_id, accepted_record.id)
         _require_document(ledger_repository, accepted_record.document_id, accepted_record.id)
     elif isinstance(accepted_record, Assertion):
+        event_id = accepted_record.qualified_event_id
+        if event_id is not None:
+            require_qualified_event_attachment(
+                accepted_record, ledger_repository.get_event(event_id)
+            )
         _validate_predicate_review(accepted_record, ledger_repository)
         _validate_recipient_review(accepted_record, ledger_repository)
         _validate_quoted_value_review(accepted_record, ledger_repository)
@@ -1224,6 +1426,8 @@ def _validate_accepted_record_references(
                 accepted_record.object_entity_id,
                 accepted_record.id,
             )
+        for participant in accepted_record.object_participants:
+            _require_entity_reference(ledger_repository, participant.entity_id, accepted_record.id)
         for source_id in accepted_record.source_ids:
             _require_source(ledger_repository, source_id, accepted_record.id)
         for evidence_target_id in accepted_record.evidence_target_ids:

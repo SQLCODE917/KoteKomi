@@ -79,6 +79,47 @@ def named_descriptor_range(
     return value
 
 
+def exact_nested_subject_name(
+    source: str,
+    names: tuple[SourceRange, ...],
+    native_head: EventEntityLinguisticToken,
+    tokens: tuple[EventEntityLinguisticToken, ...],
+) -> SourceRange | None:
+    """Choose a complete selected name only across exact native descriptor/determiner prefixes.
+
+    Identity compatibility is established by the caller; this is solely source
+    geometry, preserving the complete grammatical subject and all mentions.
+    """
+    selected = max(names, key=lambda name: name.start)
+    if sum(name.start == selected.start for name in names) != 1:
+        return None
+    name_binding = exact_named_occurrence(source, selected, tokens)
+    if name_binding is None or name_binding[0] != native_head:
+        return None
+    descriptor = named_descriptor_range(source, selected, tokens)
+    for name in names:
+        binding = exact_named_occurrence(source, name, tokens)
+        if name.end != selected.end or binding is None or binding[0] != native_head:
+            return None
+        if name == selected:
+            continue
+        extra = tuple(t for t in tokens if t.token_id in binding[1] - name_binding[1])
+        prefix = source_exact_range(source, extra, tokens)
+        if prefix is None or prefix.start != name.start or prefix.end > selected.start:
+            return None
+        if not source[prefix.end : selected.start].isspace():
+            return None
+        determiner = (
+            len(extra) == 1
+            and extra[0].part_of_speech == "DET"
+            and extra[0].dependency_relation == "det"
+            and extra[0].head_token_id == native_head.token_id
+        )
+        if not determiner and prefix != descriptor:
+            return None
+    return selected
+
+
 def name_after_subject_title(
     subject: SourceRange, tokens: Iterable[EventEntityLinguisticToken]
 ) -> SourceRange | None:

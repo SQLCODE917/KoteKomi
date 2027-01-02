@@ -739,7 +739,12 @@ def _reporting_carrier(
 
 def _modality(dependents: tuple[EventEntityLinguisticToken, ...]) -> EventModality:
     for lemma, modality in _MODAL_MODALITY:
-        if any(token.lemma.casefold() == lemma for token in dependents):
+        if any(
+            token.part_of_speech == "AUX"
+            and token.dependency_relation == "aux"
+            and token.lemma.casefold() == lemma
+            for token in dependents
+        ):
             return modality
     return EventModality.ACTUAL
 

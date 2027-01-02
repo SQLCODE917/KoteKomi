@@ -21,6 +21,7 @@ from kotekomi_application import (
     ProcessingTaskDisposition,
 )
 from kotekomi_application.accepted_graph_base import AcceptedGraphBase, build_accepted_graph_base
+from kotekomi_application.graph_patch_review_commit import ReviewPatchDecisionReceipt
 from kotekomi_application.grounded_candidates import GroundedCandidateBatchCommit
 from kotekomi_application.hybrid_document_orchestration import IngestionParagraphCheckpoint
 from kotekomi_application.proposed_change_review import PendingProposalSupersession
@@ -69,6 +70,7 @@ from kotekomi_domain import (
     NewsRightsProfile,
     Organization,
     Outcome,
+    OutputDisposition,
     ParseQualityReport,
     PdfPageAccountingBundle,
     PdfPageExtractionStatus,
@@ -80,6 +82,7 @@ from kotekomi_domain import (
     ProcessingArtifactKind,
     ProcessingAttempt,
     ProcessingAttemptOutcome,
+    ProcessingAttemptStatus,
     ProcessingTaskFingerprint,
     ProposedChange,
     ProvenanceActivity,
@@ -143,6 +146,7 @@ IMMUTABLE_TABLES = frozenset(
         "pdf_page_extraction_statuses",
         "pdf_transformation_artifacts",
         "provenance_activities",
+        "review_patch_decision_receipts",
         "evidence_targets",
         "evidence_validation_attempts",
         "processing_task_fingerprints",
@@ -396,6 +400,9 @@ RELATIONSHIP_SPEC = RecordSpec("relationships", Relationship)
 OUTCOME_SPEC = RecordSpec("outcomes", Outcome)
 ARGUMENT_EDGE_SPEC = RecordSpec("argument_edges", ArgumentEdge)
 PROVENANCE_ACTIVITY_SPEC = RecordSpec("provenance_activities", ProvenanceActivity)
+REVIEW_PATCH_DECISION_SPEC = RecordSpec(
+    "review_patch_decision_receipts", ReviewPatchDecisionReceipt
+)
 PROPOSED_CHANGE_SPEC = RecordSpec("proposed_changes", ProposedChange)
 BRIEFING_SPEC = RecordSpec("briefings", Briefing)
 
@@ -473,6 +480,7 @@ REQUIRED_LEDGER_TABLES = (
     "outcomes",
     "argument_edges",
     "provenance_activities",
+    "review_patch_decision_receipts",
     "proposed_changes",
     "raw_blobs",
     "source_captures",
@@ -564,13 +572,16 @@ class SQLiteLedgerInitializer:
 
 @contextmanager
 def sqlite_ledger_transaction(
-    ledger_path: Path, *, create: bool = True
+    ledger_path: Path, *, create: bool = True, immediate: bool = False, rollback_only: bool = False
 ) -> Generator[SQLiteLedgerRepository]:
     connection = _connect(ledger_path, create=create)
     try:
-        connection.execute("BEGIN")
+        connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         yield SQLiteLedgerRepository(connection)
-        connection.commit()
+        if rollback_only:
+            connection.rollback()
+        else:
+            connection.commit()
     except Exception:
         connection.rollback()
         raise
@@ -578,10 +589,58 @@ def sqlite_ledger_transaction(
         connection.close()
 
 
+def _isolated_verified_representation(
+    bundle: DocumentRepresentationBundle,
+) -> DocumentRepresentationBundle:
+    # All other source records are frozen models with immutable field types.
+    # ParseQualityReport.metric_values is arbitrary nested JSON; the adapter
+    # contract test guards this shape and verifies isolation of that mapping.
+    return bundle.model_copy(update={"quality_report": bundle.quality_report.model_copy(deep=True)})
+
+
+@dataclass
+class _VerifiedRepresentationReadScope:
+    total_changes: int
+    data_version: int
+    bundles: dict[str, DocumentRepresentationBundle]
+    disabled: bool = False
+
+
 class SQLiteLedgerRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
         self._has_graph_delta_column: bool | None = None
+        self._verified_representation_reads: _VerifiedRepresentationReadScope | None = None
+
+    @contextmanager
+    def preview_event_construction(self) -> Generator[None]:
+        """Run the existing construction effects provisionally; always roll them back."""
+        if not self._connection.in_transaction:
+            raise RuntimeError("Event preview requires an owned transaction.")
+        self._connection.execute("SAVEPOINT event_construction_preview")
+        try:
+            yield
+        finally:
+            self._connection.execute("ROLLBACK TO SAVEPOINT event_construction_preview")
+            self._connection.execute("RELEASE SAVEPOINT event_construction_preview")
+
+    @contextmanager
+    def reuse_verified_document_representation_bundles(self) -> Generator[None]:
+        """Reuse full, validated source bundles only within one owned SQLite snapshot."""
+        if not self._connection.in_transaction:
+            raise RuntimeError("Verified representation reuse requires an owned transaction.")
+        if self._verified_representation_reads is not None:
+            raise RuntimeError("Verified representation reuse scope is already active.")
+        self._verified_representation_reads = _VerifiedRepresentationReadScope(
+            self._connection.total_changes, self._data_version(), {}
+        )
+        try:
+            yield
+        finally:
+            self._verified_representation_reads = None
+
+    def _data_version(self) -> int:
+        return int(self._connection.execute("PRAGMA data_version").fetchone()[0])
 
     def _save(self, spec: RecordSpec[DomainRecord], record: DomainRecord) -> None:
         if spec.table_name in IMMUTABLE_TABLES:
@@ -916,6 +975,14 @@ class SQLiteLedgerRepository:
             and current.accepted_graph_base_sha256 != record.accepted_graph_base_sha256
         ):
             raise ValueError("An IngestionRun cannot change its accepted graph base pin.")
+        if (
+            current is not None
+            and current.document_reconciliation_policy_id
+            != record.document_reconciliation_policy_id
+        ):
+            raise ValueError(
+                "An IngestionRun cannot change its document reconciliation policy pin."
+            )
         self._validate_ingestion_run_references(record)
         payload = canonical_record_json(record)
         cursor = self._connection.execute(
@@ -1063,6 +1130,33 @@ class SQLiteLedgerRepository:
         return self._list(DOCUMENT_REPRESENTATION_SPEC)
 
     def get_document_representation_bundle(
+        self, record_id: str
+    ) -> DocumentRepresentationBundle | None:
+        scope = self._verified_representation_reads
+        if scope is None or scope.disabled:
+            return self._read_document_representation_bundle(record_id)
+        if not self._connection.in_transaction:
+            raise RuntimeError("Verified representation reuse requires an owned transaction.")
+        if (
+            self._connection.total_changes != scope.total_changes
+            or self._data_version() != scope.data_version
+        ):
+            # Stay uncached for the rest of this scope. A subsequent savepoint
+            # rollback does not change total_changes, so recaching is unsafe.
+            scope.bundles.clear()
+            scope.disabled = True
+            return self._read_document_representation_bundle(record_id)
+        cached = scope.bundles.get(record_id)
+        if cached is not None:
+            return _isolated_verified_representation(cached)
+        bundle = self._read_document_representation_bundle(record_id)
+        if bundle is not None:
+            # Frozen DomainModels can contain nested mutable JSON values.
+            # Never expose the retained, already validated typed value itself.
+            scope.bundles[record_id] = _isolated_verified_representation(bundle)
+        return bundle
+
+    def _read_document_representation_bundle(
         self, record_id: str
     ) -> DocumentRepresentationBundle | None:
         representation = self.get_document_representation(record_id)
@@ -2230,6 +2324,19 @@ class SQLiteLedgerRepository:
             raise ValueError(f"ProcessingAttempt not found: {record.attempt_id}")
         if record.finished_at < attempt.started_at:
             raise ValueError("ProcessingAttemptOutcome cannot finish before its attempt starts.")
+        if record.reused_from_attempt_id is not None:
+            prior_attempt = self.get_processing_attempt(record.reused_from_attempt_id)
+            prior_outcome = self.get_processing_attempt_outcome(record.reused_from_attempt_id)
+            if (
+                prior_attempt is None
+                or prior_outcome is None
+                or prior_attempt.task_fingerprint_id != attempt.task_fingerprint_id
+                or prior_outcome.attempt_id != prior_attempt.id
+                or prior_outcome.status is not ProcessingAttemptStatus.SUCCEEDED
+                or prior_outcome.output_disposition is not OutputDisposition.CREATED
+                or prior_outcome.output_artifacts != record.output_artifacts
+            ):
+                raise ValueError("Retained-result reuse differs from its exact prior task outcome.")
         self._validate_processing_output_references(record)
         self._connection.execute(
             """
@@ -2469,10 +2576,45 @@ class SQLiteLedgerRepository:
     def list_provenance_activities(self) -> tuple[ProvenanceActivity, ...]:
         return self._list(PROVENANCE_ACTIVITY_SPEC)
 
+    def list_provenance_activities_for_input(
+        self, record_id: str
+    ) -> tuple[ProvenanceActivity, ...]:
+        """Read only activities explicitly naming this record as an input."""
+        rows = self._connection.execute(
+            """
+            SELECT activity.payload_json FROM provenance_activities AS activity
+            WHERE EXISTS (
+                SELECT 1 FROM json_each(activity.payload_json, '$.input_ids')
+                WHERE value = ?
+            )
+            ORDER BY activity.id
+            """,
+            (record_id,),
+        ).fetchall()
+        return tuple(ProvenanceActivity.model_validate_json(str(row[0])) for row in rows)
+
     def list_provenance_activities_by_ids(
         self, record_ids: tuple[str, ...]
     ) -> tuple[ProvenanceActivity, ...]:
         return self._get_by_ids(PROVENANCE_ACTIVITY_SPEC, record_ids)
+
+    def get_review_patch_decision_receipt(
+        self, record_id: str
+    ) -> ReviewPatchDecisionReceipt | None:
+        try:
+            return self._get(REVIEW_PATCH_DECISION_SPEC, record_id)
+        except sqlite3.OperationalError as error:
+            if "no such table: review_patch_decision_receipts" in str(error):
+                raise ValueError(
+                    "Review commit requires Ledger migration 016; run ledger init."
+                ) from error
+            raise
+
+    def save_review_patch_decision_receipt(self, receipt: ReviewPatchDecisionReceipt) -> None:
+        self._save(REVIEW_PATCH_DECISION_SPEC, receipt)
+
+    def list_review_patch_decision_receipts(self) -> tuple[ReviewPatchDecisionReceipt, ...]:
+        return self._list(REVIEW_PATCH_DECISION_SPEC)
 
     def save_proposed_change(self, record: ProposedChange) -> None:
         self._save(PROPOSED_CHANGE_SPEC, record)

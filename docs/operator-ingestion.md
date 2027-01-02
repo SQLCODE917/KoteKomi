@@ -4,10 +4,11 @@ This guide describes the current ingestion workflow.
 It matches the commands that `uv run kotekomi --help`, `uv run kotekomi-live-replay --help`,
 and the scripts in `scripts/` accept.
 
-The review Pipeline retains one attached nominal descriptive title in a contiguous subject phrase.
-Object completion retains either a supported participial complement or one contiguous nominal appositive description.
+Legacy manual construction retains one attached nominal descriptive title in a contiguous subject phrase.
+Its object completion retains either a supported participial complement or one contiguous nominal appositive description.
 A nominal description permits one outer prepositional complement with nested noun content.
-Competing descriptions, clauses, coordination, and disconnected descriptions retain explicit holds.
+Competing descriptions, clauses, coordination, and disconnected descriptions retain explicit holds in this legacy path.
+A complete native source choice instead carries the exact verified roles, complement extent and qualifiers.
 Month/year time expressions retain exact Source characters, including doubled spaces, without a boundary comma.
 
 Recomposition validates statement evidence and includes an explicit evidence-link specification in the pending Assertion ProposedChange.
@@ -59,7 +60,16 @@ The specialist uses preinstalled pinned assets and does not download models duri
 ## 2. Fresh ingestion
 
 Terminal ingestion persists extraction and the derived composition outcomes.
-It prints progress and exits with the ingestion code.
+The installed command supervises one worker running the same ingestion workflow.
+A fatal worker exit closes only that admitted Run after the supervisor confirms
+the child stopped. Its exact observed exit or signal is reported; a POSIX
+signal uses the conventional shell exit code (128 plus the signal number).
+Committed paragraph receipts and graph deltas remain available even when
+document coverage was not completed. Ctrl-C and a catchable supervisor
+termination stop the owned worker before recording an interruption. No timeout
+or earlier running Ledger row by itself proves a worker stopped.
+If the supervisor itself cannot survive (for example a hard kill), the Run
+may remain open; inspect its committed prefix rather than inferring completion.
 
 ```bash
 uv run kotekomi --config <kotekomi.toml> ingest <source-file> --url <source-url>
@@ -85,6 +95,12 @@ uv run kotekomi-live-replay --config <kotekomi.toml> --source <source-file> \
 Add `--plain` for ANSI-free output. Without a terminal, the command selects plain output.
 `--paragraph <n>` selects the displayed paragraph by its one-based ordinal.
 Fresh ingestion processes the whole Source.
+For an unchanged successful PDF processing task, the Pipeline can reuse its verified representation and complete page accounting.
+It records a separate REUSED attempt and retains the original output and provenance without invoking the parser again.
+A changed source, processor profile or build identity is a miss.
+Accounting that cannot faithfully replay remains a conservative miss; missing or altered referenced evidence rejects reuse.
+When constructing post-capture review tokens, the Pipeline can reuse one verified HP-4 analysis only when its whole-paragraph input bytes and analyzer identity match exactly.
+Otherwise the existing whole-paragraph analyzer runs.
 
 Ordinary ingestion first reuses an eligible exact direct Source Event interpretation.
 With the optional specialist, native role receipts can bind additional complete literal Events and source-described role assignments.
@@ -201,7 +217,39 @@ uv run kotekomi ingestions paragraph <igr_...> --node <nod_...> --phase hp1_ment
 The result includes the ContextManifest ID and digest, each saved exclusion reason, the exact half-open span in its TextView, and the SourceRegion IDs.
 An empty `regions` list means that manifest recorded no exclusions.
 
-## 5. Review one Event and accept its prerequisites
+## 5. Review graph changes
+
+Open the local graph review workspace for a captured ingestion:
+
+```bash
+uv run kotekomi --config <config> review ui --ingestion-run <igr_...> --reviewer <name>
+```
+
+Review the exact source and prepare the graph patch before accepting it.
+A source-qualified statement can include independently resolved named participants or a report recipient as exact roles of the same Assertion.
+The recipient remains separate from the literal object; an optional Event need not be accepted.
+An unavailable optional participant identity stays unlinked without changing the literal statement.
+An unresolved required subject stays held. Reported prospective content remains reported content.
+
+Enable **Include held / history** to inspect held Event candidates.
+Enable **Held with source choices** to scan the held queue for explicitly offered human source choices.
+This optional scan verifies exact source proof for the displayed revision and does not run on the normal board.
+An offered choice is not yet an approval-ready plan.
+The scan does not automatically select a candidate or replace the current draft; a stale result is discarded.
+
+For supported held review, choose the exact occurrence, identity, source authority and predicate, then preview the human construction.
+Explicitly review an existing pending identity of the chosen kind in the same patch instead of creating a duplicate.
+A different kind remains an explicit human correction, not acceptance of the conflicting source candidate.
+When the Source has an independently grounded subject reference, confirm the exact earlier antecedent separately from the identity choice.
+If an exact signing-object title is offered, explicitly confirm the full quoted source object.
+When the complete native or bounded source-only choice is offered, explicitly confirm the source statement and each selected participant role.
+Approval of a source-only statement writes the reviewed identities and one source Assertion.
+The optional Event stays pending, and any unsupported remainder stays unasserted.
+For the supported single-subject Event construction, approval also writes the selected Event connection.
+Rejecting the optional Event affects only that selected Event.
+The manual Assertion is human-authored, not a new machine qualification.
+
+The CLI uses `review board --patch <pcg_...>`, `review plan --held-choice <choice.json>` with the exact displayed revisions, and `review commit` for the same supported path. Add `--held-choices` to `review board` to request the held-choice summary. The exact-ID legacy Event commands below remain for historical or unsupported manual construction; unlike graph patch preview, `review decide` immediately accepts its identity prerequisites.
 
 Ingestion produces grounding candidates, not accepted identities.
 The review commands read stored ingestion records, so the operator supplies decisions only:

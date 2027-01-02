@@ -18,12 +18,17 @@ from kotekomi_application import (
     validate_hybrid_paragraph_receipt,
 )
 from kotekomi_application.extraction_stage_trace import build_extraction_stage_trace
+from kotekomi_application.graph_patch_review_commit import ReviewPatchCommitInput
+from kotekomi_application.graph_patch_review_plan import ReviewPatchPlan
+from kotekomi_application.hybrid_proposed_changes import HybridProposalLedger
 from kotekomi_application.hybrid_standing_facts import (
     StandingFactPlan,
+    StandingFactPublicationArchive,
     _content_id,  # pyright: ignore[reportPrivateUsage]
     canonical_standing_fact_plan_bytes,
     load_standing_fact_plan,
     standing_fact_plan_from_bytes,
+    validate_assertion_publications,
 )
 from kotekomi_application.mention_proposer import (
     MentionProposal,
@@ -31,10 +36,13 @@ from kotekomi_application.mention_proposer import (
     MentionProposalInput,
 )
 from kotekomi_application.standing_fact_implicit_evidence import ImplicitProductEvidence
-from kotekomi_domain import ProposedAssertion, ProposedChange, ReviewStatus
+from kotekomi_domain import Actor, Assertion, ProposedAssertion, ProposedChange, ReviewStatus
 from kotekomi_domain.models import JsonValue
 from kotekomi_pipelines import cli, ingestion_workflow
-from kotekomi_pipelines.event_review_workflow import validate_event_proposal_acceptance
+from kotekomi_pipelines.event_review_workflow import (
+    validate_event_proposal_acceptance,
+    validate_event_proposals_acceptance,
+)
 from kotekomi_pipelines.hybrid_document_ingestion import (
     _FixtureMentionProposer,  # pyright: ignore[reportPrivateUsage]
 )
@@ -44,6 +52,7 @@ from kotekomi_pipelines.model_runtime import FixtureModelTaskRuntime
 from packages.pipelines.tests.support.operator_journey_fixtures import (
     PDF_FIXTURE,
     ChosenAnalyzer,
+    choose_held_fixture_subject,
     dependency_analysis,
     install_ingestion_analysis_fixtures,
     install_ingestion_fixtures,
@@ -70,16 +79,35 @@ ROWS = [
 
 
 class AppositionAnalyzer(ChosenAnalyzer):
-    def __init__(self, source: str, rows: list[tuple[str, str, str, int]], lemma: str) -> None:
+    def __init__(
+        self,
+        source: str,
+        rows: list[tuple[str, str, str, int]],
+        lemma: str,
+        *,
+        verb_lemmas: dict[str, str] | None = None,
+    ) -> None:
         super().__init__()
         self.source = source
         self.rows = rows
         self.lemma = lemma
+        self.verb_lemmas = verb_lemmas or {}
 
     def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
         if request.source_text != self.source:
             return super().analyze(request)
-        return dependency_analysis(request.source_text, self.rows, self.lemma)
+        value = dependency_analysis(request.source_text, self.rows, self.lemma)
+        if not self.verb_lemmas:
+            return value
+        return replace(
+            value,
+            tokens=tuple(
+                replace(token, lemma=self.verb_lemmas[token.text])
+                if token.text in self.verb_lemmas
+                else token
+                for token in value.tokens
+            ),
+        )
 
 
 def _install_apposition_source(
@@ -94,13 +122,7 @@ def _install_apposition_source(
         return QuotationPdfParser(source, paragraph_texts)
 
     def propose(_: _FixtureMentionProposer, request: MentionProposalInput) -> MentionProposalBatch:
-        return MentionProposalBatch(
-            "fixture:1",
-            "names",
-            "1",
-            (),
-            0,
-            0,
+        return _FixtureMentionProposer.batch(
             tuple(
                 MentionProposal(
                     segment.label,
@@ -294,9 +316,10 @@ def test_keyless_apposition_replays_as_blocked_standing_phase_evidence(
                 load_standing_fact_plan(tampered.id, ledger, archive)
 
 
-def test_organization_class_and_association_publish_as_distinct_pending_assertions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def seed_organization_class_association_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, set[str]]:
+    """Run ordinary deterministic ingestion before any review decision."""
     source = "Mira encouraged Beacon, a rail operator associated with Riley, to open a depot."
     rows = [
         ("Mira", "PROPN", "nsubj", 2),
@@ -379,6 +402,13 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         )
         == 0
     )
+    return config, hypotheses
+
+
+def test_organization_class_and_association_publish_as_distinct_pending_assertions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, hypotheses = seed_organization_class_association_fixture(tmp_path, monkeypatch)
     assert capsys.readouterr().err == ""
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
@@ -423,6 +453,234 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             )
         }
         assert set(claims) == {"classification", "associated with"}
+        from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+
+        graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
+        standing = {
+            item.relation_label: item for item in graph.qualified_standing_fact_neighborhoods
+        }
+        assert set(standing) == {"classification", "associated with"}
+        from kotekomi_application.graph_patch_review import build_review_patch_board
+
+        board = build_review_patch_board(ingestion.id, ledger, archive)
+        patches = [patch for patch in board.patches if patch.source_kind == "standing_fact"]
+        assert len(patches) == 2
+        assert all(len(patch.root_proposal_ids) == 1 for patch in patches)
+        assert set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids)
+        assert len({member.proposal_id for member in board.members}) == len(board.members)
+        assert not ledger.list_assertions()
+        from datetime import UTC, datetime
+
+        from kotekomi_application.graph_patch_review_plan import (
+            ReviewPatchPlanInput,
+            plan_review_patch,
+        )
+
+        chosen = patches[0]
+        proof = chosen.proofs[0]
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=ingestion.id,
+            patch_id=chosen.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture",
+            reviewed_at=datetime(2026, 12, 29, tzinfo=UTC),
+            canonical_predicate="fixture_predicate",
+        )
+        plan_validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        preview = plan_review_patch(request, ledger, archive, plan_validator)
+        assert preview == plan_review_patch(request, ledger, archive, plan_validator)
+        assert preview.operations[-1].proposal_id == proof.proposal_id
+        assert {op.proposal_id for op in preview.operations} == {
+            proof.proposal_id,
+            *proof.dependency_proposal_ids,
+        }
+        assert all(op.action == "approve" for op in preview.operations)
+        assert preview.read_preconditions
+        assert any(read.value_sha256 is None for read in preview.read_preconditions)
+        assert any(
+            read.method == "get_evidence_validation_attempt" for read in preview.read_preconditions
+        )
+        assert all(op.current_review_status == ReviewStatus.PENDING for op in preview.operations)
+        assert not ledger.list_actors() and not ledger.list_organizations()
+        with pytest.raises(ValueError, match="exact active source proof"):
+            plan_review_patch(
+                request.model_copy(update={"proof_proposal_id": patches[1].proofs[0].proposal_id}),
+                ledger,
+                archive,
+                plan_validator,
+            )
+        assert not ledger.list_assertions()
+        with pytest.raises(ValueError, match="revision"):
+            plan_review_patch(
+                request.model_copy(update={"expected_revision_sha256": "0" * 64}),
+                ledger,
+                archive,
+                plan_validator,
+            )
+        # Pure projection controls: new proofs may share the exact semantic
+        # root, but no inferred approval transfer or cross-source clustering.
+        from kotekomi_application.document_entity_reconciliation import document_proposed_change_id
+        from kotekomi_application.graph_patch_review import (
+            _project_board,  # pyright: ignore[reportPrivateUsage]
+        )
+        from kotekomi_application.hybrid_proposed_changes import PlannedProposedChange
+
+        actual = {
+            member.proposal_id: ledger.get_proposed_change(member.proposal_id)
+            for member in board.members
+        }
+        assert all(change is not None for change in actual.values())
+        actual = {key: change for key, change in actual.items() if change is not None}
+        planned = tuple(
+            PlannedProposedChange(
+                id=change.id,
+                proposed_json=change.proposed_json,
+                source_id=str(change.source_id),
+                document_id=str(change.document_id),
+                provenance_activity_id=str(change.provenance_activity_id),
+            )
+            for change in actual.values()
+        )
+        shared = next(
+            iter(set(patches[0].dependency_proposal_ids) & set(patches[1].dependency_proposal_ids))
+        )
+        for status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+            reviewed = {
+                **actual,
+                shared: actual[shared].model_copy(update={"review_status": status}),
+            }
+            _, held_patches = _project_board(planned, reviewed, graph)
+            assert all(
+                p.status == "held" and f"dependency_{status.value}:{shared}" in p.blocked_reasons
+                for p in held_patches
+                if shared in p.dependency_proposal_ids
+            )
+        class_root = next(
+            patch
+            for patch in patches
+            if patch.proofs[0].parent_proposal_id
+            == standing["classification"].assertion_proposal_id
+        )
+        original_change = next(
+            change for change in planned if change.id == class_root.root_proposal_ids[0]
+        )
+        alternate_parent = "pcg_" + "d" * 24
+        alternate_body = json.loads(json.dumps(original_change.proposed_json))
+        alternate_body["identity_reconciliation"]["parent_proposed_change_id"] = alternate_parent
+        alternate_body["hybrid_lineage"]["model_run_ids"] = ["mrn_" + "a" * 24]
+        alternate = PlannedProposedChange(
+            id=document_proposed_change_id(original_change.provenance_activity_id, alternate_body),
+            proposed_json=alternate_body,
+            source_id=original_change.source_id,
+            document_id=original_change.document_id,
+            provenance_activity_id=original_change.provenance_activity_id,
+        )
+        alternate_actual = actual[original_change.id].model_copy(
+            update={"id": alternate.id, "proposed_json": alternate_body}
+        )
+        origin = standing["classification"]
+        (delta,) = graph.deltas
+        raw = next(
+            ref for ref in delta.planned_records if ref.proposal_id == origin.assertion_proposal_id
+        )
+        more_proof = graph.model_copy(
+            update={
+                "deltas": (
+                    delta.model_copy(
+                        update={
+                            "planned_records": (
+                                *delta.planned_records,
+                                raw.model_copy(update={"proposal_id": alternate_parent}),
+                            )
+                        }
+                    ),
+                ),
+                "qualified_standing_fact_neighborhoods": (
+                    *graph.qualified_standing_fact_neighborhoods,
+                    origin.model_copy(update={"assertion_proposal_id": alternate_parent}),
+                ),
+            }
+        )
+        alt_members, alt_patches = _project_board(
+            (*planned, alternate), {**actual, alternate.id: alternate_actual}, more_proof
+        )
+        assert len(alt_members) == len(board.members) + 1 and len(alt_patches) == len(board.patches)
+        (grouped,) = [patch for patch in alt_patches if alternate.id in patch.root_proposal_ids]
+        assert grouped.id == class_root.id and set(grouped.root_proposal_ids) == {
+            original_change.id,
+            alternate.id,
+        }
+        assert {proof.proposal_id for proof in grouped.proofs} == {original_change.id, alternate.id}
+        assert len({proof.proposed_body_sha256 for proof in grouped.proofs}) == 2
+        assert not ledger.list_assertions()
+        class_neighborhood = standing["classification"]
+        association_neighborhood = standing["associated with"]
+        assert class_neighborhood.subject == association_neighborhood.subject
+        assert class_neighborhood.subject.span.text == "Beacon"
+        assert class_neighborhood.subject.provisional_entity_id is not None
+        assert class_neighborhood.object.span.text == "a rail operator"
+        assert class_neighborhood.object.provisional_entity_id is None
+        assert class_neighborhood.object.record_id is None
+        assert class_neighborhood.object.binding_status == "literal"
+        assert class_neighborhood.subject.binding_status == "exact_occurrence"
+        assert class_neighborhood.relation_expression is None
+        assert association_neighborhood.relation_expression is not None
+        assert association_neighborhood.relation_expression.text == "associated with"
+        assert association_neighborhood.object.span.text == "Riley"
+        assert association_neighborhood.object.provisional_entity_id is not None
+        assert association_neighborhood.object.binding_status == "exact_occurrence"
+        assert class_neighborhood.role_title is association_neighborhood.role_title is None
+        # A qualified source report is not authority to guess a missing local
+        # role binding. Remove only the exact retained object member in this
+        # disposable read control; the literal witness remains intact.
+        from kotekomi_application.committed_graph_delta import (
+            _project_qualified_standing_fact_neighborhoods,  # pyright: ignore[reportPrivateUsage]
+        )
+        from kotekomi_application.hybrid_standing_facts import qualified_standing_fact_members
+
+        qualified = qualified_standing_fact_members(plan)
+        for member in qualified:
+            for substitute in (None, "cpr_" + "f" * 24):
+                body = json.loads(json.dumps(member.assertion.proposed_json))
+                if substitute is None:
+                    body["hybrid_lineage"].pop("standing_fact_complete_proposition_id")
+                else:
+                    body["hybrid_lineage"]["standing_fact_complete_proposition_id"] = substitute
+                altered = member.assertion.model_copy(update={"proposed_json": body})
+                bad_plan = plan.model_copy(
+                    update={
+                        "proposed_changes": tuple(
+                            altered if item.id == member.assertion.id else item
+                            for item in plan.proposed_changes
+                        )
+                    }
+                )
+                with pytest.raises(ValueError, match="Standing Fact member differs"):
+                    qualified_standing_fact_members(bad_plan)
+        (delta,) = graph.deltas
+        identity_without_object = delta.identity.model_copy(
+            update={
+                "mentions": tuple(
+                    row
+                    for row in delta.identity.mentions
+                    if row.mention_id != association_neighborhood.object.mention_id
+                )
+            }
+        )
+        held = {
+            item.relation_label: item
+            for item in _project_qualified_standing_fact_neighborhoods(
+                qualified_standing_fact_members(plan), identity_without_object, ledger
+            )
+        }
+        assert held["classification"] == class_neighborhood
+        assert held["associated with"].object.span == association_neighborhood.object.span
+        assert held["associated with"].object.binding_status == "identity_held"
+        assert held["associated with"].object.record_id is None
+        assert held["associated with"].object.provisional_entity_id is None
         cls, class_record = claims["classification"]
         assert cls.review_status is ReviewStatus.PENDING and not ledger.list_assertions()
         assert class_record.object_value == "a rail operator"
@@ -441,6 +699,39 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
         )
         assert parent.proposed_json["stable_label"] != association_record.id
         validate(assoc)
+        # One cold snapshot may prove both exact members without rebuilding
+        # their shared HP9 parent graph separately.
+        from kotekomi_application import document_entity_reconciliation as hp9
+
+        replay = hp9._replay_document_preview  # pyright: ignore[reportPrivateUsage]
+        replayed_preview_ids: list[str] = []
+
+        def count_replay(
+            preview_id: str,
+            ledger: HybridProposalLedger,
+            archive: StandingFactPublicationArchive | hp9.DocumentEntityReconciliationArchive,
+        ):
+            replayed_preview_ids.append(preview_id)
+            return replay(preview_id, ledger, archive)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(hp9, "_replay_document_preview", count_replay)
+            for _ in range(2):
+                replayed_preview_ids.clear()
+                validate_event_proposals_acceptance(
+                    state / "kotekomi.db", state / "archive", (cls.id, assoc.id)
+                )
+                assert replayed_preview_ids == [rebind["preview_id"]]
+            replayed_preview_ids.clear()
+            validate(cls)
+            validate(assoc)
+            assert replayed_preview_ids == [rebind["preview_id"]] * 2
+            replayed_preview_ids.clear()
+            with pytest.raises(ValueError, match="requested proposal is absent"):
+                validate_event_proposals_acceptance(
+                    state / "kotekomi.db", state / "archive", (cls.id, "pcg_missing")
+                )
+            assert not replayed_preview_ids
         # Reopen the exact pre-HP9 body for the existing standalone lexical
         # contract; it is a test-only candidate, never saved or accepted.
         standalone = ProposedChange.model_validate(
@@ -479,7 +770,7 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             if field != "source":
                 altered = assoc.model_copy(update={"proposed_json": data})
             with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
-                validate(altered)
+                validate_assertion_publications((cls, altered), ledger, archive)
         data = json.loads(json.dumps(standalone.proposed_json))
         data["record"]["relation_label"] = "encouraged"
         with pytest.raises(ValueError, match="Standing Fact proposal no longer matches"):
@@ -501,7 +792,7 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
             if field != "source":
                 altered = cls.model_copy(update={"proposed_json": data})
             with pytest.raises(ValueError):
-                validate(altered)
+                validate_assertion_publications((assoc, altered), ledger, archive)
         (trace,) = [
             item
             for item in plan.traces
@@ -551,7 +842,90 @@ def test_organization_class_and_association_publish_as_distinct_pending_assertio
     )
     queue = json.loads(capsys.readouterr().out)
     assert cls.id in {item["proposed_change_id"] for item in queue["items"]}
+    ledger_digest = sha256((state / "kotekomi.db").read_bytes()).hexdigest()
+    assert request.canonical_predicate is not None
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "plan",
+                "--run",
+                ingestion.id,
+                "--patch",
+                request.patch_id,
+                "--proof",
+                request.proof_proposal_id,
+                "--revision",
+                request.expected_revision_sha256,
+                "--reviewer",
+                request.reviewer,
+                "--reviewed-at",
+                request.reviewed_at.isoformat(),
+                "--canonical-predicate",
+                request.canonical_predicate,
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == preview.model_dump(mode="json")
+    assert sha256((state / "kotekomi.db").read_bytes()).hexdigest() == ledger_digest
+    from datetime import UTC, datetime
+
+    from kotekomi_application import ReviewProposedChangeInput
+    from kotekomi_application.proposed_change_review import (
+        approve_proposed_change,
+        reject_proposed_change,
+    )
+
+    # Establish an already-approved shared prerequisite with the existing
+    # ordinary acceptance command, only in this disposable test Ledger.
     with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        approval = approve_proposed_change(
+            ReviewProposedChangeInput(shared, "fixture-prior", datetime.now(UTC)), ledger
+        )
+        plan_validator = validate_event_proposal_acceptance(
+            state / "kotekomi.db", state / "archive", ledger
+        )
+        reused_board = build_review_patch_board(ingestion.id, ledger, archive)
+        request2 = request.model_copy(
+            update={"expected_revision_sha256": reused_board.revision_sha256}
+        )
+        with pytest.raises(ValueError, match="revision"):
+            plan_review_patch(request, ledger, archive, plan_validator)
+        reused = plan_review_patch(request2, ledger, archive, plan_validator)
+        (reuse,) = [op for op in reused.operations if op.action == "reuse_accepted"]
+        assert reuse.proposal_id == shared
+        assert reuse.approval_provenance.id == approval.provenance_activity_id
+        assert reuse.proposed_transition is None
+        assert not ledger.list_assertions()
+        assert any(
+            read.method == "list_provenance_activities_for_input"
+            for read in reused.read_preconditions
+        )
+        # Change accepted dependency body without changing its old approval receipt.
+        record = ledger.get_organization(reuse.record_id)
+        assert record is not None
+        ledger.save_organization(record.model_copy(update={"name": "Different organization"}))
+        changed = build_review_patch_board(ingestion.id, ledger, archive)
+        with pytest.raises(ValueError, match="original typed record"):
+            plan_review_patch(
+                request2.model_copy(update={"expected_revision_sha256": changed.revision_sha256}),
+                ledger,
+                archive,
+                plan_validator,
+            )
+        ledger.save_organization(record)
+
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(cls.id, "fixture-review", datetime.now(UTC)), ledger
+        )
+        reviewed = ledger.get_proposed_change(cls.id)
+        assert reviewed is not None and reviewed.review_status is ReviewStatus.REJECTED
+        # Commit-time graph remains historical; no new truth or review authority.
+        assert read_committed_graph_prefix(ingestion.id, ledger, archive) == graph
         assert not ledger.list_assertions()
 
 
@@ -615,6 +989,8 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     err = StringIO()
     from kotekomi_application.committed_graph_delta import (
         CommittedGraphPrefix,
+        canonical_committed_graph_delta_bytes,
+        open_committed_graph_fold,
         read_committed_graph_prefix,
     )
     from kotekomi_application.ingestion_inspection import HybridParagraphProgress
@@ -667,6 +1043,13 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
     assert first_delta.event_drafts
     assert first_delta.stages and first_delta.planned_records
     assert len(first_delta.qualified_subject_edges) == (1 if supported and not wrong_kind else 0)
+    assert len(first_prefix.qualified_event_neighborhoods) == (
+        1 if supported and not wrong_kind else 0
+    )
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
     if supported and not wrong_kind:
         (link,) = links
         assert link.status.value == "pending"
@@ -681,6 +1064,57 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         assert link.complete_proposition_id == preview.direct_assessments[0].proposition.id
         (early_edge,) = first_delta.qualified_subject_edges
+        (neighborhood,) = first_prefix.qualified_event_neighborhoods
+        assert neighborhood.subject_edge_id == early_edge.id
+        assert neighborhood.complete_proposition_id == link.complete_proposition_id
+        assert neighborhood.status == "qualified_pending"
+        assert neighborhood.epistemic_scope is link.assertion.epistemic_scope
+        assert neighborhood.attribution_basis is link.assertion.attribution_basis
+        assert neighborhood.literal_object.text == link.assertion.object_value
+        assert neighborhood.predicate_expression.text == "announced"
+        assert neighborhood.time is not None and neighborhood.time.text == "In June 2024"
+        assert neighborhood.manner is None
+        for span in (
+            neighborhood.literal_object,
+            neighborhood.predicate_expression,
+            neighborhood.time,
+        ):
+            assert (
+                link.support.exact_text[
+                    span.start - link.support.start_char : span.end - link.support.start_char
+                ]
+                == span.text
+            )
+        assert neighborhood.source_context.location.start_char == link.support.start_char
+        assert neighborhood.source_context.location.end_char == link.support.end_char
+        assert neighborhood.source_context.exact_text == link.support.exact_text
+        from kotekomi_application.ingestion_inspection_reader import (
+            load_committed_paragraph_receipt_bindings,
+        )
+
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            ((checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                outcome.ingestion_run_id, ledger, archive
+            )
+            assert checkpoint.graph_delta_sha256 is not None
+            fold = open_committed_graph_fold(outcome.ingestion_run_id, ledger, archive)
+            with pytest.raises(ValueError, match="exact prepared receipt"):
+                fold.apply(first_delta, checkpoint.graph_delta_sha256)
+            prepared = fold.prepare(
+                checkpoint, validated, source_id=link.support.source_id, ledger=ledger
+            )
+            assert prepared == first_delta
+            assert not fold.snapshot().qualified_event_neighborhoods
+            altered = prepared.model_copy(update={"qualified_subject_edges": ()})
+            with pytest.raises(ValueError, match="exact prepared receipt"):
+                fold.apply(
+                    altered, sha256(canonical_committed_graph_delta_bytes(altered)).hexdigest()
+                )
+            assert not fold.snapshot().qualified_event_neighborhoods
+            fold.apply(prepared, checkpoint.graph_delta_sha256)
+            assert fold.snapshot() == first_prefix
+            fold.apply(prepared, checkpoint.graph_delta_sha256)
+            assert fold.snapshot() == first_prefix
         stable_edge_key = "\x1f".join(
             (
                 early_edge.event_mention_id,
@@ -754,9 +1188,12 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         )
         manifest = load_hybrid_pipeline_policy_manifest(receipt.policy_manifest_id, archive)
         (work,) = manifest.work_items
-        for tamper in ("change", "omit", "duplicate"):
+        for tamper in ("change", "qualifier", "omit", "duplicate"):
             body = json.loads(json.dumps(original_direct.proposed_json))
-            body["record"]["relation_label"] = "misreported"
+            if tamper == "qualifier":
+                body["record"]["qualifiers"]["time"] = "In July 2024"
+            else:
+                body["record"]["relation_label"] = "misreported"
             forged_change = _planned_change(
                 original_plan.provenance_activity_id,
                 original_direct.source_id,
@@ -1045,6 +1482,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert rejected.status.value == "held"
         assert rejected.event_review_status is ReviewStatus.REJECTED
         assert not ledger.list_assertions()
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
 
     edited_db = tmp_path / "qualified-edited.db"
     copy2(original_db, edited_db)
@@ -1075,6 +1515,9 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert edited.assertion.subject_entity_id == link.assertion.subject_entity_id
         edited_claim = ledger.get_assertion(claim.id)
         assert edited_claim is not None and edited_claim.subject_entity_id == other.id
+        assert (
+            read_committed_graph_prefix(outcome.ingestion_run_id, ledger, archive) == first_prefix
+        )
 
     # The plan's immutable source identity cannot be replaced with an extant foreign row.
     with sqlite_ledger_transaction(original_db, create=False) as ledger:
@@ -1094,20 +1537,39 @@ def test_direct_event_support_reaches_a_pending_assertion_without_acceptance(
         assert project_qualified_event_subject_links(document_plan.stem, ledger, archive) == links
 
 
-@pytest.mark.parametrize("verdict", ("supported", "unsupported", "unclear", "scheduled"))
+@pytest.mark.parametrize(
+    "verdict",
+    (
+        "supported",
+        "unsupported",
+        "unclear",
+        "scheduled",
+        "late_supported",
+        "late_unclear",
+        "late_competing",
+        "late_future",
+        "late_budget",
+        "late_future_competitor",
+        "late_unclear_plain",
+        "late_reviewed_replay",
+    ),
+)
 def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     verdict: str,
 ) -> None:
+    import hashlib
     from datetime import UTC, datetime
 
     from kotekomi_application.committed_graph_delta import (
+        canonical_committed_graph_delta_bytes,
         open_committed_graph_fold,
         read_committed_graph_prefix,
     )
     from kotekomi_application.hybrid_document_orchestration import (
         HybridStageId,
+        IngestionParagraphCheckpoint,
         load_hybrid_pipeline_policy_manifest,
         read_hybrid_stage_output,
         verify_named_source_decisions,
@@ -1149,8 +1611,23 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         ),
     )
     scheduled = verdict == "scheduled"
+    budget = verdict == "late_budget"
+    reviewed_replay = verdict == "late_reviewed_replay"
+    late = verdict.startswith("late_")
     paragraphs = (
-        (first, alternate_prior, " ".join(later_clauses), competing, later)
+        (first, " ".join((alternate_prior, *later_clauses[1:5], "Holt announced a plan.")))
+        if budget
+        else (" ".join((first, competing, later)),)
+        if verdict == "late_competing"
+        else (" ".join((later, first)),)
+        if verdict == "late_future"
+        else (" ".join((first, later, competing)),)
+        if verdict == "late_future_competitor"
+        else (" ".join((first, later, "Beacon announced a plan.")),)
+        if reviewed_replay
+        else (" ".join((first, later)),)
+        if late
+        else (first, alternate_prior, " ".join(later_clauses), competing, later)
         if scheduled
         else (first, later, competing, later)
     )
@@ -1160,12 +1637,20 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         alternate_prior: ("Northstar", "Nadia Holt"),
         **{clause: (clause.split()[0],) for clause in later_clauses},
     }
+    if budget:
+        later_clauses += ("Holt announced a plan.",)
+        names_by_segment["Holt announced a plan."] = ("Holt",)
+    if reviewed_replay:
+        later_clauses += ("Beacon announced a plan.",)
+        names_by_segment["Beacon announced a plan."] = ("Beacon",)
+    if late and verdict != "late_unclear_plain":
+        names_by_segment[first] = (*names_by_segment[first], "Northstar director Mira Linden")
     names = tuple(dict.fromkeys(name for values in names_by_segment.values() for name in values))
 
     class NamedAnalyzer(ChosenAnalyzer):
         def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
-            if request.source_text in (first, competing, alternate_prior):
-                given, surname = names_by_segment[request.source_text][1].split()
+            if request.source_text.rstrip() in (first, competing, alternate_prior):
+                given, surname = names_by_segment[request.source_text.rstrip()][1].split()
                 rows = [
                     ("Northstar", "PROPN", "compound", 2),
                     ("director", "NOUN", "nmod:desc", 4),
@@ -1214,9 +1699,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                         0.99,
                     )
                 )
-        return MentionProposalBatch(
-            "fixture:1", "fixture-empty-mention-proposer", "1", (), 0, 0, tuple(proposals)
-        )
+        return _FixtureMentionProposer.batch(tuple(proposals))
 
     monkeypatch.setattr(ingestion_workflow, "DoclingPdfParser", parser)
     monkeypatch.setattr(_FixtureMentionProposer, "propose", propose)
@@ -1228,7 +1711,7 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
             for name in names:
                 if f"candidate_text: {name}\n".encode() in task.rendered_input:
-                    kind = "organization" if name == "Northstar" else "person"
+                    kind = "organization" if name in ("Northstar", "Beacon") else "person"
                     return replace(
                         reply,
                         raw_output=(
@@ -1237,13 +1720,30 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
                             "discourse_role: participant\nsupport: s1\n"
                         ).encode(),
                     )
+        if task.task_type == "hybrid_mention_boundary_adjudication" and late:
+            labels = [
+                line.split(" |")[0]
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("c") and line.endswith(" |")
+            ]
+            return replace(
+                reply, raw_output="\n".join(f"{label} | complete" for label in labels).encode()
+            )
         if task.task_type == "named_source_context_validation":
             named_calls.append(task)
+            named_verdict = (
+                "supported"
+                if scheduled
+                or budget
+                or verdict in ("late_future_competitor", "late_reviewed_replay")
+                else "unclear"
+                if verdict == "late_unclear_plain"
+                else verdict.removeprefix("late_")
+            )
             return replace(
                 reply,
                 raw_output=(
-                    f"verdict: {'supported' if scheduled else verdict}\n"
-                    "reason: Fixture bounded source judgment."
+                    f"verdict: {named_verdict}\nreason: Fixture bounded source judgment."
                 ).encode(),
             )
         if task.task_type == "hybrid_standing_fact_proposal":
@@ -1271,24 +1771,471 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
     config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
     state = tmp_path / "state"
     archive = LocalArchiveStore(state / "archive")
+
+    from kotekomi_application.document_proposal_replay import exact_document_proposal_key
+    from kotekomi_application.ingestion_runs import (
+        IngestionRunClock,
+        IngestionRunIdFactory,
+        IngestionRunRepository,
+        StartIngestionRunInput,
+        start_ingestion_run,
+    )
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        approve_proposed_change,
+        edit_proposed_change,
+        reject_proposed_change,
+    )
+    from kotekomi_domain import IngestionRun
+
+    prior_changes: tuple[ProposedChange, ...] = ()
     runs: list[list[HybridParagraphProgress]] = []
-    for _ in range(2):
+    for attempt in range(2 if reviewed_replay or not late else 1):
         progress: list[HybridParagraphProgress] = []
         err = StringIO()
-        assert (
-            ingest_user_file(
-                config_path=config,
-                source_file_path=PDF_FIXTURE,
-                source_url="https://example.test/named-source-context",
-                named_source_context_requested=True,
-                paragraph_progress=progress.append,
-                stdout=StringIO(),
-                stderr=err,
+
+        # Old HP9 admission with identical Work/graph stages, then current closure policy.
+        def old_start(
+            input: StartIngestionRunInput,
+            repository: IngestionRunRepository,
+            id_factory: IngestionRunIdFactory,
+            clock: IngestionRunClock,
+        ) -> IngestionRun:
+            return start_ingestion_run(
+                replace(input, document_reconciliation_policy_id=None),
+                repository,
+                id_factory,
+                clock,
             )
-            == 0
-        ), err.getvalue()
-        assert len(progress) == len(paragraphs)
-        runs.append(progress)
+
+        with monkeypatch.context() as policy_patch:
+            if reviewed_replay and attempt == 0:
+                policy_patch.setattr(ingestion_workflow, "start_ingestion_run", old_start)
+            assert (
+                ingest_user_file(
+                    config_path=config,
+                    source_file_path=PDF_FIXTURE,
+                    source_url="https://example.test/named-source-context",
+                    named_source_context_requested=True,
+                    paragraph_progress=progress.append,
+                    stdout=StringIO(),
+                    stderr=err,
+                )
+                == 0
+            ), err.getvalue()
+            assert len(progress) == len(paragraphs)
+            runs.append(progress)
+        if reviewed_replay and attempt == 0:
+            with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+                changes = ledger.list_proposed_changes()
+                orgs = [p for p in changes if p.proposed_json.get("record_type") == "Organization"]
+                assert len(orgs) == 2
+                approve_proposed_change(
+                    ReviewProposedChangeInput(orgs[0].id, "fixture-review", datetime.now(UTC)),
+                    ledger,
+                )
+                record = orgs[1].proposed_json["record"]
+                assert isinstance(record, dict)
+                edit_proposed_change(
+                    ReviewProposedChangeInput(
+                        orgs[1].id,
+                        "fixture-review",
+                        datetime.now(UTC),
+                        accepted_record_json={**record, "name": "Reviewed fixture organization"},
+                    ),
+                    ledger,
+                )
+                events = [p for p in changes if p.proposed_json.get("record_type") == "Event"]
+                assert len(events) >= 2
+                reject_proposed_change(
+                    ReviewProposedChangeInput(events[0].id, "fixture-review", datetime.now(UTC)),
+                    ledger,
+                )
+                prior_changes = ledger.list_proposed_changes()
+
+    if late:
+        progress = runs[-1]
+        if reviewed_replay:
+            before, current_run = runs
+            assert [p.receipt.id for p in before] == [p.receipt.id for p in current_run]
+            assert [p.checkpoint.receipt_sha256 for p in before] == [
+                p.checkpoint.receipt_sha256 for p in current_run
+            ]
+            assert all(p.receipt_reused for p in current_run)
+        expected = (
+            4
+            if budget
+            else 2
+            if reviewed_replay
+            else int(
+                verdict
+                in (
+                    "late_supported",
+                    "late_unclear",
+                    "late_future_competitor",
+                    "late_unclear_plain",
+                )
+            )
+        )
+        assert len(named_calls) == expected, (
+            "Only a new exact earlier qualified role may dispatch the late named judgment."
+        )
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            run_id = progress[0].checkpoint.ingestion_run_id
+            graph = read_committed_graph_prefix(run_id, ledger, archive)
+            completed = load_committed_paragraph_receipts(run_id, ledger, archive)
+            if budget:
+                hp2 = completed[1].stage_outputs[HybridStageId.HP2_REFERENCES]
+                assert isinstance(hp2, HybridReferencePreview)
+                assert len(hp2.named_source_decisions) == 4
+                assert graph.deltas[1].late_named_identity is not None
+                (evidence,) = graph.deltas[1].late_named_identity
+                assert evidence.packet.late_scope is not None
+                assert evidence.packet.late_scope.remaining_judgments == 0
+                assert not evidence.decisions and not evidence.traces
+                (target,) = evidence.packet.targets
+                assert target.span.text == "Holt"
+                assert evidence.overflow_mention_ids == (target.mention_id,)
+                run = ledger.get_ingestion_run(run_id)
+                assert run is not None and run.ingestion_change_set_id is not None
+                change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+                assert change_set is not None
+                actors = [
+                    Actor.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in ledger.list_proposed_changes()
+                    if p.id in change_set.proposed_change_ids
+                    and p.proposed_json.get("record_type") == "Actor"
+                ]
+                assert {actor.name for actor in actors if "Holt" in actor.name} == {
+                    "Nadia Holt",
+                    "Holt",
+                }
+                assert not ledger.list_assertions()
+                return
+            hp2 = completed[0].stage_outputs[HybridStageId.HP2_REFERENCES]
+            assert isinstance(hp2, HybridReferencePreview) and not hp2.named_source_decisions
+            delta = graph.deltas[0]
+            assert delta.schema_version == "committed_graph_delta_v4"
+            assert delta.late_named_identity is not None
+            if verdict == "late_future":
+                assert delta.late_named_identity == ()
+            else:
+                (evidence,) = delta.late_named_identity
+                assert evidence.packet.late_scope is not None
+                assert evidence.packet.late_scope.remaining_judgments == 4
+                if verdict in (
+                    "late_supported",
+                    "late_unclear",
+                    "late_future_competitor",
+                    "late_unclear_plain",
+                    "late_reviewed_replay",
+                ):
+                    (judgment,) = evidence.decisions
+                    assert len(evidence.traces) == 1
+                    marked = json.loads(
+                        named_calls[-1].rendered_input.rsplit(b"\n\n[task]\n", 1)[1]
+                    )
+                    assert marked["target_reference"] == "Linden"
+                    assert marked["source_context_before_target"] == ""
+                    assert marked["source_context_after_target"].strip() == "announced a plan."
+                    assert judgment.target_mention_id == evidence.packet.targets[0].mention_id
+                    assert marked["prior_exact_source_segment"].strip() == first
+                    if verdict == "late_future_competitor":
+                        assert b"Leona Linden" not in named_calls[0].rendered_input
+                    assert marked["late_source_scope_sha256"]
+                    # Real cold replay rejects rehashed missing/changed evidence, including unclear.
+                    scope = evidence.packet.late_scope
+                    forged_packet = evidence.packet.model_copy(
+                        update={
+                            "late_scope": scope.model_copy(
+                                update={"pre_identity_sha256": "a" * 64}
+                            ),
+                        }
+                    )
+                    checkpoint = ledger.list_ingestion_paragraph_checkpoints(run_id)[0]
+                    for forged in (
+                        delta.model_copy(
+                            update={
+                                "late_named_identity": (evidence.model_copy(update={"traces": ()}),)
+                            }
+                        ),
+                        delta.model_copy(
+                            update={
+                                "late_named_identity": (
+                                    evidence.model_copy(update={"packet": forged_packet}),
+                                )
+                            }
+                        ),
+                        delta.model_copy(update={"late_named_identity": ()}),
+                        delta.model_copy(
+                            update={
+                                "schema_version": "committed_graph_delta_v3",
+                                "late_named_identity": None,
+                            }
+                        ),
+                    ):
+                        payload = canonical_committed_graph_delta_bytes(forged)
+                        digest = hashlib.sha256(payload).hexdigest()
+
+                        def forged_checkpoints(
+                            _run: str, digest: str = digest
+                        ) -> tuple[IngestionParagraphCheckpoint, ...]:
+                            return (replace(checkpoint, graph_delta_sha256=digest),)
+
+                        def forged_delta(_digest: str, payload: bytes = payload) -> bytes:
+                            return payload
+
+                        with monkeypatch.context() as custody:
+                            custody.setattr(
+                                ledger, "list_ingestion_paragraph_checkpoints", forged_checkpoints
+                            )
+                            custody.setattr(archive, "read_committed_graph_delta", forged_delta)
+                            with pytest.raises(
+                                ValueError,
+                                match=(
+                                    "exact named source judgment coverage|"
+                                    "exact prepared late named identity packet|"
+                                    "pinned late named identity policy"
+                                ),
+                            ):
+                                read_committed_graph_prefix(run_id, ledger, archive)
+                    assert read_committed_graph_prefix(run_id, ledger, archive) == graph
+                    assert len(named_calls) == expected
+                else:
+                    assert not evidence.decisions and not evidence.traces
+                    assert evidence.packet.targets[0].status == "ambiguous"
+
+            target = next(
+                m for m in graph.identities.mentions if m.occurrence.observed_name == "Linden"
+            )
+            earlier = next(
+                m for m in graph.identities.mentions if m.occurrence.observed_name == "Mira Linden"
+            )
+            assert (target.current_entity_id == earlier.current_entity_id) == (
+                verdict in ("late_supported", "late_future_competitor", "late_reviewed_replay")
+            )
+            assert target.mention_id != earlier.mention_id
+            if verdict in (
+                "late_supported",
+                "late_unclear",
+                "late_future_competitor",
+                "late_unclear_plain",
+                "late_reviewed_replay",
+            ):
+                run = ledger.get_ingestion_run(run_id)
+                assert run is not None and run.ingestion_change_set_id is not None
+                change_set = ledger.get_ingestion_change_set(run.ingestion_change_set_id)
+                assert change_set is not None
+                current = [
+                    p
+                    for p in ledger.list_proposed_changes()
+                    if p.id in change_set.proposed_change_ids
+                ]
+                actors = [
+                    Actor.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Actor"
+                ]
+                matching = [
+                    actor
+                    for actor in actors
+                    if "Linden" in actor.name and "Leona" not in actor.name
+                ]
+                expect_supported = verdict not in ("late_unclear", "late_unclear_plain")
+                assert len(matching) == (1 if expect_supported else 2), (
+                    "HP9 must carry exact current graph identity."
+                )
+                canonical = next(actor for actor in matching if actor.name == "Mira Linden")
+                claims = [
+                    ProposedAssertion.model_validate_json(json.dumps(p.proposed_json["record"]))
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Assertion"
+                ]
+                assert any(claim.subject_entity_id == canonical.id for claim in claims)
+                from kotekomi_application.committed_graph_delta import (
+                    read_graph_identity_reconciliation_authority,
+                )
+                from kotekomi_application.document_entity_reconciliation import (
+                    build_document_entity_reconciliation_preview,
+                    canonical_document_entity_reconciliation_preview_bytes,
+                    load_document_entity_reconciliation_preview,
+                    load_reconciled_document_proposal_plan,
+                    read_document_plan_from_parents,
+                )
+                from kotekomi_application.ingestion_inspection_reader import (
+                    load_committed_paragraph_receipt_bindings,
+                )
+
+                bindings = load_committed_paragraph_receipt_bindings(run_id, ledger, archive)
+                authority = read_graph_identity_reconciliation_authority(
+                    run_id, ledger, archive, bindings=bindings, prefix=graph
+                )
+                assert authority is not None and run.representation_id is not None
+                parents = tuple(
+                    plan
+                    for v in completed
+                    if isinstance(
+                        plan := v.stage_outputs.get(HybridStageId.HP10_STANDING_FACTS),
+                        StandingFactPlan,
+                    )
+                )
+                retained = read_document_plan_from_parents(
+                    parents,
+                    representation_id=run.representation_id,
+                    proposed_change_ids=change_set.proposed_change_ids,
+                    ledger=ledger,
+                    archive=archive,
+                    graph_authority=authority,
+                )
+                assert retained is not None
+                preview = retained.preview
+                assert preview.schema_version == "document_entity_reconciliation_preview_v3"
+                assert preview.graph_identity_proof == authority.proof
+                assert (
+                    load_document_entity_reconciliation_preview(
+                        preview.id, ledger=ledger, archive=archive
+                    )
+                    == preview
+                )
+                assert (
+                    load_reconciled_document_proposal_plan(
+                        retained.plan.id, ledger=ledger, archive=archive
+                    )
+                    == retained.plan
+                )
+                source_claims = tuple(
+                    p
+                    for p in current
+                    if p.proposed_json.get("record_type") == "Assertion"
+                    and p.review_status is ReviewStatus.PENDING
+                )
+                assert source_claims
+                validate_assertion_publications(source_claims, ledger, archive)
+                if verdict == "late_supported":
+                    from kotekomi_application.graph_patch_review import read_verified_review_source
+                    from kotekomi_application.ingestion_observability import (
+                        InspectIngestionInput,
+                        inspect_ingestion,
+                    )
+
+                    verified = read_verified_review_source(run_id, ledger, archive)
+                    assert verified.retained.plan == retained.plan
+                    verified.verify_retained_pins()
+                    inspection = inspect_ingestion(InspectIngestionInput(run_id), ledger, archive)
+                    assert inspection is not None
+                    old_preview = build_document_entity_reconciliation_preview(
+                        parents, ledger, representation_id=run.representation_id
+                    )
+                    old_anchor = next(
+                        c
+                        for c in old_preview.clusters
+                        if c.preferred_name == "Northstar director Mira Linden"
+                    )
+                    # Exact current accepted-record collision guard; no real accepted writes here.
+                    blocked = replace(
+                        authority, accepted_record_ids=frozenset({old_anchor.record_id})
+                    )
+                    assert (
+                        build_document_entity_reconciliation_preview(
+                            parents,
+                            ledger,
+                            representation_id=run.representation_id,
+                            graph_authority=blocked,
+                        )
+                        == old_preview
+                    )
+                working = project_working_graph(run_id, ledger, archive)
+                if expect_supported:
+                    relevant = {
+                        m.mention_id
+                        for m in graph.identities.mentions
+                        if m.occurrence.observed_name
+                        in ("Northstar director Mira Linden", "Mira Linden", "Linden")
+                    }
+                    assert {
+                        m.decision.reconciled_record_id
+                        for m in working.identities.legacy_candidate_mappings
+                        if m.mention_id in relevant
+                    } == {canonical.id}
+                # Rehash the preview itself; retain real parent proofs and alter only graph custody.
+                proof_changes: list[dict[str, JsonValue]] = [
+                    {"delta_sha256s": ["a" * 64, *graph.delta_sha256s[1:]]}
+                ]
+                if reviewed_replay:
+                    proof_changes.append(
+                        {"ingestion_run_id": runs[0][0].checkpoint.ingestion_run_id}
+                    )
+                for foreign in proof_changes:
+                    payload = json.loads(
+                        canonical_document_entity_reconciliation_preview_bytes(preview)
+                    )
+                    payload["graph_identity_proof"].update(foreign)
+                    payload.pop("id")
+                    forged_id = (
+                        "erp_"
+                        + hashlib.sha256(
+                            json.dumps(
+                                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                            ).encode()
+                        ).hexdigest()[:24]
+                    )
+                    payload["id"] = forged_id
+                    forged_bytes = (
+                        json.dumps(
+                            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        )
+                        + "\n"
+                    ).encode()
+
+                    def read_forged(_id: str, body: bytes = forged_bytes) -> bytes:
+                        return body
+
+                    with monkeypatch.context() as custody:
+                        custody.setattr(
+                            archive, "read_document_entity_reconciliation_preview", read_forged
+                        )
+                        with pytest.raises(
+                            ValueError,
+                            match="graph identity proof differs from exact committed source prefix",
+                        ):
+                            load_document_entity_reconciliation_preview(
+                                forged_id, ledger=ledger, archive=archive
+                            )
+                if reviewed_replay:
+                    with pytest.raises(
+                        ValueError,
+                        match=(
+                            "IngestionChangeSet does not match|reconciliation evidence is missing"
+                        ),
+                    ):
+                        read_document_plan_from_parents(
+                            parents,
+                            representation_id=run.representation_id,
+                            proposed_change_ids=change_set.proposed_change_ids,
+                            ledger=ledger,
+                            archive=archive,
+                        )
+
+                    by_key = {exact_document_proposal_key(p): p for p in current}
+                    for old in prior_changes:
+                        if old.proposed_json.get("record_type") not in ("Event", "Organization"):
+                            continue
+                        current_equivalent = by_key.get(exact_document_proposal_key(old))
+                        assert current_equivalent is not None
+                        stored = ledger.get_proposed_change(old.id)
+                        if old.review_status is ReviewStatus.PENDING:
+                            assert (
+                                stored is not None
+                                and stored.review_status is ReviewStatus.SUPERSEDED
+                            )
+                            assert current_equivalent.review_status is ReviewStatus.PENDING
+                        else:
+                            assert (
+                                stored == old
+                                and current_equivalent.review_status is ReviewStatus.SUPERSEDED
+                            )
+            assert not ledger.list_assertions()
+        return
     before, retry = runs
     if scheduled:
         assert all(item.receipt_reused for item in retry)
@@ -1632,7 +2579,24 @@ def test_named_source_context_reaches_ordinary_hp2_from_committed_earlier_role(
         assert not ledger.list_assertions()
 
 
-@pytest.mark.parametrize("case", ("prefix", "postposed", "neutral", "nearby", "non_role"))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "prefix",
+        "postposed",
+        "neutral",
+        "nearby",
+        "non_role",
+        "determiner",
+        "determiner_neutral",
+        "modifier",
+        "det_foreign_head",
+        "competing_org",
+        "prefix_overlap",
+        "prefix_overlap_neutral",
+        "prefix_overlap_legacy",
+    ),
+)
 def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
@@ -1649,6 +2613,18 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     from packages.pipelines.tests.support.operator_journey_fixtures import (
         install_predicate_argument_fixture,
     )
+
+    legacy_overlap = case == "prefix_overlap_legacy"
+    if legacy_overlap:
+        from kotekomi_application import hybrid_event_semantics_preview as event_owner
+        from kotekomi_pipelines import hybrid_document_ingestion as ingestion_owner
+
+        case = "prefix_overlap"
+        for owner in (event_owner, ingestion_owner):
+            monkeypatch.setattr(
+                owner, "HYBRID_EVENT_SEMANTICS_POLICY_ID", "hybrid_event_semantics_v22"
+            )
+            monkeypatch.setattr(owner, "NATIVE_LITERAL_ROLE_POLICY_ID", "native_literal_roles_v5")
 
     if case in ("postposed", "non_role"):
         source = (
@@ -1676,6 +2652,39 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                 ("cheerful", "ADJ", "amod", 5),
                 ("tourist", "NOUN", "appos", 1),
             ]
+    elif case in (
+        "determiner",
+        "determiner_neutral",
+        "modifier",
+        "det_foreign_head",
+        "competing_org",
+    ):
+        prefix = "former" if case == "modifier" else "the"
+        organizations = ("Northstar", "Harbor") if case == "competing_org" else ("Northstar",)
+        description = " ".join((prefix, *organizations, "director"))
+        source = f"Mira, {description}, announced a plan."
+        descriptor_index = 4 + len(organizations)
+        verb_index = descriptor_index + 2
+        prefix_head = 4 if case == "det_foreign_head" else descriptor_index
+        rows = [
+            ("Mira", "PROPN", "nsubj", verb_index),
+            (",", "PUNCT", "punct", descriptor_index),
+            (
+                prefix,
+                "ADJ" if case == "modifier" else "DET",
+                "amod" if case == "modifier" else "det",
+                prefix_head,
+            ),
+            *((name, "PROPN", "compound", descriptor_index) for name in organizations),
+            ("director", "NOUN", "appos", 1),
+            (",", "PUNCT", "punct", 1),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", verb_index + 2),
+            ("plan", "NOUN", "obj", verb_index),
+            (".", "PUNCT", "punct", verb_index),
+        ]
+        names = ("Mira", *organizations)
+        expected_title = "director" if case in ("determiner", "determiner_neutral") else description
     elif case == "nearby":
         source = "Northstar praised Mira."
         rows = [
@@ -1698,20 +2707,43 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             (".", "PUNCT", "punct", 4),
         ]
         names = ("Northstar", "Mira")
+        if case in ("prefix_overlap", "prefix_overlap_neutral"):
+            names = (*names, "Northstar director Mira")
         expected_title = "director"
+    organization_expected = case in (
+        "prefix",
+        "neutral",
+        "determiner",
+        "determiner_neutral",
+        "prefix_overlap",
+        "prefix_overlap_neutral",
+    )
     verb = "praised" if case == "nearby" else "announced"
     analyzer = AppositionAnalyzer(source, rows, "praise" if case == "nearby" else "announce")
     install_ingestion_analysis_fixtures(monkeypatch, analyzer=analyzer, event_verb=verb)
-    _install_apposition_source(monkeypatch, source, names, kinds={"Mira": "person"})
+    kinds = {"Mira": "person", "Northstar director Mira": "person"}
+    _install_apposition_source(monkeypatch, source, names, kinds=kinds)
     previous = FixtureModelTaskRuntime.run_model_task
     hypotheses: list[str] = []
 
     def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
         reply = previous(runtime, task)
+        if task.task_type == "hybrid_mention_boundary_adjudication" and case in (
+            "prefix_overlap",
+            "prefix_overlap_neutral",
+        ):
+            labels = [
+                line.split(" |")[0]
+                for line in task.rendered_input.decode().splitlines()
+                if line.startswith("c") and line.endswith(" |")
+            ]
+            return replace(
+                reply, raw_output="\n".join(f"{label} | complete" for label in labels).encode()
+            )
         if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
             for name in names:
-                if f"candidate_text: {name}".encode() in task.rendered_input:
-                    kind = "person" if name == "Mira" else "organization"
+                if f"candidate_text: {name}" in task.rendered_input.decode().splitlines():
+                    kind = kinds.get(name, "organization")
                     return replace(
                         reply,
                         raw_output=(
@@ -1720,6 +2752,19 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                             "discourse_role: participant\nsupport: s1\n"
                         ).encode(),
                     )
+        if case in ("prefix_overlap", "prefix_overlap_neutral") and not legacy_overlap:
+            if task.task_type == "hybrid_event_presentation":
+                return replace(
+                    reply,
+                    raw_output=(
+                        b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                        b"reason: Fixture exact outer statement.\n"
+                    ),
+                )
+            if task.task_type == "hybrid_semantic_source_support":
+                return replace(
+                    reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+                )
         if task.task_type == "hybrid_standing_fact_proposal":
             return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
         if task.task_type == "hybrid_standing_fact_qualification":
@@ -1746,11 +2791,38 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         runtime: _FixtureNli, request: NaturalLanguageInferenceInput
     ) -> NaturalLanguageInferenceExecution:
         result = original_nli(runtime, request)
-        if case == "neutral" and "holding the position" in request.hypothesis:
+        if (
+            case in ("neutral", "determiner_neutral", "prefix_overlap_neutral")
+            and "holding the position" in request.hypothesis
+        ):
             return replace(result, entailment_score=0.01, neutral_score=0.98)
         return result
 
     monkeypatch.setattr(_FixtureNli, "classify", nli)
+
+    from typing import Any
+
+    from kotekomi_application import hybrid_standing_facts as standing_owner
+
+    qualify = standing_owner._qualify_standing_fact_draft  # pyright: ignore[reportPrivateUsage]
+    qualified_observations: list[tuple[str, str, str, str, str | None, str | None, str | None]] = []
+
+    def observe_qualification(**kwargs: Any):
+        observation = qualify(**kwargs)
+        qualified_observations.append(
+            (
+                observation.draft.id,
+                observation.proposition.id,
+                observation.proposition.text,
+                observation.model_run_id,
+                observation.qualification.id if observation.qualification else None,
+                observation.nli_observation.id if observation.nli_observation else None,
+                observation.proposition_decision.id if observation.proposition_decision else None,
+            )
+        )
+        return observation
+
+    monkeypatch.setattr(standing_owner, "_qualify_standing_fact_draft", observe_qualification)
 
     def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
         if verb not in window:
@@ -1787,6 +2859,22 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
         stage = receipt.stages[-1]
         assert stage.output_id is not None
         plan = load_standing_fact_plan(stage.output_id, ledger, archive)
+        assert len(qualified_observations) == len(plan.propositions)
+        assert {item[0] for item in qualified_observations} == {
+            p.subject_record_id for p in plan.propositions
+        }
+        assert {item[1] for item in qualified_observations} == {p.id for p in plan.propositions}
+        assert [item[2] for item in qualified_observations] == hypotheses
+        assert {item[3] for item in qualified_observations} <= set(plan.model_run_ids)
+        assert {item[4] for item in qualified_observations if item[4] is not None} == {
+            q.id for q in plan.qualifications
+        }
+        assert {item[5] for item in qualified_observations if item[5] is not None} == {
+            n.id for n in plan.nli_observations
+        }
+        assert {item[6] for item in qualified_observations if item[6] is not None} == {
+            d.id for d in plan.proposition_decisions
+        }
         drafts = [
             draft for draft in plan.drafts if getattr(draft, "role_assignment", None) is not None
         ]
@@ -1798,26 +2886,382 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
             and isinstance(record := change.proposed_json.get("record"), dict)
             and record.get("relation_label") == "role assignment"
         ]
-        proposed = expected_title is not None and case not in ("neutral", "non_role")
+        proposed = expected_title is not None and case not in (
+            "neutral",
+            "determiner_neutral",
+            "prefix_overlap_neutral",
+            "non_role",
+        )
         assert len(pending) == int(proposed)
         assert not ledger.list_assertions()
+        from kotekomi_application.committed_graph_delta import (
+            open_committed_graph_fold,
+            read_committed_graph_prefix,
+        )
+        from kotekomi_application.hybrid_document_orchestration import HybridStageId
+        from kotekomi_application.ingestion_inspection_reader import (
+            load_committed_paragraph_receipt_bindings,
+        )
+
+        graph = read_committed_graph_prefix(ingestion.id, ledger, archive)
+        if case in ("prefix_overlap", "prefix_overlap_neutral"):
+            from kotekomi_application.hybrid_event_semantics_preview import (
+                load_hybrid_event_semantics_preview,
+            )
+
+            hp6 = next(
+                stage
+                for stage in receipt.stages
+                if stage.stage_id == HybridStageId.HP6_EVENT_SEMANTICS
+            )
+            assert hp6.output_id is not None
+            event_preview = load_hybrid_event_semantics_preview(hp6.output_id, ledger, archive)
+            assert event_preview.route_policy_id == (
+                "hybrid_event_semantics_v22" if legacy_overlap else "hybrid_event_semantics_v23"
+            )
+            assert len(event_preview.direct_assessments) == int(not legacy_overlap)
+            assert len(graph.qualified_event_neighborhoods) == int(not legacy_overlap)
+            if not legacy_overlap:
+                (assessment,) = event_preview.direct_assessments
+                assert assessment.bound.subject.text == "Northstar director Mira"
+                assert assessment.bound.subject_name.text == "Mira"
+                assert assessment.bound.object.text == "a plan"
+                (claim,) = tuple(
+                    ProposedAssertion.model_validate_json(
+                        json.dumps(change.proposed_json["record"])
+                    )
+                    for change in ledger.list_proposed_changes()
+                    if change.proposed_json.get("record_type") == "Assertion"
+                    and isinstance(value := change.proposed_json.get("record"), dict)
+                    and value.get("relation_label") == "announce"
+                )
+                assert claim.object_value == "a plan"
+                assert not ledger.list_assertions()
+                if case == "prefix_overlap":
+                    from kotekomi_application.hybrid_event_semantics import (
+                        build_hybrid_event_semantics_preview,
+                        canonical_hybrid_event_semantics_preview_bytes,
+                        native_literal_binding_matches_route,
+                    )
+                    from kotekomi_application.hybrid_event_semantics_preview import (
+                        _admit_direct_source_candidate,  # pyright: ignore[reportPrivateUsage]
+                        _compatible_native_subject_names,  # pyright: ignore[reportPrivateUsage]
+                        _direct_name_candidates,  # pyright: ignore[reportPrivateUsage]
+                        _load_context,  # pyright: ignore[reportPrivateUsage]
+                    )
+                    from kotekomi_application.hybrid_event_trigger_preview import (
+                        replay_hybrid_event_trigger_lineage,
+                    )
+                    from kotekomi_application.hybrid_mention_interpretation import ContextualKind
+
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v5", "hybrid_event_semantics_v22"
+                    )
+                    assert native_literal_binding_matches_route(
+                        "native_literal_roles_v6", "hybrid_event_semantics_v23"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v5", "hybrid_event_semantics_v23"
+                    )
+                    assert not native_literal_binding_matches_route(
+                        "native_literal_roles_v6", "hybrid_event_semantics_v22"
+                    )
+                    fields = {
+                        field: getattr(event_preview, field)
+                        for field in type(event_preview).model_fields
+                    }
+                    forged = build_hybrid_event_semantics_preview(
+                        **{**fields, "route_policy_id": "hybrid_event_semantics_v22"}
+                    )
+                    payload = canonical_hybrid_event_semantics_preview_bytes(forged)
+                    archive.put_hybrid_event_semantics_preview(
+                        forged, payload, sha256(payload).hexdigest()
+                    )
+                    with pytest.raises(
+                        ValueError, match="Specialist literal presentation route policy differs"
+                    ):
+                        load_hybrid_event_semantics_preview(forged.id, ledger, archive)
+                    context = _load_context(
+                        replay_hybrid_event_trigger_lineage(
+                            event_preview.parent_preview_id, archive
+                        ),
+                        ledger,
+                    )
+                    source_event = next(
+                        item
+                        for item in event_preview.source_grounded_events
+                        if item.id == assessment.source_grounded_event_id
+                    )
+                    trigger = context.triggers[source_event.trigger_id]
+                    segment = context.segments[trigger.source_segment_id]
+                    admitted = _direct_name_candidates(context, source_event, trigger)
+                    groups = _compatible_native_subject_names(context, trigger, segment, admitted)
+                    assert tuple({span.text for span in group} for group in groups) == (
+                        {"Mira", "Northstar director Mira"},
+                    )
+                    plain = next(candidate for candidate, _ in admitted if candidate.text == "Mira")
+                    # Pure input adverse only: no forged HP2 preview is persisted.
+                    conflict = tuple(
+                        (
+                            candidate,
+                            ContextualKind.ORGANIZATION if candidate.id == plain.id else kind,
+                        )
+                        for candidate, kind in admitted
+                    )
+                    assert not _compatible_native_subject_names(context, trigger, segment, conflict)
+                    held_context = replace(
+                        context,
+                        references=context.references.model_copy(
+                            update={"named_source_overflow_mention_ids": (plain.id,)}
+                        ),
+                    )
+                    assert not _compatible_native_subject_names(
+                        held_context, trigger, segment, admitted
+                    )
+                    unclear = tuple(
+                        (
+                            candidate.model_copy(update={"type_hints": (ContextualKind.UNCLEAR,)})
+                            if candidate.id == plain.id
+                            else candidate,
+                            kind,
+                        )
+                        for candidate, kind in admitted
+                    )
+                    assert (
+                        _compatible_native_subject_names(context, trigger, segment, unclear)
+                        == groups
+                    )
+                    assert (
+                        _admit_direct_source_candidate(
+                            context,
+                            source_event,
+                            trigger,
+                            segment.support_target.exact_text,
+                            assessment.bound,
+                            assessment.linguistic_trace_id,
+                            name_candidates=unclear,
+                        )
+                        is None
+                    )
+
+            actors = {
+                m.occurrence.observed_name: m
+                for m in graph.identities.mentions
+                if m.occurrence.record_type == "Actor"
+            }
+            assert set(actors) == {"Northstar director Mira", "Mira"}
+            full, plain = actors["Northstar director Mira"], actors["Mira"]
+            assert (
+                full.mention_id != plain.mention_id
+                and full.provisional_entity_id != plain.provisional_entity_id
+            )
+            assert (full.current_entity_id == plain.current_entity_id) == (case == "prefix_overlap")
+            assert graph.deltas[0].schema_version == "committed_graph_delta_v3"
+            if case == "prefix_overlap":
+                from kotekomi_application.hybrid_standing_facts import (
+                    qualified_standing_fact_members,
+                )
+                from kotekomi_application.local_identity_projection import (
+                    LocalIdentityAuthority,
+                    qualified_role_source_aliases,
+                )
+
+                (redirect,) = graph.identities.redirects
+                assert redirect.basis == "qualified_role_source_alias"
+                assert redirect.to_entity_id == plain.provisional_entity_id
+                assert full.display_name == plain.display_name == "Mira"
+                assert redirect.qualified_role_alias is not None
+                proof = redirect.qualified_role_alias
+                assert (
+                    proof.role_mention_id == full.mention_id
+                    and proof.subject_mention_id == plain.mention_id
+                )
+                assert (
+                    proof.source_role.text == "Northstar director Mira"
+                    and proof.subject.text == "Mira"
+                )
+                assert proof.witness.title.text == "director"
+                ((durable_checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                    ingestion.id, ledger, archive
+                )
+                assert validated.qualified_role_identity_enabled
+                from kotekomi_application.hybrid_document_orchestration import (
+                    QUALIFIED_ROLE_IDENTITY_POLICY_ID,
+                    load_hybrid_pipeline_policy_manifest,
+                    qualified_role_identity_enabled,
+                )
+
+                manifest = load_hybrid_pipeline_policy_manifest(
+                    validated.receipt.policy_manifest_id, archive
+                )
+                assert qualified_role_identity_enabled(manifest)
+                pin = next(
+                    p for p in manifest.pins if p.identity == QUALIFIED_ROLE_IDENTITY_POLICY_ID
+                )
+                for wrong in (
+                    pin.model_copy(update={"identity": "qualified_role_identity_alias_v9"}),
+                    pin.model_copy(update={"sha256": "0" * 64}),
+                ):
+                    altered = manifest.model_copy(
+                        update={"pins": tuple(wrong if p == pin else p for p in manifest.pins)}
+                    )
+                    with pytest.raises(ValueError, match="Qualified role identity policy"):
+                        qualified_role_identity_enabled(altered)
+                assert ingestion.source_id is not None
+                fold = open_committed_graph_fold(ingestion.id, ledger, archive)
+                with pytest.raises(ValueError, match="pinned qualified role identity policy"):
+                    fold.prepare(
+                        durable_checkpoint,
+                        validated,
+                        source_id=ingestion.source_id,
+                        ledger=ledger,
+                        schema_version="committed_graph_delta_v2",
+                    )
+                members = qualified_standing_fact_members(plan)
+                # Reuse exact ordinary source-bound rows before the role redirect;
+                # stronger or unresolved existing authority must never be overwritten.
+                prior_full = full.model_copy(
+                    update={
+                        "authority": LocalIdentityAuthority.PROVISIONAL,
+                        "current_entity_id": full.provisional_entity_id,
+                        "display_name": full.occurrence.observed_name,
+                    }
+                )
+                base = {prior_full.mention_id: prior_full, plain.mention_id: plain}
+                assert len(qualified_role_source_aliases(validated, base, members, {})) == 1
+                for row in (prior_full, plain):
+                    for authority in (
+                        LocalIdentityAuthority.ACCEPTED_OCCURRENCE,
+                        LocalIdentityAuthority.HELD,
+                    ):
+                        changed = base | {
+                            row.mention_id: row.model_copy(update={"authority": authority})
+                        }
+                        assert qualified_role_source_aliases(validated, changed, members, {}) == ()
+                assert qualified_role_source_aliases(validated, base, (), {}) == ()
+                assert (
+                    qualified_role_source_aliases(
+                        validated,
+                        base
+                        | {
+                            plain.mention_id: plain.model_copy(
+                                update={"current_entity_id": "lid_foreign"}
+                            )
+                        },
+                        members,
+                        {},
+                    )
+                    == ()
+                )
+                assert (
+                    qualified_role_source_aliases(validated, base, (*members, *members), {}) == ()
+                )
+            else:
+                assert not graph.identities.redirects
+        role_neighborhoods = [
+            item
+            for item in graph.qualified_standing_fact_neighborhoods
+            if item.relation_label == "role assignment"
+        ]
+        assert len(role_neighborhoods) == int(proposed)
+        if proposed:
+            (neighborhood,) = role_neighborhoods
+            assert neighborhood.subject.span.text == "Mira"
+            assert neighborhood.subject.provisional_entity_id is not None
+            assert neighborhood.role_title is not None
+            assert neighborhood.role_title.text == expected_title
+            assert neighborhood.relation_expression is None
+            if not organization_expected:
+                assert neighborhood.object.span.text == expected_title
+                assert neighborhood.object.provisional_entity_id is None
+                assert neighborhood.object.record_id is None
+                assert neighborhood.object.binding_status == "literal"
+            else:
+                assert neighborhood.object.span.text == "Northstar"
+                assert neighborhood.object.provisional_entity_id is not None
+            assert neighborhood.status == "qualified_pending"
+            assert neighborhood.epistemic_scope.value == "source_report"
+            if case == "prefix":
+                ((durable_checkpoint, validated),) = load_committed_paragraph_receipt_bindings(
+                    ingestion.id, ledger, archive
+                )
+                assert ingestion.source_id is not None
+                fold = open_committed_graph_fold(ingestion.id, ledger, archive)
+                assert not fold.snapshot().qualified_standing_fact_neighborhoods
+                (proposal,) = [
+                    change
+                    for change in plan.proposed_changes
+                    if change.id == neighborhood.assertion_proposal_id
+                ]
+                body = json.loads(json.dumps(proposal.proposed_json))
+                body["record"]["qualifiers"]["role_title"] = "invented title"
+                altered = proposal.model_copy(update={"proposed_json": body})
+                bad_plan = plan.model_copy(
+                    update={
+                        "proposed_changes": tuple(
+                            altered if change.id == proposal.id else change
+                            for change in plan.proposed_changes
+                        )
+                    }
+                )
+                forged = replace(
+                    validated,
+                    stage_outputs={
+                        **validated.stage_outputs,
+                        HybridStageId.HP10_STANDING_FACTS: bad_plan,
+                    },
+                )
+                with pytest.raises(ValueError, match="Standing Fact"):
+                    fold.prepare(
+                        durable_checkpoint, forged, source_id=ingestion.source_id, ledger=ledger
+                    )
+                delta = fold.prepare(
+                    durable_checkpoint, validated, source_id=ingestion.source_id, ledger=ledger
+                )
+                assert not fold.snapshot().qualified_standing_fact_neighborhoods
+                assert durable_checkpoint.graph_delta_sha256 is not None
+                fold.apply(delta, durable_checkpoint.graph_delta_sha256)
+                assert fold.snapshot() == graph
+                fold.apply(delta, durable_checkpoint.graph_delta_sha256)
+                assert fold.snapshot() == graph
         if drafts:
             (draft,) = drafts
             proof = draft.role_assignment
             assert proof is not None and proof.title.text == expected_title
             assert draft.subject_text == "Mira"
             assert source[proof.title.start : proof.title.end] == proof.title.text
-            assert (
-                proof.organization is None
-                if case in ("postposed", "non_role")
-                else proof.organization is not None
-            )
+            assert (proof.organization is not None) == organization_expected
+            if case in ("determiner", "determiner_neutral"):
+                assert (
+                    proof.leading_determiner is not None and proof.leading_determiner.text == "the"
+                )
+                assert proof.description.text == "the Northstar director"
+                from kotekomi_application import hybrid_standing_facts as standing_owner
+                from kotekomi_application.hybrid_proposed_changes import replay_hybrid_proposal_plan
+
+                old_policy = plan.model_copy(update={"policy_id": "hybrid_standing_fact_v9"})
+                with pytest.raises(ValueError, match="role determiner proof requires"):
+                    standing_owner.StandingFactPlan.model_validate_json(
+                        old_policy.model_dump_json()
+                    )
+                context = standing_owner._source_context(  # pyright: ignore[reportPrivateUsage]
+                    replay_hybrid_proposal_plan(plan.parent_plan_id, ledger, archive)
+                )
+                omitted = plan.model_copy(
+                    update={"drafts": tuple(d for d in plan.drafts if d.id != draft.id)}
+                )
+                with pytest.raises(
+                    ValueError, match="lacks its exact native role determiner proof"
+                ):
+                    standing_owner._validate_rebound_relations(omitted, context)  # pyright: ignore[reportPrivateUsage]
+            else:
+                assert proof.leading_determiner is None
             assert len(hypotheses) == 1
             assert draft.relation_start is draft.relation_end is None
             assert next(d for d in plan.decisions if d.draft_id == draft.id).disposition.value == (
                 "proposed" if proposed else "held"
             )
-            if case not in ("postposed", "non_role"):
+            if organization_expected:
                 assert proof.organization is not None and proof.organization.text == "Northstar"
             if proposed:
                 (claim,) = pending
@@ -1836,10 +3280,18 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     state / "kotekomi.db", state / "archive", ledger
                 )
                 validate(claim)
-                for field in ("title", "native_proof"):
+                for field in (
+                    "title",
+                    "native_proof",
+                    *(("determiner",) if proof.leading_determiner else ()),
+                ):
                     forged = json.loads(json.dumps(claim.proposed_json))
                     if field == "title":
                         forged["record"]["qualifiers"]["role_title"] = "invented title"
+                    elif field == "determiner":
+                        forged["hybrid_lineage"]["role_assignment"]["leading_determiner"][
+                            "text"
+                        ] = "not"
                     else:
                         forged["hybrid_lineage"]["role_assignment"]["native_raw_result_sha256"] = (
                             "0" * 64
@@ -1854,7 +3306,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                     proof.linguistic_trace_id,
                     proof.predicate_argument_trace_id,
                 }
-            elif case == "neutral":
+            elif case in ("neutral", "determiner_neutral"):
                 assert any(
                     observation.neutral_score > observation.entailment_score
                     for observation in plan.nli_observations
@@ -1990,9 +3442,7 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
     if role_records:
         (view,) = role_records
         assert view.data["span_roles"] == (
-            ["person", "title", "organization"]
-            if case not in ("postposed", "non_role")
-            else ["person", "title"]
+            ["person", "title", "organization"] if organization_expected else ["person", "title"]
         )
         assert view.spans[0].text == "Mira" and view.spans[1].text == expected_title
         assert all(paragraph.text[span.start : span.end] == span.text for span in view.spans)
@@ -2052,3 +3502,1921 @@ def test_native_role_assignment_has_one_standing_fact_and_exact_review_witness(
                 tuple(exact_document_proposal_key(p) for p in ledger.list_proposed_changes())
                 == before
             )
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "actual",
+        "uncertain",
+        "unsupported",
+        "nli_neutral",
+        "modal",
+        "negated",
+        "future",
+        "modal_chain_hostile",
+    ),
+)
+def test_native_finite_perfect_has_one_qualified_assertion_or_a_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    from kotekomi_application.hybrid_document_orchestration import HybridStageId
+    from kotekomi_application.hybrid_event_semantics import HybridEventSemanticsPreview
+    from kotekomi_application.ingestion_inspection_reader import load_committed_paragraph_receipts
+    from kotekomi_application.linguistic_analysis import NATIVE_TOKEN_METADATA_POLICY_ID
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.semantic_proposition import (
+        NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
+        NaturalLanguageInferenceExecution,
+        NaturalLanguageInferenceInput,
+    )
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureNli,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    auxiliary = {
+        "modal": ("could", "have"),
+        "modal_chain_hostile": ("could", "have"),
+        "future": ("will", "have"),
+        "negated": ("has", "not"),
+    }.get(case, ("has",))
+    words = ("Mira", *auxiliary, "publicly", "announced", "a", "plan", ".")
+    source = " ".join(words[:-1]) + "."
+    head = words.index("announced") + 1
+    rows = [("Mira", "PROPN", "nsubj", head)]
+    rows.extend(
+        (
+            word,
+            "ADV" if word == "not" else "AUX",
+            "advmod" if word == "not" else "aux",
+            3 if case == "modal_chain_hostile" and word == "could" else head,
+        )
+        for word in auxiliary
+    )
+    rows.extend(
+        [
+            ("publicly", "ADV", "advmod", head),
+            ("announced", "VERB", "root", 0),
+            ("a", "DET", "det", head + 2),
+            ("plan", "NOUN", "obj", head),
+            (".", "PUNCT", "punct", head),
+        ]
+    )
+
+    class PerfectAnalyzer(AppositionAnalyzer):
+        native_metadata_policy = NATIVE_TOKEN_METADATA_POLICY_ID
+
+        def analyze(self, request: LinguisticAnalysisInput) -> LinguisticAnalysis:
+            analyzed = super().analyze(request)
+            tags = {
+                "has": ("have", "VBZ", "Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin"),
+                "have": (
+                    ("have", "VBP", "Mood=Ind|Tense=Pres|VerbForm=Fin")
+                    if case == "modal_chain_hostile"
+                    else ("have", "VB", "VerbForm=Inf")
+                ),
+                "could": ("can", "MD", "VerbForm=Fin"),
+                "will": ("will", "MD", "VerbForm=Fin"),
+                "not": ("not", "RB", "Polarity=Neg"),
+                "announced": ("announce", "VBN", "Tense=Past|VerbForm=Part"),
+            }
+            tokens = tuple(
+                replace(
+                    token,
+                    lemma=tags[token.text][0],
+                    xpos=tags[token.text][1],
+                    ud_features=tags[token.text][2],
+                )
+                if token.text in tags
+                else token
+                for token in analyzed.tokens
+            )
+            return replace(
+                analyzed, tokens=tokens, native_metadata_policy=self.native_metadata_policy
+            )
+
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=PerfectAnalyzer(source, rows, "announce"), event_verb="announced"
+    )
+    _install_apposition_source(monkeypatch, source, ("Mira",), kinds={"Mira": "person"})
+    old_runtime = FixtureModelTaskRuntime.run_model_task
+    present: list[bytes] = []
+    support: list[bytes] = []
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = old_runtime(runtime, task)
+        if task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3":
+            return replace(
+                reply,
+                raw_output=b"referentiality: specific_entity\ncontextual_kind: person\n"
+                b"discourse_role: participant\nsupport: s1\n",
+            )
+        if task.task_type == "hybrid_event_presentation":
+            present.append(task.rendered_input)
+            return replace(
+                reply,
+                raw_output=(
+                    "polarity: affirmed\n"
+                    f"modality: {'uncertain' if case == 'uncertain' else 'actual'}\n"
+                    "attribution: source_narrator\nreason: Fixture source presentation.\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            support.append(task.rendered_input)
+            return replace(
+                reply,
+                raw_output=(
+                    f"outcome: {'unsupported' if case == 'unsupported' else 'directly_supported'}\n"
+                    "reason: Fixture source support.\n"
+                ).encode(),
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    original_nli = _FixtureNli.classify
+
+    def nli(
+        runtime: _FixtureNli, request: NaturalLanguageInferenceInput
+    ) -> NaturalLanguageInferenceExecution:
+        result = original_nli(runtime, request)
+        if case == "nli_neutral":
+            return replace(result, entailment_score=0.01, neutral_score=0.98)
+        return result
+
+    monkeypatch.setattr(_FixtureNli, "classify", nli)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        i = window.index("announced")
+        manner_start = i - (2 if case == "negated" else 1)
+        return (
+            (
+                PredicateRoleInterval(
+                    label="ARG0", start=0, end=2 if case == "modal_chain_hostile" else 1
+                ),
+                PredicateRoleInterval(label="PRED", start=i, end=i + 1),
+                PredicateRoleInterval(label="ARGM-MNR", start=manner_start, end=i),
+                PredicateRoleInterval(label="ARG1", start=i + 1, end=len(window) - 1),
+            ),
+        )
+
+    config = install_predicate_argument_fixture(monkeypatch, tmp_path, frames).config_on()
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "ingest",
+                str(PDF_FIXTURE),
+                "--url",
+                "https://example.test/finite-perfect",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (run,) = ledger.list_ingestion_runs()
+        (receipt,) = load_committed_paragraph_receipts(run.id, ledger, archive)
+        hp6 = receipt.stage_outputs[HybridStageId.HP6_EVENT_SEMANTICS]
+        assert isinstance(hp6, HybridEventSemanticsPreview)
+        manifest = load_hybrid_pipeline_policy_manifest(receipt.receipt.policy_manifest_id, archive)
+        assert any(pin.identity == NATIVE_AUXILIARY_PRESENTATION_POLICY_ID for pin in manifest.pins)
+        pending = tuple(
+            p
+            for p in ledger.list_proposed_changes()
+            if p.proposed_json.get("record_type") == "Assertion"
+        )
+        assert not ledger.list_assertions()
+        if case in ("modal", "future", "negated", "modal_chain_hostile"):
+            assert not present and not support and not pending and not hp6.direct_assessments
+            return
+        assert len(present) == 1 and b"predicate_expression | has publicly announced" in present[0]
+        if case == "uncertain":
+            assert not support and not pending and not hp6.direct_assessments
+            return
+        assert len(support) == 1 and b"A realized direct Event" in support[0]
+        assert b"Mira has publicly announced a plan" in support[0]
+        (assessment,) = hp6.direct_assessments
+        assert assessment.auxiliary_presentation_policy == NATIVE_AUXILIARY_PRESENTATION_POLICY_ID
+        assert assessment.proposition.text == source.rstrip(".")
+        if case != "actual":
+            assert not pending
+            return
+        (claim,) = pending
+        asserted = ProposedAssertion.model_validate_json(json.dumps(claim.proposed_json["record"]))
+        assert asserted.relation_label == "announce"
+        assert asserted.object_value == "a plan"
+        assert asserted.qualifiers["predicate_expression"] == "has publicly announced"
+        assert asserted.qualifiers["modality"] == "actual"
+        from kotekomi_pipelines.event_review_workflow import validate_event_proposals_acceptance
+
+        validate_event_proposals_acceptance(state / "kotekomi.db", state / "archive", (claim.id,))
+
+
+def _commit_literal_review_fixture(
+    preview: ReviewPatchPlan,
+    config: Path,
+    db: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request = preview.request
+    plan_path = tmp_path / "review-plan.json"
+    plan_path.write_text(preview.model_dump_json(), encoding="utf-8")
+    decision = ReviewPatchCommitInput(
+        patch_id=request.patch_id,
+        proof_proposal_id=request.proof_proposal_id,
+        expected_board_revision_sha256=request.expected_revision_sha256,
+        expected_plan_revision_sha256=preview.revision_sha256,
+        decision="approve",
+    )
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "review",
+                "commit",
+                "--plan",
+                str(plan_path),
+                "--patch",
+                decision.patch_id,
+                "--proof",
+                decision.proof_proposal_id,
+                "--revision",
+                decision.expected_board_revision_sha256,
+                "--plan-revision",
+                decision.expected_plan_revision_sha256,
+                "--decision",
+                "approve",
+                "--ledger-path",
+                str(db),
+                "--archive-path",
+                str(db.parent / "archive"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+
+def _assert_literal_statement_reachability(
+    db: Path,
+    saved: Assertion,
+    subject_name: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    graph_args = ["--ledger-path", str(db), "--format", "json"]
+    assert cli.main(["retrieval", "build-graph", *graph_args]) == 0
+    capsys.readouterr()
+    for seed, entity_id in (
+        (subject_name, saved.subject_entity_id),
+        *((p.exact_text, p.entity_id) for p in saved.object_participants),
+    ):
+        assert (
+            cli.main(
+                [
+                    "retrieval",
+                    "query-graph",
+                    *graph_args,
+                    "--seed",
+                    seed,
+                    "--maximum-hops",
+                    "1",
+                    "--maximum-hits",
+                    "5",
+                    "--context-profile",
+                    "retrieval-validation-v1",
+                ]
+            )
+            == 0
+        )
+        output = json.loads(capsys.readouterr().out)
+        assert output["selected_record_ids"] == [saved.id]
+        (hit,) = output["hits"]
+        assert hit["traversal_path"]["node_ids"] == [entity_id, saved.id]
+        assert set(hit["terminal_evidence_target_ids"]) == set(saved.evidence_target_ids)
+
+
+@pytest.mark.parametrize(
+    "swapped_roles,legacy_identity_policy", ((False, False), (True, False), (False, True))
+)
+def test_ordinary_qualified_report_keeps_recipient_and_reported_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    swapped_roles: bool,
+    legacy_identity_policy: bool,
+) -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import patch
+
+    from kotekomi_application.committed_graph_delta import (
+        CommittedGraphPrefix,
+        canonical_committed_graph_delta_bytes,
+        committed_graph_delta_from_bytes,
+        read_committed_graph_prefix,
+    )
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
+    from kotekomi_application.ingestion_inspection import HybridParagraphProgress
+    from kotekomi_application.knowledge_graph_retrieval import build_knowledge_graph_retrieval_state
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
+    from kotekomi_application.source_ranges import SourceRange
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = "Northstar told Harbor that it might open a clinic in May."
+    rows = [
+        ("Northstar", "PROPN", "nsubj", 2),
+        ("told", "VERB", "root", 0),
+        ("Harbor", "PROPN", "iobj", 2),
+        ("that", "SCONJ", "mark", 7),
+        ("it", "PRON", "nsubj", 7),
+        ("might", "AUX", "aux", 7),
+        ("open", "VERB", "ccomp", 2),
+        ("a", "DET", "det", 9),
+        ("clinic", "NOUN", "obj", 7),
+        ("in", "ADP", "case", 11),
+        ("May", "PROPN", "obl:tmod", 7),
+        (".", "PUNCT", "punct", 2),
+    ]
+
+    analyzer = AppositionAnalyzer(source, rows, "tell", verb_lemmas={"open": "open"})
+    names = ("Northstar", "Harbor")
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("told", "open"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture outer report.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "told" not in window:
+            return ()
+        expected = tuple(word for word, *_ in rows)
+        assert window == expected
+        specs = (
+            (
+                ("ARG0", 0, 1),
+                ("PRED", 1, 2),
+                ("ARG1" if swapped_roles else "ARG2", 2, 3),
+                ("ARG2" if swapped_roles else "ARG1", 3, 11),
+            ),
+            (
+                ("ARG0", 4, 5),
+                ("ARGM-MOD", 5, 6),
+                ("PRED", 6, 7),
+                ("ARG1", 7, 9),
+                ("ARGM-TMP", 9, 11),
+            ),
+        )
+        return tuple(
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in spec
+            )
+            for spec in specs
+        )
+
+    if legacy_identity_policy:
+        from kotekomi_application.hybrid_document_orchestration import (
+            QUALIFIED_ROLE_IDENTITY_POLICY_ID,
+        )
+        from kotekomi_pipelines import hybrid_document_ingestion as ingestion_owner
+
+        policy_input = ingestion_owner._policy_input  # pyright: ignore[reportPrivateUsage]
+
+        def legacy_policy(*args: object, **kwargs: object):
+            original = policy_input(*args, **kwargs)  # pyright: ignore[reportArgumentType,reportCallIssue]
+            return replace(
+                original,
+                pins=tuple(
+                    pin
+                    for pin in original.pins
+                    if pin.identity != QUALIFIED_ROLE_IDENTITY_POLICY_ID
+                ),
+            )
+
+        monkeypatch.setattr(ingestion_owner, "_policy_input", legacy_policy)
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    state = tmp_path / "state"
+    archive = LocalArchiveStore(state / "archive")
+    visible: list[CommittedGraphPrefix] = []
+
+    def paragraph_committed(progress: HybridParagraphProgress) -> None:
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            visible.append(
+                read_committed_graph_prefix(progress.checkpoint.ingestion_run_id, ledger, archive)
+            )
+
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/addressed-report",
+        paragraph_progress=paragraph_committed,
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None and fixture.batches == 1
+    (live,) = visible
+    (neighborhood,) = live.qualified_event_neighborhoods
+    (committed_delta,) = live.deltas
+    assert committed_delta.schema_version == (
+        "committed_graph_delta_v2" if legacy_identity_policy else "committed_graph_delta_v3"
+    )
+    assert committed_delta.qualified_addressed_reports == (
+        () if swapped_roles else (neighborhood.addressed_report,)
+    )
+    assert neighborhood.literal_object.text == "Harbor that it might open a clinic in May"
+    assert neighborhood.time is None and neighborhood.modality == "actual"
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        original = tuple(ledger.list_proposed_changes())
+        original_tasks = tuple(item.id for item in ledger.list_extraction_tasks())
+        original_models = tuple(item.id for item in ledger.list_model_runs())
+        cold = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        assert cold == live
+        board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+        (review_patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
+        assert review_patch.proofs[0].neighborhood == neighborhood
+        assert len(review_patch.dependency_proposal_ids) == (2 if swapped_roles else 3)
+        proof = review_patch.proofs[0]
+        assert tuple((p.exact_text, p.role) for p in proof.object_participants) == (
+            () if swapped_roles else (("Harbor", "recipient"),)
+        )
+        assert not ledger.list_assertions() and not ledger.list_events()
+        assert tuple(ledger.list_proposed_changes()) == original
+    report = neighborhood.addressed_report
+    if swapped_roles:
+        assert report is None
+        return
+    assert report is not None and report.recipient.span.text == "Harbor"
+    assert report.recipient.binding_status == "exact_occurrence"
+    assert report.recipient.provisional_entity_id is not None
+    assert report.content.span.text == "that it might open a clinic in May"
+    assert report.content.modality_expression is not None
+    assert report.content.modality_expression.text == "might"
+    assert report.content.time_expression is not None
+    assert report.content.time_expression.text == "in May"
+    assert report.content.status == "reported_not_independently_asserted"
+
+    # A second real ordinary capture carries the same source result without
+    # starting another specialist/model Work item merely for graph encoding.
+    reused_progress: list[HybridParagraphProgress] = []
+    repeated = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/addressed-report",
+        paragraph_progress=reused_progress.append,
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert repeated.ingestion_code == 0, err.getvalue()
+    assert repeated.ingestion_run_id is not None and fixture.batches == 1
+    (reused,) = reused_progress
+    assert reused.receipt_reused
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        assert tuple(item.id for item in ledger.list_extraction_tasks()) == original_tasks
+        assert tuple(item.id for item in ledger.list_model_runs()) == original_models
+        replayed = read_committed_graph_prefix(repeated.ingestion_run_id, ledger, archive)
+        (new_delta,) = replayed.deltas
+        assert new_delta.qualified_addressed_reports is not None
+        (new_report,) = new_delta.qualified_addressed_reports
+        assert new_report.recipient.id == report.recipient.id
+        assert new_report.recipient.span == report.recipient.span
+        assert new_report.content == report.content
+        assert new_report.predicate_argument_trace_id == report.predicate_argument_trace_id
+        assert replayed.identities.receipt_ids == live.identities.receipt_ids
+        assert replayed.delta_sha256s != live.delta_sha256s
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+
+    # The actual Ledger rejects rebinding its immutable checkpoint. Supply
+    # adversarial checkpoint read results at that same existing trust boundary.
+    source_bytes = canonical_committed_graph_delta_bytes(committed_delta)
+    body = json.loads(source_bytes)
+    body.pop("qualified_addressed_reports")
+    with pytest.raises(ValueError, match="requires its addressed report"):
+        committed_graph_delta_from_bytes(json.dumps(body).encode())
+    bad_recipient = report.recipient.model_copy(
+        update={
+            "span": SourceRange(
+                start=report.recipient.span.start,
+                end=report.recipient.span.start + 3,
+                text="Har",
+            )
+        }
+    )
+    forged_report = report.model_copy(update={"recipient": bad_recipient})
+    for changed in (
+        committed_delta.model_copy(update={"qualified_addressed_reports": ()}),
+        committed_delta.model_copy(update={"qualified_addressed_reports": (forged_report,)}),
+        # Genuine pinned graph shape from another Run, with exactly the same receipt.
+        new_delta,
+    ):
+        payload = canonical_committed_graph_delta_bytes(changed)
+        digest = sha256(payload).hexdigest()
+        archive.put_committed_graph_delta(changed, payload, digest)
+        with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+            (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(result.ingestion_run_id)
+            with (
+                patch.object(
+                    ledger,
+                    "list_ingestion_paragraph_checkpoints",
+                    return_value=(replace(checkpoint, graph_delta_sha256=digest),),
+                ),
+                pytest.raises(ValueError, match="exact validated paragraph proof"),
+            ):
+                read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+
+    # Independently verified historic v1 encoding has no report field. The
+    # same Source proof still exposes the role, without changing the old bytes.
+    legacy = committed_delta.model_copy(
+        update={
+            "schema_version": "committed_graph_delta_v1",
+            "qualified_addressed_reports": None,
+        }
+    )
+    payload = canonical_committed_graph_delta_bytes(legacy)
+    digest = sha256(payload).hexdigest()
+    assert b"qualified_addressed_reports" not in payload
+    archive.put_committed_graph_delta(legacy, payload, digest)
+    with sqlite_ledger_transaction(state / "kotekomi.db", create=False) as ledger:
+        (checkpoint,) = ledger.list_ingestion_paragraph_checkpoints(result.ingestion_run_id)
+        with patch.object(
+            ledger,
+            "list_ingestion_paragraph_checkpoints",
+            return_value=(replace(checkpoint, graph_delta_sha256=digest),),
+        ):
+            if legacy_identity_policy:
+                historical = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+                assert historical.deltas == (legacy,)
+                assert (
+                    historical.qualified_event_neighborhoods == live.qualified_event_neighborhoods
+                )
+            else:
+                with pytest.raises(ValueError, match="pinned qualified role identity policy"):
+                    read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        assert archive.read_committed_graph_delta(digest) == payload
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+        assert not ledger.list_assertions() and not ledger.list_events()
+
+    # A recipient is an exact optional context role, not the literal object's
+    # semantic identity or an independently asserted prospective action.
+    db = state / "kotekomi.db"
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        board = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+        (review_patch,) = tuple(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = review_patch.proofs
+        (recipient,) = proof.object_participants
+        recipient_proposal = next(m for m in board.members if m.record_id == recipient.entity_id)
+        assert proof.event_attachment_proposal_id is not None
+        reject_ids = (proof.event_attachment_proposal_id,)
+        if legacy_identity_policy:
+            reject_ids = (*reject_ids, recipient_proposal.proposal_id)
+        for proposal_id in reject_ids:
+            reject_proposed_change(
+                ReviewProposedChangeInput(
+                    proposal_id, "fixture-review", datetime.now(UTC), reason="Exclude context"
+                ),
+                ledger,
+            )
+        board = build_review_patch_board(repeated.ingestion_run_id, ledger, archive)
+        review_patch = next(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = review_patch.proofs
+        assert review_patch.status == "ready" and proof.event_attachment_proposal_id is None
+        assert proof.object_participants == (() if legacy_identity_policy else (recipient,))
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=repeated.ingestion_run_id,
+            patch_id=review_patch.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture-review",
+            reviewed_at=datetime.now(UTC),
+        )
+        preview = plan_review_patch(
+            request,
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, state / "archive", ledger),
+        )
+        assert not ledger.list_assertions()
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.relation_text == "told"
+        assert saved.object_value == "Harbor that it might open a clinic in May"
+        assert saved.object_entity_id is None and saved.qualified_event_id is None
+        assert saved.qualifiers["modality"] == "actual"
+        assert saved.object_participants == (() if legacy_identity_policy else (recipient,))
+        if legacy_identity_policy:
+            assert all(row.id != recipient.entity_id for row in ledger.list_organizations())
+        else:
+            assert saved.object_participants[0].model_dump(mode="json")["role"] == "recipient"
+            target = ledger.get_evidence_target(recipient.evidence_target_id)
+            assert target is not None and recipient.matches(target)
+            with pytest.raises(ValueError, match="explicit named subject and role"):
+                Assertion.model_validate_json(
+                    saved.model_copy(
+                        update={
+                            "qualifiers": {**saved.qualifiers, "recipient_id": recipient.entity_id}
+                        }
+                    ).model_dump_json()
+                )
+        assert not ledger.list_events() and not ledger.list_relationships()
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == live
+        units, _, edges, _ = build_knowledge_graph_retrieval_state(ledger)
+        assert len(units) == 1
+        expected = {(saved.id, "assertion_subject", saved.subject_entity_id)}
+        if not legacy_identity_policy:
+            expected.add((saved.id, "assertion_recipient", recipient.entity_id))
+        assert {(e.source_node_id, e.edge_type, e.target_node_id) for e in edges} == expected
+    _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
+
+
+@pytest.mark.parametrize(("resolved", "source_only"), ((True, False), (True, True), (False, False)))
+def test_ordinary_held_reference_requires_an_explicit_source_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    resolved: bool,
+    source_only: bool,
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+        ReviewPatchWorkspaceInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.semantic_references import (
+        CoreferenceExecution,
+        CoreferenceInput,
+        CoreferenceSpanProposal,
+    )
+    from kotekomi_domain import (
+        Assertion,
+        AssertionType,
+        AttributionBasis,
+        IdentityOccurrenceKind,
+        SourceAuthority,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+    from kotekomi_pipelines.hybrid_document_ingestion import (
+        _FixtureCoreference,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    source = "After Harbor refused the plan, the company threatened to close the center."
+    rows = [
+        ("After", "SCONJ", "mark", 3),
+        ("Harbor", "PROPN", "nsubj", 3),
+        ("refused", "VERB", "advcl", 9),
+        ("the", "DET", "det", 5),
+        ("plan", "NOUN", "obj", 3),
+        (",", "PUNCT", "punct", 3),
+        ("the", "DET", "det", 8),
+        ("company", "NOUN", "nsubj", 9),
+        ("threatened", "VERB", "root", 0),
+        ("to", "PART", "mark", 11),
+        ("close", "VERB", "xcomp", 9),
+        ("the", "DET", "det", 13),
+        ("center", "NOUN", "obj", 11),
+        (".", "PUNCT", "punct", 9),
+    ]
+
+    analyzer = AppositionAnalyzer(
+        source, rows, "threaten", verb_lemmas={"refused": "refuse", "close": "close"}
+    )
+    install_ingestion_fixtures(
+        monkeypatch,
+        analyzer=analyzer,
+        event_verb=("refused", "threatened", "close"),
+        subjects=("Harbor",),
+    )
+    _install_apposition_source(monkeypatch, source, ("Harbor", "the company"))
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def coreference(
+        runtime: _FixtureCoreference, request: CoreferenceInput
+    ) -> CoreferenceExecution:
+        del runtime
+        clusters: tuple[tuple[CoreferenceSpanProposal, ...], ...] = ()
+        if request.target_text == "the company" and "Harbor" in request.source_text:
+            start = request.source_text.index("Harbor")
+            clusters = (
+                (
+                    CoreferenceSpanProposal(start, start + len("Harbor")),
+                    CoreferenceSpanProposal(request.target_start, request.target_end),
+                ),
+            )
+        return CoreferenceExecution(
+            model_id="fixture-coreference",
+            model_revision="1",
+            resource_identity="fixture-coreference-resource",
+            clusters=clusters,
+            elapsed_milliseconds=0,
+            raw_output=json.dumps(
+                {"clusters": [[(s.start, s.end) for s in cluster] for cluster in clusters]}
+            ).encode(),
+        )
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if (
+            task.execution_spec.schema_id == "hybrid_mention_interpretation_text_v3"
+            and b"candidate_text: the company" in task.rendered_input
+        ):
+            return replace(
+                reply,
+                raw_output=(
+                    b"referentiality: anaphoric\ncontextual_kind: organization\n"
+                    b"discourse_role: actor\nsupport: s1\n"
+                ),
+            )
+        if task.execution_spec.schema_id == "semantic_reference_candidate_validation_text_v1":
+            prefix = b"verdict: supported" if resolved else b"verdict: unclear"
+            return replace(reply, raw_output=prefix + b"\nreason: Fixture source reference.\n")
+        if task.execution_spec.schema_id == "semantic_reference_challenge_text_v2":
+            return replace(reply, raw_output=b"antecedent: a1\nreason: Fixture exact antecedent.\n")
+        return reply
+
+    monkeypatch.setattr(_FixtureCoreference, "propose", coreference)
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+    config = write_fixture_ingestion_config(tmp_path)
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/controller-reference",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (held,) = tuple(
+        m
+        for m in board.members
+        if m.record_type == "Event"
+        and m.disposition == "held"
+        and isinstance(record := m.proposed_body.get("record"), dict)
+        and record.get("name") == "threatened"
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=held.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None
+    assert choices.supported is resolved
+    assert (choices.subject_reference_choice is not None) is resolved
+    if source_only:
+        from collections.abc import Iterator
+        from typing import Any
+
+        from kotekomi_application.graph_patch_review_held import (
+            VerifiedHeldEventSource,
+            has_exact_held_event_source,
+        )
+        from kotekomi_application.held_event_construction import HeldEventChoices
+        from kotekomi_application.ingestion_inspection import ParagraphInput
+        from kotekomi_pipelines import event_review_workflow
+        from kotekomi_pipelines.ingestion_token_artifact import IngestionTokenArtifact
+
+        ledger_path = tmp_path / "state/kotekomi.db"
+        before_scan = ledger_path.read_bytes()
+        held_members = tuple(
+            m
+            for m in board.members
+            if m.record_type == "Event"
+            and m.disposition == "held"
+            and m.review_status is ReviewStatus.PENDING
+        )
+        exact_members = tuple(m for m in held_members if has_exact_held_event_source(m))
+        receipts = {m.source_receipt_ids[0] for m in exact_members}
+        assert len(exact_members) > len(receipts) > 0
+        scanned_request = ReviewPatchWorkspaceInput(
+            ingestion_run_id=result.ingestion_run_id,
+            patch_id=held.proposal_id,
+            inspect_held_choices=True,
+        )
+        expected = {
+            m.proposal_id: service.show(
+                ReviewPatchShowInput(
+                    ingestion_run_id=result.ingestion_run_id, patch_id=m.proposal_id
+                )
+            ).held_choices
+            for m in held_members
+        }
+        loads: list[str] = []
+        artifacts: list[str] = []
+        load = VerifiedHeldEventSource.load_paragraph
+        read_artifact = event_review_workflow._read_review_artifact  # pyright: ignore[reportPrivateUsage]
+
+        def count_load(self: VerifiedHeldEventSource, *args: Any, **kwargs: Any) -> ParagraphInput:
+            loads.append(self.member.source_receipt_ids[0])
+            return load(self, *args, **kwargs)
+
+        def count_artifact(ledger_path: Path, paragraph: ParagraphInput) -> IngestionTokenArtifact:
+            artifacts.append(paragraph.paragraph_node_id)
+            return read_artifact(ledger_path, paragraph)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(VerifiedHeldEventSource, "load_paragraph", count_load)
+            observe.setattr(event_review_workflow, "_read_review_artifact", count_artifact)
+            normal = service.workspace(
+                ReviewPatchWorkspaceInput(
+                    ingestion_run_id=result.ingestion_run_id,
+                    patch_id=held.proposal_id,
+                )
+            )
+            assert "held_choice_summary" not in normal.queue.model_dump(mode="json")
+            assert len(loads) == len(artifacts) == 1
+            loads.clear()
+            artifacts.clear()
+            scanned = service.workspace(scanned_request)
+        assert set(loads) == receipts and len(loads) == len(artifacts) == len(receipts)
+        assert scanned.selection == normal.selection == view
+        summary = scanned.queue.held_choice_summary
+        assert summary is not None and summary.revision_sha256 == normal.queue.revision_sha256
+        assert {item.patch_id for item in summary.items} == set(expected)
+        assert len(summary.items) == len(expected)
+        assert summary.checked == len(exact_members)
+        assert summary.available == sum(c is not None and c.supported for c in expected.values())
+        assert summary.not_checked == len(held_members) - len(exact_members)
+        for item in summary.items:
+            prior = expected[item.patch_id]
+            assert item.status == (
+                "not_checked"
+                if prior is None
+                else "source_choices_available"
+                if prior.supported
+                else "still_held"
+            )
+            if prior is not None:
+                assert item.hold_reason == prior.hold_reason
+        from kotekomi_pipelines import cli, graph_patch_review_service
+
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(config),
+                    "review",
+                    "board",
+                    "--run",
+                    result.ingestion_run_id,
+                    "--held-choices",
+                ]
+            )
+            == 0
+        )
+        cli_queue = json.loads(capsys.readouterr().out)
+        assert cli_queue["held_choice_summary"] == summary.model_dump(mode="json")
+        real_batch = event_review_workflow.read_held_event_choices_batch
+
+        def incomplete(**kwargs: Any) -> Iterator[tuple[str, HeldEventChoices]]:
+            yield from tuple(real_batch(**kwargs))[:-1]
+
+        def duplicate_batch(**kwargs: Any) -> Iterator[tuple[str, HeldEventChoices]]:
+            rows = tuple(real_batch(**kwargs))
+            yield from (rows[0], *rows)
+
+        for batch_fault, error in (
+            (incomplete, "did not cover every exact source root"),
+            (duplicate_batch, "differs from its exact source roots"),
+        ):
+            with monkeypatch.context() as inject:
+                inject.setattr(
+                    graph_patch_review_service, "read_held_event_choices_batch", batch_fault
+                )
+                with pytest.raises(ReviewPatchCommandError, match=error):
+                    service.workspace(scanned_request)
+        assert ledger_path.read_bytes() == before_scan
+    if not resolved:
+        return
+    reference = choices.subject_reference_choice
+    assert reference is not None and reference.evidence.identity_status == "unverified"
+    assert (
+        reference.evidence.antecedent.text == "Harbor"
+        and reference.controller.text == "the company"
+    )
+    (subject,) = choices.subject_choices
+    (pending,) = choices.pending_subject_identities
+    assert pending.exact_text == reference.evidence.antecedent.text
+    assert pending.subject_reference_choice_id == reference.choice_id
+    assert pending.start < subject.start and pending.record_id.startswith("org_")
+    now = datetime(2026, 12, 30, 3, 0, tzinfo=UTC)
+    decision = EventConstructionDecisionInput(
+        candidate_start=subject.start,
+        candidate_end=subject.end,
+        exact_text=subject.exact_text,
+        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+        identity_decision="new_identity",
+        identity_name="Harbor",
+        existing_identity_id=None,
+        predicate="threaten",
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        subject_reference_choice_id=reference.choice_id,
+    )
+    choice = choose_held_fixture_subject(choices, decision)
+    assert choice.pending_subject_proposal_id == pending.proposal_id
+    assert choice.decision.existing_identity_id == pending.record_id
+    decision = choice.decision
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=held.proposal_id,
+        proof_proposal_id=held.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer=decision.reviewer,
+        reviewed_at=now,
+        canonical_predicate=decision.predicate,
+        held_choice=choice,
+    )
+    if source_only:
+        payload = request.model_dump(mode="json")
+        payload["held_choice"]["decision"]["source_statement_only"] = True
+        request = ReviewPatchPlanInput.model_validate_json(json.dumps(payload))
+        assert request.held_choice is not None
+        choice, decision = request.held_choice, request.held_choice.decision
+    ledger_path = tmp_path / "state/kotekomi.db"
+    before = ledger_path.read_bytes()
+    for invalid in (None, "0" * 64):
+        changed = replace(decision, subject_reference_choice_id=invalid)
+        with pytest.raises(ReviewPatchCommandError):
+            service.plan_held(
+                request.model_copy(
+                    update={"held_choice": choice.model_copy(update={"decision": changed})}
+                )
+            )
+        assert ledger_path.read_bytes() == before
+    for wrong in (
+        choice.model_copy(update={"pending_subject_proposal_id": held.proposal_id}),
+        choice.model_copy(
+            update={
+                "decision": replace(decision, existing_identity_id="org_foreign"),
+            }
+        ),
+    ):
+        with pytest.raises(ReviewPatchCommandError, match="exact displayed source choice"):
+            service.plan_held(request.model_copy(update={"held_choice": wrong}))
+        assert ledger_path.read_bytes() == before
+    duplicate = choice.model_copy(
+        update={
+            "pending_subject_proposal_id": None,
+            "decision": replace(
+                decision,
+                identity_decision="new_identity",
+                identity_name=pending.name,
+                existing_identity_id=None,
+            ),
+        }
+    )
+    with pytest.raises(ReviewPatchCommandError, match="creating a duplicate"):
+        service.plan_held(request.model_copy(update={"held_choice": duplicate}))
+    assert ledger_path.read_bytes() == before
+    plan = service.plan_held(request)
+    assert plan.construction.pending_subject_acceptance is not None
+    assert plan.construction.identity.id == pending.record_id
+    assert plan.construction.identity_evidence.exact_text == subject.exact_text
+    assert plan.construction.review.reviewed_subject_reference_id == reference.choice_id
+    prepared_assertion = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(prepared_assertion, Assertion)
+    assert prepared_assertion.predicate == "threaten"
+    assert prepared_assertion.object_value == "to close the center"
+    assert (plan.prepared_event is None) is source_only
+    if source_only:
+        assert prepared_assertion.relation_text == "threatened"
+        assert prepared_assertion.source_relation is not None
+        assert prepared_assertion.source_relation.matches(plan.construction.statement_evidence)
+        assert plan.construction.review.reviewed_source_statement_only
+    assert ledger_path.read_bytes() == before
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=held.proposal_id,
+            proof_proposal_id=held.proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve",
+        ),
+    )
+    save_receipt = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_after_reference_review(
+        repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+    ) -> None:
+        save_receipt(repository, receipt)
+        (review,) = repository.list_event_construction_reviews()
+        assert review.reviewed_subject_reference_id == reference.choice_id
+        assert repository.list_assertions() and bool(repository.list_events()) is not source_only
+        assert repository.list_identity_occurrences()
+        raise RuntimeError("late reference review failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            SQLiteLedgerRepository,
+            "save_review_patch_decision_receipt",
+            fail_after_reference_review,
+        )
+        with pytest.raises(RuntimeError, match="late reference review failure"):
+            service.commit(command)
+    assert ledger_path.read_bytes() == before
+    receipt = service.commit(command)
+    assert service.commit(command) == receipt
+    with sqlite_ledger_transaction(ledger_path, create=False) as ledger:
+        (assertion,) = ledger.list_assertions()
+        events = ledger.list_events()
+        (identity,) = ledger.list_organizations()
+        assert assertion.subject_entity_id == identity.id == pending.record_id
+        assert assertion.predicate == "threaten"
+        assert (
+            assertion.object_value == "to close the center"
+            and assertion.qualifiers["modality"] == "actual"
+        )
+        if source_only:
+            assert not events and assertion.source_relation is not None
+            assert assertion.relation_text == "threatened"
+            current = ledger.get_proposed_change(held.proposal_id)
+            assert current is not None and current.review_status is ReviewStatus.PENDING
+        else:
+            (event,) = events
+            assert event.participant_organization_ids == (identity.id,)
+        assert len(ledger.list_identity_occurrences()) == 1 and len(receipt.results) == (
+            (4 if choice.pending_subject_proposal_id else 3) - int(source_only)
+        )
+    if source_only:
+        import shutil
+        import sqlite3
+
+        assertion_proposal_id = receipt.results[-1].proposal_id
+        archive_path = ledger_path.parent / "archive"
+        validate_event_proposals_acceptance(ledger_path, archive_path, (assertion_proposal_id,))
+        for mode in (
+            "strip_relation",
+            "strip_both",
+            "strip_all",
+            "missing_identity_proof",
+            "changed_identity_decision",
+            "foreign_identity_node",
+            "foreign_result",
+            "foreign_label",
+            "foreign_predicate",
+        ):
+            corrupted = tmp_path / mode
+            shutil.copytree(ledger_path.parent, corrupted)
+            corrupted_db = corrupted / ledger_path.name
+            with sqlite_ledger_transaction(corrupted_db, create=False) as ledger:
+                proposal = ledger.get_proposed_change(assertion_proposal_id)
+                assert proposal is not None
+                payload = proposal.model_dump(mode="json")
+                (review,) = ledger.list_event_construction_reviews()
+                identity = ledger.get_proposed_change("pcg_" + review.decision_sha256[:24])
+                assert identity is not None
+            with sqlite3.connect(corrupted_db) as connection:
+                if mode in {
+                    "missing_identity_proof",
+                    "changed_identity_decision",
+                    "foreign_identity_node",
+                }:
+                    if mode == "missing_identity_proof":
+                        assert (
+                            connection.execute(
+                                "DELETE FROM proposed_changes WHERE id = ?", (identity.id,)
+                            ).rowcount
+                            == 1
+                        )
+                    else:
+                        changed = identity.model_dump(mode="json")
+                        if mode == "changed_identity_decision":
+                            changed["proposed_json"]["identity_name"] = "Invented identity"
+                        else:
+                            changed["proposed_json"]["occurrence"]["node_id"] = "nod_foreign"
+                        assert (
+                            connection.execute(
+                                "UPDATE proposed_changes SET payload_json = ? WHERE id = ?",
+                                (json.dumps(changed), identity.id),
+                            ).rowcount
+                            == 1
+                        )
+                elif mode != "foreign_result":
+                    if mode in {"strip_relation", "strip_both", "strip_all"}:
+                        payload["accepted_json"].pop("source_relation")
+                    elif mode == "foreign_label":
+                        payload["accepted_json"]["relation_label"] = "invented"
+                    elif mode == "foreign_predicate":
+                        payload["accepted_json"]["predicate"] = "invented"
+                    assert (
+                        connection.execute(
+                            "UPDATE proposed_changes SET payload_json = ? WHERE id = ?",
+                            (json.dumps(payload), assertion_proposal_id),
+                        ).rowcount
+                        == 1
+                    )
+                if mode in {"strip_both", "strip_all"}:
+                    assert (
+                        connection.execute(
+                            "DELETE FROM review_patch_decision_receipts WHERE id = ?", (receipt.id,)
+                        ).rowcount
+                        == 1
+                    )
+                    if mode == "strip_all":
+                        stripped = review.model_dump(mode="json")
+                        stripped.pop("reviewed_source_statement_only")
+                        assert (
+                            connection.execute(
+                                "UPDATE event_construction_reviews "
+                                "SET payload_json = ? WHERE id = ?",
+                                (json.dumps(stripped), review.id),
+                            ).rowcount
+                            == 1
+                        )
+                elif mode == "foreign_result":
+                    altered = receipt.model_dump(mode="json")
+                    altered["results"][-1]["record_id"] = "ast_foreign"
+                    altered["receipt_sha256"] = ""
+                    rehashed = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
+                    assert (
+                        connection.execute(
+                            "UPDATE review_patch_decision_receipts "
+                            "SET payload_json = ? WHERE id = ?",
+                            (rehashed.model_dump_json(), receipt.id),
+                        ).rowcount
+                        == 1
+                    )
+            with pytest.raises(
+                ValueError,
+                match=(
+                    "source roles differ"
+                    if mode == "strip_relation"
+                    else "Accepted literal differs"
+                    if mode in {"foreign_label", "foreign_predicate"}
+                    else "decision binding"
+                    if mode
+                    in {
+                        "strip_all",
+                        "missing_identity_proof",
+                        "changed_identity_decision",
+                        "foreign_identity_node",
+                    }
+                    else "human decision receipt"
+                ),
+            ):
+                validate_event_proposals_acceptance(
+                    corrupted_db, corrupted / "archive", (assertion_proposal_id,)
+                )
+
+
+@pytest.mark.parametrize(
+    "participant_mode",
+    (
+        "none",
+        "both",
+        "one_rejected",
+        "one_approved",
+        "reject_patch",
+        "native_required",
+        "native_unrelated_tail",
+        "native_report",
+        "native_report_embedded_time",
+        "native_report_detached",
+        "native_report_partial_object",
+    ),
+)
+def test_ordinary_held_native_source_choice_is_one_exact_human_statement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    participant_mode: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_adapters.sqlite_ledger import SQLiteLedgerRepository
+    from kotekomi_application.event_construction_review import EventConstructionDecisionInput
+    from kotekomi_application.graph_patch_review_commands import (
+        ReviewPatchCommandError,
+        ReviewPatchCommitCommandInput,
+        ReviewPatchRunInput,
+        ReviewPatchShowInput,
+    )
+    from kotekomi_application.graph_patch_review_commit import (
+        ReviewPatchCommitInput,
+        ReviewPatchDecisionReceipt,
+    )
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        approve_proposed_change,
+        reject_proposed_change,
+    )
+    from kotekomi_domain import (
+        AssertionType,
+        AttributionBasis,
+        IdentityOccurrenceKind,
+        SourceAuthority,
+    )
+    from kotekomi_pipelines.config import load_config
+    from kotekomi_pipelines.graph_patch_review_service import create_review_patch_command_service
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    native_report = participant_mode.startswith("native_report")
+    unsupported_native = participant_mode in {
+        "native_unrelated_tail",
+        "native_report_embedded_time",
+        "native_report_detached",
+        "native_report_partial_object",
+    }
+    native_required = native_report or participant_mode in {
+        "native_required",
+        "native_unrelated_tail",
+    }
+    if native_report:
+        source = "That month, Northstar reported that Cedar had funded clinics."
+        rows = [
+            ("That", "DET", "det", 2),
+            (
+                "month",
+                "NOUN",
+                "obl:unmarked",
+                9 if participant_mode == "native_report_embedded_time" else 5,
+            ),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 5),
+            ("reported", "VERB", "root", 0),
+            ("that", "SCONJ", "mark", 9),
+            ("Cedar", "PROPN", "nsubj", 9),
+            ("had", "AUX", "aux", 9),
+            (
+                "funded",
+                "VERB",
+                "parataxis" if participant_mode == "native_report_detached" else "ccomp",
+                5,
+            ),
+            ("clinics", "NOUN", "obj", 9),
+            (".", "PUNCT", "punct", 5),
+        ]
+        names = ("Northstar", "Cedar")
+        verb = "reported"
+        analyzer = AppositionAnalyzer(
+            source, rows, "report", verb_lemmas={"funded": "fund", "had": "have"}
+        )
+        role_intervals = (
+            ("ARGM-TMP", 0, 2),
+            ("ARG0", 3, 4),
+            ("PRED", 4, 5),
+            ("ARG1", 5, 9 if participant_mode == "native_report_partial_object" else 10),
+        )
+        expected_expression = "reported"
+        expected_object = "that Cedar had funded clinics"
+        expected_time = "That month"
+    elif native_required:
+        unrelated_tail = participant_mode == "native_unrelated_tail"
+        source = "In May 2025, Northstar adopted a policy" + (
+            " and Harbor funded clinics." if unrelated_tail else " for regional clinics."
+        )
+        rows = [
+            ("In", "ADP", "case", 2),
+            ("May", "PROPN", "obl", 6),
+            ("2025", "NUM", "nmod:unmarked", 2),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 6),
+            ("adopted", "VERB", "root", 0),
+            ("a", "DET", "det", 8),
+            ("policy", "NOUN", "obj", 6),
+        ]
+        if unrelated_tail:
+            rows += [
+                ("and", "CCONJ", "cc", 11),
+                ("Harbor", "PROPN", "nsubj", 11),
+                ("funded", "VERB", "conj", 6),
+                ("clinics", "NOUN", "obj", 11),
+                (".", "PUNCT", "punct", 6),
+            ]
+        else:
+            rows += [
+                ("for", "ADP", "case", 11),
+                ("regional", "ADJ", "amod", 11),
+                ("clinics", "NOUN", "nmod", 8),
+                (".", "PUNCT", "punct", 6),
+            ]
+        names = ("Northstar", "Harbor") if unrelated_tail else ("Northstar",)
+        verb = "adopted"
+        analyzer = AppositionAnalyzer(source, rows, "adopt", verb_lemmas={"funded": "fund"})
+        role_intervals = (
+            ("ARGM-TMP", 0, 3),
+            ("ARG0", 4, 5),
+            ("PRED", 5, 6),
+            ("ARG1", 6, 8),
+        )
+        expected_expression = "adopted"
+        expected_object = "a policy for regional clinics"
+        expected_time = "In May 2025"
+    else:
+        source = (
+            "By March 2025, Northstar had already partnered with Atlas and Harbor, "
+            "organizations that funded Cedar."
+        )
+        rows = [
+            ("By", "ADP", "case", 2),
+            ("March", "PROPN", "obl", 8),
+            ("2025", "NUM", "nmod:unmarked", 2),
+            (",", "PUNCT", "punct", 2),
+            ("Northstar", "PROPN", "nsubj", 8),
+            ("had", "AUX", "aux", 8),
+            ("already", "ADV", "advmod", 8),
+            ("partnered", "VERB", "root", 0),
+            ("with", "ADP", "case", 10),
+            ("Atlas", "PROPN", "obl", 8),
+            ("and", "CCONJ", "cc", 12),
+            ("Harbor", "PROPN", "conj", 10),
+            (",", "PUNCT", "punct", 14),
+            ("organizations", "NOUN", "conj", 10),
+            ("that", "PRON", "nsubj", 16),
+            ("funded", "VERB", "acl:relcl", 14),
+            ("Cedar", "PROPN", "obj", 16),
+            (".", "PUNCT", "punct", 8),
+        ]
+        names = ("Northstar", "Atlas", "Harbor", "Cedar")
+        analyzer = AppositionAnalyzer(
+            source, rows, "partner", verb_lemmas={"funded": "fund", "had": "have"}
+        )
+        verb = "partnered"
+        role_intervals = (
+            ("ARGM-TMP", 0, 3),
+            ("ARG0", 4, 5),
+            ("ARGM-TMP", 6, 7),
+            ("PRED", 7, 8),
+            ("ARG1", 8, 17),
+        )
+        expected_expression = "had already partnered"
+        expected_object = "with Atlas and Harbor, organizations that funded Cedar"
+        expected_time = "By March 2025"
+    install_ingestion_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=(verb, "funded"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture source.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(reply, raw_output=b"outcome: ambiguous\nreason: Fixture held.")
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if verb not in window:
+            return ()
+        assert window == tuple(word for word, *_ in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in role_intervals
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/native-human-held",
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+    assert result.ingestion_code == 0 and result.ingestion_run_id is not None
+    db = tmp_path / "state" / "kotekomi.db"
+    archive_path = db.parent / "archive"
+    service = create_review_patch_command_service(
+        load_config(config_path=config, ledger_path_override=None, archive_path_override=None)
+    )
+    board = service.board(ReviewPatchRunInput(ingestion_run_id=result.ingestion_run_id))
+    (member,) = tuple(
+        member
+        for member in board.members
+        if member.record_type == "Event"
+        and member.disposition == "held"
+        and isinstance(body := member.proposed_body.get("record"), dict)
+        and body.get("name") == verb
+    )
+    view = service.show(
+        ReviewPatchShowInput(ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id)
+    )
+    choices = view.held_choices
+    assert choices is not None
+    if unsupported_native:
+        assert choices.native_literal_choice is None
+        return
+    assert choices.supported, (
+        choices.hold_reason,
+        choices.source_subject,
+        choices.source_object,
+        choices.subject_choices,
+    )
+    native = choices.native_literal_choice
+    assert native is not None
+    assert native.option.predicate_expression.text == expected_expression
+    assert native.option.object.text == expected_object
+    assert native.option.time is not None and native.option.time.text == expected_time
+    if native_required:
+        assert native.option.native_inventory_required and not native.participants
+    else:
+        assert tuple(offer.identity.exact_text for offer in native.participants) == (
+            "Atlas",
+            "Harbor",
+        )
+    assert all(offer.disposition == "pending" for offer in native.participants)
+    if participant_mode in {"one_rejected", "one_approved"}:
+        harbor = native.participants[1].identity
+        with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+            prior = ReviewProposedChangeInput(
+                harbor.proposal_id,
+                "prior-human",
+                datetime.now(UTC),
+                reason="Prior independent identity review",
+                validate_acceptance=validate_event_proposal_acceptance(db, archive_path, ledger),
+            )
+            if participant_mode == "one_rejected":
+                reject_proposed_change(prior, ledger)
+            else:
+                approve_proposed_change(prior, ledger)
+        view = service.show(
+            ReviewPatchShowInput(
+                ingestion_run_id=result.ingestion_run_id, patch_id=member.proposal_id
+            )
+        )
+        choices = view.held_choices
+        assert choices is not None and choices.native_literal_choice is not None
+        native = choices.native_literal_choice
+        assert native.participants[1].disposition == (
+            "held" if participant_mode == "one_rejected" else "accepted"
+        )
+    selected_participants = (
+        tuple(offer.identity for offer in native.participants if offer.disposition != "held")
+        if participant_mode != "none"
+        else ()
+    )
+    (subject,) = choices.subject_choices
+    decision = EventConstructionDecisionInput(
+        candidate_start=subject.start,
+        candidate_end=subject.end,
+        exact_text=subject.exact_text,
+        identity_kind=IdentityOccurrenceKind.ORGANIZATION,
+        identity_decision="new_identity",
+        identity_name="Northstar",
+        existing_identity_id=None,
+        predicate=verb,
+        assertion_type=AssertionType.REPORTED_OBSERVATION,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.DIRECT_DOCUMENT,
+        reviewer="fixture",
+        native_literal_choice_id=native.choice_id,
+        native_literal_participants=selected_participants,
+    )
+    choice = choose_held_fixture_subject(choices, decision)
+    now = datetime.now(UTC)
+    request = ReviewPatchPlanInput(
+        ingestion_run_id=result.ingestion_run_id,
+        patch_id=member.proposal_id,
+        proof_proposal_id=member.proposal_id,
+        expected_revision_sha256=view.revision_sha256,
+        reviewer="fixture",
+        reviewed_at=now,
+        canonical_predicate=verb,
+        held_choice=choice,
+    )
+    before = db.read_bytes()
+    forged = choice.model_copy(
+        update={"decision": replace(choice.decision, native_literal_choice_id="0" * 64)}
+    )
+    with pytest.raises(ReviewPatchCommandError, match="exact offer"):
+        service.plan_held(request.model_copy(update={"held_choice": forged}))
+    assert db.read_bytes() == before
+    if native_required:
+        omitted_native = choice.model_copy(
+            update={"decision": replace(choice.decision, native_literal_choice_id=None)}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="complete native source"):
+            service.plan_held(request.model_copy(update={"held_choice": omitted_native}))
+        assert db.read_bytes() == before
+        forged_identity = choice.model_copy(
+            update={"decision": replace(choice.decision, existing_identity_id="org_foreign")}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact retained identity"):
+            service.plan_held(request.model_copy(update={"held_choice": forged_identity}))
+        assert db.read_bytes() == before
+    if selected_participants:
+        wrong = selected_participants[0].model_copy(update={"exact_text": "Cedar"})
+        forged_role = choice.model_copy(
+            update={"decision": replace(choice.decision, native_literal_participants=(wrong,))}
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact.*source participants"):
+            service.plan_held(request.model_copy(update={"held_choice": forged_role}))
+        assert db.read_bytes() == before
+    if participant_mode == "one_rejected":
+        rejected_role = choice.model_copy(
+            update={
+                "decision": replace(
+                    choice.decision,
+                    native_literal_participants=tuple(
+                        offer.identity for offer in native.participants
+                    ),
+                )
+            }
+        )
+        with pytest.raises(ReviewPatchCommandError, match="exact approved reuse authority"):
+            service.plan_held(request.model_copy(update={"held_choice": rejected_role}))
+        assert db.read_bytes() == before
+    plan = service.plan_held(request)
+    assert plan.prepared_event is None
+    prepared = plan.construction.prepared_assertion.accepted_record
+    assert isinstance(prepared, Assertion)
+    assert (
+        prepared.relation_text == expected_expression
+        and prepared.object_value == native.option.object.text
+    )
+    assert (
+        prepared.qualifiers["time"] == expected_time and prepared.qualifiers["modality"] == "actual"
+    )
+    assert tuple(p.exact_text for p in prepared.object_participants) == (
+        tuple(item.exact_text for item in selected_participants)
+    )
+    assert tuple(p.entity_id for p in prepared.object_participants) == tuple(
+        item.record_id for item in selected_participants
+    )
+    assert plan.construction.statement_evidence.exact_text == native.option.statement.text
+    if native_report:
+        assert prepared.epistemic_scope.value == "source_report"
+        assert prepared.attribution_basis is AttributionBasis.DIRECT_DOCUMENT
+        assert prepared.subject_entity_id == plan.construction.identity.id
+        assert prepared.object_entity_id is None and not prepared.object_participants
+    assert db.read_bytes() == before
+    command = ReviewPatchCommitCommandInput(
+        displayed_plan=plan,
+        decision=ReviewPatchCommitInput(
+            patch_id=member.proposal_id,
+            proof_proposal_id=member.proposal_id,
+            expected_board_revision_sha256=request.expected_revision_sha256,
+            expected_plan_revision_sha256=plan.revision_sha256,
+            decision="approve",
+        ),
+    )
+    if participant_mode == "reject_patch":
+        reject = command.model_copy(
+            update={
+                "decision": command.decision.model_copy(
+                    update={"decision": "reject", "reason": "Decline statement"}
+                )
+            }
+        )
+        receipt = service.commit(reject)
+        assert len(receipt.results) == 1 and receipt.results[0].proposal_id == member.proposal_id
+        with sqlite_ledger_transaction(db, create=False) as ledger:
+            assert not ledger.list_assertions() and not ledger.list_organizations()
+            for item in selected_participants:
+                pending_role = ledger.get_proposed_change(item.proposal_id)
+                assert (
+                    pending_role is not None and pending_role.review_status is ReviewStatus.PENDING
+                )
+        after = db.read_bytes()
+        assert service.commit(reject) == receipt and db.read_bytes() == after
+        return
+    original_save = SQLiteLedgerRepository.save_review_patch_decision_receipt
+
+    def fail_after_statement(
+        repository: SQLiteLedgerRepository, receipt: ReviewPatchDecisionReceipt
+    ) -> None:
+        original_save(repository, receipt)
+        assert repository.list_assertions() and not repository.list_events()
+        raise RuntimeError("late source-only receipt fault")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            SQLiteLedgerRepository, "save_review_patch_decision_receipt", fail_after_statement
+        )
+        with pytest.raises(RuntimeError, match="late source-only receipt fault"):
+            service.commit(command)
+    assert db.read_bytes() == before
+    receipt = service.commit(command)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved == prepared and not ledger.list_events()
+        assert len(ledger.list_organizations()) == 1 + len(selected_participants)
+        assert not any(row.name == "Cedar" for row in ledger.list_organizations())
+        if participant_mode == "one_approved":
+            reused = [r for r in receipt.results if r.disposition == "reused_accepted"]
+            assert (
+                len(reused) == 1
+                and reused[0].proposal_id == native.participants[1].identity.proposal_id
+            )
+        root = ledger.get_proposed_change(member.proposal_id)
+        assert root is not None and root.review_status is ReviewStatus.PENDING
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        reject_proposed_change(
+            ReviewProposedChangeInput(
+                member.proposal_id, "fixture", now, reason="Reject optional Event"
+            ),
+            ledger,
+        )
+    after = db.read_bytes()
+    validate_event_proposals_acceptance(db, archive_path, (receipt.results[-1].proposal_id,))
+    if participant_mode == "both" or native_required:
+        import shutil
+        import sqlite3
+
+        from kotekomi_adapters.sqlite_ledger import ImmutableRecordConflict
+
+        tampered_state = tmp_path / "tampered-role-receipt"
+        shutil.copytree(db.parent, tampered_state)
+        tampered_db = tampered_state / db.name
+        altered = receipt.model_dump(mode="json")
+        if native_required:
+            altered["review_request"]["held_choice"]["decision"]["native_literal_choice_id"] = (
+                "0" * 64
+            )
+        else:
+            removed = altered["review_request"]["held_choice"]["decision"][
+                "native_literal_participants"
+            ].pop()
+            altered["results"] = [
+                r for r in altered["results"] if r["proposal_id"] != removed["proposal_id"]
+            ]
+        altered["receipt_sha256"] = ""
+        rehashed = ReviewPatchDecisionReceipt.model_validate_json(json.dumps(altered))
+        assert rehashed.receipt_sha256 != receipt.receipt_sha256
+        with sqlite_ledger_transaction(tampered_db, create=False, immediate=True) as ledger:
+            with pytest.raises(ImmutableRecordConflict):
+                ledger.save_review_patch_decision_receipt(rehashed)
+        # Physical corruption of the isolated copy, not an application mutation route.
+        with sqlite3.connect(tampered_db) as connection:
+            assert (
+                connection.execute(
+                    "UPDATE review_patch_decision_receipts SET payload_json = ? WHERE id = ?",
+                    (rehashed.model_dump_json(), rehashed.id),
+                ).rowcount
+                == 1
+            )
+        with sqlite_ledger_transaction(tampered_db, create=False) as ledger:
+            proposal = ledger.get_proposed_change(receipt.results[-1].proposal_id)
+            assert proposal is not None
+            with pytest.raises(ValueError, match="exact human decision receipt"):
+                validate_event_proposal_acceptance(tampered_db, tampered_state / "archive", ledger)(
+                    proposal
+                )
+    assert service.commit(command) == receipt and db.read_bytes() == after
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        assert (
+            ledger.list_assertions() == (saved,)
+            and not ledger.list_events()
+            and not ledger.list_relationships()
+        )
+    _assert_literal_statement_reachability(db, saved, "Northstar", capsys)
+
+
+@pytest.mark.parametrize("reject_context", (False, True))
+def test_ordinary_native_literal_participants_reach_one_statement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reject_context: bool,
+) -> None:
+    from datetime import UTC, datetime
+
+    from kotekomi_application.committed_graph_delta import read_committed_graph_prefix
+    from kotekomi_application.graph_patch_review import build_review_patch_board
+    from kotekomi_application.graph_patch_review_plan import ReviewPatchPlanInput, plan_review_patch
+    from kotekomi_application.predicate_argument_receipt import PredicateRoleInterval
+    from kotekomi_application.proposed_change_review import (
+        ReviewProposedChangeInput,
+        reject_proposed_change,
+    )
+
+    from packages.pipelines.tests.support.operator_journey_fixtures import (
+        install_predicate_argument_fixture,
+    )
+
+    source = "Mira collaborated with Atlas and Harbor, teams that funded Cedar."
+    rows = [
+        ("Mira", "PROPN", "nsubj", 2),
+        ("collaborated", "VERB", "root", 0),
+        ("with", "ADP", "case", 4),
+        ("Atlas", "PROPN", "obl", 2),
+        ("and", "CCONJ", "cc", 6),
+        ("Harbor", "PROPN", "conj", 4),
+        (",", "PUNCT", "punct", 8),
+        ("teams", "NOUN", "appos", 4),
+        ("that", "PRON", "nsubj", 10),
+        ("funded", "VERB", "acl:relcl", 8),
+        ("Cedar", "PROPN", "obj", 10),
+        (".", "PUNCT", "punct", 2),
+    ]
+    names = ("Mira", "Atlas", "Harbor", "Cedar")
+    analyzer = AppositionAnalyzer(source, rows, "collaborate", verb_lemmas={"funded": "fund"})
+    install_ingestion_analysis_fixtures(
+        monkeypatch, analyzer=analyzer, event_verb=("collaborated", "funded"), subjects=names
+    )
+    _install_apposition_source(monkeypatch, source, names)
+    previous = FixtureModelTaskRuntime.run_model_task
+
+    def scripted(runtime: FixtureModelTaskRuntime, task: ModelTaskRequest) -> ModelTaskResponse:
+        reply = previous(runtime, task)
+        if task.task_type == "hybrid_event_presentation":
+            return replace(
+                reply,
+                raw_output=(
+                    b"polarity: affirmed\nmodality: actual\nattribution: source_narrator\n"
+                    b"reason: Fixture exact outer statement.\n"
+                ),
+            )
+        if task.task_type == "hybrid_semantic_source_support":
+            return replace(
+                reply, raw_output=b"outcome: directly_supported\nreason: Fixture source."
+            )
+        if task.task_type == "hybrid_standing_fact_proposal":
+            return replace(reply, raw_output=b"abstain: no_supported_standing_fact")
+        return reply
+
+    monkeypatch.setattr(FixtureModelTaskRuntime, "run_model_task", scripted)
+
+    def frames(window: tuple[str, ...]) -> tuple[tuple[PredicateRoleInterval, ...], ...]:
+        if "collaborated" not in window:
+            return ()
+        assert window == tuple(word for word, *_ in rows)
+        return (
+            tuple(
+                PredicateRoleInterval(label=label, start=start, end=end)
+                for label, start, end in (("ARG0", 0, 1), ("PRED", 1, 2), ("ARG2", 2, 11))
+            ),
+        )
+
+    fixture = install_predicate_argument_fixture(monkeypatch, tmp_path, frames)
+    config = fixture.config_on()
+    state = tmp_path / "state"
+    db = state / "kotekomi.db"
+    archive = LocalArchiveStore(state / "archive")
+    err = StringIO()
+    result = run_ingestion_workflow(
+        config_path=config,
+        source_file_path=PDF_FIXTURE,
+        analyzer=analyzer,
+        source_url="https://example.test/literal-participants",
+        stdout=StringIO(),
+        stderr=err,
+    )
+    assert result.ingestion_code == 0, err.getvalue()
+    assert result.ingestion_run_id is not None
+    with sqlite_ledger_transaction(db, create=False, immediate=True) as ledger:
+        cold = read_committed_graph_prefix(result.ingestion_run_id, ledger, archive)
+        (neighborhood,) = cold.qualified_event_neighborhoods
+        assert tuple(p.span.text for p in neighborhood.object_participants) == ("Atlas", "Harbor")
+        board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+        patch = next(p for p in board.patches if p.source_kind == "direct_event")
+        (proof,) = patch.proofs
+        assert tuple(p.exact_text for p in proof.object_participants) == ("Atlas", "Harbor")
+        assert not proof.object_participant_omissions
+        if reject_context:
+            harbor = next(
+                member.proposal_id
+                for member in board.members
+                if member.record_id == proof.object_participants[1].entity_id
+            )
+            assert proof.event_attachment_proposal_id is not None
+            for proposal_id in (harbor, proof.event_attachment_proposal_id):
+                reject_proposed_change(
+                    ReviewProposedChangeInput(
+                        proposal_id,
+                        "fixture-review",
+                        datetime.now(UTC),
+                        reason="Do not attach context",
+                    ),
+                    ledger,
+                )
+            board = build_review_patch_board(result.ingestion_run_id, ledger, archive)
+            patch = next(p for p in board.patches if p.source_kind == "direct_event")
+            (proof,) = patch.proofs
+            assert patch.status == "ready" and proof.event_attachment_proposal_id is None
+            assert tuple(p.exact_text for p in proof.object_participants) == ("Atlas",)
+            assert len(proof.object_participant_omissions) == 1
+        request = ReviewPatchPlanInput(
+            ingestion_run_id=result.ingestion_run_id,
+            patch_id=patch.id,
+            proof_proposal_id=proof.proposal_id,
+            expected_revision_sha256=board.revision_sha256,
+            reviewer="fixture-review",
+            reviewed_at=datetime.now(UTC),
+        )
+        preview = plan_review_patch(
+            request,
+            ledger,
+            archive,
+            validate_event_proposal_acceptance(db, state / "archive", ledger),
+        )
+        assert not ledger.list_assertions()
+    _commit_literal_review_fixture(preview, config, db, tmp_path, capsys)
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved,) = ledger.list_assertions()
+        assert saved.relation_text == "collaborated"
+        assert saved.object_value == "with Atlas and Harbor, teams that funded Cedar"
+        assert saved.object_entity_id is None
+        assert tuple(p.exact_text for p in saved.object_participants) == (
+            ("Atlas",) if reject_context else ("Atlas", "Harbor")
+        )
+        assert all(
+            "role" not in participant.model_dump(mode="json")
+            for participant in saved.object_participants
+        )
+        assert (saved.qualified_event_id is None) == reject_context
+        assert not any(
+            row.name == "Cedar" for row in (*ledger.list_actors(), *ledger.list_organizations())
+        )
+        accepted_base = ledger.read_current_accepted_graph_base()
+        wrong = saved.model_copy(
+            update={
+                "object_participants": (
+                    saved.object_participants[0].model_copy(update={"exact_text": "Other"}),
+                )
+            }
+        )
+        forged = accepted_base.model_copy(
+            update={
+                "records": tuple(
+                    wrong if row.id == saved.id else row for row in accepted_base.records
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="Object participant differs"):
+            type(accepted_base).model_validate_json(forged.model_dump_json())
+        assert not ledger.list_relationships()
+        assert len(ledger.list_review_patch_decision_receipts()) == 1
+        assert read_committed_graph_prefix(result.ingestion_run_id, ledger, archive) == cold
+    _assert_literal_statement_reachability(db, saved, "Mira", capsys)
