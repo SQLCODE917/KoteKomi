@@ -17,9 +17,11 @@ from kotekomi_domain import (
     AttributionBasis,
     EpistemicScope,
     Event,
+    EvidenceTarget,
     Organization,
     SourceAuthority,
 )
+from kotekomi_domain.models import AssertionRelationSource
 
 MAYA = Actor(id="act_maya", name="Maya")
 ATLAS = Organization(id="org_atlas", name="Atlas")
@@ -146,3 +148,92 @@ def test_recipient_must_belong_to_the_named_event() -> None:
     with pytest.raises(KnowledgeGraphRetrievalError) as error:
         build_knowledge_graph_retrieval_state(Ledger((different, letter())))
     assert error.value.code is KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT
+
+
+@pytest.mark.parametrize(
+    "mode", ("qualified", "legacy", "pending", "retracted", "missing_evidence", "missing_publisher")
+)
+def test_graph_source_attribution_is_not_an_actor_or_participant(mode: str) -> None:
+    text = "According to Atlas, officials adopted a policy"
+    target = EvidenceTarget(
+        id="etg_reported",
+        source_id="src_reported",
+        document_id="doc_reported",
+        representation_id="rep_reported",
+        text_view_id="tvw_reported",
+        text_view_digest="a" * 64,
+        start_char=0,
+        end_char=len(text),
+        exact_text=text,
+        normalization_policy="exact-v1",
+        node_ids=("nod_reported",),
+    )
+
+    def locator(value: str) -> AssertionRelationSource:
+        start = text.index(value)
+        return AssertionRelationSource(
+            evidence_target_id=target.id,
+            start_char=start,
+            end_char=start + len(value),
+            exact_text=value,
+        )
+
+    record = Assertion(
+        id="ast_attributed",
+        assertion_type=AssertionType.SOURCE_CLAIM,
+        epistemic_scope=EpistemicScope.ATTRIBUTED_STATEMENT,
+        subject_value="officials",
+        subject_source=locator("officials"),
+        relation_label="adopt",
+        predicate="adopt",
+        source_relation=locator("adopted"),
+        object_value="a policy",
+        literal_object_source=locator("a policy"),
+        status=AssertionStatus.REPORTED,
+        source_authority=SourceAuthority.SECONDARY,
+        attribution_basis=AttributionBasis.REPORTED_BY_SOURCE,
+        attributed_to_id=ATLAS.id,
+        source_ids=(target.source_id,),
+        evidence_target_ids=(target.id,),
+        provenance_activity_ids=("prv_reported",),
+    )
+    if mode == "legacy":
+        record = record.model_copy(
+            update={
+                "subject_source": None,
+                "source_relation": None,
+                "literal_object_source": None,
+            }
+        )
+    elif mode in {"pending", "retracted"}:
+        record = record.model_copy(
+            update={
+                "status": AssertionStatus.PROPOSED
+                if mode == "pending"
+                else AssertionStatus.RETRACTED,
+            }
+        )
+    elif mode == "missing_publisher":
+        record = record.model_copy(update={"attributed_to_id": "org_foreign"})
+    ledger = Ledger((record,) if mode == "missing_evidence" else (record, target))
+    if mode in {"missing_evidence", "missing_publisher"}:
+        with pytest.raises(KnowledgeGraphRetrievalError) as error:
+            build_knowledge_graph_retrieval_state(ledger)
+        assert error.value.code is (
+            KnowledgeGraphRetrievalFailureCode.EVIDENCE_MISSING
+            if mode == "missing_evidence"
+            else KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT
+        )
+        return
+    units, _, edges, _ = build_knowledge_graph_retrieval_state(ledger)
+    if mode != "qualified":
+        assert not edges
+        return
+    assert len(units) == 1
+    (edge,) = edges
+    assert (edge.source_node_id, edge.edge_type, edge.target_node_id) == (
+        record.id,
+        "assertion_attribution",
+        ATLAS.id,
+    )
+    assert edge.evidence_assertion_ids == (record.id,)

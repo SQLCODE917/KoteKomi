@@ -233,3 +233,17 @@ def test_stale_graph_manifest_rebuilds_before_seed_resolution() -> None:
     assert historical.failure is not None
     assert historical.failure.value == "knowledge_graph_seed_missing"
     assert not historical.hits
+
+    # The current manifest can be intact while its cached edge rows are missing.
+    # Exact assertion seeding bypasses ambiguous name lookup; reject the cached
+    # graph before using its stale traversal or creating a query receipt.
+    prior_records = tuple(projection.saved_records)
+    corrupt = query_knowledge_graph(
+        QueryKnowledgeGraphCommand(seed_text="ast_current", seed_assertion_id="ast_current"),
+        ledger_repository=cast(KnowledgeGraphLedger, ledger),
+        projection=cast(KnowledgeGraphProjectionPort, projection),
+        tokenizer=NoopTokenizer(),
+    )
+    assert corrupt.status == "failed"
+    assert corrupt.failure is not None and corrupt.failure.value == "knowledge_graph_index_corrupt"
+    assert not corrupt.hits and tuple(projection.saved_records) == prior_records

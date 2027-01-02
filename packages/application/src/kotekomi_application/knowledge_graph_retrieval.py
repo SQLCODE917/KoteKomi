@@ -16,8 +16,10 @@ from kotekomi_domain import (
     Assertion,
     AssertionStatus,
     AssertionType,
+    AttributionBasis,
     DocumentRepresentationBundle,
     Entity,
+    EpistemicScope,
     Event,
     EvidenceTarget,
     KnowledgeGraphEdge,
@@ -63,6 +65,9 @@ from kotekomi_application.proposed_change_review import (
 
 KNOWLEDGE_GRAPH_UNIT_POLICY_ID = "knowledge_graph_current_unit_v1"
 KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID = "knowledge_graph_current_projection_v2"
+KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID = (
+    "knowledge_graph_source_attribution_projection_v3"
+)
 KNOWLEDGE_GRAPH_QUERY_POLICY_ID = "knowledge_graph_current_traversal_v1"
 KNOWLEDGE_GRAPH_BUILDER_VERSION = "dr6_knowledge_graph_projection_v2"
 KNOWLEDGE_GRAPH_CONTEXT_PLANNER_POLICY_ID = "knowledge_graph_retrieval_selection_v1"
@@ -287,6 +292,11 @@ def query_knowledge_graph(
                 query_policy_id=command.policy_id,
             )
         edges = projection.load_edges(manifest)
+        if edges != graph.edges:
+            raise KnowledgeGraphRetrievalError(
+                KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT,
+                "Cached Knowledge-Graph edges differ from the exact current Ledger projection.",
+            )
         hits, source_evidence = _traverse(
             seed_id,
             graph,
@@ -343,7 +353,8 @@ def _ensure_knowledge_graph_projection(
     graph = _read_knowledge_graph_snapshot(ledger_repository)
     units, nodes, edges, snapshot = graph.projection_state
     manifest = projection.get_complete_manifest()
-    if manifest is None or not _is_current(manifest, snapshot):
+    policy = _projection_policy_id(edges)
+    if manifest is None or not _is_current(manifest, snapshot, policy):
         projection.publish(
             KnowledgeGraphProjectionBuildInput(
                 _manifest(snapshot, units, nodes, edges), units, nodes, edges
@@ -355,7 +366,7 @@ def _ensure_knowledge_graph_projection(
             KnowledgeGraphRetrievalFailureCode.INDEX_NOT_FOUND,
             "No complete Knowledge-Graph retrieval projection exists.",
         )
-    if not _is_current(manifest, snapshot):
+    if not _is_current(manifest, snapshot, policy):
         raise KnowledgeGraphRetrievalError(
             KnowledgeGraphRetrievalFailureCode.INDEX_STALE,
             "Knowledge-Graph retrieval projection does not match current Ledger state.",
@@ -363,11 +374,18 @@ def _ensure_knowledge_graph_projection(
     return graph, manifest
 
 
-def _is_current(manifest: KnowledgeGraphRetrievalIndexManifest, snapshot: str) -> bool:
+def _projection_policy_id(edges: tuple[KnowledgeGraphEdge, ...]) -> str:
+    # New attribution-bearing graphs replace their earlier derived v2 cache.
+    # Graphs with no newly supported edge retain their exact historical policy.
     return (
-        manifest.source_snapshot_digest == snapshot
-        and manifest.projection_policy_id == KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
+        KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID
+        if any(edge.edge_type == "assertion_attribution" for edge in edges)
+        else KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID
     )
+
+
+def _is_current(manifest: KnowledgeGraphRetrievalIndexManifest, snapshot: str, policy: str) -> bool:
+    return manifest.source_snapshot_digest == snapshot and manifest.projection_policy_id == policy
 
 
 def build_knowledge_graph_retrieval_state(
@@ -562,6 +580,19 @@ def _edges(
                 (entity_id, "assertion_object_participant")
                 for entity_id in roles.object_participant_ids
             )
+            if (
+                record.epistemic_scope is EpistemicScope.ATTRIBUTED_STATEMENT
+                and record.attribution_basis is AttributionBasis.REPORTED_BY_SOURCE
+                and record.source_locators
+            ):
+                if record.attributed_to_id is None:
+                    raise KnowledgeGraphRetrievalError(
+                        KnowledgeGraphRetrievalFailureCode.INDEX_CORRUPT,
+                        "Exact source attribution has no accepted identity.",
+                    )
+                # Verified source attribution is a separate role, not a
+                # claimant, recipient, or inferred relationship.
+                destinations.append((record.attributed_to_id, "assertion_attribution"))
             if record.qualified_event_id is not None:
                 try:
                     require_qualified_event_attachment(
@@ -597,7 +628,9 @@ def _edges(
                     target_id,
                     edge_type,
                     assertion_ids,
-                    KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+                    KNOWLEDGE_GRAPH_ATTRIBUTION_PROJECTION_POLICY_ID
+                    if edge_type == "assertion_attribution"
+                    else KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
                 )
             )
             edges.append(
@@ -897,10 +930,11 @@ def _manifest(
     nodes: tuple[KnowledgeGraphNode, ...],
     edges: tuple[KnowledgeGraphEdge, ...],
 ) -> KnowledgeGraphRetrievalIndexManifest:
+    policy = _projection_policy_id(edges)
     content = _digest(
         {
             "snapshot": snapshot,
-            "projection_policy": KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+            "projection_policy": policy,
             "units": tuple(item.unit_fingerprint for item in units),
             "nodes": tuple(item.model_dump(mode="json") for item in nodes),
             "edges": tuple(item.model_dump(mode="json") for item in edges),
@@ -915,7 +949,7 @@ def _manifest(
         ),
         source_snapshot_digest=snapshot,
         unit_policy_id=KNOWLEDGE_GRAPH_UNIT_POLICY_ID,
-        projection_policy_id=KNOWLEDGE_GRAPH_PROJECTION_POLICY_ID,
+        projection_policy_id=policy,
         query_policy_compatibility=KNOWLEDGE_GRAPH_QUERY_POLICY_ID,
         adapter_identity="sqlite_knowledge_graph_retrieval_v1",
         adapter_configuration_digest=_digest({"adapter": "sqlite_knowledge_graph_retrieval_v1"}),
