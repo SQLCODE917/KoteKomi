@@ -999,13 +999,15 @@ def _build_event_review_packet(
             packet,
             quoted_reporter_occurrence_ids=quoted_reporter_options(packet, reporter_evidence),
         )
-    return _with_reporting_carrier(packet, reporting_arguments, origin)
+    return _with_reporting_carrier(packet, reporting_arguments, origin, existing_review=review)
 
 
 def _with_reporting_carrier(
     packet: EventReviewPacket,
     arguments: TriggerArguments | None,
     origin: ReportingOriginEvidence | None = None,
+    *,
+    existing_review: EventConstructionReview | None = None,
 ) -> EventReviewPacket:
     """Expose an exact outlet and preserve the unresolved attribution prerequisite."""
     if (
@@ -1028,7 +1030,7 @@ def _with_reporting_carrier(
         required_decisions=(),
         hold_reason=AttributedStatementFailureReason.ATTRIBUTION_UNRESOLVED.value,
     )
-    validate_packet_bindings(projected)
+    validate_packet_bindings(projected, existing_review=existing_review)
     return projected
 
 

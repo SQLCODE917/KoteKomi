@@ -5504,6 +5504,40 @@ def test_ordinary_held_reporting_origin_requires_exact_source_review(
     assert after.held_choices is not None and not after.held_choices.supported
     assert after.held_choices.native_literal_choice is None
     assert after.held_choices.reviewed_reporting_origin == publisher
+    # A display-only review ID is not reporting authority. The build path may
+    # reconstruct an unresolved origin for cold replay only with the exact saved
+    # review that independently binds the same source, origin and decision.
+    from kotekomi_application.event_construction_review import (
+        EventConstructionReviewError,
+        validate_packet_bindings,
+    )
+
+    rebound = build_event_review_packet(
+        ledger_path=db,
+        archive_path=archive,
+        ingestion_run_id=run_id,
+        event_id=choices.event_id,
+    )
+    with sqlite_ledger_transaction(db, create=False) as ledger:
+        (saved_review,) = ledger.list_event_construction_reviews()
+    assert rebound.existing_review_id == saved_review.id
+    assert rebound.reporting_origin_evidence == origin
+    validate_packet_bindings(rebound, existing_review=saved_review)
+    with pytest.raises(EventConstructionReviewError, match="Reporting origin evidence"):
+        validate_packet_bindings(rebound)
+    for invalid in (
+        saved_review.model_copy(update={"ingestion_run_id": "igr_foreign"}),
+        saved_review.model_copy(update={"source_text_sha256": "0" * 64}),
+        saved_review.model_copy(update={"reviewed_reporting_origin": None}),
+    ):
+        with pytest.raises(EventConstructionReviewError, match="Reporting origin evidence"):
+            validate_packet_bindings(rebound, existing_review=invalid)
+    incomplete = replace(
+        rebound,
+        native_literal_option=native.option.model_copy(update={"reporting_origin_identity": None}),
+    )
+    with pytest.raises(EventConstructionReviewError, match="Reporting origin evidence"):
+        validate_packet_bindings(incomplete, existing_review=saved_review)
     if reuse:
         return
     import shutil

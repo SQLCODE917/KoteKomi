@@ -698,7 +698,53 @@ def _check_controller_antecedent(
     return start, end
 
 
-def validate_packet_bindings(packet: EventReviewPacket) -> None:
+def _reviewed_origin_matches_packet(
+    packet: EventReviewPacket, review: EventConstructionReview | None
+) -> bool:
+    """An unresolved origin cannot claim a review merely by displaying its ID."""
+    origin = packet.reporting_origin_evidence
+    if review is None or origin is None or review.reviewed_reporting_origin is None:
+        return False
+    selected = review.reviewed_reporting_origin
+    native = packet.native_literal_option
+    return (
+        review.reviewed_native_literal_id is not None
+        and review.literal_subject_value is not None
+        and (
+            review.id,
+            review.event_id,
+            review.ingestion_run_id,
+            review.paragraph_node_id,
+            review.representation_id,
+            review.text_view_id,
+            review.source_text_sha256,
+            review.token_artifact_sha256,
+            review.source_id,
+            review.document_id,
+            review.evidence_target_id,
+        )
+        == (
+            packet.existing_review_id,
+            packet.event_id,
+            packet.ingestion_run_id,
+            packet.paragraph_node_id,
+            packet.representation_id,
+            packet.text_view_id,
+            packet.source_text_sha256,
+            packet.token_artifact_sha256,
+            packet.source_id,
+            packet.document_id,
+            packet.evidence_target_id,
+        )
+        and (selected.start, selected.end, selected.exact_text)
+        == (origin.origin.start, origin.origin.end, origin.origin.text)
+        and (native is None or native.reporting_origin_identity == selected)
+    )
+
+
+def validate_packet_bindings(
+    packet: EventReviewPacket, *, existing_review: EventConstructionReview | None = None
+) -> None:
     """Reject a packet whose displayed content does not match its bindings."""
     if packet_source_digest(packet) != packet.source_text_sha256:
         raise EventConstructionReviewError("The packet source text digest does not match.")
@@ -726,6 +772,10 @@ def validate_packet_bindings(packet: EventReviewPacket) -> None:
         if (
             carrier != packet.reporting_carrier
             or packet.required_decisions
+            or (
+                packet.existing_review_id is not None
+                and not _reviewed_origin_matches_packet(packet, existing_review)
+            )
             or packet.hold_reason != "attribution_unresolved"
             or hashlib.sha256(support.text.encode()).hexdigest() != reporting.source_text_sha256
             or not (
@@ -1535,7 +1585,12 @@ def record_event_construction_decision(
     persists one approved construction review bound to the Event's source revision.
     A repeated identical decision returns the stored review and writes nothing.
     """
-    validate_packet_bindings(packet)
+    existing_review = (
+        repository.get_event_construction_review_for_event(packet.event_id)
+        if packet.reporting_origin_evidence is not None and packet.existing_review_id is not None
+        else None
+    )
+    validate_packet_bindings(packet, existing_review=existing_review)
     if reviewed_reporting_origin_choice(packet, decision) is None:
         packet.require_resolved_scope()
     if packet.hold_reason == DecontextualizationHoldReason.UNREPRESENTED_GOVERNED_QUOTATION:
