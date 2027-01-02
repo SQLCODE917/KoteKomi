@@ -93,6 +93,7 @@ from kotekomi_application.proposed_change_review import (
     require_pending_record_absence,
     require_prepared_effect_absence,
 )
+from kotekomi_application.quoted_reporting import source_range_outside_quotation_scope
 from kotekomi_application.review_queue_packet import proposed_record_from_json
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
 from kotekomi_application.source_ranges import SourceRange
@@ -485,6 +486,10 @@ def native_held_literal_packet(
     if offer is None:
         return packet
     option = offer.option
+    if option.subject_name is None and not source_range_outside_quotation_scope(
+        option.statement, tokens
+    ):
+        return packet
     if (
         with_verified_native_literal_roles(
             inventory,

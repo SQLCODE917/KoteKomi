@@ -30,6 +30,7 @@ from kotekomi_application.predicate_argument_receipt import (
 from kotekomi_application.quoted_reporting import (
     close_literal_object_quotation,
     has_quotation_delimiter,
+    source_range_outside_quotation_scope,
 )
 from kotekomi_application.semantic_proposition import (
     NATIVE_AUXILIARY_PRESENTATION_POLICY_ID,
@@ -737,6 +738,10 @@ def bind_complete_predicate_arguments(
     ):
         # A nonentity review concerns the complete native nominal expression,
         # not a guessed identity for a nested named participant or a pronoun.
+        if not source_range_outside_quotation_scope(
+            SourceRange(start=0, end=len(source_text), text=source_text), sentence
+        ):
+            return None
         subject_name = None
     elif named_subjects is None:
         subject_name = name_after_subject_title(subject, tokens) or subject

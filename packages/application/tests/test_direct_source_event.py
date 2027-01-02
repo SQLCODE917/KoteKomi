@@ -1125,7 +1125,17 @@ def test_exact_reported_literal_carries_only_outer_attached_native_time() -> Non
 
 @pytest.mark.parametrize(
     "case",
-    ("plain", "presentation", "negated", "conditional", "unreviewed_context", "named", "competing"),
+    (
+        "plain",
+        "presentation",
+        "negated",
+        "conditional",
+        "unreviewed_context",
+        "named",
+        "competing",
+        "quoted",
+        "open_quote",
+    ),
 )
 def test_literal_subject_review_requires_complete_exact_nominal_source(case: str) -> None:
     prefix = {
@@ -1136,6 +1146,8 @@ def test_literal_subject_review_requires_complete_exact_nominal_source(case: str
         ),
         "conditional": (("If", "if", "SCONJ", "mark", 4),),
         "unreviewed_context": (("Perhaps", "perhaps", "ADV", "discourse", 4),),
+        "quoted": (('"', '"', "PUNCT", "punct", 4),),
+        "open_quote": (('"', '"', "PUNCT", "punct", 4),),
     }.get(case, ())
     n = len(prefix)
     subject_word = "Mira" if case == "named" else "outage"
@@ -1154,6 +1166,7 @@ def test_literal_subject_review_requires_complete_exact_nominal_source(case: str
         ("caused", "cause", "VERB", "root", None),
         ("delays", "delay", "NOUN", "obj", predicate_index),
         (".", ".", "PUNCT", "punct", predicate_index),
+        *((('"', '"', "PUNCT", "punct", predicate_index),) if case == "quoted" else ()),
     )
     source, tokens = _sentence(spec)
     roles = (
@@ -1186,3 +1199,34 @@ def test_literal_subject_review_requires_complete_exact_nominal_source(case: str
     assert (bound.unasserted_prefix is not None) == (case == "presentation")
     if bound.unasserted_prefix is not None:
         assert bound.unasserted_prefix.text == source[: bound.statement.start]
+
+
+@pytest.mark.parametrize(
+    "words,first,last,expected",
+    (
+        (("She", "said", '"', "hello", '"', "The", "outage", "caused", "delays"), 5, 8, True),
+        (("The", "outage", "caused", "delays", '"', "hello", '"'), 0, 3, True),
+        (('"', "The", "outage", "caused", "delays", '"'), 1, 4, False),
+        (('"', "The", "outage", "caused", "delays"), 1, 4, False),
+        (("Mira", "'s", "outage", "caused", "delays"), 0, 4, True),
+        (("The", "outage", "caused", "delays", '"'), 0, 3, False),
+    ),
+)
+def test_literal_source_statement_is_outside_complete_surrounding_quote_pairs(
+    words: tuple[str, ...], first: int, last: int, expected: bool
+) -> None:
+    from kotekomi_application.quoted_reporting import source_range_outside_quotation_scope
+
+    source, tokens = _sentence(
+        tuple(
+            (word, word.casefold(), "PUNCT" if word == '"' else "NOUN", "root", None)
+            for word in words
+        )
+    )
+    start, end = tokens[first].start, tokens[last].end
+    assert (
+        source_range_outside_quotation_scope(
+            SourceRange(start=start, end=end, text=source[start:end]), tokens
+        )
+        is expected
+    )
