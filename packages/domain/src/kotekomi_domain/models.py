@@ -2957,6 +2957,9 @@ class Assertion(DomainModel):
     epistemic_scope: EpistemicScope
     subject_entity_id: EntityId | ActorId | OrganizationId | EventId | PlaceId | None = None
     subject_value: JsonValue = None
+    subject_source: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicate: CanonicalPredicate | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -3029,6 +3032,14 @@ class Assertion(DomainModel):
             raise ValueError(
                 "Qualified source relation requires its exact evidence and typed optional Event."
             )
+        if self.subject_source is not None and (
+            self.subject_source.evidence_target_id not in self.evidence_target_ids
+            or (
+                self.subject_entity_id is None
+                and self.subject_value != self.subject_source.exact_text
+            )
+        ):
+            raise ValueError("Assertion requires its exact source subject.")
         if self.relation_label is None and self.predicate is None:
             raise ValueError("Assertion requires a source relation label or canonical predicate.")
         if self.relation_label is not None and (

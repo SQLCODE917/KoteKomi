@@ -102,8 +102,27 @@ def test_exact_source_relation_owns_wording_and_optional_event_without_reclassif
     kwargs.pop("predicate")
     kwargs["relation_label"] = "negotiate"
     kwargs["source_relation"] = source
+    assert "subject_source" not in Assertion(**kwargs).model_dump(mode="json")
+    subject = AssertionRelationSource(
+        evidence_target_id=target.id, start_char=40, end_char=44, exact_text="Mira"
+    )
+    kwargs["subject_source"] = subject
     assertion = Assertion(**kwargs)
+    assert assertion.subject_source == subject
     assert assertion.relation_text == "had negotiated" and assertion.qualified_event_id is None
+    literal_subject = dict(kwargs)
+    literal_subject.pop("subject_entity_id")
+    literal_subject["subject_value"] = "Mira"
+    assert Assertion(**literal_subject).subject_source == subject
+    with pytest.raises(ValidationError, match="exact source subject"):
+        Assertion.model_validate({**literal_subject, "subject_value": "Different"})
+    with pytest.raises(ValidationError, match="exact source subject"):
+        Assertion.model_validate(
+            {
+                **kwargs,
+                "subject_source": subject.model_copy(update={"evidence_target_id": "etg_foreign"}),
+            }
+        )
     attached = Assertion(**kwargs, qualifiers={"event_id": "evt_existing"})
     assert attached.qualified_event_id == "evt_existing"
     # A qualified literal may have its own separately evidenced target (e.g.

@@ -161,15 +161,16 @@ class QualifiedSourceConnection:
     event_id: str | None
     literal_object_source: AssertionRelationSource | None = None
     object_participants: tuple[AssertionObjectParticipant, ...] = ()
+    subject_source: AssertionRelationSource | None = None
 
     def __post_init__(self) -> None:
         if self.relation is None and (
-            self.literal_object_source is None
+            (self.literal_object_source is None and self.subject_source is None)
             or self.event_id is not None
             or self.object_participants
         ):
             raise ValueError(
-                "An implicit relation can carry only its exact literal source locator."
+                "An implicit relation can carry only its exact source endpoint locators."
             )
 
 
@@ -880,6 +881,13 @@ def prepare_proposed_change_edit(
             or given_relation != connection.relation.model_dump(mode="json")
         ):
             raise ValueError("Source relation requires its exact qualified review proof.")
+        given_subject = record_json.pop("subject_source", None)
+        if given_subject is not None and (
+            connection is None
+            or connection.subject_source is None
+            or given_subject != connection.subject_source.model_dump(mode="json")
+        ):
+            raise ValueError("Source subject requires its exact qualified review proof.")
         for field in ("literal_object_source", "object_participants"):
             given = record_json.pop(field, None)
             if given is not None:
@@ -1049,6 +1057,8 @@ def _carry_qualified_source_connection(
         body = record.model_dump(mode="json")
         if relation is not None:
             body["source_relation"] = relation.model_dump(mode="json")
+        if connection.subject_source is not None:
+            body["subject_source"] = connection.subject_source.model_dump(mode="json")
         if connection.literal_object_source is not None:
             body["literal_object_source"] = connection.literal_object_source.model_dump(mode="json")
             body["object_participants"] = [
@@ -1204,6 +1214,7 @@ def require_assertion_evidence_target(assertion: Assertion, target: EvidenceTarg
         raise ValueError("Assertion evidence link must belong to the accepted Assertion.")
     for span in (
         assertion.source_relation,
+        assertion.subject_source,
         assertion.literal_object_source,
         *assertion.object_participants,
     ):

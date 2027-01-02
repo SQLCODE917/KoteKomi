@@ -44,7 +44,13 @@ async function selectPatch(page, id) {
 }
 
 async function assertEvidence(page, selection) {
-  const neighborhood = selection.patch.proofs[0].neighborhood;
+  const selectedProof = selection.patch.proofs[0];
+  const neighborhood = selectedProof.neighborhood;
+  const subject = neighborhood.subject_expression || neighborhood.subject?.span;
+  assert(subject, "Qualified source must retain its exact subject expression");
+  assert.equal(selectedProof.subject_source.exact_text, subject.text);
+  assert.equal(await page.locator("#source-pane p.meta").filter({hasText:"Subject [" + subject.start + ", " + subject.end + "):"}).textContent(),
+    "Subject [" + subject.start + ", " + subject.end + "): " + subject.text);
   const contexts = neighborhood.carrier ?
     [neighborhood.carrier.source_context, neighborhood.quote.source_context] : [neighborhood.source_context];
   const blocks = page.locator("#source-pane .source-block");
@@ -100,6 +106,8 @@ async function assertEditPreservation(page, quote) {
   assert.equal(composed.request.edit.canonical_predicate, "reported");
   const linked = composed.operations.find(op => op.record_type === "Assertion").accepted_record;
   assert.equal(linked.source_relation.exact_text, "wrote");
+  assert(linked.subject_source.exact_text, "Exact subject expression survives canonical mapping edits");
+  assert.equal(linked.subject_source.evidence_target_id, linked.source_relation.evidence_target_id);
   assert.equal(linked.qualifiers.event_id, composed.operations.find(op => op.record_type === "Event").record_id);
   assert.equal(composed.request.edit.base_plan_revision_sha256, original.revision_sha256);
   assert.deepEqual(await page.locator("#graph-diff .operation[data-proposal-id]").evaluateAll(

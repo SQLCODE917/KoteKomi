@@ -569,7 +569,11 @@ def _prepare_selected_review_patch(
     operations: list[ReviewPlanOperation] = []
     acceptances: list[PreparedProposedChangeAcceptance] = []
     source_relation = proof.source_relation
-    has_source_connection = source_relation is not None or proof.literal_object_source is not None
+    has_source_connection = (
+        source_relation is not None
+        or proof.literal_object_source is not None
+        or proof.subject_source is not None
+    )
     event_attachment = next(
         (m for m in dependencies if m.proposal_id == proof.event_attachment_proposal_id), None
     )
@@ -596,6 +600,7 @@ def _prepare_selected_review_patch(
             event_attachment.record_id if event_attachment else None,
             proof.literal_object_source,
             proof.object_participants,
+            subject_source=proof.subject_source,
         )
         if has_source_connection
         else None

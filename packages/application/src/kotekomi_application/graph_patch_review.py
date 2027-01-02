@@ -77,6 +77,7 @@ from kotekomi_application.review_queue_packet import (
     review_record_references,
 )
 from kotekomi_application.source_grounded_events import reviewed_event_subject_body
+from kotekomi_application.source_ranges import SourceRange
 
 
 class ReviewPatchLedger(
@@ -128,6 +129,9 @@ class ReviewPatchProof(BaseModel):
     accepted_context_record_ids: tuple[str, ...]
     blocked_reasons: tuple[str, ...]
     source_relation: AssertionRelationSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    subject_source: AssertionRelationSource | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     literal_object_source: AssertionRelationSource | None = Field(
@@ -253,37 +257,58 @@ class _RootProof:
     event_parent_id: str | None = None
 
 
-def _literal_source_selector(
+def _source_endpoint_selectors(
     proof: _RootProof | None, claim: ReviewPacketRecord
-) -> AssertionRelationSource | None:
-    """Carry an exact qualified literal independently of any resolved participant."""
-    if (
-        proof is None
-        or not isinstance(claim, ProposedAssertion)
-        or claim.object_entity_id is not None
-    ):
-        return None
+) -> tuple[AssertionRelationSource | None, AssertionRelationSource | None]:
+    """Carry exact source subject and literal object independently of identity names."""
+    if proof is None or not isinstance(claim, ProposedAssertion):
+        return None, None
     neighborhood = proof.neighborhood
     if isinstance(neighborhood, QualifiedAuthoredQuoteNeighborhood):
-        span, target_id = neighborhood.literal_object, neighborhood.quote.evidence_target_id
+        subject_span, subject_target = (
+            neighborhood.subject_expression,
+            neighborhood.carrier.evidence_target_id,
+        )
+        object_span, object_target = (
+            neighborhood.literal_object,
+            neighborhood.quote.evidence_target_id,
+        )
     elif isinstance(neighborhood, QualifiedEventNeighborhood):
-        if proof.source_relation is None:
-            raise ValueError("Qualified Event lacks its exact source relation.")
-        span, target_id = neighborhood.literal_object, proof.source_relation.evidence_target_id
+        if proof.source_relation is None or neighborhood.subject_expression is None:
+            raise ValueError("Qualified Event lacks its exact source subject or relation.")
+        subject_span = neighborhood.subject_expression
+        subject_target = object_target = proof.source_relation.evidence_target_id
+        object_span = neighborhood.literal_object
     else:
-        if neighborhood.object.binding_status != "literal":
-            return None
-        span, target_id = neighborhood.object.span, neighborhood.evidence_target_id
-    if claim.object_value != span.text:
-        return None
-    if target_id not in claim.evidence_target_ids:
-        raise ValueError("Qualified literal locator lacks its exact Assertion evidence.")
-    return AssertionRelationSource(
-        evidence_target_id=target_id,
-        start_char=span.start,
-        end_char=span.end,
-        exact_text=span.text,
+        subject_span, subject_target = neighborhood.subject.span, neighborhood.evidence_target_id
+        object_span, object_target = neighborhood.object.span, neighborhood.evidence_target_id
+
+    def locator(span: SourceRange, target_id: str) -> AssertionRelationSource:
+        if target_id not in claim.evidence_target_ids:
+            raise ValueError("Qualified endpoint locator lacks its exact Assertion evidence.")
+        return AssertionRelationSource(
+            evidence_target_id=target_id,
+            start_char=span.start,
+            end_char=span.end,
+            exact_text=span.text,
+        )
+
+    subject_source = (
+        locator(subject_span, subject_target)
+        if claim.subject_entity_id is not None or claim.subject_value == subject_span.text
+        else None
     )
+    literal_source = (
+        locator(object_span, object_target)
+        if claim.object_entity_id is None
+        and claim.object_value == object_span.text
+        and (
+            not isinstance(neighborhood, QualifiedStandingFactNeighborhood)
+            or neighborhood.object.binding_status == "literal"
+        )
+        else None
+    )
+    return subject_source, literal_source
 
 
 def _sha(value: object) -> str:
@@ -910,7 +935,9 @@ def _project_board(
                         queue.append(final_id)
             object_participants: list[AssertionObjectParticipant] = []
             participant_omissions: list[str] = []
-            literal_object_source = _literal_source_selector(proof, records[change.id])
+            subject_source, literal_object_source = _source_endpoint_selectors(
+                proof, records[change.id]
+            )
             if (
                 proof is not None
                 and isinstance(proof.neighborhood, QualifiedEventNeighborhood)
@@ -1057,6 +1084,7 @@ def _project_board(
                         accepted_context_record_ids=tuple(sorted(variant_context)),
                         blocked_reasons=tuple(sorted(variant_blocked)),
                         source_relation=proof.source_relation,
+                        subject_source=subject_source,
                         literal_object_source=literal_object_source,
                         object_participants=tuple(
                             sorted(object_participants, key=lambda item: item.start_char)

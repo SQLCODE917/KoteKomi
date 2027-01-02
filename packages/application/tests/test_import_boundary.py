@@ -739,6 +739,7 @@ def test_deterministic_event_route_has_one_grep_discoverable_command_path() -> N
     calls("read_verified_review_source", "require_committed_document_activity")
     calls("read_verified_review_source", "_project_board")
     calls("_project_board", "_qualified_roots")
+    calls("_project_board", "_source_endpoint_selectors")
     calls("_project_board", "review_record_references")
     calls("_replay_committed_graph_bindings", "prepare")
     calls("_replay_committed_graph_bindings", "apply")

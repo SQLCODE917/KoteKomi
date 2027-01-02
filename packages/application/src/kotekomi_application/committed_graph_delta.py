@@ -204,6 +204,9 @@ class QualifiedEventNeighborhood(BaseModel):
     complete_proposition_id: str
     assessment_preview_id: str
     source_context: ProposalEvidenceSelector
+    subject_expression: SourceRange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     predicate_expression: SourceRange
     literal_object: SourceRange
     time: SourceRange | None
@@ -1041,6 +1044,7 @@ def _project_qualified_event_neighborhood(
         source_context=ProposalEvidenceSelector.model_validate_json(
             json.dumps(pinned_text_evidence_selector(support))
         ),
+        subject_expression=_absolute_source_range(support, bound.subject),
         predicate_expression=_absolute_source_range(support, bound.predicate_expression),
         literal_object=_absolute_source_range(support, bound.object),
         time=_absolute_source_range(support, bound.time) if bound.time else None,
